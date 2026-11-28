@@ -3500,6 +3500,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultMaxByteBudget = qualityBudget.overlayTexBudgetMb * 1024L * 1024L
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
         ThumbnailService.defaultMaxMemEntries = qualityBudget.thumbnailMemEntries
+        ThumbnailService.defaultMaxMemBytes = (qualityBudget.thumbnailMemEntries.toLong() * 32L * 1024L)
+            .coerceIn(3L * 1024L * 1024L, 12L * 1024L * 1024L)
+        ThumbnailService.defaultMaxDecodeWorkers = qualityBudget.pipDecodeThreads.coerceIn(1, 2)
 
         // Auto-tune default export settings for low-end devices while allowing manual override
         val initRes = qualityBudget.recommendedExportResolution

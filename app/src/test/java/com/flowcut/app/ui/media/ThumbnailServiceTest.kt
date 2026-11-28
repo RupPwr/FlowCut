@@ -91,4 +91,28 @@ class ThumbnailServiceTest {
         assertFalse(ThumbnailService.isStaticImagePath("/storage/video.mkv"))
         assertFalse(ThumbnailService.isStaticImagePath("/storage/no_extension"))
     }
+
+    @Test
+    fun testPlanAnchorTimestampsUsCoverageAndBounds() {
+        // Short 6s clip: 2s minimum step -> 0s, 2s, 4s, 6s
+        val shortAnchors = ThumbnailService.planAnchorTimestampsUs(0L, 6_000_000L, maxAnchors = 20)
+        assertTrue("Expected 4 anchors for 6s clip, got ${shortAnchors.size}", shortAnchors.size == 4)
+        assertEquals(0L, shortAnchors[0])
+        assertEquals(2_000_000L, shortAnchors[1])
+        assertEquals(4_000_000L, shortAnchors[2])
+        assertEquals(6_000_000L, shortAnchors[3])
+
+        // Long 120s clip: capped at maxAnchors = 20 with uniform bucket-aligned steps
+        val longAnchors = ThumbnailService.planAnchorTimestampsUs(0L, 120_000_000L, maxAnchors = 20)
+        assertTrue("Anchor count must not exceed maxAnchors", longAnchors.size in 1..20)
+        for (i in 1 until longAnchors.size) {
+            assertTrue("Anchors must be non-decreasing", longAnchors[i] >= longAnchors[i - 1])
+            assertEquals("Anchors must align to 500ms buckets", 0L, longAnchors[i] % 500_000L)
+        }
+
+        // Trimmed clip starting at 10s..18s stays inside source range
+        val trimmedAnchors = ThumbnailService.planAnchorTimestampsUs(10_000_000L, 18_000_000L, maxAnchors = 20)
+        assertEquals(10_000_000L, trimmedAnchors.first())
+        assertTrue(trimmedAnchors.last() <= 18_000_000L)
+    }
 }

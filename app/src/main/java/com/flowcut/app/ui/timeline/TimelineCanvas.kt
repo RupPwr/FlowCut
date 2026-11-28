@@ -627,13 +627,26 @@ fun TimelineCanvas(
     val pipThumbLoader = remember(coroutineScope) { PipThumbLoader(coroutineScope, maxEntries = 256) }
 
     val context = LocalContext.current
+    val scrollSpeedPxPerSecRef = remember { FloatArray(1) }
     val thumbnailService = remember(context, coroutineScope) {
         ThumbnailService(context, coroutineScope).apply {
-            isPaused = {
-                playhead.mode == PlayMode.SCRUBBING ||
-                playhead.mode == PlayMode.FLINGING ||
-                controller.playhead.mode == PlayMode.SCRUBBING ||
-                controller.playhead.mode == PlayMode.FLINGING
+            throttleMode = {
+                val m1 = playhead.mode
+                val m2 = controller.playhead.mode
+                when {
+                    m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING -> {
+                        if (scrollSpeedPxPerSecRef[0] > 1800f * density) {
+                            ThumbnailService.ThrottleMode.DISK_ONLY
+                        } else {
+                            ThumbnailService.ThrottleMode.SINGLE_LANE
+                        }
+                    }
+                    m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING ||
+                    m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING -> {
+                        ThumbnailService.ThrottleMode.SINGLE_LANE
+                    }
+                    else -> ThumbnailService.ThrottleMode.FULL
+                }
             }
         }
     }
@@ -676,17 +689,21 @@ fun TimelineCanvas(
     }
 
     // Main-Track Filmstrip Thumbnail Scheduler (Rule R3 & R10 compliant: zero recompositions,
-    // tracks live playhead/zoom/viewport changes, exact cell alignment, center-outward priority)
+    // real-time streaming during scroll/play, velocity-adaptive throttling, directional lookahead,
+    // and automatic coarse clip anchor prewarming)
     LaunchedEffect(thumbnailService, holder, density) {
         var lastSnapVersion = Long.MIN_VALUE
+        var lastAnchorSnapVersion = Long.MIN_VALUE
         var lastZoomKey = Long.MIN_VALUE
         var lastPlayheadBucket = Long.MIN_VALUE
         var lastWidthBucket = -1
         var lastMode = playhead.mode
-        var lastScrubMoveBucket = Long.MIN_VALUE
-        var scrubStillTicks = 0
+        var lastSampleTimeMs = android.os.SystemClock.uptimeMillis()
+        var lastSampleTUs = playhead.timeUs
+        var scrollDir = 0
+        val msPerSecond = java.util.concurrent.TimeUnit.SECONDS.toMillis(1L).toDouble()
 
-        class PrioritizedReq(val distUs: Long, val req: ThumbnailService.TileRequest)
+        class PrioritizedReq(val sortKey: Long, val req: ThumbnailService.TileRequest)
 
         while (isActive) {
             val mode = playhead.mode
@@ -698,6 +715,45 @@ fun TimelineCanvas(
             val tUs = playhead.timeUs
             val dpPerSec = zoomState.dpPerSecond
             val pxPerSec = dpPerSec * density
+            val pxPerUs = zoomState.pxPerUs(density)
+
+            // Measure live scroll velocity & direction for adaptive throttling and directional lookahead
+            val nowMs = android.os.SystemClock.uptimeMillis()
+            val dtSec = ((nowMs - lastSampleTimeMs).coerceAtLeast(1L)).toDouble() / msPerSecond
+            val deltaTUs = tUs - lastSampleTUs
+            if (mode == PlayMode.PAUSED) {
+                scrollSpeedPxPerSecRef[0] = 0f
+                scrollDir = 0
+            } else {
+                val instSpeed = ((abs(deltaTUs).toDouble() * pxPerUs) / dtSec).toFloat()
+                scrollSpeedPxPerSecRef[0] = (scrollSpeedPxPerSecRef[0] * 0.45f) + (instSpeed * 0.55f)
+                if (deltaTUs > 0L) {
+                    scrollDir = 1
+                } else if (deltaTUs < 0L) {
+                    scrollDir = -1
+                }
+            }
+            lastSampleTimeMs = nowMs
+            lastSampleTUs = tUs
+
+            // Schedule coarse clip anchor prewarm whenever clip list/trim changes
+            if (snap.version != lastAnchorSnapVersion) {
+                lastAnchorSnapVersion = snap.version
+                val clips = snap.project.clips
+                if (clips.isNotEmpty()) {
+                    val anchors = ArrayList<ThumbnailService.ClipAnchorSpec>(clips.size)
+                    for (c in clips) {
+                        if (c.path.isNotEmpty()) {
+                            val m = c.map()
+                            anchors.add(ThumbnailService.ClipAnchorSpec(c.path, m.inUs, m.outUs))
+                        }
+                    }
+                    thumbnailService.prewarmClipAnchors(anchors) {
+                        currentOnWakeFrameDriver()
+                    }
+                }
+            }
+
             val baseStepUs = when {
                 pxPerSec >= 120.0 -> 500_000L
                 pxPerSec >= 40.0 -> 1_000_000L
@@ -711,29 +767,14 @@ fun TimelineCanvas(
             val zoomKey = (dpPerSec * 4.0).roundToLong()
             val playheadBucket = tUs / cellStepUs
 
-            val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING)
-            if (mode == PlayMode.SCRUBBING) {
-                if (playheadBucket == lastScrubMoveBucket) {
-                    scrubStillTicks++
-                } else {
-                    lastScrubMoveBucket = playheadBucket
-                    scrubStillTicks = 0
-                }
-            } else {
-                scrubStillTicks = 0
-                lastScrubMoveBucket = playheadBucket
-            }
-
-            val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING) && !isActivelyMoving
+            val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
+            val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING) && mode == PlayMode.PAUSED
             val stateChanged = snap.version != lastSnapVersion ||
                 zoomKey != lastZoomKey ||
                 playheadBucket != lastPlayheadBucket ||
                 widthBucket != lastWidthBucket
 
-            val shouldSchedule = (!isActivelyMoving && (stateChanged || justSettled)) ||
-                (mode == PlayMode.SCRUBBING && scrubStillTicks == 2 && stateChanged)
-
-            if (shouldSchedule) {
+            if (stateChanged || justSettled) {
                 lastSnapVersion = snap.version
                 lastZoomKey = zoomKey
                 lastPlayheadBucket = playheadBucket
@@ -741,18 +782,35 @@ fun TimelineCanvas(
 
                 val nClips = snap.main.n
                 if (nClips > 0) {
-                    val pxPerUs = zoomState.pxPerUs(density)
                     val effectiveHalfW = if (widthPx > 10f) widthPx / 2f else (220f * density)
-                    // Request full visible viewport plus 1.6x prefetch buffer on both sides
-                    val visibleHalfSpanUs = if (pxPerUs > 0.0) {
-                        ((effectiveHalfW * 1.6f) / pxPerUs).toLong().coerceIn(2_000_000L, 120_000_000L)
+                    val visibleHalfUs = if (pxPerUs > 0.0) {
+                        (effectiveHalfW / pxPerUs).toLong().coerceIn(1_500_000L, 90_000_000L)
                     } else {
-                        10_000_000L
+                        8_000_000L
                     }
-                    val minVisibleUs = (tUs - visibleHalfSpanUs).coerceAtLeast(0L)
-                    val maxVisibleUs = tUs + visibleHalfSpanUs
 
-                    val prioritized = ArrayList<PrioritizedReq>(32)
+                    // Directional lookahead: bias prefetch ahead in scroll direction so tiles arrive before entering screen
+                    val leftSpanUs: Long
+                    val rightSpanUs: Long
+                    when {
+                        scrollDir > 0 -> {
+                            leftSpanUs = (visibleHalfUs * 1.15).toLong()
+                            rightSpanUs = (visibleHalfUs * 2.25).toLong()
+                        }
+                        scrollDir < 0 -> {
+                            leftSpanUs = (visibleHalfUs * 2.25).toLong()
+                            rightSpanUs = (visibleHalfUs * 1.15).toLong()
+                        }
+                        else -> {
+                            leftSpanUs = (visibleHalfUs * 1.6).toLong()
+                            rightSpanUs = (visibleHalfUs * 1.6).toLong()
+                        }
+                    }
+
+                    val minVisibleUs = (tUs - leftSpanUs).coerceAtLeast(0L)
+                    val maxVisibleUs = tUs + rightSpanUs
+
+                    val prioritized = ArrayList<PrioritizedReq>(40)
                     for (k in 0 until nClips) {
                         val clipStartUs = msToUs(snap.main.startMs[k])
                         val clipEndUs = msToUs(snap.main.endMs[k])
@@ -775,18 +833,25 @@ fun TimelineCanvas(
                             if (cellTimeUs >= clipEndUs) break
                             val localUs = (cellTimeUs - clipStartUs).coerceAtLeast(0L)
                             val sourceUs = clipObj.map().sourceUs(localUs)
-                            val distUs = abs(cellTimeUs - tUs)
+                            val rawDistUs = abs(cellTimeUs - tUs)
+                            val isOnScreen = rawDistUs <= visibleHalfUs
+                            val isInScrollDir = (scrollDir > 0 && cellTimeUs >= tUs) || (scrollDir < 0 && cellTimeUs <= tUs)
+                            val sortKey = when {
+                                isOnScreen -> rawDistUs
+                                isInScrollDir -> visibleHalfUs + (rawDistUs - visibleHalfUs)
+                                else -> (visibleHalfUs * 4L) + rawDistUs
+                            }
                             prioritized.add(
                                 PrioritizedReq(
-                                    distUs = distUs,
+                                    sortKey = sortKey,
                                     req = ThumbnailService.TileRequest(clipObj.path, sourceUs)
                                 )
                             )
                         }
                     }
 
-                    // Decode tiles closest to the center playhead FIRST
-                    prioritized.sortBy { it.distUs }
+                    // Order: On-screen center-outward -> Directional lookahead -> Trailing margin
+                    prioritized.sortBy { it.sortKey }
                     val requests = ArrayList<ThumbnailService.TileRequest>(prioritized.size)
                     for (i in prioritized.indices) {
                         requests.add(prioritized[i].req)
@@ -800,7 +865,7 @@ fun TimelineCanvas(
             }
 
             lastMode = mode
-            delay(if (isActivelyMoving || mode == PlayMode.PLAYING) 50L else 100L)
+            delay(if (isActivelyMoving) 40L else 100L)
         }
     }
 
