@@ -18,6 +18,7 @@ import android.text.TextPaint
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.engine.proxy.ProxyStore
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -58,6 +59,8 @@ class OverlayTextureCache(
     var bakeScale: Float = 1.0f
 
     private val cache = HashMap<String, CachedOverlayTex>()
+    private data class BakedDimensions(val width: Int, val height: Int, val contentHash: Int)
+    private val bakedDimensions = ConcurrentHashMap<String, BakedDimensions>()
     private val videoStates = HashMap<String, VideoPipState>()
     private val tempTexIds = IntArray(1)
     private val retrieverPool = RetrieverPool(maxEntries = 4)
@@ -221,9 +224,68 @@ class OverlayTextureCache(
         entry.height = h
         entry.kind = item.type.name
         entry.lastUsedNs = ++accessCounter
+        bakedDimensions[item.id] = BakedDimensions(w, h, targetHash)
 
         pruneToBudget(item.id)
         return entry
+    }
+
+    /**
+     * Thread-safe query returning the exact aspect ratio (width / height) of the currently baked
+     * GPU texture for [item], or null if not yet baked for the item's current content hash.
+     */
+    fun getBakedAspectRatio(item: OverlayItem): Float? {
+        val dims = bakedDimensions[item.id] ?: return null
+        if (dims.width <= 0 || dims.height <= 0) return null
+        if (dims.contentHash != computeContentHash(item)) return null
+        return dims.width.toFloat() / dims.height.toFloat()
+    }
+
+    /**
+     * Computes the exact aspect ratio (bmpW / bmpH) that [bakeText] produces for [item],
+     * using identical typeface, StaticLayout, letter/line spacing, border, and label padding math.
+     * Safe to call on the UI thread when the GPU texture has not yet been uploaded for a live edit.
+     */
+    fun measureTextAspectRatio(item: OverlayItem): Float? {
+        if (item.type != LayerType.TEXT) return null
+        val displayText = if (item.text.isBlank()) "Your Text" else item.text
+        val rawText = if (item.isUppercase) displayText.uppercase() else displayText
+        if (rawText.isEmpty()) return null
+
+        val effScale = bakeScale.coerceIn(1.0f, 2.5f)
+        val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = 68f * effScale
+            this.typeface = typeface
+            letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
+            isUnderlineText = item.isUnderline
+            isFakeBoldText = item.isBold
+        }
+        val alignment = when (item.textAlign) {
+            0 -> Layout.Alignment.ALIGN_NORMAL
+            2 -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_CENTER
+        }
+        val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
+        val maxTexDim = if (cachedMaxGlTextureSize > 0) cachedMaxGlTextureSize else 2048
+        val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
+        val maxTextW = (1920 * effScale).toInt().coerceIn(512, maxTexDim)
+        val textW = desiredWidth.coerceIn(1, maxTextW)
+        val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
+            .setAlignment(alignment)
+            .setLineSpacing(0f, lineSpacingMultiplier)
+            .setIncludePad(true)
+            .build()
+        val textH = layout.height.coerceAtLeast(1)
+
+        val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
+        val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * effScale
+        val padX = if (hasLabel) (64f * effScale).toInt() else (40f * effScale + strokeOffset).toInt()
+        val padY = if (hasLabel) (44f * effScale).toInt() else (28f * effScale + strokeOffset).toInt()
+
+        val bmpW = (textW + padX * 2).coerceIn(1, maxTexDim)
+        val bmpH = (textH + padY * 2).coerceIn(1, maxTexDim)
+        return bmpW.toFloat() / bmpH.toFloat()
     }
 
     /**
@@ -273,6 +335,7 @@ class OverlayTextureCache(
             }
             total -= entry.byteSize
             cache.remove(id)
+            bakedDimensions.remove(id)
         }
 
         if (total > maxByteBudget) {
@@ -876,12 +939,14 @@ class OverlayTextureCache(
                     GLES20.glDeleteTextures(1, deleteIds, 0)
                     entry.value.texId = 0
                 }
+                bakedDimensions.remove(entry.key)
                 iterator.remove()
             }
         }
     }
 
     fun remove(itemId: String) {
+        bakedDimensions.remove(itemId)
         val cached = cache.remove(itemId)
         if (cached != null && cached.texId > 0) {
             tempTexIds[0] = cached.texId
@@ -914,6 +979,7 @@ class OverlayTextureCache(
             }
         }
         cache.clear()
+        bakedDimensions.clear()
 
         for (vState in videoStates.values) {
             if (vState.texEntry.texId > 0) {

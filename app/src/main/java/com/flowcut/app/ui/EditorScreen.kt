@@ -173,19 +173,12 @@ private fun hitTestPreviewOverlays(
     overlayItems: List<com.flowcut.app.engine.OverlayItem>,
     playheadUs: Long,
     preferredTopOverlayId: String? = null,
-    canvasAspect: Float = 9f / 16f
+    canvasAspect: Float = 9f / 16f,
+    density: Float = 3f,
+    bakedAspectProvider: ((com.flowcut.app.engine.OverlayItem) -> Float?)? = null
 ): com.flowcut.app.engine.OverlayItem? {
-    val containerAspect = if (outerH > 0f) outerW / outerH else 1f
-    val previewW: Float
-    val previewH: Float
-    if (canvasAspect > containerAspect) {
-        previewW = outerW
-        previewH = (outerW / canvasAspect).coerceAtMost(outerH).coerceAtLeast(1f)
-    } else {
-        previewH = outerH
-        previewW = (outerH * canvasAspect).coerceAtMost(outerW).coerceAtLeast(1f)
-    }
-    val previewLeft = (outerW - previewW) / 2f
+    val viewport = PreviewOverlayBoxMath.computePreviewViewport(outerW, outerH, canvasAspect)
+    val evaluator = com.flowcut.app.engine.AnimatedTransformEvaluator()
 
     // Active visual overlays at current playhead sorted front-to-back
     val activeItems = overlayItems.filter {
@@ -201,50 +194,27 @@ private fun hitTestPreviewOverlays(
             .thenBy { it.laneIndex }
     ).reversed()
 
+    val textPadPx = 4f * density
+    val minBoxWPx = 64f * density
+    val minBoxHPx = 44f * density
+    val minHandleSepPx = 56f * density
+    val tapTolerancePx = 8f * density
+
     for (item in activeItems) {
-        val displayText = if (item.text.isBlank()) "Your Text" else item.text
-        val aTex: Float = when (item.type) {
-            com.flowcut.app.engine.LayerType.STICKER -> 1.0f
-            com.flowcut.app.engine.LayerType.TEXT -> {
-                val lines = displayText.split("\n")
-                val maxLen = lines.maxOfOrNull { it.length } ?: 6
-                val lineCount = lines.size.coerceAtLeast(1)
-                (maxLen.toFloat() * 0.45f / lineCount.toFloat()).coerceIn(0.8f, 4.0f)
-            }
-            com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO -> {
-                val tw = if (item.intrinsicWidth > 0) item.intrinsicWidth.toFloat() else 1f
-                val th = if (item.intrinsicHeight > 0) item.intrinsicHeight.toFloat() else 1f
-                val cropW = (item.cropRight - item.cropLeft).coerceIn(0.01f, 1.0f)
-                val cropH = (item.cropBottom - item.cropTop).coerceIn(0.01f, 1.0f)
-                ((tw * cropW) / (th * cropH)).coerceIn(0.01f, 100f)
-            }
-            else -> 1.0f
-        }
-        val aScreen = canvasAspect
-        var hwInit = 0.6f
-        var hhInit = hwInit / aTex
-        if (hhInit * aScreen > 0.6f) {
-            val factor = 0.6f / (hhInit * aScreen)
-            hwInit *= factor
-            hhInit *= factor
-        }
-        val rawQuadW = hwInit * item.transform.scale.coerceIn(0.01f, 10.0f) * previewW
-        val rawQuadH = hhInit * item.transform.scale.coerceIn(0.01f, 10.0f) * previewW
-        val isMedia = item.type == com.flowcut.app.engine.LayerType.IMAGE || item.type == com.flowcut.app.engine.LayerType.VIDEO
-        val padPx = if (isMedia) 0f else 24f
-        val boxW = if (isMedia) rawQuadW else (rawQuadW + 2f * padPx).coerceAtLeast(120f)
-        val boxH = if (isMedia) rawQuadH else (rawQuadH + 2f * padPx).coerceAtLeast(80f)
-
-        val cx_outer = previewLeft + previewW / 2f + item.transform.panX * previewW
-        val cy_outer = previewH / 2f - item.transform.panY * previewH
-
-        val dx = tapPos.x - cx_outer
-        val dy = tapPos.y - cy_outer
-        val rad = Math.toRadians(-item.transform.rotationDeg.toDouble())
-        val localX = dx * kotlin.math.cos(rad) - dy * kotlin.math.sin(rad)
-        val localY = dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)
-
-        if (kotlin.math.abs(localX) <= boxW / 2f && kotlin.math.abs(localY) <= boxH / 2f) {
+        val effTransform = evaluator.evaluate(item, playheadUs)
+        val aTex = PreviewOverlayBoxMath.resolveOverlayTextureAspect(item, bakedAspectProvider)
+        val metrics = PreviewOverlayBoxMath.computeQuadMetrics(
+            itemType = item.type,
+            transform = effTransform,
+            textureAspect = aTex,
+            canvasAspect = canvasAspect,
+            viewport = viewport,
+            textPadPx = textPadPx,
+            minBoxWPx = minBoxWPx,
+            minBoxHPx = minBoxHPx,
+            minHandleSeparationPx = minHandleSepPx
+        )
+        if (PreviewOverlayBoxMath.isPointInsideBox(tapPos, metrics, effTransform.rotationDeg, tapTolerancePx)) {
             return item
         }
     }
@@ -1335,15 +1305,6 @@ fun EditorScreen(
     var showApplyToAll by remember { mutableStateOf(false) }
     var applyToAllJob by remember { mutableStateOf<Job?>(null) }
 
-    var isTransforming by remember { mutableStateOf(false) }
-    var guideSnapCenterX by remember { mutableStateOf(false) }
-    var guideSnapCenterY by remember { mutableStateOf(false) }
-    var guideSnapEdgeLeft by remember { mutableStateOf(false) }
-    var guideSnapEdgeRight by remember { mutableStateOf(false) }
-    var guideSnapEdgeTop by remember { mutableStateOf(false) }
-    var guideSnapEdgeBottom by remember { mutableStateOf(false) }
-    var guideBadgeText by remember { mutableStateOf<String?>(null) }
-
     val triggerApplyToAllPill: () -> Unit = {
         applyToAllJob?.cancel()
         showApplyToAll = true
@@ -1540,19 +1501,27 @@ fun EditorScreen(
 
                     // On-Preview Tap Detector to select any PIP/Text/Sticker quad when nothing selected or selected overlay is outside its active time range
                     if (hasClips && selectedClipIndex == null && (vmUiState?.selectedOverlayId == null || !isSelectedOverlayActiveAtPlayhead)) {
+                        val currentTapAspectState by rememberUpdatedState(targetCanvasAspect)
+                        val currentTapVmState by rememberUpdatedState(resolvedViewModel)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(resolvedViewModel?.layerItems) {
+                                .pointerInput(Unit) {
                                     detectTapGestures { tapOffset ->
                                         val playheadUs = playbackController.playhead.timeUs
+                                        val curVm = currentTapVmState
                                         val hit = hitTestPreviewOverlays(
                                             tapPos = tapOffset,
                                             outerW = size.width.toFloat(),
                                             outerH = size.height.toFloat(),
-                                            overlayItems = resolvedViewModel?.layerItems ?: emptyList(),
+                                            overlayItems = curVm?.layerItems ?: emptyList(),
                                             playheadUs = playheadUs,
-                                            canvasAspect = targetCanvasAspect
+                                            canvasAspect = currentTapAspectState,
+                                            density = density,
+                                            bakedAspectProvider = { ov ->
+                                                previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                                                    ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
+                                            }
                                         )
                                         if (hit != null) {
                                             val newFocus = when (hit.type) {
@@ -1566,8 +1535,8 @@ fun EditorScreen(
                                                     TimelineFocusState.S7_FILTER_EFFECT_ITEM(hit.id)
                                                 else -> TimelineFocusState.S0_NONE
                                             }
-                                            resolvedViewModel?.selectOverlay(hit.id)
-                                            resolvedViewModel?.setFocusMode(newFocus)
+                                            curVm?.selectOverlay(hit.id)
+                                            curVm?.setFocusMode(newFocus)
                                             previewRenderer.selectedOverlayIdForPreview = hit.id
                                             previewRenderer.requestRender()
                                             frameDriver.wake()
@@ -1602,786 +1571,67 @@ fun EditorScreen(
                         activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
                         activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
                         activeOverlayId != null) {
-                        val currentOverlayState by rememberUpdatedState(activeOverlay)
-                        val currentCanvasAspectState by rememberUpdatedState(targetCanvasAspect)
-                        val currentViewModelState by rememberUpdatedState(resolvedViewModel)
-                        if (true) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(activeOverlayId) {
-                                        var lastTapTimeMs = 0L
-                                        var lastTapPosition = Offset.Zero
-
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            val downTime = System.currentTimeMillis()
-                                            val downPos = down.position
-                                            var isDragOrTransform = false
-
-                                            val curOverlay = currentOverlayState ?: activeOverlay
-                                            val curAspect = currentCanvasAspectState
-                                            val curVm = currentViewModelState
-
-                                            val currentPlayheadUs = playbackController.playhead.timeUs
-                                            val initialTransform = if (curOverlay.keyframes.isNotEmpty()) {
-                                                animEvaluator.evaluate(curOverlay, currentPlayheadUs)
-                                            } else {
-                                                curOverlay.transform
-                                            }
-
-                                            var rawPanX = initialTransform.panX
-                                            var rawPanY = initialTransform.panY
-                                            var rawScale = initialTransform.scale
-                                            var rawRotationDeg = initialTransform.rotationDeg
-                                            val isFlippedH = initialTransform.isFlippedH
-
-                                            var currentTransform = initialTransform
-                                            var totalMovedPx = 0f
-
-                                            val outerW = size.width.toFloat().coerceAtLeast(1f)
-                                            val outerH = size.height.toFloat().coerceAtLeast(1f)
-                                            val containerAspect = if (outerH > 0f) outerW / outerH else 1f
-                                            val previewW: Float
-                                            val previewH: Float
-                                            if (curAspect > containerAspect) {
-                                                previewW = outerW
-                                                previewH = (outerW / curAspect).coerceAtMost(outerH).coerceAtLeast(1f)
-                                            } else {
-                                                previewH = outerH
-                                                previewW = (outerH * curAspect).coerceAtMost(outerW).coerceAtLeast(1f)
-                                            }
-                                            val previewLeft = (outerW - previewW) / 2f
-
-                                            // Calculate aspect-correct overlay dimensions and center in outer gesture coordinates
-                                            val displayText = if (curOverlay.text.isBlank()) "Your Text" else curOverlay.text
-                                            val aTex: Float = when (curOverlay.type) {
-                                                com.flowcut.app.engine.LayerType.STICKER -> 1.0f
-                                                com.flowcut.app.engine.LayerType.TEXT -> {
-                                                    val lines = displayText.split("\n")
-                                                    val maxLen = lines.maxOfOrNull { it.length } ?: 6
-                                                    val lineCount = lines.size.coerceAtLeast(1)
-                                                    (maxLen.toFloat() * 0.45f / lineCount.toFloat()).coerceIn(0.8f, 4.0f)
-                                                }
-                                                com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO -> {
-                                                    val tw = if (curOverlay.intrinsicWidth > 0) curOverlay.intrinsicWidth.toFloat() else 1f
-                                                    val th = if (curOverlay.intrinsicHeight > 0) curOverlay.intrinsicHeight.toFloat() else 1f
-                                                    val cropW = (curOverlay.cropRight - curOverlay.cropLeft).coerceIn(0.01f, 1.0f)
-                                                    val cropH = (curOverlay.cropBottom - curOverlay.cropTop).coerceIn(0.01f, 1.0f)
-                                                    ((tw * cropW) / (th * cropH)).coerceIn(0.01f, 100f)
-                                                }
-                                                else -> 1.0f
-                                            }
-                                            val aScreen = curAspect
-                                            var hwInit = 0.6f
-                                            var hhInit = hwInit / aTex
-                                            if (hhInit * aScreen > 0.6f) {
-                                                val factor = 0.6f / (hhInit * aScreen)
-                                                hwInit *= factor
-                                                hhInit *= factor
-                                            }
-                                            val rawQuadW = hwInit * initialTransform.scale.coerceIn(0.01f, 10.0f) * previewW
-                                            val rawQuadH = hhInit * initialTransform.scale.coerceIn(0.01f, 10.0f) * previewW
-                                            val isMedia = activeOverlay.type == com.flowcut.app.engine.LayerType.IMAGE || activeOverlay.type == com.flowcut.app.engine.LayerType.VIDEO
-                                            val padPx = if (isMedia) 0f else 12.dp.toPx()
-                                            val minWPx = 96.dp.toPx()
-                                            val minHPx = 64.dp.toPx()
-                                            val initBoxW = if (isMedia) rawQuadW else (rawQuadW + 2f * padPx).coerceAtLeast(minWPx)
-                                            val initBoxH = if (isMedia) rawQuadH else (rawQuadH + 2f * padPx).coerceAtLeast(minHPx)
-                                            val handleBoxW = initBoxW.coerceAtLeast(48.dp.toPx())
-                                            val handleBoxH = initBoxH.coerceAtLeast(48.dp.toPx())
-                                            val cx_outer = previewLeft + previewW / 2f + initialTransform.panX * previewW
-                                            val cy_outer = previewH / 2f - initialTransform.panY * previewH
-
-                                            // Calculate handle badge positions rotated around center (cx_outer, cy_outer)
-                                            val rad = Math.toRadians(initialTransform.rotationDeg.toDouble())
-                                            val cosR = kotlin.math.cos(rad).toFloat()
-                                            val sinR = kotlin.math.sin(rad).toFloat()
-
-                                            fun toOuterPos(dx: Float, dy: Float): Offset {
-                                                val rotX = dx * cosR - dy * sinR
-                                                val rotY = dx * sinR + dy * cosR
-                                                return Offset(cx_outer + rotX, cy_outer + rotY)
-                                            }
-
-                                            val tlPos = toOuterPos(-handleBoxW / 2f, -handleBoxH / 2f)
-                                            val trPos = toOuterPos(handleBoxW / 2f, -handleBoxH / 2f)
-                                            val blPos = toOuterPos(-handleBoxW / 2f, handleBoxH / 2f)
-                                            val brPos = toOuterPos(handleBoxW / 2f, handleBoxH / 2f)
-                                            val rmPos = toOuterPos(handleBoxW / 2f, 0f)
-
-                                            val hitRadius = 28.dp.toPx()
-                                            val distTL = (downPos - tlPos).getDistance()
-                                            val distTR = (downPos - trPos).getDistance()
-                                            val distBL = (downPos - blPos).getDistance()
-                                            val distBR = (downPos - brPos).getDistance()
-                                            val distRM = (downPos - rmPos).getDistance()
-
-                                            // Determine active handle mode:
-                                            // 1: Top-Left Delete, 2: Top-Right Edit (Text only), 3: Bottom-Left Copy,
-                                            // 4: Bottom-Right Scale/Rotate, 5: Right Midpoint Scale, 0: Normal Body
-                                            val activeHandle = when {
-                                                distTL <= hitRadius -> 1
-                                                activeOverlay.type == com.flowcut.app.engine.LayerType.TEXT && distTR <= hitRadius -> 2
-                                                distBL <= hitRadius -> 3
-                                                distBR <= hitRadius -> 4
-                                                distRM <= hitRadius -> 5
-                                                else -> 0
-                                            }
-
-                                            var prevSnapCenterX = false
-                                            var prevSnapCenterY = false
-                                            var prevSnapEdgeLeft = false
-                                            var prevSnapEdgeRight = false
-                                            var prevSnapEdgeTop = false
-                                            var prevSnapEdgeBottom = false
-                                            var prevSnapScale100 = false
-                                            var prevSnapRotationCardinal = false
-
-                                            do {
-                                                val event = awaitPointerEvent()
-                                                val pressedList = event.changes.filter { it.pressed }
-                                                if (pressedList.isEmpty()) break
-
-                                                if (pressedList.size == 1) {
-                                                    val p = pressedList[0]
-                                                    val dx = p.position.x - p.previousPosition.x
-                                                    val dy = p.position.y - p.previousPosition.y
-                                                    val moveDist = kotlin.math.sqrt(dx * dx + dy * dy)
-                                                    totalMovedPx += moveDist
-
-                                                    when (activeHandle) {
-                                                        4 -> { // BOTTOM_RIGHT_SCALE_ROTATE: 1-finger simultaneous scale & rotate!
-                                                            if (totalMovedPx > 4f) {
-                                                                isDragOrTransform = true
-                                                                p.consume()
-
-                                                                val prevPos = p.previousPosition
-                                                                val currPos = p.position
-                                                                val centerOffset = Offset(cx_outer, cy_outer)
-                                                                val prevDist = (prevPos - centerOffset).getDistance()
-                                                                val currDist = (currPos - centerOffset).getDistance()
-                                                                if (prevDist > 1f && currDist > 1f) {
-                                                                    val scaleRatio = currDist / prevDist
-                                                                    rawScale = (rawScale * scaleRatio).coerceIn(0.2f, 8.0f)
-                                                                }
-
-                                                                val prevAngle = Math.toDegrees(kotlin.math.atan2((prevPos.y - cy_outer).toDouble(), (prevPos.x - cx_outer).toDouble())).toFloat()
-                                                                val currAngle = Math.toDegrees(kotlin.math.atan2((currPos.y - cy_outer).toDouble(), (currPos.x - cx_outer).toDouble())).toFloat()
-                                                                var angleDelta = currAngle - prevAngle
-                                                                while (angleDelta > 180f) angleDelta -= 360f
-                                                                while (angleDelta < -180f) angleDelta += 360f
-                                                                rawRotationDeg += angleDelta
-                                                            }
-                                                        }
-                                                        5 -> { // RIGHT_MID_SCALE: 1-finger uniform scaling
-                                                            if (totalMovedPx > 4f) {
-                                                                isDragOrTransform = true
-                                                                p.consume()
-
-                                                                val prevPos = p.previousPosition
-                                                                val currPos = p.position
-                                                                val centerOffset = Offset(cx_outer, cy_outer)
-                                                                val prevDist = (prevPos - centerOffset).getDistance()
-                                                                val currDist = (currPos - centerOffset).getDistance()
-                                                                if (prevDist > 1f && currDist > 1f) {
-                                                                    val scaleRatio = currDist / prevDist
-                                                                    rawScale = (rawScale * scaleRatio).coerceIn(0.2f, 8.0f)
-                                                                }
-                                                            }
-                                                        }
-                                                        1, 2, 3 -> {
-                                                            if (totalMovedPx > 15f) {
-                                                                isDragOrTransform = true
-                                                            }
-                                                        }
-                                                        else -> { // BODY: 1-finger Pan
-                                                            if (totalMovedPx > 10f) {
-                                                                isDragOrTransform = true
-                                                                p.consume()
-
-                                                                rawPanX = (rawPanX + dx / previewW).coerceIn(-1.5f, 1.5f)
-                                                                rawPanY = (rawPanY - dy / previewH).coerceIn(-1.5f, 1.5f)
-                                                            }
-                                                        }
-                                                    }
-                                                } else if (pressedList.size >= 2 && activeHandle == 0) {
-                                                    isDragOrTransform = true
-                                                    val p1 = pressedList[0]
-                                                    val p2 = pressedList[1]
-                                                    p1.consume()
-                                                    p2.consume()
-
-                                                    val prevPos1 = p1.previousPosition
-                                                    val prevPos2 = p2.previousPosition
-                                                    val currPos1 = p1.position
-                                                    val currPos2 = p2.position
-
-                                                    // 1. Pan (centroid delta)
-                                                    val prevCenter = (prevPos1 + prevPos2) / 2f
-                                                    val currCenter = (currPos1 + currPos2) / 2f
-                                                    val dPan = currCenter - prevCenter
-                                                    rawPanX = (rawPanX + dPan.x / previewW).coerceIn(-1.5f, 1.5f)
-                                                    rawPanY = (rawPanY - dPan.y / previewH).coerceIn(-1.5f, 1.5f)
-
-                                                    // 2. Zoom (distance ratio)
-                                                    val prevDist = (prevPos1 - prevPos2).getDistance()
-                                                    val currDist = (currPos1 - currPos2).getDistance()
-                                                    val zoomRatio = if (prevDist > 1f) currDist / prevDist else 1f
-                                                    rawScale = (rawScale * zoomRatio).coerceIn(0.25f, 5.0f)
-
-                                                    // 3. Twist (rotation delta)
-                                                    val prevAngle = Math.toDegrees(kotlin.math.atan2((prevPos2.y - prevPos1.y).toDouble(), (prevPos2.x - prevPos1.x).toDouble())).toFloat()
-                                                    val currAngle = Math.toDegrees(kotlin.math.atan2((currPos2.y - currPos1.y).toDouble(), (currPos2.x - currPos1.x).toDouble())).toFloat()
-                                                    var angleDelta = currAngle - prevAngle
-                                                    while (angleDelta > 180f) angleDelta -= 360f
-                                                    while (angleDelta < -180f) angleDelta += 360f
-                                                    rawRotationDeg += angleDelta
-                                                }
-
-                                                if (isDragOrTransform && (activeHandle == 0 || activeHandle == 4 || activeHandle == 5)) {
-                                                    // --- Compute Snapping from Raw Accumulators ---
-                                                    // 1. Rotation Snap
-                                                    val normRot = ((rawRotationDeg % 360f) + 360f) % 360f
-                                                    val nearestCardinal = (Math.round(normRot / 90f) * 90f).toFloat()
-                                                    val diffRot = kotlin.math.abs(normRot - nearestCardinal)
-                                                    val snapRotationCardinal = diffRot <= 3.0f
-                                                    val snappedRotationDeg = if (snapRotationCardinal) (nearestCardinal % 360f) else rawRotationDeg
-
-                                                    // 2. Scale Snap
-                                                    val diffScale = kotlin.math.abs(rawScale - 1.0f)
-                                                    val snapScale100 = diffScale < 0.04f
-                                                    val snappedScale = if (snapScale100) 1.0f else rawScale
-
-                                                    // 3. Effective Dimensions for Edge Snapping
-                                                    val effAspect = aTex
-                                                    val baseHw = if (effAspect >= aScreen) 0.5f * (effAspect / aScreen) else 0.5f
-                                                    val baseHh = if (effAspect >= aScreen) 0.5f else 0.5f * (aScreen / effAspect)
-                                                    val hw = baseHw * snappedScale
-                                                    val hh = baseHh * snappedScale
-
-                                                    // Target pan offsets for edge flush alignment
-                                                    val targetPanXLeft = hw - 0.5f
-                                                    val targetPanXRight = 0.5f - hw
-                                                    val targetPanYBottom = hh - 0.5f
-                                                    val targetPanYTop = 0.5f - hh
-
-                                                    // 4. Center & Edge Snap for panX
-                                                    var snappedPanX = rawPanX
-                                                    var snapCenterX = false
-                                                    var snapEdgeLeft = false
-                                                    var snapEdgeRight = false
-
-                                                    if (kotlin.math.abs(rawPanX) < 0.035f) {
-                                                        snappedPanX = 0f
-                                                        snapCenterX = true
-                                                    } else if (kotlin.math.abs(rawPanX - targetPanXLeft) < 0.035f) {
-                                                        snappedPanX = targetPanXLeft
-                                                        snapEdgeLeft = true
-                                                    } else if (kotlin.math.abs(rawPanX - targetPanXRight) < 0.035f) {
-                                                        snappedPanX = targetPanXRight
-                                                        snapEdgeRight = true
-                                                    }
-
-                                                    // 5. Center & Edge Snap for panY
-                                                    var snappedPanY = rawPanY
-                                                    var snapCenterY = false
-                                                    var snapEdgeBottom = false
-                                                    var snapEdgeTop = false
-
-                                                    if (kotlin.math.abs(rawPanY) < 0.035f) {
-                                                        snappedPanY = 0f
-                                                        snapCenterY = true
-                                                    } else if (kotlin.math.abs(rawPanY - targetPanYBottom) < 0.035f) {
-                                                        snappedPanY = targetPanYBottom
-                                                        snapEdgeBottom = true
-                                                    } else if (kotlin.math.abs(rawPanY - targetPanYTop) < 0.035f) {
-                                                        snappedPanY = targetPanYTop
-                                                        snapEdgeTop = true
-                                                    }
-
-                                                    // --- Haptic Feedback Tick on State Transition ---
-                                                    val newlySnapped = (!prevSnapCenterX && snapCenterX) ||
-                                                            (!prevSnapCenterY && snapCenterY) ||
-                                                            (!prevSnapEdgeLeft && snapEdgeLeft) ||
-                                                            (!prevSnapEdgeRight && snapEdgeRight) ||
-                                                            (!prevSnapEdgeTop && snapEdgeTop) ||
-                                                            (!prevSnapEdgeBottom && snapEdgeBottom) ||
-                                                            (!prevSnapScale100 && snapScale100) ||
-                                                            (!prevSnapRotationCardinal && snapRotationCardinal)
-
-                                                    if (newlySnapped) {
-                                                        try {
-                                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        } catch (_: Throwable) {}
-                                                    }
-
-                                                    prevSnapCenterX = snapCenterX
-                                                    prevSnapCenterY = snapCenterY
-                                                    prevSnapEdgeLeft = snapEdgeLeft
-                                                    prevSnapEdgeRight = snapEdgeRight
-                                                    prevSnapEdgeTop = snapEdgeTop
-                                                    prevSnapEdgeBottom = snapEdgeBottom
-                                                    prevSnapScale100 = snapScale100
-                                                    prevSnapRotationCardinal = snapRotationCardinal
-
-                                                    // --- Update Compose Guide Overlay State ---
-                                                    isTransforming = true
-                                                    guideSnapCenterX = snapCenterX
-                                                    guideSnapCenterY = snapCenterY
-                                                    guideSnapEdgeLeft = snapEdgeLeft
-                                                    guideSnapEdgeRight = snapEdgeRight
-                                                    guideSnapEdgeTop = snapEdgeTop
-                                                    guideSnapEdgeBottom = snapEdgeBottom
-
-                                                    // Badge text: show rotation or scale
-                                                    guideBadgeText = when {
-                                                        snapRotationCardinal -> "${snappedRotationDeg.toInt()}°"
-                                                        snapScale100 -> "100%"
-                                                        activeHandle == 4 && kotlin.math.abs(rawRotationDeg - initialTransform.rotationDeg) > 1.5f ->
-                                                            "${Math.round(snappedRotationDeg)}°"
-                                                        (activeHandle == 4 || activeHandle == 5) && kotlin.math.abs(rawScale - initialTransform.scale) > 0.03f ->
-                                                            "${Math.round(snappedScale * 100f)}%"
-                                                        pressedList.size >= 2 && kotlin.math.abs(rawRotationDeg - initialTransform.rotationDeg) > 1.5f ->
-                                                            "${Math.round(snappedRotationDeg)}°"
-                                                        pressedList.size >= 2 && kotlin.math.abs(rawScale - initialTransform.scale) > 0.03f ->
-                                                            "${Math.round(snappedScale * 100f)}%"
-                                                        else -> null
-                                                    }
-
-                                                    currentTransform = currentTransform.copy(
-                                                        scale = snappedScale,
-                                                        panX = snappedPanX,
-                                                        panY = snappedPanY,
-                                                        rotationDeg = snappedRotationDeg,
-                                                        isFlippedH = isFlippedH
-                                                    )
-                                                    curVm?.setOverlayTransformLive(activeOverlayId, currentTransform, currentPlayheadUs)
-                                                    previewRenderer.requestRender()
-                                                    frameDriver.wake()
-                                                }
-                                            } while (true)
-
-                                            // Clear visual guides immediately on gesture end
-                                            isTransforming = false
-                                            guideSnapCenterX = false
-                                            guideSnapCenterY = false
-                                            guideSnapEdgeLeft = false
-                                            guideSnapEdgeRight = false
-                                            guideSnapEdgeTop = false
-                                            guideSnapEdgeBottom = false
-                                            guideBadgeText = null
-
-                                            // Gesture completed (all fingers up)
-                                            if (isDragOrTransform) {
-                                                if (activeHandle == 0 || activeHandle == 4 || activeHandle == 5) {
-                                                    curVm?.commitOverlayTransform(activeOverlayId, currentTransform, currentPlayheadUs)
-                                                    previewRenderer.requestRender()
-                                                    frameDriver.wake()
-                                                }
-                                            } else {
-                                                val upTime = System.currentTimeMillis()
-                                                val tapDuration = upTime - downTime
-                                                if (tapDuration < 400L) {
-                                                    when (activeHandle) {
-                                                        1 -> { // Top-Left: Delete Overlay
-                                                            try {
-                                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            } catch (_: Throwable) {}
-                                                            curVm?.deleteSelectedOverlay()
-                                                            previewRenderer.requestRender()
-                                                            frameDriver.wake()
-                                                        }
-                                                        2 -> { // Top-Right: Edit Text Overlay
-                                                            try {
-                                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            } catch (_: Throwable) {}
-                                                            editingTextOverlayId = activeOverlayId
-                                                            isNewTextOverlay = false
-                                                            isTextSheetVisible = true
-                                                        }
-                                                        3 -> { // Bottom-Left: Duplicate / Copy Overlay
-                                                            try {
-                                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            } catch (_: Throwable) {}
-                                                            curVm?.copySelectedOverlay()
-                                                            previewRenderer.requestRender()
-                                                            frameDriver.wake()
-                                                        }
-                                                        else -> { // Double-tap on Body resets transform
-                                                            val tapDist = (downPos - lastTapPosition).getDistance()
-                                                            if ((upTime - lastTapTimeMs) < 350L && tapDist < 60f) {
-                                                                val resetTransform = currentTransform.copy(
-                                                                    scale = 1.0f,
-                                                                    panX = 0f,
-                                                                    panY = 0f,
-                                                                    rotationDeg = 0f
-                                                                )
-                                                                curVm?.commitOverlayTransform(activeOverlayId, resetTransform, currentPlayheadUs)
-                                                                previewRenderer.requestRender()
-                                                                frameDriver.wake()
-                                                                lastTapTimeMs = 0L
-                                                            } else {
-                                                                lastTapTimeMs = upTime
-                                                                lastTapPosition = downPos
-
-                                                                // Allow tapping directly on another PIP/Text/Sticker quad on Preview screen
-                                                                val playheadUs = playbackController.playhead.timeUs
-                                                                val hit = hitTestPreviewOverlays(
-                                                                    tapPos = downPos,
-                                                                    outerW = outerW,
-                                                                    outerH = outerH,
-                                                                    overlayItems = resolvedViewModel?.layerItems ?: emptyList(),
-                                                                    playheadUs = playheadUs,
-                                                                    preferredTopOverlayId = activeOverlayId,
-                                                                    canvasAspect = curAspect
-                                                                )
-                                                                if (hit != null && hit.id != activeOverlayId) {
-                                                                    val newFocus = when (hit.type) {
-                                                                        com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO ->
-                                                                            TimelineFocusState.S2_PIP_ITEM(hit.id)
-                                                                        com.flowcut.app.engine.LayerType.STICKER, com.flowcut.app.engine.LayerType.MOSAIC ->
-                                                                            TimelineFocusState.S3_STICKER_ITEM(hit.id)
-                                                                        com.flowcut.app.engine.LayerType.TEXT ->
-                                                                            TimelineFocusState.S4_TEXT_ITEM(hit.id)
-                                                                        else -> TimelineFocusState.S0_NONE
-                                                                    }
-                                                                    resolvedViewModel?.selectOverlay(hit.id)
-                                                                    resolvedViewModel?.setFocusMode(newFocus)
-                                                                    previewRenderer.selectedOverlayIdForPreview = hit.id
-                                                                    previewRenderer.requestRender()
-                                                                    frameDriver.wake()
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                            ) {
-                                // Aspect-locked Guide Overlay Canvas & Badge
-                                BoxWithConstraints(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
-                                    val selFrameMod = if (targetCanvasAspect > containerAspect) {
-                                        Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
-                                    } else {
-                                        Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
-                                    }
-                                    Box(
-                                        modifier = selFrameMod
-                                    ) {
-                                    // Interactive CapCut-Style Selection Frame + 5 Action Badges around Selected Overlay
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val selOverlay = activeOverlay
-                                        if (selOverlay.keyframes.isNotEmpty()) {
-                                            @Suppress("UNUSED_VARIABLE")
-                                            val drawTick = frameTick.longValue
-                                        }
-                                        val currentPlayhead = playbackController.playhead.timeUs
-                                        val effTransform = if (selOverlay.keyframes.isNotEmpty()) {
-                                            animEvaluator.evaluate(selOverlay, currentPlayhead)
-                                        } else {
-                                            selOverlay.transform
-                                        }
-                                        val displayText = if (selOverlay.text.isBlank()) "Your Text" else selOverlay.text
-                                        val aTex: Float = when (selOverlay.type) {
-                                                com.flowcut.app.engine.LayerType.STICKER -> 1.0f
-                                                com.flowcut.app.engine.LayerType.TEXT -> {
-                                                    val lines = displayText.split("\n")
-                                                    val maxLen = lines.maxOfOrNull { it.length } ?: 6
-                                                    val lineCount = lines.size.coerceAtLeast(1)
-                                                    (maxLen.toFloat() * 0.45f / lineCount.toFloat()).coerceIn(0.8f, 4.0f)
-                                                }
-                                                com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO -> {
-                                                    val tw = if (activeOverlay.intrinsicWidth > 0) activeOverlay.intrinsicWidth.toFloat() else 1f
-                                                    val th = if (activeOverlay.intrinsicHeight > 0) activeOverlay.intrinsicHeight.toFloat() else 1f
-                                                    val cropW = (activeOverlay.cropRight - activeOverlay.cropLeft).coerceIn(0.01f, 1.0f)
-                                                    val cropH = (activeOverlay.cropBottom - activeOverlay.cropTop).coerceIn(0.01f, 1.0f)
-                                                    ((tw * cropW) / (th * cropH)).coerceIn(0.01f, 100f)
-                                                }
-                                                else -> 1.0f
-                                            }
-
-                                            val aScreen = targetCanvasAspect
-                                            var hw = 0.6f
-                                            var hh = hw / aTex
-                                            if (hh * aScreen > 0.6f) {
-                                                val factor = 0.6f / (hh * aScreen)
-                                                hw *= factor
-                                                hh *= factor
-                                            }
-
-                                            val scale = effTransform.scale.coerceIn(0.01f, 10.0f)
-                                            val rawQuadW = hw * scale * size.width
-                                            val rawQuadH = hh * scale * size.width
-                                            val isMedia = activeOverlay.type == com.flowcut.app.engine.LayerType.IMAGE || activeOverlay.type == com.flowcut.app.engine.LayerType.VIDEO
-                                            val padPx = if (isMedia) 0f else 12.dp.toPx()
-                                            val minWPx = 96.dp.toPx()
-                                            val minHPx = 64.dp.toPx()
-                                            val boxW = if (isMedia) rawQuadW else (rawQuadW + 2f * padPx).coerceAtLeast(minWPx)
-                                            val boxH = if (isMedia) rawQuadH else (rawQuadH + 2f * padPx).coerceAtLeast(minHPx)
-                                            val handleSeparationMin = 48.dp.toPx()
-                                            val handleBoxW = boxW.coerceAtLeast(handleSeparationMin)
-                                            val handleBoxH = boxH.coerceAtLeast(handleSeparationMin)
-
-                                            val cx = size.width / 2f + effTransform.panX * size.width
-                                            val cy = size.height / 2f - effTransform.panY * size.height
-
-                                            withTransform({
-                                                rotate(effTransform.rotationDeg, pivot = Offset(cx, cy))
-                                            }) {
-                                                val left = cx - boxW / 2f
-                                                val top = cy - boxH / 2f
-                                                val hLeft = cx - handleBoxW / 2f
-                                                val hTop = cy - handleBoxH / 2f
-                                                val strokeWidth = 1.dp.toPx()
-                                                val cornerBadgeRadius = 12.dp.toPx()
-                                                val midDotRadius = 7.dp.toPx()
-
-                                                // 1.dp White stroke bounding frame - hugs borders 100% flush
-                                                drawRect(
-                                                    color = Color.White,
-                                                    topLeft = Offset(left, top),
-                                                    size = Size(boxW, boxH),
-                                                    style = Stroke(width = strokeWidth)
-                                                )
-
-                                                // 1. Top-Left: Delete Button (✕) - Dark circle + white outline + white ✕
-                                                val topLeftCenter = Offset(hLeft, hTop)
-                                                drawCircle(
-                                                    color = Color(0xFF1E1E24),
-                                                    radius = cornerBadgeRadius,
-                                                    center = topLeftCenter
-                                                )
-                                                drawCircle(
-                                                    color = Color.White,
-                                                    radius = cornerBadgeRadius,
-                                                    center = topLeftCenter,
-                                                    style = Stroke(width = 1.5.dp.toPx())
-                                                )
-                                                val crossSpan = 4.dp.toPx()
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = topLeftCenter + Offset(-crossSpan, -crossSpan),
-                                                    end = topLeftCenter + Offset(crossSpan, crossSpan),
-                                                    strokeWidth = 2.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = topLeftCenter + Offset(crossSpan, -crossSpan),
-                                                    end = topLeftCenter + Offset(-crossSpan, crossSpan),
-                                                    strokeWidth = 2.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-
-                                                // 2. Top-Right: Edit Button (✎ Pencil) - Pink circle + white pencil (Text overlays only)
-                                                val topRightCenter = Offset(hLeft + handleBoxW, hTop)
-                                                if (selOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
-                                                    drawCircle(
-                                                        color = FlowCutAccentEnd,
-                                                        radius = cornerBadgeRadius,
-                                                        center = topRightCenter
-                                                    )
-                                                    // White diagonal pencil icon
-                                                    drawLine(
-                                                        color = Color.White,
-                                                        start = topRightCenter + Offset(-4.dp.toPx(), 4.dp.toPx()),
-                                                        end = topRightCenter + Offset(3.5.dp.toPx(), -3.5.dp.toPx()),
-                                                        strokeWidth = 2.5.dp.toPx(),
-                                                        cap = StrokeCap.Round
-                                                    )
-                                                    drawLine(
-                                                        color = Color.White,
-                                                        start = topRightCenter + Offset(-4.dp.toPx(), 4.dp.toPx()),
-                                                        end = topRightCenter + Offset(-5.dp.toPx(), 5.dp.toPx()),
-                                                        strokeWidth = 1.5.dp.toPx(),
-                                                        cap = StrokeCap.Round
-                                                    )
-                                                }
-
-                                                // 3. Bottom-Left: Duplicate / Copy Button (❐)
-                                                val bottomLeftCenter = Offset(hLeft, hTop + handleBoxH)
-                                                drawCircle(
-                                                    color = FlowCutAccentEnd,
-                                                    radius = cornerBadgeRadius,
-                                                    center = bottomLeftCenter
-                                                )
-                                                val sqSize = 6.dp.toPx()
-                                                drawRect(
-                                                    color = Color.White,
-                                                    topLeft = bottomLeftCenter + Offset(-2.dp.toPx(), -5.dp.toPx()),
-                                                    size = Size(sqSize, sqSize),
-                                                    style = Stroke(width = 1.2.dp.toPx())
-                                                )
-                                                drawRect(
-                                                    color = FlowCutAccentEnd,
-                                                    topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
-                                                    size = Size(sqSize, sqSize)
-                                                )
-                                                drawRect(
-                                                    color = Color.White,
-                                                    topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
-                                                    size = Size(sqSize, sqSize),
-                                                    style = Stroke(width = 1.2.dp.toPx())
-                                                )
-
-                                                // 4. Bottom-Right: 1-Finger Scale & Rotate Handle (⤡)
-                                                val bottomRightCenter = Offset(hLeft + handleBoxW, hTop + handleBoxH)
-                                                drawCircle(
-                                                    color = FlowCutAccentEnd,
-                                                    radius = cornerBadgeRadius,
-                                                    center = bottomRightCenter
-                                                )
-                                                val arrowSpan = 5.dp.toPx()
-                                                val arrowHead = 2.5.dp.toPx()
-                                                // Diagonal line shaft
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
-                                                    end = bottomRightCenter + Offset(arrowSpan, arrowSpan),
-                                                    strokeWidth = 1.8.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-                                                // Top-left arrowhead
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
-                                                    end = bottomRightCenter + Offset(-arrowSpan + arrowHead, -arrowSpan),
-                                                    strokeWidth = 1.8.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
-                                                    end = bottomRightCenter + Offset(-arrowSpan, -arrowSpan + arrowHead),
-                                                    strokeWidth = 1.8.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-                                                // Bottom-right arrowhead
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = bottomRightCenter + Offset(arrowSpan, arrowSpan),
-                                                    end = bottomRightCenter + Offset(arrowSpan - arrowHead, arrowSpan),
-                                                    strokeWidth = 1.8.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-                                                drawLine(
-                                                    color = Color.White,
-                                                    start = bottomRightCenter + Offset(arrowSpan, arrowSpan),
-                                                    end = bottomRightCenter + Offset(arrowSpan, arrowSpan - arrowHead),
-                                                    strokeWidth = 1.8.dp.toPx(),
-                                                    cap = StrokeCap.Round
-                                                )
-
-                                                // 5. Edge Midpoint: Solid Accent Handle Dot (●) on the RIGHT edge
-                                                val edgeDotRadius = 6.dp.toPx()
-                                                val edgeDotStroke = 1.dp.toPx()
-                                                val pinkDotColor = FlowCutAccentEnd
-                                                val dotBorderColor = Color.White.copy(alpha = 0.5f)
-
-                                                // Right-Mid
-                                                val rmx = hLeft + handleBoxW
-                                                val rmy = hTop + handleBoxH / 2f
-                                                drawCircle(color = pinkDotColor, radius = edgeDotRadius, center = Offset(rmx, rmy))
-                                                drawCircle(color = dotBorderColor, radius = edgeDotRadius, center = Offset(rmx, rmy), style = Stroke(width = edgeDotStroke))
-                                            }
-                                        }
-                                    if (isTransforming) {
-                                        Canvas(modifier = Modifier.fillMaxSize()) {
-                                            val strokeWidth1_5 = 1.5.dp.toPx()
-                                            val strokeWidth2 = 2.dp.toPx()
-                                            val cyanColor = Color(0xFF00E5FF)
-
-                                            // Vertical Center Guide
-                                            if (guideSnapCenterX) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(size.width / 2f, 0f),
-                                                    end = Offset(size.width / 2f, size.height),
-                                                    strokeWidth = strokeWidth2
-                                                )
-                                            }
-
-                                            // Horizontal Center Guide
-                                            if (guideSnapCenterY) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(0f, size.height / 2f),
-                                                    end = Offset(size.width, size.height / 2f),
-                                                    strokeWidth = strokeWidth2
-                                                )
-                                            }
-
-                                            // Left Screen Edge Guide
-                                            if (guideSnapEdgeLeft) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(0f, 0f),
-                                                    end = Offset(0f, size.height),
-                                                    strokeWidth = strokeWidth1_5
-                                                )
-                                            }
-
-                                            // Right Screen Edge Guide
-                                            if (guideSnapEdgeRight) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(size.width, 0f),
-                                                    end = Offset(size.width, size.height),
-                                                    strokeWidth = strokeWidth1_5
-                                                )
-                                            }
-
-                                            // Top Screen Edge Guide
-                                            if (guideSnapEdgeTop) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(0f, 0f),
-                                                    end = Offset(size.width, 0f),
-                                                    strokeWidth = strokeWidth1_5
-                                                )
-                                            }
-
-                                            // Bottom Screen Edge Guide
-                                            if (guideSnapEdgeBottom) {
-                                                drawLine(
-                                                    color = cyanColor,
-                                                    start = Offset(0f, size.height),
-                                                    end = Offset(size.width, size.height),
-                                                    strokeWidth = strokeWidth1_5
-                                                )
-                                            }
-                                        }
-
-                                        // Snapping Info Badge
-                                        if (guideBadgeText != null) {
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = Color(0xCC141414),
-                                                border = BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.6f)),
-                                                modifier = Modifier
-                                                    .align(Alignment.TopCenter)
-                                                    .padding(top = 12.dp)
-                                            ) {
-                                                Text(
-                                                    text = guideBadgeText!!,
-                                                    color = Color(0xFF00E5FF),
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                                )
-                                            }
-                                        }
+                        PreviewOverlayTransformBox(
+                            activeOverlayId = activeOverlayId,
+                            activeOverlay = activeOverlay,
+                            targetCanvasAspect = targetCanvasAspect,
+                            resolvedViewModel = resolvedViewModel,
+                            previewRenderer = previewRenderer,
+                            frameDriver = frameDriver,
+                            playbackController = playbackController,
+                            animEvaluator = animEvaluator,
+                            frameTick = frameTick,
+                            onDeleteOverlay = {
+                                isTextSheetVisible = false
+                                isTextColorSheetVisible = false
+                                isTextFontSheetVisible = false
+                                isTextAnimationSheetVisible = false
+                                isTextAdjustSheetVisible = false
+                                isOpacitySheetVisible = false
+                                editingTextOverlayId = null
+                                activeTextOverlayId = null
+                                previewRenderer.selectedOverlayIdForPreview = null
+                                resolvedViewModel?.deleteSelectedOverlay()
+                                previewRenderer.requestRender()
+                                frameDriver.wake()
+                            },
+                            onEditTextOverlay = { overlayId ->
+                                if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                                    playbackController.pause()
+                                    frameDriver.wake()
+                                    onPlaybackStateChange(false)
+                                }
+                                isVolumeSheetVisible = false
+                                isSpeedSheetVisible = false
+                                isAdjustSheetVisible = false
+                                isBackgroundSheetVisible = false
+                                isTrimSheetVisible = false
+                                isOpacitySheetVisible = false
+                                isTextColorSheetVisible = false
+                                isTextFontSheetVisible = false
+                                isTextAnimationSheetVisible = false
+                                isTextAdjustSheetVisible = false
+                                editingTextOverlayId = overlayId
+                                isNewTextOverlay = false
+                                isTextSheetVisible = true
+                            },
+                            onDuplicateOverlay = {
+                                if (isTextSheetVisible) {
+                                    resolvedViewModel?.discardPendingOverlayUndo()
+                                    isTextSheetVisible = false
+                                    editingTextOverlayId = null
+                                }
+                                val copied = resolvedViewModel?.duplicateSelectedOverlayInPlace()
+                                if (copied != null) {
+                                    previewRenderer.selectedOverlayIdForPreview = copied.id
+                                    if (copied.type == com.flowcut.app.engine.LayerType.TEXT && activeTextOverlayId != null) {
+                                        activeTextOverlayId = copied.id
                                     }
                                 }
+                                previewRenderer.requestRender()
+                                frameDriver.wake()
                             }
-                        }
-                    }
+                        )
                     }
 
                     // Floating 3-Second "Apply to All" Pill in bottom-right corner of preview
@@ -4739,9 +3989,11 @@ private fun TextAndStickerSheetsHost(
                 },
                 onCancel = {
                     if (isNewTextOverlay) {
-                        resolvedViewModel?.removeLayerItem(targetId)
+                        resolvedViewModel?.discardPendingOverlayUndo()
+                        resolvedViewModel?.removeLayerItem(targetId, recordUndo = false)
                     } else {
                         resolvedViewModel?.liveUpdateTextOverlay(targetId, origText, origColor, origStyle)
+                        resolvedViewModel?.discardPendingOverlayUndo()
                     }
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
@@ -5964,3 +5216,737 @@ private fun PreviewClipTransformOverlay(
         }
     }
 }
+
+@Composable
+private fun PreviewOverlayTransformBox(
+    activeOverlayId: String,
+    activeOverlay: com.flowcut.app.engine.OverlayItem,
+    targetCanvasAspect: Float,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: com.flowcut.app.engine.PreviewRenderer,
+    frameDriver: com.flowcut.app.engine.FrameDriver,
+    playbackController: com.flowcut.app.core.playback.PlaybackController,
+    animEvaluator: com.flowcut.app.engine.AnimatedTransformEvaluator,
+    frameTick: androidx.compose.runtime.MutableLongState,
+    onDeleteOverlay: () -> Unit,
+    onEditTextOverlay: (String) -> Unit,
+    onDuplicateOverlay: () -> Unit
+) {
+    val hapticFeedback = LocalHapticFeedback.current
+
+    var isTransforming by remember { mutableStateOf(false) }
+    var guideSnapCenterX by remember { mutableStateOf(false) }
+    var guideSnapCenterY by remember { mutableStateOf(false) }
+    var guideSnapEdgeLeft by remember { mutableStateOf(false) }
+    var guideSnapEdgeRight by remember { mutableStateOf(false) }
+    var guideSnapEdgeTop by remember { mutableStateOf(false) }
+    var guideSnapEdgeBottom by remember { mutableStateOf(false) }
+    var guideBadgeText by remember { mutableStateOf<String?>(null) }
+
+    val activeOverlayContentHash = remember(activeOverlay) {
+        previewRenderer.overlayTextureCache.computeContentHash(activeOverlay)
+    }
+    val measuredActiveTextAspect = remember(activeOverlay.id, activeOverlayContentHash) {
+        if (activeOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
+            previewRenderer.overlayTextureCache.getBakedAspectRatio(activeOverlay)
+                ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(activeOverlay) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    val currentOverlayState by rememberUpdatedState(activeOverlay)
+    val currentCanvasAspectState by rememberUpdatedState(targetCanvasAspect)
+    val currentViewModelState by rememberUpdatedState(resolvedViewModel)
+    val currentMeasuredTextAspectState by rememberUpdatedState(measuredActiveTextAspect)
+    val currentOnDelete by rememberUpdatedState(onDeleteOverlay)
+    val currentOnEditText by rememberUpdatedState(onEditTextOverlay)
+    val currentOnDuplicate by rememberUpdatedState(onDuplicateOverlay)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(activeOverlayId) {
+                var lastTapTimeMs = 0L
+                var lastTapPosition = Offset.Zero
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downTime = System.currentTimeMillis()
+                    val downPos = down.position
+                    var isDragOrTransform = false
+
+                    val curOverlay = currentOverlayState
+                    val curAspect = currentCanvasAspectState
+                    val curVm = currentViewModelState
+
+                    val currentPlayheadUs = playbackController.playhead.timeUs
+                    // Copy evaluated transform so Canvas.onDraw never mutates our gesture baseline
+                    val visualTransform = animEvaluator.evaluate(curOverlay, currentPlayheadUs).copy()
+                    val initialTransform = if (curOverlay.keyframes.isNotEmpty()) {
+                        // Evaluate keyframes without transient IN/OUT/LOOP offsets so dragging never bakes animation offsets into keyframes
+                        if (curOverlay.animInType != 0 || curOverlay.animOutType != 0 || curOverlay.animLoopType != 0) {
+                            animEvaluator.evaluate(
+                                curOverlay.copy(animInType = 0, animOutType = 0, animLoopType = 0),
+                                currentPlayheadUs
+                            ).copy()
+                        } else {
+                            visualTransform.copy()
+                        }
+                    } else {
+                        curOverlay.transform.copy()
+                    }
+
+                    var rawPanX = initialTransform.panX
+                    var rawPanY = initialTransform.panY
+                    var rawScale = initialTransform.scale
+                    var rawRotationDeg = initialTransform.rotationDeg
+                    val isFlippedH = initialTransform.isFlippedH
+
+                    var currentTransform = initialTransform.copy()
+                    var totalMovedPx = 0f
+
+                    val outerW = size.width.toFloat().coerceAtLeast(1f)
+                    val outerH = size.height.toFloat().coerceAtLeast(1f)
+                    val viewport = PreviewOverlayBoxMath.computePreviewViewport(outerW, outerH, curAspect)
+                    val previewW = viewport.width
+                    val previewH = viewport.height
+
+                    val aTex = PreviewOverlayBoxMath.resolveOverlayTextureAspect(curOverlay) { ov ->
+                        previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                            ?: currentMeasuredTextAspectState
+                    }
+                    val textPadPx = 4.dp.toPx()
+                    val minBoxWPx = 64.dp.toPx()
+                    val minBoxHPx = 44.dp.toPx()
+                    val minHandleSepPx = 56.dp.toPx()
+
+                    // Hit-test handles against the visually rendered transform (matches Canvas 1:1)
+                    val visualMetrics = PreviewOverlayBoxMath.computeQuadMetrics(
+                        itemType = curOverlay.type,
+                        transform = visualTransform,
+                        textureAspect = aTex,
+                        canvasAspect = curAspect,
+                        viewport = viewport,
+                        textPadPx = textPadPx,
+                        minBoxWPx = minBoxWPx,
+                        minBoxHPx = minBoxHPx,
+                        minHandleSeparationPx = minHandleSepPx
+                    )
+                    val handles = PreviewOverlayBoxMath.computeHandlePositions(
+                        metrics = visualMetrics,
+                        rotationDeg = visualTransform.rotationDeg
+                    )
+                    val hitRadius = 28.dp.toPx()
+                    var activeHandle = PreviewOverlayBoxMath.hitTestHandle(
+                        tapPos = downPos,
+                        handles = handles,
+                        itemType = curOverlay.type,
+                        hitRadiusPx = hitRadius
+                    )
+                    val centerOffset = Offset(visualMetrics.centerX, visualMetrics.centerY)
+                    val minAnchorDistPx = 16.dp.toPx()
+                    val minRotateRadiusPx = 12.dp.toPx()
+                    val tapMoveSlopPx = 10.dp.toPx()
+                    val handleMoveSlopPx = 3.dp.toPx()
+                    val doubleTapDistPx = 28.dp.toPx()
+
+                    var prevSnapCenterX = false
+                    var prevSnapCenterY = false
+                    var prevSnapEdgeLeft = false
+                    var prevSnapEdgeRight = false
+                    var prevSnapEdgeTop = false
+                    var prevSnapEdgeBottom = false
+                    var prevSnapScale100 = false
+                    var prevSnapRotationCardinal = false
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedList = event.changes.filter { it.pressed }
+                        if (pressedList.isEmpty()) break
+
+                        val isMultiTouch = pressedList.size >= 2
+                        if (isMultiTouch && activeHandle != PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE &&
+                            activeHandle != PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE) {
+                            // Smoothly promote to 2-finger pinch/rotate/pan on the body
+                            activeHandle = PreviewOverlayBoxMath.HANDLE_BODY
+                        }
+
+                        if (pressedList.size == 1) {
+                            val p = pressedList[0]
+                            val dx = p.position.x - p.previousPosition.x
+                            val dy = p.position.y - p.previousPosition.y
+                            val moveDist = kotlin.math.sqrt(dx * dx + dy * dy)
+                            totalMovedPx += moveDist
+
+                            when (activeHandle) {
+                                PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE -> {
+                                    if (totalMovedPx > handleMoveSlopPx) {
+                                        isDragOrTransform = true
+                                        p.consume()
+
+                                        rawScale = PreviewOverlayBoxMath.computeBottomRightHandleScale(
+                                            initialScale = initialTransform.scale,
+                                            center = centerOffset,
+                                            downPos = downPos,
+                                            currPos = p.position,
+                                            minAnchorDistPx = minAnchorDistPx
+                                        )
+                                        rawRotationDeg += PreviewOverlayBoxMath.computeRotationDeltaDeg(
+                                            center = centerOffset,
+                                            prevPos = p.previousPosition,
+                                            currPos = p.position,
+                                            minRadiusPx = minRotateRadiusPx
+                                        )
+                                    }
+                                }
+                                PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE -> {
+                                    if (totalMovedPx > handleMoveSlopPx) {
+                                        isDragOrTransform = true
+                                        p.consume()
+
+                                        rawScale = PreviewOverlayBoxMath.computeRightMidHandleScale(
+                                            initialScale = initialTransform.scale,
+                                            center = centerOffset,
+                                            downPos = downPos,
+                                            currPos = p.position,
+                                            rotationDeg = initialTransform.rotationDeg,
+                                            minAnchorProjPx = minAnchorDistPx
+                                        )
+                                    }
+                                }
+                                PreviewOverlayBoxMath.HANDLE_DELETE,
+                                PreviewOverlayBoxMath.HANDLE_EDIT_TEXT,
+                                PreviewOverlayBoxMath.HANDLE_DUPLICATE -> {
+                                    if (totalMovedPx > tapMoveSlopPx) {
+                                        isDragOrTransform = true
+                                    }
+                                }
+                                else -> { // HANDLE_BODY: 1-finger Pan
+                                    if (totalMovedPx > tapMoveSlopPx) {
+                                        isDragOrTransform = true
+                                        p.consume()
+
+                                        rawPanX = (rawPanX + dx / previewW).coerceIn(-1.5f, 1.5f)
+                                        rawPanY = (rawPanY - dy / previewH).coerceIn(-1.5f, 1.5f)
+                                    }
+                                }
+                            }
+                        } else if (pressedList.size >= 2 && activeHandle == PreviewOverlayBoxMath.HANDLE_BODY) {
+                            isDragOrTransform = true
+                            val p1 = pressedList[0]
+                            val p2 = pressedList[1]
+                            p1.consume()
+                            p2.consume()
+
+                            val prevPos1 = p1.previousPosition
+                            val prevPos2 = p2.previousPosition
+                            val currPos1 = p1.position
+                            val currPos2 = p2.position
+
+                            // 1. Pan (centroid delta)
+                            val prevCenter = (prevPos1 + prevPos2) / 2f
+                            val currCenter = (currPos1 + currPos2) / 2f
+                            val dPan = currCenter - prevCenter
+                            rawPanX = (rawPanX + dPan.x / previewW).coerceIn(-1.5f, 1.5f)
+                            rawPanY = (rawPanY - dPan.y / previewH).coerceIn(-1.5f, 1.5f)
+
+                            // 2. Zoom (distance ratio, unified scale bounds)
+                            val prevDist = (prevPos1 - prevPos2).getDistance()
+                            val currDist = (currPos1 - currPos2).getDistance()
+                            if (prevDist > 4f && currDist > 4f) {
+                                val zoomRatio = currDist / prevDist
+                                rawScale = (rawScale * zoomRatio).coerceIn(
+                                    PreviewOverlayBoxMath.MIN_OVERLAY_SCALE,
+                                    PreviewOverlayBoxMath.MAX_OVERLAY_SCALE
+                                )
+                            }
+
+                            // 3. Twist (rotation delta)
+                            val prevAngle = Math.toDegrees(kotlin.math.atan2((prevPos2.y - prevPos1.y).toDouble(), (prevPos2.x - prevPos1.x).toDouble())).toFloat()
+                            val currAngle = Math.toDegrees(kotlin.math.atan2((currPos2.y - currPos1.y).toDouble(), (currPos2.x - currPos1.x).toDouble())).toFloat()
+                            var angleDelta = currAngle - prevAngle
+                            while (angleDelta > 180f) angleDelta -= 360f
+                            while (angleDelta < -180f) angleDelta += 360f
+                            rawRotationDeg += angleDelta
+                        }
+
+                        val isTransformHandle = activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
+                            activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
+                            activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE
+
+                        if (isDragOrTransform && isTransformHandle) {
+                            val allowPanSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_BODY
+                            val allowScaleSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
+                                activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE ||
+                                pressedList.size >= 2
+                            val allowRotationSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
+                                pressedList.size >= 2
+
+                            val snap = PreviewOverlayBoxMath.computeOverlaySnap(
+                                rawPanX = rawPanX,
+                                rawPanY = rawPanY,
+                                rawScale = rawScale,
+                                rawRotationDeg = rawRotationDeg,
+                                baseHw = visualMetrics.baseHw,
+                                baseHh = visualMetrics.baseHh,
+                                canvasAspect = curAspect,
+                                allowPanSnap = allowPanSnap,
+                                allowScaleSnap = allowScaleSnap,
+                                allowRotationSnap = allowRotationSnap
+                            )
+
+                            val newlySnapped = (!prevSnapCenterX && snap.snapCenterX) ||
+                                    (!prevSnapCenterY && snap.snapCenterY) ||
+                                    (!prevSnapEdgeLeft && snap.snapEdgeLeft) ||
+                                    (!prevSnapEdgeRight && snap.snapEdgeRight) ||
+                                    (!prevSnapEdgeTop && snap.snapEdgeTop) ||
+                                    (!prevSnapEdgeBottom && snap.snapEdgeBottom) ||
+                                    (!prevSnapScale100 && snap.snapScale100) ||
+                                    (!prevSnapRotationCardinal && snap.snapRotationCardinal)
+
+                            if (newlySnapped) {
+                                try {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                } catch (_: Throwable) {}
+                            }
+
+                            prevSnapCenterX = snap.snapCenterX
+                            prevSnapCenterY = snap.snapCenterY
+                            prevSnapEdgeLeft = snap.snapEdgeLeft
+                            prevSnapEdgeRight = snap.snapEdgeRight
+                            prevSnapEdgeTop = snap.snapEdgeTop
+                            prevSnapEdgeBottom = snap.snapEdgeBottom
+                            prevSnapScale100 = snap.snapScale100
+                            prevSnapRotationCardinal = snap.snapRotationCardinal
+
+                            isTransforming = true
+                            guideSnapCenterX = snap.snapCenterX
+                            guideSnapCenterY = snap.snapCenterY
+                            guideSnapEdgeLeft = snap.snapEdgeLeft
+                            guideSnapEdgeRight = snap.snapEdgeRight
+                            guideSnapEdgeTop = snap.snapEdgeTop
+                            guideSnapEdgeBottom = snap.snapEdgeBottom
+                            guideBadgeText = PreviewOverlayBoxMath.formatTransformBadge(
+                                activeHandle = activeHandle,
+                                pointerCount = pressedList.size,
+                                initialTransform = initialTransform,
+                                snap = snap
+                            )
+
+                            currentTransform = currentTransform.copy(
+                                scale = snap.scale,
+                                panX = snap.panX,
+                                panY = snap.panY,
+                                rotationDeg = snap.rotationDeg,
+                                isFlippedH = isFlippedH
+                            )
+                            curVm?.setOverlayTransformLive(activeOverlayId, currentTransform, currentPlayheadUs)
+                            previewRenderer.requestRender()
+                            frameDriver.wake()
+                        }
+                    } while (true)
+
+                    // Clear visual guides immediately on gesture end
+                    isTransforming = false
+                    guideSnapCenterX = false
+                    guideSnapCenterY = false
+                    guideSnapEdgeLeft = false
+                    guideSnapEdgeRight = false
+                    guideSnapEdgeTop = false
+                    guideSnapEdgeBottom = false
+                    guideBadgeText = null
+
+                    // Gesture completed (all fingers up)
+                    if (isDragOrTransform) {
+                        if (activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
+                            activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
+                            activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE) {
+                            curVm?.commitOverlayTransform(activeOverlayId, currentTransform, currentPlayheadUs)
+                            previewRenderer.requestRender()
+                            frameDriver.wake()
+                        }
+                    } else {
+                        val upTime = System.currentTimeMillis()
+                        val tapDuration = upTime - downTime
+                        if (tapDuration < 400L) {
+                            when (activeHandle) {
+                                PreviewOverlayBoxMath.HANDLE_DELETE -> { // Top-Left: Delete Overlay
+                                    try {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    } catch (_: Throwable) {}
+                                    currentOnDelete()
+                                }
+                                PreviewOverlayBoxMath.HANDLE_EDIT_TEXT -> { // Top-Right: Edit Text Overlay
+                                    try {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    } catch (_: Throwable) {}
+                                    currentOnEditText(activeOverlayId)
+                                }
+                                PreviewOverlayBoxMath.HANDLE_DUPLICATE -> { // Bottom-Left: Duplicate In-Place
+                                    try {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    } catch (_: Throwable) {}
+                                    currentOnDuplicate()
+                                }
+                                else -> { // Double-tap on Body resets transform; single-tap selects another overlay
+                                    val insideSelectedBox = PreviewOverlayBoxMath.isPointInsideBox(
+                                        point = downPos,
+                                        metrics = visualMetrics,
+                                        rotationDeg = visualTransform.rotationDeg,
+                                        extraTolerancePx = 12.dp.toPx()
+                                    )
+                                    val tapDist = (downPos - lastTapPosition).getDistance()
+                                    if (insideSelectedBox && (upTime - lastTapTimeMs) < 350L && tapDist < doubleTapDistPx) {
+                                        val resetTransform = currentTransform.copy(
+                                            scale = 1.0f,
+                                            panX = 0f,
+                                            panY = 0f,
+                                            rotationDeg = 0f
+                                        )
+                                        curVm?.commitOverlayTransform(activeOverlayId, resetTransform, currentPlayheadUs)
+                                        previewRenderer.requestRender()
+                                        frameDriver.wake()
+                                        lastTapTimeMs = 0L
+                                    } else {
+                                        lastTapTimeMs = if (insideSelectedBox) upTime else 0L
+                                        lastTapPosition = downPos
+
+                                        // Allow tapping directly on another PIP/Text/Sticker quad on Preview screen
+                                        val playheadUs = playbackController.playhead.timeUs
+                                        val hit = hitTestPreviewOverlays(
+                                            tapPos = downPos,
+                                            outerW = outerW,
+                                            outerH = outerH,
+                                            overlayItems = curVm?.layerItems ?: emptyList(),
+                                            playheadUs = playheadUs,
+                                            preferredTopOverlayId = activeOverlayId,
+                                            canvasAspect = curAspect,
+                                            density = density,
+                                            bakedAspectProvider = { ov ->
+                                                previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                                                    ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
+                                            }
+                                        )
+                                        if (hit != null && hit.id != activeOverlayId) {
+                                            val newFocus = when (hit.type) {
+                                                com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO ->
+                                                    TimelineFocusState.S2_PIP_ITEM(hit.id)
+                                                com.flowcut.app.engine.LayerType.STICKER, com.flowcut.app.engine.LayerType.MOSAIC ->
+                                                    TimelineFocusState.S3_STICKER_ITEM(hit.id)
+                                                com.flowcut.app.engine.LayerType.TEXT ->
+                                                    TimelineFocusState.S4_TEXT_ITEM(hit.id)
+                                                else -> TimelineFocusState.S0_NONE
+                                            }
+                                            curVm?.selectOverlay(hit.id)
+                                            curVm?.setFocusMode(newFocus)
+                                            previewRenderer.selectedOverlayIdForPreview = hit.id
+                                            previewRenderer.requestRender()
+                                            frameDriver.wake()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        // Aspect-locked Guide Overlay Canvas & Badge
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
+            val selFrameMod = if (targetCanvasAspect > containerAspect) {
+                Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
+            } else {
+                Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
+            }
+            Box(
+                modifier = selFrameMod
+            ) {
+                // Interactive CapCut-Style Selection Frame + 5 Action Badges around Selected Overlay
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val selOverlay = activeOverlay
+                    val hasTimeAnimation = selOverlay.keyframes.isNotEmpty() ||
+                        selOverlay.animInType > 0 ||
+                        selOverlay.animOutType > 0 ||
+                        selOverlay.animLoopType > 0
+                    if (hasTimeAnimation) {
+                        @Suppress("UNUSED_VARIABLE")
+                        val drawTick = frameTick.longValue
+                    }
+                    val currentPlayhead = playbackController.playhead.timeUs
+                    val effTransform = if (hasTimeAnimation) {
+                        animEvaluator.evaluate(selOverlay, currentPlayhead)
+                    } else {
+                        selOverlay.transform
+                    }
+                    val aTex = PreviewOverlayBoxMath.resolveOverlayTextureAspect(selOverlay) { ov ->
+                        previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                            ?: measuredActiveTextAspect
+                    }
+                    val canvasViewport = PreviewOverlayBoxMath.PreviewViewportRect(
+                        left = 0f,
+                        top = 0f,
+                        width = size.width,
+                        height = size.height
+                    )
+                    val metrics = PreviewOverlayBoxMath.computeQuadMetrics(
+                        itemType = selOverlay.type,
+                        transform = effTransform,
+                        textureAspect = aTex,
+                        canvasAspect = targetCanvasAspect,
+                        viewport = canvasViewport,
+                        textPadPx = 4.dp.toPx(),
+                        minBoxWPx = 64.dp.toPx(),
+                        minBoxHPx = 44.dp.toPx(),
+                        minHandleSeparationPx = 56.dp.toPx()
+                    )
+                    val boxW = metrics.boxW
+                    val boxH = metrics.boxH
+                    val handleBoxW = metrics.handleBoxW
+                    val handleBoxH = metrics.handleBoxH
+                    val cx = metrics.centerX
+                    val cy = metrics.centerY
+
+                    withTransform({
+                        rotate(effTransform.rotationDeg, pivot = Offset(cx, cy))
+                    }) {
+                        val left = cx - boxW / 2f
+                        val top = cy - boxH / 2f
+                        val hLeft = cx - handleBoxW / 2f
+                        val hTop = cy - handleBoxH / 2f
+                        val strokeWidth = 1.dp.toPx()
+                        val cornerBadgeRadius = 12.dp.toPx()
+
+                        // 1.dp White stroke bounding frame - hugs borders 100% flush
+                        drawRect(
+                            color = Color.White,
+                            topLeft = Offset(left, top),
+                            size = Size(boxW, boxH),
+                            style = Stroke(width = strokeWidth)
+                        )
+
+                        // 1. Top-Left: Delete Button (✕) - Dark circle + white outline + white ✕
+                        val topLeftCenter = Offset(hLeft, hTop)
+                        drawCircle(
+                            color = Color(0xFF1E1E24),
+                            radius = cornerBadgeRadius,
+                            center = topLeftCenter
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = cornerBadgeRadius,
+                            center = topLeftCenter,
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+                        val crossSpan = 4.dp.toPx()
+                        drawLine(
+                            color = Color.White,
+                            start = topLeftCenter + Offset(-crossSpan, -crossSpan),
+                            end = topLeftCenter + Offset(crossSpan, crossSpan),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = Color.White,
+                            start = topLeftCenter + Offset(crossSpan, -crossSpan),
+                            end = topLeftCenter + Offset(-crossSpan, crossSpan),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+
+                        // 2. Top-Right: Edit Button (✎ Pencil) - Pink circle + white pencil (Text overlays only)
+                        val topRightCenter = Offset(hLeft + handleBoxW, hTop)
+                        if (selOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
+                            drawCircle(
+                                color = FlowCutAccentEnd,
+                                radius = cornerBadgeRadius,
+                                center = topRightCenter
+                            )
+                            // White diagonal pencil icon
+                            drawLine(
+                                color = Color.White,
+                                start = topRightCenter + Offset(-4.dp.toPx(), 4.dp.toPx()),
+                                end = topRightCenter + Offset(3.5.dp.toPx(), -3.5.dp.toPx()),
+                                strokeWidth = 2.5.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = Color.White,
+                                start = topRightCenter + Offset(-4.dp.toPx(), 4.dp.toPx()),
+                                end = topRightCenter + Offset(-5.dp.toPx(), 5.dp.toPx()),
+                                strokeWidth = 1.5.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                        }
+
+                        // 3. Bottom-Left: Duplicate / Copy Button (❐)
+                        val bottomLeftCenter = Offset(hLeft, hTop + handleBoxH)
+                        drawCircle(
+                            color = FlowCutAccentEnd,
+                            radius = cornerBadgeRadius,
+                            center = bottomLeftCenter
+                        )
+                        val sqSize = 6.dp.toPx()
+                        drawRect(
+                            color = Color.White,
+                            topLeft = bottomLeftCenter + Offset(-2.dp.toPx(), -5.dp.toPx()),
+                            size = Size(sqSize, sqSize),
+                            style = Stroke(width = 1.2.dp.toPx())
+                        )
+                        drawRect(
+                            color = FlowCutAccentEnd,
+                            topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
+                            size = Size(sqSize, sqSize)
+                        )
+                        drawRect(
+                            color = Color.White,
+                            topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
+                            size = Size(sqSize, sqSize),
+                            style = Stroke(width = 1.2.dp.toPx())
+                        )
+
+                        // 4. Bottom-Right: 1-Finger Scale & Rotate Handle (⤡)
+                        val bottomRightCenter = Offset(hLeft + handleBoxW, hTop + handleBoxH)
+                        drawCircle(
+                            color = FlowCutAccentEnd,
+                            radius = cornerBadgeRadius,
+                            center = bottomRightCenter
+                        )
+                        val arrowSpan = 5.dp.toPx()
+                        val arrowHead = 2.5.dp.toPx()
+                        // Diagonal line shaft
+                        drawLine(
+                            color = Color.White,
+                            start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
+                            end = bottomRightCenter + Offset(arrowSpan, arrowSpan),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        // Top-left arrowhead
+                        drawLine(
+                            color = Color.White,
+                            start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
+                            end = bottomRightCenter + Offset(-arrowSpan + arrowHead, -arrowSpan),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = Color.White,
+                            start = bottomRightCenter + Offset(-arrowSpan, -arrowSpan),
+                            end = bottomRightCenter + Offset(-arrowSpan, -arrowSpan + arrowHead),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        // Bottom-right arrowhead
+                        drawLine(
+                            color = Color.White,
+                            start = bottomRightCenter + Offset(arrowSpan, arrowSpan),
+                            end = bottomRightCenter + Offset(arrowSpan - arrowHead, arrowSpan),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = Color.White,
+                            start = bottomRightCenter + Offset(arrowSpan, arrowSpan),
+                            end = bottomRightCenter + Offset(arrowSpan, arrowSpan - arrowHead),
+                            strokeWidth = 1.8.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+
+                        // 5. Edge Midpoint: Solid Accent Handle Dot (●) on the RIGHT edge
+                        val edgeDotRadius = 6.dp.toPx()
+                        val edgeDotStroke = 1.dp.toPx()
+                        val pinkDotColor = FlowCutAccentEnd
+                        val dotBorderColor = Color.White.copy(alpha = 0.5f)
+
+                        val rmx = hLeft + handleBoxW
+                        val rmy = hTop + handleBoxH / 2f
+                        drawCircle(color = pinkDotColor, radius = edgeDotRadius, center = Offset(rmx, rmy))
+                        drawCircle(color = dotBorderColor, radius = edgeDotRadius, center = Offset(rmx, rmy), style = Stroke(width = edgeDotStroke))
+                    }
+                }
+                if (isTransforming) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokeWidth1_5 = 1.5.dp.toPx()
+                        val strokeWidth2 = 2.dp.toPx()
+                        val cyanColor = Color(0xFF00E5FF)
+
+                        if (guideSnapCenterX) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(size.width / 2f, 0f),
+                                end = Offset(size.width / 2f, size.height),
+                                strokeWidth = strokeWidth2
+                            )
+                        }
+                        if (guideSnapCenterY) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(0f, size.height / 2f),
+                                end = Offset(size.width, size.height / 2f),
+                                strokeWidth = strokeWidth2
+                            )
+                        }
+                        if (guideSnapEdgeLeft) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(0f, 0f),
+                                end = Offset(0f, size.height),
+                                strokeWidth = strokeWidth1_5
+                            )
+                        }
+                        if (guideSnapEdgeRight) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(size.width, 0f),
+                                end = Offset(size.width, size.height),
+                                strokeWidth = strokeWidth1_5
+                            )
+                        }
+                        if (guideSnapEdgeTop) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(0f, 0f),
+                                end = Offset(size.width, 0f),
+                                strokeWidth = strokeWidth1_5
+                            )
+                        }
+                        if (guideSnapEdgeBottom) {
+                            drawLine(
+                                color = cyanColor,
+                                start = Offset(0f, size.height),
+                                end = Offset(size.width, size.height),
+                                strokeWidth = strokeWidth1_5
+                            )
+                        }
+                    }
+
+                    // Snapping Info Badge
+                    if (guideBadgeText != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xCC141414),
+                            border = BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 12.dp)
+                        ) {
+                            Text(
+                                text = guideBadgeText!!,
+                                color = Color(0xFF00E5FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

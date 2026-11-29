@@ -1496,13 +1496,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return added
     }
 
-    fun updateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int = 0): Boolean {
+    fun updateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int? = null): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
         val updated = item.copy(
             text = text,
             textColorArgb = textColorArgb,
             bgStyle = bgStyle,
-            fontIndex = fontIndex,
+            fontIndex = fontIndex ?: item.fontIndex,
             zIndex = getTopZIndex()
         )
         return updateLayerItem(updated)
@@ -1728,7 +1728,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return nextFont
     }
 
-    fun liveUpdateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int = 0) {
+    fun liveUpdateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int? = null) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         captureOverlayUndoIfNeeded()
@@ -1737,7 +1737,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             text = text,
             textColorArgb = textColorArgb,
             bgStyle = bgStyle,
-            fontIndex = fontIndex
+            fontIndex = fontIndex ?: cur.fontIndex
         )
         syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
@@ -2015,7 +2015,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return addedCount
     }
 
-    fun copyLayerItem(itemId: String): OverlayItem? {
+    fun copyLayerItem(itemId: String, inPlace: Boolean = false): OverlayItem? {
         val existing = _layerItems.firstOrNull { it.id == itemId } ?: return null
         if (!canAddLayerItem(_layerItems, existing.type)) {
             showToast(getLayerCapLimitMessage(existing.type))
@@ -2026,7 +2026,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newStartUs: Long
         val newEndUs: Long
 
-        if (existing.type == LayerType.FILTER || existing.type == LayerType.EFFECT) {
+        if (inPlace && existing.type != LayerType.FILTER && existing.type != LayerType.EFFECT) {
+            // Preview Adjustment Box duplicate: keep identical timeline window so the copy
+            // appears immediately at the current playhead on a new non-overlapping lane.
+            newStartUs = existing.startUs
+            newEndUs = existing.endUs
+        } else if (existing.type == LayerType.FILTER || existing.type == LayerType.EFFECT) {
             val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
             val sameType = _layerItems.filter { it.type == existing.type }.sortedBy { it.startUs }
 
@@ -2077,17 +2082,46 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             newEndUs = newStartUs + durUs
         }
 
+        val (copyTransform, copyKeyframes) = if (inPlace && existing.type != LayerType.FILTER && existing.type != LayerType.EFFECT) {
+            val (newPanX, newPanY) = com.flowcut.app.ui.PreviewOverlayBoxMath.computeDuplicateOffset(
+                existing.transform.panX,
+                existing.transform.panY
+            )
+            val dx = newPanX - existing.transform.panX
+            val dy = newPanY - existing.transform.panY
+            val shiftedKfs = if (existing.keyframes.isNotEmpty()) {
+                existing.keyframes.map { kf ->
+                    kf.copy(
+                        panX = (kf.panX + dx).coerceIn(-1.5f, 1.5f),
+                        panY = (kf.panY + dy).coerceIn(-1.5f, 1.5f)
+                    )
+                }
+            } else {
+                existing.keyframes
+            }
+            existing.transform.copy(panX = newPanX, panY = newPanY) to shiftedKfs
+        } else {
+            existing.transform to existing.keyframes
+        }
+
         val copy = existing.copy(
             id = UUID.randomUUID().toString(),
             laneIndex = if (existing.type == LayerType.FILTER || existing.type == LayerType.EFFECT) 0 else -1,
             startUs = newStartUs,
             endUs = newEndUs,
+            transform = copyTransform,
+            keyframes = copyKeyframes,
             zIndex = 0
         )
         return if (addLayerItem(copy)) _layerItems.lastOrNull() else null
     }
 
     fun duplicateSelectedOverlay(): OverlayItem? = copySelectedOverlay()
+
+    fun duplicateSelectedOverlayInPlace(): OverlayItem? {
+        val selectedId = _uiState.value.selectedOverlayId ?: return null
+        return copyLayerItem(selectedId, inPlace = true)
+    }
 
     private fun captureCurrentSnapshot(
         projectSnapshot: Project = _uiState.value.project,
