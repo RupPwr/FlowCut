@@ -32,16 +32,21 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,11 +82,34 @@ import java.io.File
 import java.util.Locale
 
 /**
- * Video Guru-inspired FlowCut Studio HomeScreen:
- * - Clean dark studio branding header
- * - Non-destructive hero "New Project" gradient CTA (preserves existing drafts)
- * - Multi-project "My Drafts" 2-column grid with thumbnails, aspect ratio & duration badges,
- *   relative timestamps, and per-draft Rename / Duplicate / Delete actions.
+ * Pure formatting helpers for [HomeScreen] draft tiles and metadata.
+ */
+object HomeScreenUtils {
+    /**
+     * Formats duration in reference compact style `m:ss.t` (e.g. `0:02.5`, `0:15.5`, `1:18.0`).
+     */
+    fun formatDraftDuration(durationMs: Long): String {
+        val safeMs = durationMs.coerceAtLeast(0L)
+        val totalTenths = (safeMs + 50L) / 100L
+        val tenths = totalTenths % 10L
+        val totalSeconds = totalTenths / 10L
+        val seconds = totalSeconds % 60L
+        val minutes = totalSeconds / 60L
+        return String.format(Locale.US, "%d:%02d.%d", minutes, seconds, tenths)
+    }
+}
+
+private enum class DraftsLayoutMode {
+    GRID,
+    LIST
+}
+
+/**
+ * FlowCut HomeScreen:
+ * - Minimal dark studio header with FlowCut wordmark and settings icon
+ * - Prominent centered "New Project" hero banner using FlowCut's Blue Gradient theme (#0251C0 -> #297CE8)
+ * - Clean "Drafts" section directly below (no extra feature shortcuts row) with info trigger & grid/list toggle
+ * - 3-column full-bleed thumbnail draft grid with bottom-left duration (`m:ss.t`) and bottom-right `•••` actions
  */
 @Composable
 fun HomeScreen(
@@ -119,6 +148,9 @@ fun HomeScreen(
         }
     }
 
+    var layoutMode by remember { mutableStateOf(DraftsLayoutMode.GRID) }
+    var showDraftsInfoDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var renamingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
@@ -131,150 +163,152 @@ fun HomeScreen(
             .windowInsetsPadding(WindowInsets.navigationBars)
     ) {
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(3),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. Studio Header
-            item(span = { GridItemSpan(2) }) {
+            // 1. Minimal Top Brand Header (Wordmark on left, Settings icon on right)
+            item(span = { GridItemSpan(3) }) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.accentGradient),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Movie,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "FlowCut",
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.textPrimary,
-                                letterSpacing = (-0.3).sp
-                            )
-                            Text(
-                                text = "Video Editor Studio",
-                                fontSize = 11.sp,
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-
-                    if (effectiveDrafts.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = colors.surface1,
-                            border = BorderStroke(0.5.dp, colors.border)
-                        ) {
-                            Text(
-                                text = if (effectiveDrafts.size == 1) "1 draft" else "${effectiveDrafts.size} drafts",
-                                color = colors.textSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 2. Hero "New Project" Card (non-destructive)
-            item(span = { GridItemSpan(2) }) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(colors.accentGradient)
-                        .clickable { onNewProjectClick() }
-                        .padding(horizontal = 20.dp, vertical = 24.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "New Project",
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Cut, trim, filters, music, PiP & captions",
-                                fontSize = 12.5.sp,
-                                color = Color.White.copy(alpha = 0.88f)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.22f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Create New Project",
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. Drafts Section Header
-            item(span = { GridItemSpan(2) }) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
+                        .height(52.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "My Drafts",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary
+                        text = "FlowCut",
+                        fontSize = 23.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = colors.textPrimary,
+                        letterSpacing = (-0.4).sp
                     )
-                    if (effectiveDrafts.isNotEmpty()) {
-                        Text(
-                            text = "Tap any draft to resume",
-                            fontSize = 11.5.sp,
-                            color = colors.textMuted
+
+                    IconButton(
+                        onClick = { showSettingsDialog = true },
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
             }
 
-            // 4. Draft Cards or Clean Empty State
+            // 2. Hero "New Project" Gradient Card (FlowCut Blue Gradient theme, centered [+] & label)
+            item(span = { GridItemSpan(3) }) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 14.dp)
+                        .height(128.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.accentGradient)
+                        .clickable { onNewProjectClick() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(Color.White),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Create New Project",
+                                tint = colors.accentStart,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "New Project",
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            letterSpacing = 0.1.sp
+                        )
+                    }
+                }
+            }
+
+            // 3. "Drafts" Section Header (Drafts + info icon on left, list/grid toggle on right)
+            item(span = { GridItemSpan(3) }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { showDraftsInfoDialog = true }
+                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                    ) {
+                        Text(
+                            text = "Drafts",
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "About drafts",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            layoutMode = if (layoutMode == DraftsLayoutMode.GRID) {
+                                DraftsLayoutMode.LIST
+                            } else {
+                                DraftsLayoutMode.GRID
+                            }
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (layoutMode == DraftsLayoutMode.GRID) {
+                                Icons.AutoMirrored.Filled.FormatListBulleted
+                            } else {
+                                Icons.Default.GridView
+                            },
+                            contentDescription = if (layoutMode == DraftsLayoutMode.GRID) {
+                                "Switch to list view"
+                            } else {
+                                "Switch to grid view"
+                            },
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                }
+            }
+
+            // 4. Drafts Grid / List or Clean Empty State
             if (effectiveDrafts.isEmpty()) {
-                item(span = { GridItemSpan(2) }) {
+                item(span = { GridItemSpan(3) }) {
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = colors.surface1,
                         border = BorderStroke(0.5.dp, colors.border)
                     ) {
@@ -286,7 +320,7 @@ fun HomeScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(52.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(colors.surface2),
                                 contentAlignment = Alignment.Center
@@ -295,29 +329,56 @@ fun HomeScreen(
                                     imageVector = Icons.Default.Movie,
                                     contentDescription = null,
                                     tint = colors.textSecondary,
-                                    modifier = Modifier.size(26.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "No saved drafts yet",
+                                text = "No drafts yet",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.textPrimary
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Tap New Project above to pick clips and start editing. Your work auto-saves here.",
+                                text = "Tap New Project above to start editing. Your work auto-saves here.",
                                 fontSize = 12.5.sp,
                                 color = colors.textSecondary,
-                                lineHeight = 18.sp
+                                lineHeight = 18.sp,
+                                textAlign = TextAlign.Center
                             )
                         }
                     }
                 }
-            } else {
+            } else if (layoutMode == DraftsLayoutMode.GRID) {
                 items(effectiveDrafts, key = { it.id }) { draft ->
-                    DraftCard(
+                    DraftGridTile(
+                        draft = draft,
+                        colors = colors,
+                        onOpen = {
+                            if (draft.id == "__current__" || onOpenDraft == null) {
+                                onResumeProjectClick()
+                            } else {
+                                onOpenDraft(draft.id)
+                            }
+                        },
+                        onRenameClick = if (onRenameDraft != null && draft.id != "__current__") {
+                            {
+                                renamingDraft = draft
+                                renameText = draft.title
+                            }
+                        } else null,
+                        onDuplicateClick = if (onDuplicateDraft != null && draft.id != "__current__") {
+                            { onDuplicateDraft(draft.id) }
+                        } else null,
+                        onDeleteClick = {
+                            deletingDraft = draft
+                        }
+                    )
+                }
+            } else {
+                items(effectiveDrafts, key = { it.id }, span = { GridItemSpan(3) }) { draft ->
+                    DraftListRow(
                         draft = draft,
                         colors = colors,
                         onOpen = {
@@ -343,6 +404,96 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    // Drafts Info Dialog
+    if (showDraftsInfoDialog) {
+        AlertDialog(
+            onDismissRequest = { showDraftsInfoDialog = false },
+            containerColor = colors.surface1,
+            title = {
+                Text(
+                    text = "About Drafts",
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "Projects are auto-saved locally in FlowCut as you edit. Keep original media files in your device gallery so drafts remain playable.",
+                    color = colors.textSecondary,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showDraftsInfoDialog = false }) {
+                    Text("Got it", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
+    }
+
+    // Settings / Studio Info Dialog
+    if (showSettingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showSettingsDialog = false },
+            containerColor = colors.surface1,
+            title = {
+                Text(
+                    text = "FlowCut Settings",
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Saved Drafts", color = colors.textSecondary, fontSize = 13.5.sp)
+                        Text(
+                            text = "${effectiveDrafts.size}",
+                            color = colors.textPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Auto-Save", color = colors.textSecondary, fontSize = 13.5.sp)
+                        Text(
+                            text = "Enabled",
+                            color = colors.accent,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Drafts Layout", color = colors.textSecondary, fontSize = 13.5.sp)
+                        Text(
+                            text = if (layoutMode == DraftsLayoutMode.GRID) "3-Column Grid" else "List View",
+                            color = colors.textPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSettingsDialog = false }) {
+                    Text("Close", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 
     // Rename Draft Dialog
@@ -441,8 +592,12 @@ fun HomeScreen(
     }
 }
 
+/**
+ * Full-bleed 3-column draft thumbnail tile matching the reference layout:
+ * subtle rounded corners, clean bottom scrim, duration bottom-left, `•••` menu bottom-right.
+ */
 @Composable
-private fun DraftCard(
+private fun DraftGridTile(
     draft: ProjectDraftSummary,
     colors: FlowCutColors,
     onOpen: () -> Unit,
@@ -462,27 +617,141 @@ private fun DraftCard(
         }
     }
 
-    val totalSec = (draft.totalDurationMs / 1000L).coerceAtLeast(0L)
-    val durationFormatted = String.format(Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+    val durationFormatted = remember(draft.totalDurationMs) {
+        HomeScreenUtils.formatDraftDuration(draft.totalDurationMs)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(0.76f)
+            .clip(RoundedCornerShape(6.dp))
+            .background(colors.surface2)
+            .clickable { onOpen() }
+    ) {
+        if (thumbBitmap != null) {
+            Image(
+                bitmap = thumbBitmap!!.asImageBitmap(),
+                contentDescription = draft.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = null,
+                tint = colors.textMuted,
+                modifier = Modifier
+                    .size(28.dp)
+                    .align(Alignment.Center)
+            )
+        }
+
+        // Bottom readability scrim
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                    )
+                )
+        )
+
+        // Bottom overlay row: duration on left, horizontal three-dot overflow on right
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .padding(start = 7.dp, end = 2.dp, bottom = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = durationFormatted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1
+            )
+
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreHoriz,
+                        contentDescription = "Draft options",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                DraftOptionsMenu(
+                    expanded = menuExpanded,
+                    draftTitle = draft.title,
+                    colors = colors,
+                    onDismiss = { menuExpanded = false },
+                    onRenameClick = onRenameClick,
+                    onDuplicateClick = onDuplicateClick,
+                    onDeleteClick = onDeleteClick
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact list row shown when the user toggles from 3-column Grid to List view.
+ */
+@Composable
+private fun DraftListRow(
+    draft: ProjectDraftSummary,
+    colors: FlowCutColors,
+    onOpen: () -> Unit,
+    onRenameClick: (() -> Unit)?,
+    onDuplicateClick: (() -> Unit)?,
+    onDeleteClick: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    var thumbBitmap by remember(draft.id, draft.coverPath, draft.coverTimeUs) {
+        mutableStateOf<Bitmap?>(null)
+    }
+
+    LaunchedEffect(draft.id, draft.coverPath, draft.coverTimeUs) {
+        val path = draft.coverPath ?: return@LaunchedEffect
+        thumbBitmap = withContext(Dispatchers.IO) {
+            decodeDraftThumbnail(path, draft.coverTimeUs)
+        }
+    }
+
+    val durationFormatted = remember(draft.totalDurationMs) {
+        HomeScreenUtils.formatDraftDuration(draft.totalDurationMs)
+    }
     val clipText = if (draft.clipCount == 1) "1 clip" else "${draft.clipCount} clips"
     val timeAgo = remember(draft.updatedAtMs) {
         DraftLibraryUtils.formatRelativeTime(draft.updatedAtMs, System.currentTimeMillis())
     }
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(colors.surface1)
-            .border(0.5.dp, colors.border, RoundedCornerShape(14.dp))
+            .border(0.5.dp, colors.border, RoundedCornerShape(10.dp))
             .clickable { onOpen() }
+            .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        // 16:10 Cover Thumbnail with badges
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 10f)
-                .background(colors.surface2)
+                .size(width = 56.dp, height = 70.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(colors.surface2),
+            contentAlignment = Alignment.Center
         ) {
             if (thumbBitmap != null) {
                 Image(
@@ -496,139 +765,141 @@ private fun DraftCard(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = null,
                     tint = colors.textMuted,
-                    modifier = Modifier
-                        .size(30.dp)
-                        .align(Alignment.Center)
+                    modifier = Modifier.size(22.dp)
                 )
             }
+        }
 
-            // Subtle bottom gradient for badge legibility
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                        )
-                    )
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = draft.title,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-
-            // Aspect ratio badge (bottom-left)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp)
-                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = draft.aspectRatioLabel,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White
-                )
-            }
-
-            // Duration badge (bottom-right)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(6.dp)
-                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = durationFormatted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White
-                )
-            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$durationFormatted · $clipText",
+                fontSize = 12.sp,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = timeAgo,
+                fontSize = 11.sp,
+                color = colors.textMuted,
+                maxLines = 1
+            )
         }
 
-        // Card Footer: Title + metadata + overflow menu
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 10.dp, end = 2.dp, top = 8.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = draft.title,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "$clipText · $timeAgo",
-                    fontSize = 11.sp,
-                    color = colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MoreHoriz,
+                    contentDescription = "Draft options",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(32.dp)
-                ) {
+            DraftOptionsMenu(
+                expanded = menuExpanded,
+                draftTitle = draft.title,
+                colors = colors,
+                onDismiss = { menuExpanded = false },
+                onRenameClick = onRenameClick,
+                onDuplicateClick = onDuplicateClick,
+                onDeleteClick = onDeleteClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun DraftOptionsMenu(
+    expanded: Boolean,
+    draftTitle: String,
+    colors: FlowCutColors,
+    onDismiss: () -> Unit,
+    onRenameClick: (() -> Unit)?,
+    onDuplicateClick: (() -> Unit)?,
+    onDeleteClick: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface2
+    ) {
+        if (draftTitle.isNotBlank()) {
+            Text(
+                text = draftTitle,
+                color = colors.textMuted,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+            HorizontalDivider(color = colors.border, thickness = 0.5.dp)
+        }
+        if (onRenameClick != null) {
+            DropdownMenuItem(
+                text = { Text("Rename", color = colors.textPrimary, fontSize = 13.sp) },
+                leadingIcon = {
                     Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Draft options",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(18.dp)
+                        Icons.Default.Edit,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(17.dp)
                     )
+                },
+                onClick = {
+                    onDismiss()
+                    onRenameClick()
                 }
-
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = colors.surface2
-                ) {
-                    if (onRenameClick != null) {
-                        DropdownMenuItem(
-                            text = { Text("Rename", color = colors.textPrimary, fontSize = 13.sp) },
-                            leadingIcon = {
-                                Icon(Icons.Default.Edit, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(17.dp))
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onRenameClick()
-                            }
-                        )
-                    }
-                    if (onDuplicateClick != null) {
-                        DropdownMenuItem(
-                            text = { Text("Duplicate", color = colors.textPrimary, fontSize = 13.sp) },
-                            leadingIcon = {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(17.dp))
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onDuplicateClick()
-                            }
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("Delete", color = colors.danger, fontSize = 13.sp) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Delete, contentDescription = null, tint = colors.danger, modifier = Modifier.size(17.dp))
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDeleteClick()
-                        }
-                    )
-                }
-            }
+            )
         }
+        if (onDuplicateClick != null) {
+            DropdownMenuItem(
+                text = { Text("Duplicate", color = colors.textPrimary, fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onDuplicateClick()
+                }
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Delete", color = colors.danger, fontSize = 13.sp) },
+            leadingIcon = {
+                Icon(
+                    Icons.Default.Delete,
+                    contentDescription = null,
+                    tint = colors.danger,
+                    modifier = Modifier.size(17.dp)
+                )
+            },
+            onClick = {
+                onDismiss()
+                onDeleteClick()
+            }
+        )
     }
 }
 
@@ -647,7 +918,7 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
             if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
             var sample = 1
             val maxDim = maxOf(opts.outWidth, opts.outHeight)
-            while (maxDim / (sample * 2) >= 320) sample *= 2
+            while (maxDim / (sample * 2) >= 360) sample *= 2
             BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
         } catch (_: Exception) {
             null
@@ -661,14 +932,14 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
             retriever.getScaledFrameAtTime(
                 coverTimeUs.coerceAtLeast(0L),
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                320,
-                200
+                360,
+                480
             ) ?: retriever.getFrameAtTime(coverTimeUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         } else {
             retriever.getFrameAtTime(coverTimeUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }
-        if (raw != null && (raw.width > 360 || raw.height > 360)) {
-            val scale = 320f / maxOf(raw.width, raw.height).toFloat()
+        if (raw != null && (raw.width > 480 || raw.height > 480)) {
+            val scale = 420f / maxOf(raw.width, raw.height).toFloat()
             val scaled = Bitmap.createScaledBitmap(
                 raw,
                 (raw.width * scale).toInt().coerceAtLeast(1),
