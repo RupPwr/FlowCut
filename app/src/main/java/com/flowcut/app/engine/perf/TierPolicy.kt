@@ -28,7 +28,9 @@ object TierPolicy {
             autoProxy = true,
             thumbnailMemEntries = 96,
             recommendedExportResolution = 720,
-            recommendedExportFps = 30
+            recommendedExportFps = 30,
+            maxAudioOverlayDecoders = 4,
+            exportPipMaxDim = 720
         )
         Tier.MID -> QualityBudget(
             tier = Tier.MID,
@@ -38,7 +40,9 @@ object TierPolicy {
             autoProxy = true,
             thumbnailMemEntries = 160,
             recommendedExportResolution = 1080,
-            recommendedExportFps = 30
+            recommendedExportFps = 30,
+            maxAudioOverlayDecoders = 6,
+            exportPipMaxDim = 1080
         )
         Tier.HIGH -> QualityBudget(
             tier = Tier.HIGH,
@@ -48,7 +52,9 @@ object TierPolicy {
             autoProxy = false,
             thumbnailMemEntries = 256,
             recommendedExportResolution = 1080,
-            recommendedExportFps = 30
+            recommendedExportFps = 30,
+            maxAudioOverlayDecoders = 8,
+            exportPipMaxDim = 1080
         )
     }
 }

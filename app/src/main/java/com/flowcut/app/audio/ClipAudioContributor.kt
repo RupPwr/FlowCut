@@ -42,6 +42,8 @@ class ClipAudioContributor(
 
     // Per-instance overlay decoders keyed by overlay item ID (prevents preview/export cross-release and same-file seek thrash)
     private val overlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
+    private val overlayDecoderLastUsedBlock = ConcurrentHashMap<String, Long>()
+    private var renderBlockSeq: Long = 0L
 
     // Dedicated single-thread background worker for pre-warming next clips
     private val prewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -76,6 +78,15 @@ class ClipAudioContributor(
             get() = RenderStateStore.activeAudioOverlays
             set(value) { RenderStateStore.activeAudioOverlays = value }
 
+        // Tracks whether syncAudioOverlays has ever been called so an empty list is respected
+        // instead of falling back to stale PreviewRenderer.currentLayerPlan.items (Fix C4).
+        @Volatile
+        var hasSyncedAudioOverlays: Boolean = false
+
+        // Hardware-tier cap for concurrent overlay audio decoders (LOW=4, MID=6, HIGH=8)
+        @Volatile
+        var maxOverlayDecoders: Int = 6
+
         // Shared thread-safe decoder cache for audio overlay items
         val sharedOverlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
 
@@ -85,7 +96,9 @@ class ClipAudioContributor(
 
         fun syncAudioOverlays(items: List<OverlayItem>) {
             activeAudioOverlays = items
-            if (sharedOverlayDecoders.size > 4) {
+            hasSyncedAudioOverlays = true
+            val cacheLimit = maxOverlayDecoders.coerceAtLeast(4)
+            if (sharedOverlayDecoders.size > cacheLimit) {
                 val activePaths = HashSet<String>()
                 for (i in items.indices) {
                     val p = items[i].mediaPath
@@ -253,13 +266,11 @@ class ClipAudioContributor(
                                     if (mapA.speedNum > 0) {
                                         val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
                                         if (speedA <= 10.0f) {
-                                            val decoderA = decoders[clipA.path]
-                                            if (decoderA != null) {
-                                                val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
-                                                val srcFrameA = usToAudioFrames(srcUsA)
-                                                val volA = computeEffectiveGain(getClipVolume(clipA.id))
-                                                decoderA.readResampled(srcFrameA, framesBeforeCut, speedA, out, 0, volA)
-                                            }
+                                            val decoderA = getOrCreateDecoder(clipA)
+                                            val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                            val srcFrameA = usToAudioFrames(srcUsA)
+                                            val volA = computeEffectiveGain(getClipVolume(clipA.id))
+                                            decoderA.readResampled(srcFrameA, framesBeforeCut, speedA, out, 0, volA)
                                         }
                                     }
                                 }
@@ -270,13 +281,11 @@ class ClipAudioContributor(
                                     if (mapNext.speedNum > 0) {
                                         val speedNext = if (mapNext.speedDen > 0) mapNext.speedNum.toFloat() / mapNext.speedDen.toFloat() else 1.0f
                                         if (speedNext <= 10.0f) {
-                                            val decoderNext = decoders[nextClip.path]
-                                            if (decoderNext != null) {
-                                                val srcUsNext = mapNext.sourceUs(0L)
-                                                val srcFrameNext = usToAudioFrames(srcUsNext)
-                                                val volNext = computeEffectiveGain(getClipVolume(nextClip.id))
-                                                decoderNext.readResampled(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)
-                                            }
+                                            val decoderNext = getOrCreateDecoder(nextClip)
+                                            val srcUsNext = mapNext.sourceUs(0L)
+                                            val srcFrameNext = usToAudioFrames(srcUsNext)
+                                            val volNext = computeEffectiveGain(getClipVolume(nextClip.id))
+                                            decoderNext.readResampled(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)
                                         }
                                     }
                                 }
@@ -533,7 +542,8 @@ class ClipAudioContributor(
         out: FloatArray,
         isSynchronous: Boolean
     ) {
-        val overlays = if (activeAudioOverlays.isNotEmpty()) {
+        renderBlockSeq++
+        val overlays = if (hasSyncedAudioOverlays) {
             activeAudioOverlays
         } else {
             PreviewRenderer.currentLayerPlan.items
@@ -582,15 +592,26 @@ class ClipAudioContributor(
                     decoder.readResampled(sourceStartFrame, framesToRender, item.speed, scratch, 0, 1.0f)
                 }
 
-                // Check touching adjacent split segments to prevent micro-ramping across continuous splits
+                // Check touching adjacent split segments AND sourceInUs continuity to prevent micro-ramping
+                // across true continuous splits while still de-clicking non-contiguous edits (Fix M7).
                 var hasPrecedingTouching = false
                 var hasFollowingTouching = false
+                val itemSourceEndUs = item.sourceInUs + (item.durationUs.toDouble() * item.speed.toDouble()).toLong()
                 for (j in 0 until overlayCount) {
                     if (j == k) continue
                     val other = overlays[j]
                     if ((other.type == item.type) && other.laneIndex == item.laneIndex && other.mediaPath == path) {
-                        if (other.endUs == item.startUs) hasPrecedingTouching = true
-                        if (other.startUs == item.endUs) hasFollowingTouching = true
+                        if (other.endUs == item.startUs) {
+                            val otherSourceEndUs = other.sourceInUs + (other.durationUs.toDouble() * other.speed.toDouble()).toLong()
+                            if (kotlin.math.abs(otherSourceEndUs - item.sourceInUs) <= 50_000L) {
+                                hasPrecedingTouching = true
+                            }
+                        }
+                        if (other.startUs == item.endUs) {
+                            if (kotlin.math.abs(itemSourceEndUs - other.sourceInUs) <= 50_000L) {
+                                hasFollowingTouching = true
+                            }
+                        }
                     }
                 }
 
@@ -664,27 +685,48 @@ class ClipAudioContributor(
     }
 
     private fun getOrCreateOverlayDecoder(key: String, path: String): ClipAudioDecoder {
+        val currentSeq = renderBlockSeq
         val existing = overlayDecoders[key]
-        if (existing != null) return existing
-        if (overlayDecoders.size >= 8) {
+        if (existing != null) {
+            overlayDecoderLastUsedBlock[key] = currentSeq
+            return existing
+        }
+        val cap = maxOverlayDecoders.coerceAtLeast(2)
+        if (overlayDecoders.size >= cap) {
+            // Evict the least-recently-used decoder that was NOT used in the current audio block (Fix H10).
+            var victimKey: String? = null
+            var oldestSeq = Long.MAX_VALUE
             val iter = overlayDecoders.entries.iterator()
-            if (iter.hasNext()) {
-                val victim = iter.next().value
-                iter.remove()
-                try {
-                    prewarmExecutor.execute {
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val k = entry.key
+                val usedSeq = overlayDecoderLastUsedBlock[k] ?: 0L
+                if (usedSeq < currentSeq && usedSeq < oldestSeq) {
+                    oldestSeq = usedSeq
+                    victimKey = k
+                }
+            }
+            if (victimKey != null) {
+                overlayDecoderLastUsedBlock.remove(victimKey)
+                val victim = overlayDecoders.remove(victimKey)
+                if (victim != null) {
+                    try {
+                        prewarmExecutor.execute {
+                            try { victim.release() } catch (_: Throwable) {}
+                        }
+                    } catch (_: Throwable) {
                         try { victim.release() } catch (_: Throwable) {}
                     }
-                } catch (_: Throwable) {
-                    try { victim.release() } catch (_: Throwable) {}
                 }
             }
         }
-        return overlayDecoders.computeIfAbsent(key) {
+        val created = overlayDecoders.computeIfAbsent(key) {
             val dec = ClipAudioDecoder(path)
             dec.prepare()
             dec
         }
+        overlayDecoderLastUsedBlock[key] = currentSeq
+        return created
     }
 
     private fun pruneDecoders(pathA: String, pathB: String?, pathNext: String?) {
@@ -744,6 +786,7 @@ class ClipAudioContributor(
             try { d.release() } catch (_: Throwable) {}
         }
         overlayDecoders.clear()
+        overlayDecoderLastUsedBlock.clear()
 
         lastAIndex = -1
         lastBIndex = -1

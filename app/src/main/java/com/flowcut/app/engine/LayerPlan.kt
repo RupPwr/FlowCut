@@ -613,8 +613,8 @@ fun findValidDropPositionOnRows(
     if (prevNeighbor != null) {
         val flushStart = prevNeighbor.endUs
         val flushEnd = flushStart + durationUs
-        val nextAfterFlush = targetLaneItems.filter { it.startUs >= flushEnd }.minOfOrNull { it.startUs } ?: maxProjectEndUs
-        if (flushEnd <= nextAfterFlush && flushEnd <= maxProjectEndUs) {
+        val hasFlushOverlap = targetLaneItems.any { it.startUs < flushEnd && it.endUs > flushStart }
+        if (!hasFlushOverlap && flushStart >= 0L && flushEnd <= maxProjectEndUs) {
             return RowAllocationResult(desiredLane, flushStart, flushEnd)
         }
     }
@@ -622,8 +622,8 @@ fun findValidDropPositionOnRows(
     if (nextNeighbor != null) {
         val flushEnd = nextNeighbor.startUs
         val flushStart = flushEnd - durationUs
-        val prevBeforeFlush = targetLaneItems.filter { it.endUs <= flushStart }.maxOfOrNull { it.endUs } ?: 0L
-        if (flushStart >= prevBeforeFlush && flushStart >= 0L) {
+        val hasFlushOverlap = targetLaneItems.any { it.startUs < flushEnd && it.endUs > flushStart }
+        if (!hasFlushOverlap && flushStart >= 0L && flushEnd <= maxProjectEndUs) {
             return RowAllocationResult(desiredLane, flushStart, flushEnd)
         }
     }
@@ -670,9 +670,9 @@ data class Segment(
 
 /**
  * Pre-allocated zero-allocation active layer container for 60/120fps hot path (Rule R10).
- * Maximum visual capacity 64 and filter capacity 8 cover all possible hard-capped layer combinations.
+ * Capacities cover worst-case simultaneous layer caps (40 per type: 4 visual groups = 160, 2 filter/effect groups = 80).
  */
-class ActiveLayerSet(maxVisuals: Int = 64, maxFilters: Int = 8) {
+class ActiveLayerSet(maxVisuals: Int = 160, maxFilters: Int = 80) {
     var visualCount: Int = 0
     val activeVisualIndices: IntArray = IntArray(maxVisuals)
     var filterCount: Int = 0
@@ -713,8 +713,8 @@ class CompiledLayerPlan(
             } else if (timeUs >= seg.endUs) {
                 low = mid + 1
             } else {
-                // Segment match found: copy indices without allocation
-                val vCount = seg.activeVisualIndices.size
+                // Segment match found: copy indices without allocation, strictly clamping counts to buffer bounds
+                val vCount = seg.activeVisualIndices.size.coerceAtMost(outActiveState.activeVisualIndices.size)
                 outActiveState.visualCount = vCount
                 if (vCount > 0) {
                     System.arraycopy(
@@ -722,11 +722,11 @@ class CompiledLayerPlan(
                         0,
                         outActiveState.activeVisualIndices,
                         0,
-                        vCount.coerceAtMost(outActiveState.activeVisualIndices.size)
+                        vCount
                     )
                 }
 
-                val fCount = seg.activeFilterIndices.size
+                val fCount = seg.activeFilterIndices.size.coerceAtMost(outActiveState.activeFilterIndices.size)
                 outActiveState.filterCount = fCount
                 if (fCount > 0) {
                     System.arraycopy(
@@ -734,7 +734,7 @@ class CompiledLayerPlan(
                         0,
                         outActiveState.activeFilterIndices,
                         0,
-                        fCount.coerceAtMost(outActiveState.activeFilterIndices.size)
+                        fCount
                     )
                 }
                 return true

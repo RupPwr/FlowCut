@@ -77,16 +77,20 @@ internal fun FilterPinLayerSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        if (isNewItem && activeId == null && resolvedViewModel != null) {
-            val created = resolvedViewModel.addFilterLayer(
-                presetId = selectedPresetId,
-                intensity = currentIntensity,
-                startUs = playheadUs,
-                durationUs = 3_000_000L
-            )
-            activeId = created?.id
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
+        if (resolvedViewModel != null) {
+            resolvedViewModel.beginOverlayEditSession()
+            if (isNewItem && activeId == null) {
+                val created = resolvedViewModel.addFilterLayer(
+                    presetId = selectedPresetId,
+                    intensity = currentIntensity,
+                    startUs = playheadUs,
+                    durationUs = 3_000_000L,
+                    recordUndo = false
+                )
+                activeId = created?.id
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            }
         }
     }
 
@@ -98,11 +102,8 @@ internal fun FilterPinLayerSheet(
 
     val handleClose = {
         if (!isCommitted) {
-            if (isNewItem && activeId != null) {
-                resolvedViewModel?.removeLayerItem(activeId!!)
-            } else if (activeId != null) {
-                resolvedViewModel?.updateSelectedFilterLayer(initialPresetId, initialIntensity)
-            }
+            isCommitted = true
+            resolvedViewModel?.cancelOverlayEditSession()
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -110,10 +111,12 @@ internal fun FilterPinLayerSheet(
     }
 
     val handleDone = {
-        isCommitted = true
-        resolvedViewModel?.commitSelectedFilterLayer(selectedPresetId, currentIntensity)
-        previewRenderer.requestRender()
-        onWakeFrameDriver()
+        if (!isCommitted) {
+            isCommitted = true
+            resolvedViewModel?.commitSelectedFilterLayer(selectedPresetId, currentIntensity)
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
         onDismiss()
     }
 
@@ -122,11 +125,8 @@ internal fun FilterPinLayerSheet(
     DisposableEffect(Unit) {
         onDispose {
             if (!isCommitted) {
-                if (isNewItem && activeId != null) {
-                    resolvedViewModel?.removeLayerItem(activeId!!)
-                } else if (activeId != null) {
-                    resolvedViewModel?.updateSelectedFilterLayer(initialPresetId, initialIntensity)
-                }
+                isCommitted = true
+                resolvedViewModel?.cancelOverlayEditSession()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -171,16 +171,11 @@ internal fun FilterPinLayerSheet(
                         ) {
                             Surface(
                                 onClick = {
-                                    val totalMs = resolvedViewModel?.getSnapshot()?.project?.clips?.sumOf { it.durationMs } ?: 0L
-                                    val totalUs = msToUs(totalMs)
                                     val curId = activeId ?: resolvedViewModel?.uiState?.value?.selectedOverlayId
-                                    if (curId != null && totalUs > 0L) {
-                                        val item = resolvedViewModel?.layerItems?.firstOrNull { it.id == curId }
-                                        if (item != null) {
-                                            resolvedViewModel.updateLayerItem(item.copy(startUs = 0L, endUs = totalUs))
-                                            previewRenderer.requestRender()
-                                            onWakeFrameDriver()
-                                        }
+                                    if (curId != null) {
+                                        resolvedViewModel?.applyFilterLayerToAll(curId)
+                                        previewRenderer.requestRender()
+                                        onWakeFrameDriver()
                                     }
                                 },
                                 shape = RoundedCornerShape(14.dp),
@@ -337,16 +332,20 @@ internal fun EffectPinLayerSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        if (isNewItem && activeId == null && resolvedViewModel != null) {
-            val created = resolvedViewModel.addEffectLayer(
-                presetId = selectedPresetId,
-                intensity = currentIntensity,
-                startUs = playheadUs,
-                durationUs = 3_000_000L
-            )
-            activeId = created?.id
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
+        if (resolvedViewModel != null) {
+            resolvedViewModel.beginOverlayEditSession()
+            if (isNewItem && activeId == null) {
+                val created = resolvedViewModel.addEffectLayer(
+                    presetId = selectedPresetId,
+                    intensity = currentIntensity,
+                    startUs = playheadUs,
+                    durationUs = 3_000_000L,
+                    recordUndo = false
+                )
+                activeId = created?.id
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            }
         }
     }
 
@@ -358,11 +357,8 @@ internal fun EffectPinLayerSheet(
 
     val handleClose = {
         if (!isCommitted) {
-            if (isNewItem && activeId != null) {
-                resolvedViewModel?.removeLayerItem(activeId!!)
-            } else if (activeId != null) {
-                resolvedViewModel?.updateSelectedEffectLayer(initialPresetId, initialIntensity)
-            }
+            isCommitted = true
+            resolvedViewModel?.cancelOverlayEditSession()
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -370,10 +366,12 @@ internal fun EffectPinLayerSheet(
     }
 
     val handleDone = {
-        isCommitted = true
-        resolvedViewModel?.commitSelectedEffectLayer(selectedPresetId, currentIntensity)
-        previewRenderer.requestRender()
-        onWakeFrameDriver()
+        if (!isCommitted) {
+            isCommitted = true
+            resolvedViewModel?.commitSelectedEffectLayer(selectedPresetId, currentIntensity)
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
         onDismiss()
     }
 
@@ -382,11 +380,8 @@ internal fun EffectPinLayerSheet(
     DisposableEffect(Unit) {
         onDispose {
             if (!isCommitted) {
-                if (isNewItem && activeId != null) {
-                    resolvedViewModel?.removeLayerItem(activeId!!)
-                } else if (activeId != null) {
-                    resolvedViewModel?.updateSelectedEffectLayer(initialPresetId, initialIntensity)
-                }
+                isCommitted = true
+                resolvedViewModel?.cancelOverlayEditSession()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }

@@ -27,6 +27,8 @@ data class LayerRendererTiming(
 interface OverlayHost {
     val activeLayerSet: ActiveLayerSet
     val selectedOverlayIdForPreview: String?
+    val resolvedLayerPlanForFrame: CompiledLayerPlan? get() = null
+    val resolvedLayerPlanTimeUs: Long get() = Long.MIN_VALUE
 }
 
 /**
@@ -270,10 +272,13 @@ class OverlayStagePass(
     }
 
     override fun draw(ctx: PassCtx) {
-        val plan = PreviewRenderer.currentLayerPlan
+        val cachedPlan = host.resolvedLayerPlanForFrame
+        val plan = cachedPlan ?: PreviewRenderer.currentLayerPlan
         if (plan.segments.isEmpty()) return
-        val found = plan.resolveAt(ctx.tUs, host.activeLayerSet)
-        if (!found || host.activeLayerSet.visualCount == 0) return
+        val alreadyResolved = (cachedPlan != null && host.resolvedLayerPlanTimeUs == ctx.tUs)
+        val found = if (alreadyResolved) true else plan.resolveAt(ctx.tUs, host.activeLayerSet)
+        val safeVisualCount = host.activeLayerSet.visualCount.coerceAtMost(host.activeLayerSet.activeVisualIndices.size)
+        if (!found || safeVisualCount == 0) return
 
         passScopeRunner(ID, ctx.outputWidth, ctx.outputHeight) {
             val selId = host.selectedOverlayIdForPreview
@@ -281,8 +286,7 @@ class OverlayStagePass(
             var selectedItemIndex = -1
 
             // Pass 1: Render unselected items in normal z-order
-            val visualCount = host.activeLayerSet.visualCount
-            for (i in 0 until visualCount) {
+            for (i in 0 until safeVisualCount) {
                 val itemIndex = host.activeLayerSet.activeVisualIndices[i]
                 val item = plan.items.getOrNull(itemIndex) ?: continue
                 if (selId != null && item.id == selId) {

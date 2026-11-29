@@ -142,6 +142,7 @@ object TimelineHitTester {
     const val PIN_HEIGHT_OPEN_DP = 31f
     const val PIN_HEIGHT_DP = 31f
     const val PIN_STICKY_HALF_W_DP = 16f
+    const val PIN_STACK_CLUSTER_DP = 8f
     const val TRIM_HANDLE_WIDTH_DP = 15f
     const val TRIM_HANDLE_HEIGHT_DP = 26f
     const val TRIM_HANDLE_TOUCH_TARGET_DP = 28f
@@ -250,10 +251,17 @@ object TimelineHitTester {
         val rowDTopDp = rowDTopDp(isUpperPinSel)
 
         if (isUpperPin) {
+            if (!isUpperPinSel) return OverlayTrimEdge.NONE
             // Row B bounds: 60..84.dp when open
             itemTopPx = rowBTopDp * density
             itemBottomPx = rowBBottomDp * density
         } else {
+            val isPipTrack = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
+            val isAudioTrack = item.type == LayerType.AUDIO
+            val isPipExpanded = focusMode is TimelineFocusState.S1_PIP_GROUP || focusMode is TimelineFocusState.S2_PIP_ITEM
+            val isAudioExpanded = focusMode is TimelineFocusState.S5_AUDIO_GROUP || focusMode is TimelineFocusState.S6_AUDIO_ITEM
+            if (isPipTrack && !isPipExpanded) return OverlayTrimEdge.NONE
+            if (isAudioTrack && !isAudioExpanded) return OverlayTrimEdge.NONE
             // Lower 4-Row Area (Row D PIP or Audio): 106..218.dp
             val lane = item.laneIndex.coerceIn(0, 3)
             val laneTopDp = rowDTopDp + (lane * LOWER_ROW_STEP_DP)
@@ -421,8 +429,7 @@ object TimelineHitTester {
         val margin = 4f * density
         if (tapY < rowATopPx - margin || tapY > rowABottomPx + margin) return null
 
-        val pinWidthPx = PIN_WIDTH_DP * density
-        val conflictDistancePx = 0.30f * pinWidthPx
+        val stackClusterPx = PIN_STACK_CLUSTER_DP * density
         val pinTouchRadiusPx = 18f * density
 
         val rowAPins = overlayItems.filter {
@@ -435,47 +442,61 @@ object TimelineHitTester {
         val visibleLeftX = 0f
         val visibleRightX = halfWidthPx * 2f
 
-        // 1. Direct pin marker hits near tapX
-        val directHits = mutableListOf<OverlayItem>()
+        // Pre-compute visible pin anchors once (O(N))
+        val visiblePins = ArrayList<OverlayItem>(rowAPins.size)
+        val visibleAnchors = FloatArray(rowAPins.size)
+        var visibleCount = 0
         for (idx in rowAPins.indices) {
             val item = rowAPins[idx]
             val startX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
             val endX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
             if (isOverlayPinVisible(startX, endX, visibleLeftX, visibleRightX)) {
-                val pinAnchorX = calculateStickyPinX(startX, endX, visibleLeftX, visibleRightX, density)
-                if (abs(tapX - pinAnchorX) <= pinTouchRadiusPx) {
-                    directHits.add(item)
+                visiblePins.add(item)
+                visibleAnchors[visibleCount] = calculateStickyPinX(startX, endX, visibleLeftX, visibleRightX, density)
+                visibleCount++
+            }
+        }
+
+        // 1. Find the single closest visible pin marker within pinTouchRadiusPx (tie-break by highest zIndex)
+        var closestIdx = -1
+        var closestDist = Float.MAX_VALUE
+        for (i in 0 until visibleCount) {
+            val dist = abs(tapX - visibleAnchors[i])
+            if (dist <= pinTouchRadiusPx) {
+                if (closestIdx < 0 || dist < closestDist - 0.5f ||
+                    (abs(dist - closestDist) <= 0.5f && visiblePins[i].zIndex > visiblePins[closestIdx].zIndex)
+                ) {
+                    closestIdx = i
+                    closestDist = dist
                 }
             }
         }
 
-        // 2. If direct hit found, build connected conflict cluster (>= 70% overlap)
-        if (directHits.isNotEmpty()) {
-            val cluster = HashSet<OverlayItem>(directHits)
+        // 2. Seed cluster ONLY with the single closest pin and expand connected stack (<= PIN_STACK_CLUSTER_DP)
+        // This guarantees visual stack clusters and tap conflict popups match 100% without false triggers between separate pins.
+        if (closestIdx >= 0) {
+            val inCluster = BooleanArray(visibleCount)
+            inCluster[closestIdx] = true
             var expanded = true
             while (expanded) {
                 expanded = false
-                for (candidate in rowAPins) {
-                    if (candidate !in cluster) {
-                        val candStartX = zoomState.timeUsToX(candidate.startUs, playheadUs, halfWidthPx, density)
-                        val candEndX = zoomState.timeUsToX(candidate.endUs, playheadUs, halfWidthPx, density)
-                        if (isOverlayPinVisible(candStartX, candEndX, visibleLeftX, visibleRightX)) {
-                            val candStickyX = calculateStickyPinX(candStartX, candEndX, visibleLeftX, visibleRightX, density)
-                            val inConflict = cluster.any { member ->
-                                val memStartX = zoomState.timeUsToX(member.startUs, playheadUs, halfWidthPx, density)
-                                val memEndX = zoomState.timeUsToX(member.endUs, playheadUs, halfWidthPx, density)
-                                val memStickyX = calculateStickyPinX(memStartX, memEndX, visibleLeftX, visibleRightX, density)
-                                abs(candStickyX - memStickyX) <= conflictDistancePx
-                            }
-                            if (inConflict) {
-                                cluster.add(candidate)
-                                expanded = true
-                            }
+                for (i in 0 until visibleCount) {
+                    if (inCluster[i]) continue
+                    val candX = visibleAnchors[i]
+                    for (j in 0 until visibleCount) {
+                        if (inCluster[j] && abs(candX - visibleAnchors[j]) <= stackClusterPx) {
+                            inCluster[i] = true
+                            expanded = true
+                            break
                         }
                     }
                 }
             }
 
+            val cluster = ArrayList<OverlayItem>(4)
+            for (i in 0 until visibleCount) {
+                if (inCluster[i]) cluster.add(visiblePins[i])
+            }
             val sortedCluster = cluster.sortedWith(compareBy({ it.startUs }, { it.zIndex }))
             return if (sortedCluster.size >= 2) {
                 TimelineSelection.OverlappingPinsClicked(sortedCluster.map { it.id })
@@ -484,14 +505,20 @@ object TimelineHitTester {
             }
         }
 
-        // 3. Fallback: Check duration underline hit (startX .. endX)
-        for (idx in rowAPins.indices.reversed()) {
+        // 3. Fallback: Check duration underline hit (startX .. endX), picking frontmost (highest zIndex) match
+        var bestUnderlineItem: OverlayItem? = null
+        for (idx in rowAPins.indices) {
             val item = rowAPins[idx]
             val startX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
             val endX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
             if (tapX in (startX - 8f * density)..(endX + 8f * density)) {
-                return TimelineSelection.OverlaySelected(item.id)
+                if (bestUnderlineItem == null || item.zIndex >= bestUnderlineItem.zIndex) {
+                    bestUnderlineItem = item
+                }
             }
+        }
+        if (bestUnderlineItem != null) {
+            return TimelineSelection.OverlaySelected(bestUnderlineItem.id)
         }
         return null
     }

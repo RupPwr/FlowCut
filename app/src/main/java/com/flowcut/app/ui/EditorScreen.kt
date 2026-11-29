@@ -87,6 +87,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -190,7 +191,8 @@ private fun hitTestPreviewOverlays(
         (it.type == com.flowcut.app.engine.LayerType.IMAGE ||
          it.type == com.flowcut.app.engine.LayerType.VIDEO ||
          it.type == com.flowcut.app.engine.LayerType.TEXT ||
-         it.type == com.flowcut.app.engine.LayerType.STICKER) &&
+         it.type == com.flowcut.app.engine.LayerType.STICKER ||
+         it.type == com.flowcut.app.engine.LayerType.MOSAIC) &&
         playheadUs in it.startUs..it.endUs
     }.sortedWith(
         compareBy<com.flowcut.app.engine.OverlayItem> { if (it.id == preferredTopOverlayId) 1 else 0 }
@@ -884,7 +886,7 @@ fun EditorScreen(
                     }
                     if (result != null) {
                         val (cachePath, durMs) = result
-                        val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
+                        val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
                         vm.addAudioOverlay(
@@ -944,7 +946,7 @@ fun EditorScreen(
                             }
                         }
                         val playheadUs = playbackController.playhead.timeUs
-                        val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
+                        val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
                         vm.addAudioOverlay(
@@ -1496,11 +1498,20 @@ fun EditorScreen(
 
                     val activeOverlayId = vmUiState?.selectedOverlayId
                     val activeOverlay = if (activeOverlayId != null) resolvedViewModel?.getOverlayItem(activeOverlayId) else null
+                    val activeOverlayState = rememberUpdatedState(activeOverlay)
                     val animEvaluator = remember { com.flowcut.app.engine.AnimatedTransformEvaluator() }
-                    val isSelectedOverlayActiveAtPlayhead = run {
-                        val tick = frameTick.longValue
-                        val playheadUs = playbackController.playhead.timeUs
-                        activeOverlay != null && playheadUs >= activeOverlay.startUs && playheadUs <= activeOverlay.endUs
+                    val isSelectedOverlayActiveAtPlayhead by remember(activeOverlayId) {
+                        derivedStateOf {
+                            val ov = activeOverlayState.value
+                            if (ov == null) {
+                                false
+                            } else {
+                                @Suppress("UNUSED_VARIABLE")
+                                val tick = frameTick.longValue
+                                val playheadUs = playbackController.playhead.timeUs
+                                playheadUs >= ov.startUs && playheadUs <= ov.endUs
+                            }
+                        }
                     }
 
                     // On-Preview Tap Detector to select any PIP/Text/Sticker quad when nothing selected or selected overlay is outside its active time range
@@ -1561,8 +1572,12 @@ fun EditorScreen(
                         }
                     }
 
-                    // On-Preview Free Transform Gestures overlay when an Overlay Item is selected and active at current playhead
-                    if (hasClips && selectedClipIndex == null && isSelectedOverlayActiveAtPlayhead && activeOverlay != null && activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER && activeOverlayId != null) {
+                    // On-Preview Free Transform Gestures overlay when a visual spatial Overlay Item (Text/Sticker/Mosaic/PIP) is selected and active
+                    if (hasClips && selectedClipIndex == null && isSelectedOverlayActiveAtPlayhead && activeOverlay != null &&
+                        activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
+                        activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
+                        activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
+                        activeOverlayId != null) {
                         val currentOverlayState by rememberUpdatedState(activeOverlay)
                         val currentCanvasAspectState by rememberUpdatedState(targetCanvasAspect)
                         val currentViewModelState by rememberUpdatedState(resolvedViewModel)
@@ -1994,7 +2009,8 @@ fun EditorScreen(
                                                                     outerH = outerH,
                                                                     overlayItems = resolvedViewModel?.layerItems ?: emptyList(),
                                                                     playheadUs = playheadUs,
-                                                                    preferredTopOverlayId = activeOverlayId
+                                                                    preferredTopOverlayId = activeOverlayId,
+                                                                    canvasAspect = curAspect
                                                                 )
                                                                 if (hit != null && hit.id != activeOverlayId) {
                                                                     val newFocus = when (hit.type) {
@@ -2037,6 +2053,10 @@ fun EditorScreen(
                                     // Interactive CapCut-Style Selection Frame + 5 Action Badges around Selected Overlay
                                     Canvas(modifier = Modifier.fillMaxSize()) {
                                         val selOverlay = activeOverlay
+                                        if (selOverlay.keyframes.isNotEmpty()) {
+                                            @Suppress("UNUSED_VARIABLE")
+                                            val drawTick = frameTick.longValue
+                                        }
                                         val currentPlayhead = playbackController.playhead.timeUs
                                         val effTransform = if (selOverlay.keyframes.isNotEmpty()) {
                                             animEvaluator.evaluate(selOverlay, currentPlayhead)
@@ -4135,10 +4155,21 @@ private fun TransportControlsRow(
                 }
             val byId = explicitId?.let { id -> allOverlayItems.firstOrNull { it.id == id } }
             val visualCandidate = byId?.takeIf {
-                it.type == com.flowcut.app.engine.LayerType.TEXT || it.type == com.flowcut.app.engine.LayerType.STICKER || it.type == com.flowcut.app.engine.LayerType.IMAGE || it.type == com.flowcut.app.engine.LayerType.VIDEO
+                it.type == com.flowcut.app.engine.LayerType.TEXT ||
+                    it.type == com.flowcut.app.engine.LayerType.STICKER ||
+                    it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
+                    it.type == com.flowcut.app.engine.LayerType.IMAGE ||
+                    it.type == com.flowcut.app.engine.LayerType.VIDEO
             }
             visualCandidate ?: allOverlayItems
-                .filter { (it.type == com.flowcut.app.engine.LayerType.TEXT || it.type == com.flowcut.app.engine.LayerType.STICKER || it.type == com.flowcut.app.engine.LayerType.IMAGE || it.type == com.flowcut.app.engine.LayerType.VIDEO) && currentPlayheadUs in it.startUs..it.endUs }
+                .filter {
+                    (it.type == com.flowcut.app.engine.LayerType.TEXT ||
+                        it.type == com.flowcut.app.engine.LayerType.STICKER ||
+                        it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
+                        it.type == com.flowcut.app.engine.LayerType.IMAGE ||
+                        it.type == com.flowcut.app.engine.LayerType.VIDEO) &&
+                        currentPlayheadUs in it.startUs..it.endUs
+                }
                 .maxByOrNull { it.zIndex }
         }
 
@@ -4172,7 +4203,7 @@ private fun TransportControlsRow(
                     previewRenderer.requestRender()
                     frameDriver.wake()
                 } else {
-                    Toast.makeText(context, "Select a Text, Sticker, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
                 }
             },
             enabled = true,
@@ -4352,6 +4383,7 @@ private fun PipAdvancedSheetsHost(
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipMask(selectedOverlayId, origMaskType, origMaskFeather, origMaskInvert)
+                resolvedViewModel?.discardPendingOverlayUndo()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
                 onDismissMask()
@@ -4385,6 +4417,7 @@ private fun PipAdvancedSheetsHost(
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipCrop(selectedOverlayId, origLeft, origTop, origRight, origBottom)
+                resolvedViewModel?.discardPendingOverlayUndo()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
                 onDismissCrop()
@@ -4415,6 +4448,7 @@ private fun PipAdvancedSheetsHost(
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipCutout(selectedOverlayId, origEnabled, origColor, origThreshold, origBlend)
+                resolvedViewModel?.discardPendingOverlayUndo()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
                 onDismissCutout()
@@ -4448,7 +4482,9 @@ private fun OverlayOpacitySheetHost(
 
     BackHandler {
         if (!isCommitted) {
+            isCommitted = true
             resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
+            resolvedViewModel?.discardPendingOverlayUndo()
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -4459,6 +4495,7 @@ private fun OverlayOpacitySheetHost(
         onDispose {
             if (!isCommitted) {
                 resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
+                resolvedViewModel?.discardPendingOverlayUndo()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -4490,7 +4527,9 @@ private fun OverlayOpacitySheetHost(
             ) {
                 IconButton(
                     onClick = {
+                        isCommitted = true
                         resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
+                        resolvedViewModel?.discardPendingOverlayUndo()
                         previewRenderer.requestRender()
                         onWakeFrameDriver()
                         onDismiss()
@@ -4576,9 +4615,7 @@ private fun OverlayOpacitySheetHost(
                         onWakeFrameDriver()
                     },
                     onValueChangeFinished = {
-                        resolvedViewModel?.commitOverlayOpacity(activeOverlayId, sliderOpacity)
-                        previewRenderer.requestRender()
-                        onWakeFrameDriver()
+                        // Commit only when Done (✓) is tapped so Cancel reverts cleanly without polluting Undo (C3)
                     },
                     valueRange = 0.0f..1.0f,
                     valueLabel = "${(sliderOpacity * 100f).roundToInt()}",

@@ -23,5 +23,7 @@ data class QualityBudget(
     val autoProxy: Boolean,
     val thumbnailMemEntries: Int = 256,
     val recommendedExportResolution: Int = 1080,
-    val recommendedExportFps: Int = 30
+    val recommendedExportFps: Int = 30,
+    val maxAudioOverlayDecoders: Int = 6,
+    val exportPipMaxDim: Int = 1080
 )

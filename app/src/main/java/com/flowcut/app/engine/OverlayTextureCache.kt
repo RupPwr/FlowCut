@@ -18,6 +18,7 @@ import android.text.TextPaint
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.engine.proxy.ProxyStore
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -62,6 +63,7 @@ class OverlayTextureCache(
     private val retrieverPool = RetrieverPool(maxEntries = 4)
     private var accessCounter = 0L
     private val pendingPruneRequested = AtomicBoolean(false)
+    private val pendingRemoveIds = ConcurrentLinkedQueue<String>()
     @Volatile
     private var isReleased = false
     private var cachedMaxGlTextureSize = 0
@@ -92,7 +94,25 @@ class OverlayTextureCache(
         pendingPruneRequested.set(true)
     }
 
+    /**
+     * Thread-safe removal request safe to invoke from UI/ViewModel threads when deleting an overlay.
+     * Actual glDeleteTextures runs safely on the GL thread during the next draw pass.
+     */
+    fun requestRemove(itemId: String) {
+        if (itemId.isNotEmpty()) {
+            pendingRemoveIds.offer(itemId)
+        }
+    }
+
     private fun drainPendingPruneOnGlThread(protectedItemId: String) {
+        if (hasCurrentGlContext()) {
+            while (true) {
+                val id = pendingRemoveIds.poll() ?: break
+                if (id != protectedItemId) {
+                    remove(id)
+                }
+            }
+        }
         if (pendingPruneRequested.get() && pendingPruneRequested.compareAndSet(true, false)) {
             pruneToBudget(protectedItemId)
         }
@@ -544,63 +564,71 @@ class OverlayTextureCache(
     }
 
     /**
-     * Computes target dimensions for PIP video frame extraction capped at max 640px.
+     * Computes target dimensions for PIP video frame extraction.
+     * Live preview caps at 640px for smooth decode; offline export honors tier-appropriate [maxDimCap].
      */
-    private fun computePipTargetDimensions(intrinsicWidth: Int, intrinsicHeight: Int): Pair<Int, Int> {
+    private fun computePipTargetDimensions(
+        intrinsicWidth: Int,
+        intrinsicHeight: Int,
+        maxDimCap: Int = 640
+    ): Pair<Int, Int> {
         val inW = if (intrinsicWidth > 0) intrinsicWidth else 640
         val inH = if (intrinsicHeight > 0) intrinsicHeight else 360
-        val maxDim = 640
+        val maxDim = maxDimCap.coerceIn(320, maxSupportedTextureSize())
+        val cappedMax = minOf(maxOf(inW, inH), maxDim)
         val targetW: Int
         val targetH: Int
         if (inW >= inH) {
-            targetW = maxDim
-            targetH = ((maxDim.toLong() * inH.toLong()) / inW.toLong()).toInt().coerceAtLeast(16)
+            targetW = cappedMax
+            targetH = ((cappedMax.toLong() * inH.toLong()) / inW.toLong()).toInt().coerceAtLeast(16)
         } else {
-            targetH = maxDim
-            targetW = ((maxDim.toLong() * inW.toLong()) / inH.toLong()).toInt().coerceAtLeast(16)
+            targetH = cappedMax
+            targetW = ((cappedMax.toLong() * inW.toLong()) / inH.toLong()).toInt().coerceAtLeast(16)
         }
-        return Pair((targetW / 2) * 2, (targetH / 2) * 2)
+        return Pair(((targetW / 2) * 2).coerceAtLeast(16), ((targetH / 2) * 2).coerceAtLeast(16))
     }
 
     /**
      * Extracts a scaled video frame from the thread-safe bounded retriever pool.
-     * Prefers 640px all-intra proxy when available, falling back to original media.
-     * When [preferKeyframeFastPath] is true (live unproxied preview during scrub or slow decode),
-     * uses OPTION_CLOSEST_SYNC to keep low-end devices responsive without starving the decode pool.
+     * - Live preview prefers 640px all-intra proxy when available.
+     * - Offline export ([preferOriginalSource] = true) prefers original high-res source media,
+     *   falling back to proxy only if original decode fails.
      */
     private fun extractScaledVideoFrame(
         path: String,
         targetSourceUs: Long,
         targetW: Int,
         targetH: Int,
-        preferKeyframeFastPath: Boolean
+        preferKeyframeFastPath: Boolean,
+        preferOriginalSource: Boolean = false
     ): Bitmap? {
         if (path.isEmpty()) return null
         val store = proxyStore ?: defaultProxyStore
         val proxyPath = store?.getReadyProxyPath(path)
-        val effectivePath = proxyPath ?: path
-        val effectiveOption = if (proxyPath == null && preferKeyframeFastPath) {
+        val primaryPath = if (preferOriginalSource || proxyPath == null) path else proxyPath
+        val secondaryPath = if (primaryPath == path) proxyPath else path
+        val usingProxyPrimary = (primaryPath == proxyPath && proxyPath != null)
+        val effectiveOption = if (!usingProxyPrimary && preferKeyframeFastPath) {
             MediaMetadataRetriever.OPTION_CLOSEST_SYNC
         } else {
             MediaMetadataRetriever.OPTION_CLOSEST
         }
 
         var bmp = retrieverPool.decodeFrame(
-            path = effectivePath,
+            path = primaryPath,
             targetSourceUs = targetSourceUs.coerceAtLeast(0L),
             option = effectiveOption,
             targetW = targetW,
             targetH = targetH
         )
-        if (bmp == null && effectivePath != path) {
-            // Seamless fallback to original source media if proxy failed to decode
-            val fallbackOption = if (preferKeyframeFastPath) {
+        if (bmp == null && secondaryPath != null && secondaryPath != primaryPath) {
+            val fallbackOption = if (preferKeyframeFastPath && !preferOriginalSource) {
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
             } else {
                 MediaMetadataRetriever.OPTION_CLOSEST
             }
             bmp = retrieverPool.decodeFrame(
-                path = path,
+                path = secondaryPath,
                 targetSourceUs = targetSourceUs.coerceAtLeast(0L),
                 option = fallbackOption,
                 targetW = targetW,
@@ -613,35 +641,53 @@ class OverlayTextureCache(
     /**
      * Dynamic frame-accurate video overlay texture retrieval.
      * - Quantizes to effectiveFps buckets so texture only updates when frame advances.
-     * - Offline Export: Synchronously extracts exact frame at targetSourceUs (OPTION_CLOSEST).
+     * - Offline Export: Synchronously extracts exact full-resolution frame at targetSourceUs (OPTION_CLOSEST),
+     *   supporting up to 60fps matching [exportFpsOverride].
      * - Live Preview: Non-blocking background decode on pipDecodeExecutor with zero GL thread allocations (Rule R10).
      */
     fun getOrUpdateVideoTexture(
         item: OverlayItem,
         timelineUs: Long,
-        isSynchronous: Boolean = false
+        isSynchronous: Boolean = false,
+        exportFpsOverride: Int = 0,
+        exportMaxDimOverride: Int = 0
     ): CachedOverlayTex? {
         if (item.mediaPath.isEmpty()) return null
         drainPendingPruneOnGlThread(item.id)
         val localUs = (timelineUs - item.startUs).coerceAtLeast(0L)
         val speedVal = if (item.speed > 0f) item.speed.toDouble() else 1.0
-        val targetSourceUs = item.sourceInUs + (localUs.toDouble() * speedVal).toLong()
-        val effectiveFps = pipUpdateFps.coerceIn(10, 30)
+        val rawSourceUs = item.sourceInUs + (localUs.toDouble() * speedVal).toLong()
+        val targetSourceUs = if (item.naturalDurationUs > 0L) {
+            rawSourceUs.coerceIn(0L, (item.naturalDurationUs - 1_000L).coerceAtLeast(0L))
+        } else {
+            rawSourceUs.coerceAtLeast(0L)
+        }
+        val effectiveFps = if (isSynchronous && exportFpsOverride > 0) {
+            exportFpsOverride.coerceIn(15, 60)
+        } else {
+            pipUpdateFps.coerceIn(10, 30)
+        }
         val bucketStepUs = 1_000_000L / effectiveFps.toLong()
         val frameBucket = targetSourceUs / bucketStepUs
 
         if (isSynchronous) {
-            // Offline Export: 100% frame-accurate synchronous decode
+            // Offline Export: 100% frame-accurate synchronous decode at full export tier resolution
             val state = videoStates.getOrPut(item.id) { VideoPipState(item.id) }
             if (state.currentBucket != frameBucket || state.texEntry.texId == 0 || state.mediaPath != item.mediaPath) {
                 state.mediaPath = item.mediaPath
-                val (targetW, targetH) = computePipTargetDimensions(item.intrinsicWidth, item.intrinsicHeight)
+                val maxExportDim = if (exportMaxDimOverride > 0) exportMaxDimOverride else defaultExportPipMaxDim
+                val (targetW, targetH) = computePipTargetDimensions(
+                    intrinsicWidth = item.intrinsicWidth,
+                    intrinsicHeight = item.intrinsicHeight,
+                    maxDimCap = maxExportDim
+                )
                 val bmp = extractScaledVideoFrame(
                     path = item.mediaPath,
                     targetSourceUs = targetSourceUs,
                     targetW = targetW,
                     targetH = targetH,
-                    preferKeyframeFastPath = false
+                    preferKeyframeFastPath = false,
+                    preferOriginalSource = true
                 )
                 if (bmp != null && !bmp.isRecycled) {
                     val w = bmp.width
@@ -907,11 +953,18 @@ class OverlayTextureCache(
         @Volatile
         var defaultPipUpdateFps: Int = 30
 
+        @Volatile
+        var defaultExportPipMaxDim: Int = 1080
+
         fun defaultPipDecodeThreads(): Int =
             if (Runtime.getRuntime().availableProcessors() >= 4) 2 else 1
 
         fun pruneDefaultCache() {
             PreviewRenderer.activeInstance?.overlayTextureCache?.requestPrune()
+        }
+
+        fun requestRemoveFromDefaultCache(itemId: String) {
+            PreviewRenderer.activeInstance?.overlayTextureCache?.requestRemove(itemId)
         }
     }
 }

@@ -250,22 +250,212 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _layerItems = mutableStateListOf<OverlayItem>()
     val layerItems: List<OverlayItem> get() = _layerItems
 
-    private fun syncLayerPlan() {
+    fun getProjectTotalDurationMs(project: Project = _uiState.value.project): Long =
+        ProgramTimeline(project).total
+
+    fun getProjectTotalDurationUs(project: Project = _uiState.value.project): Long =
+        msToUs(getProjectTotalDurationMs(project))
+
+    private fun syncLayerPlan(audioChanged: Boolean = true, scheduleSave: Boolean = true) {
         val items = _layerItems.toList()
         val plan = CompiledLayerPlan.compile(items)
         PreviewRenderer.setLayerPlan(plan)
-        val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
-        ClipAudioContributor.syncAudioOverlays(audioOverlays)
-        for (item in audioOverlays) {
-            if (item.mediaPath.isNotEmpty()) {
-                ClipAudioContributor.prewarmAudioPath(item.mediaPath)
+        if (audioChanged) {
+            val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
+            ClipAudioContributor.syncAudioOverlays(audioOverlays)
+            for (item in audioOverlays) {
+                if (item.mediaPath.isNotEmpty()) {
+                    ClipAudioContributor.prewarmAudioPath(item.mediaPath)
+                }
             }
         }
-        scheduleAutoSave()
+        if (scheduleSave) {
+            scheduleAutoSave()
+        }
     }
 
     private var pendingBackgroundUndoSnapshot: EditorUndoSnapshot? = null
     private var pendingColorAdjustUndoSnapshot: EditorUndoSnapshot? = null
+    private var pendingOverlayUndoSnapshot: EditorUndoSnapshot? = null
+    private var preOverlaySessionSelectedId: String? = null
+    private var preOverlaySessionFocusMode: TimelineFocusState = TimelineFocusState.S0_NONE
+
+    private var trimAnchorItemId: String? = null
+    private var trimAnchorStartUs: Long = 0L
+    private var trimAnchorSourceInUs: Long = 0L
+    private var trimAnchorKeyframes: List<OverlayKeyframe> = emptyList()
+
+    private fun captureOverlayUndoIfNeeded() {
+        if (pendingOverlayUndoSnapshot == null) {
+            pendingOverlayUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
+        }
+    }
+
+    private fun pushOverlayUndoFromPendingOrNow() {
+        val pre = pendingOverlayUndoSnapshot
+        pendingOverlayUndoSnapshot = null
+        if (pre != null) {
+            pushCapturedUndoSnapshot(pre)
+        } else {
+            pushUndoState()
+        }
+    }
+
+    fun beginOverlayEditSession() {
+        pendingOverlayUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
+        preOverlaySessionSelectedId = _uiState.value.selectedOverlayId
+        preOverlaySessionFocusMode = _uiState.value.focusMode
+    }
+
+    fun cancelOverlayEditSession() {
+        val pre = pendingOverlayUndoSnapshot
+        pendingOverlayUndoSnapshot = null
+        if (pre != null) {
+            val preIds = pre.layerItems.mapTo(HashSet()) { it.id }
+            for (cur in _layerItems) {
+                if (cur.id !in preIds) {
+                    OverlayTextureCache.requestRemoveFromDefaultCache(cur.id)
+                }
+            }
+            _layerItems.clear()
+            _layerItems.addAll(pre.layerItems)
+            syncLayerPlan(audioChanged = true, scheduleSave = false)
+            _uiState.update {
+                it.copy(
+                    selectedOverlayId = preOverlaySessionSelectedId,
+                    focusMode = preOverlaySessionFocusMode
+                )
+            }
+        }
+    }
+
+    fun discardPendingOverlayUndo() {
+        pendingOverlayUndoSnapshot = null
+    }
+
+    private fun releaseLayerItemResources(removed: OverlayItem) {
+        OverlayTextureCache.requestRemoveFromDefaultCache(removed.id)
+        if (removed.type == LayerType.VIDEO && removed.mediaPath.isNotEmpty()) {
+            val stillUsed = _layerItems.any { it.type == LayerType.VIDEO && it.mediaPath == removed.mediaPath }
+            if (!stillUsed) {
+                proxyStore.deleteProxyFor(removed.mediaPath)
+            }
+        }
+    }
+
+    private fun shiftKeyframesForTrim(
+        baseKeyframes: List<OverlayKeyframe>,
+        deltaStartUs: Long,
+        newDurationUs: Long
+    ): List<OverlayKeyframe> {
+        if (baseKeyframes.isEmpty()) return baseKeyframes
+        return baseKeyframes.mapNotNull { kf ->
+            val newOffset = kf.offsetUs - deltaStartUs
+            if (newOffset in 0L..newDurationUs) kf.copy(offsetUs = newOffset) else null
+        }
+    }
+
+    private fun resolveValidFilterEffectMoveStart(
+        itemId: String,
+        type: LayerType,
+        durUs: Long,
+        desiredStartUs: Long,
+        totalTimelineUs: Long
+    ): Long {
+        val safeTotal = totalTimelineUs.coerceAtLeast(durUs)
+        val sameTypeNeighbors = _layerItems
+            .filter { it.id != itemId && it.type == type }
+            .sortedBy { it.startUs }
+
+        var bestStart: Long? = null
+        var bestDist = Long.MAX_VALUE
+
+        fun considerGap(gapStart: Long, gapEnd: Long) {
+            val clampedGapStart = gapStart.coerceIn(0L, safeTotal)
+            val clampedGapEnd = gapEnd.coerceIn(clampedGapStart, safeTotal)
+            if (clampedGapEnd - clampedGapStart >= durUs) {
+                val cand = desiredStartUs.coerceIn(clampedGapStart, clampedGapEnd - durUs)
+                val dist = kotlin.math.abs(cand - desiredStartUs)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    bestStart = cand
+                }
+            }
+        }
+
+        if (sameTypeNeighbors.isEmpty()) {
+            return desiredStartUs.coerceIn(0L, (safeTotal - durUs).coerceAtLeast(0L))
+        }
+
+        considerGap(0L, sameTypeNeighbors.first().startUs)
+        for (i in 0 until sameTypeNeighbors.size - 1) {
+            considerGap(sameTypeNeighbors[i].endUs, sameTypeNeighbors[i + 1].startUs)
+        }
+        considerGap(sameTypeNeighbors.last().endUs, safeTotal)
+
+        return bestStart ?: _layerItems.firstOrNull { it.id == itemId }?.startUs ?: 0L
+    }
+
+    private fun reconcileLayerItemsToProject(newProject: Project, shiftDeltaUs: Long = 0L) {
+        if (_layerItems.isEmpty()) return
+        val newTotalUs = getProjectTotalDurationUs(newProject)
+        if (newTotalUs < OverlayItem.MIN_DURATION_US) {
+            val removed = _layerItems.toList()
+            _layerItems.clear()
+            for (r in removed) releaseLayerItemResources(r)
+            syncLayerPlan(audioChanged = true, scheduleSave = false)
+            _uiState.update { it.copy(selectedOverlayId = null, focusMode = TimelineFocusState.S0_NONE) }
+            return
+        }
+        val updated = mutableListOf<OverlayItem>()
+        val dropped = mutableListOf<OverlayItem>()
+        var changed = false
+        for (item in _layerItems) {
+            val shiftedStart = item.startUs + shiftDeltaUs
+            val shiftedEnd = item.endUs + shiftDeltaUs
+            val clampedStart = shiftedStart.coerceIn(0L, newTotalUs)
+            val clampedEnd = shiftedEnd.coerceIn(0L, newTotalUs)
+            if (clampedEnd - clampedStart < OverlayItem.MIN_DURATION_US) {
+                dropped.add(item)
+                changed = true
+                continue
+            }
+            if (clampedStart == item.startUs && clampedEnd == item.endUs) {
+                updated.add(item)
+                continue
+            }
+            changed = true
+            val leftClipDeltaUs = (clampedStart - shiftedStart).coerceAtLeast(0L)
+            val newDurUs = clampedEnd - clampedStart
+            val newSourceInUs = if ((item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) && leftClipDeltaUs > 0L) {
+                (item.sourceInUs + kotlin.math.round(leftClipDeltaUs.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
+            } else item.sourceInUs
+            val newKeyframes = shiftKeyframesForTrim(item.keyframes, leftClipDeltaUs, newDurUs)
+            val maxFade = (newDurUs / 2L).coerceAtLeast(0L)
+            updated.add(
+                item.copy(
+                    startUs = clampedStart,
+                    endUs = clampedEnd,
+                    sourceInUs = newSourceInUs,
+                    keyframes = newKeyframes,
+                    fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
+                    fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade)
+                )
+            )
+        }
+        if (changed) {
+            _layerItems.clear()
+            _layerItems.addAll(updated)
+            for (d in dropped) releaseLayerItemResources(d)
+            val remainingIds = updated.mapTo(HashSet()) { it.id }
+            val curSel = _uiState.value.selectedOverlayId
+            val curFocusItem = _uiState.value.focusMode.currentSelectedItemId
+            if ((curSel != null && curSel !in remainingIds) || (curFocusItem != null && curFocusItem !in remainingIds)) {
+                _uiState.update { it.copy(selectedOverlayId = null, focusMode = TimelineFocusState.S0_NONE) }
+            }
+            syncLayerPlan(audioChanged = true, scheduleSave = false)
+        }
+    }
 
     private fun pushCapturedUndoSnapshot(snapshot: EditorUndoSnapshot) {
         undoHistory.push(snapshot)
@@ -506,14 +696,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateProject(newProject, recordUndo = true)
     }
 
-    fun addFilterLayer(presetId: Int, intensity: Float, startUs: Long, durationUs: Long = 3_000_000L): OverlayItem? {
-        val totalUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+    fun addFilterLayer(
+        presetId: Int,
+        intensity: Float,
+        startUs: Long,
+        durationUs: Long = 3_000_000L,
+        recordUndo: Boolean = true
+    ): OverlayItem? {
+        val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val clampedStart = startUs.coerceIn(0L, maxOf(0L, totalUs - OverlayItem.MIN_DURATION_US))
 
         val existingItem = _layerItems.firstOrNull { it.type == LayerType.FILTER && clampedStart in it.startUs until it.endUs }
         if (existingItem != null) {
             val updated = existingItem.copy(filterPresetId = presetId, filterIntensity = intensity)
-            updateLayerItem(updated)
+            updateLayerItem(updated, recordUndo = recordUndo)
             selectOverlay(updated.id)
             return updated
         }
@@ -542,20 +738,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             filterPresetId = presetId,
             filterIntensity = intensity
         )
-        return if (addLayerItem(newItem)) {
+        return if (addLayerItem(newItem, recordUndo = recordUndo)) {
             selectOverlay(newItem.id)
             newItem
         } else null
     }
 
-    fun addEffectLayer(presetId: Int, intensity: Float, startUs: Long, durationUs: Long = 3_000_000L): OverlayItem? {
-        val totalUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+    fun addEffectLayer(
+        presetId: Int,
+        intensity: Float,
+        startUs: Long,
+        durationUs: Long = 3_000_000L,
+        recordUndo: Boolean = true
+    ): OverlayItem? {
+        val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val clampedStart = startUs.coerceIn(0L, maxOf(0L, totalUs - OverlayItem.MIN_DURATION_US))
 
         val existingItem = _layerItems.firstOrNull { it.type == LayerType.EFFECT && clampedStart in it.startUs until it.endUs }
         if (existingItem != null) {
             val updated = existingItem.copy(effectPresetId = presetId, effectIntensity = intensity)
-            updateLayerItem(updated)
+            updateLayerItem(updated, recordUndo = recordUndo)
             selectOverlay(updated.id)
             return updated
         }
@@ -584,10 +786,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             effectPresetId = presetId,
             effectIntensity = intensity
         )
-        return if (addLayerItem(newItem)) {
+        return if (addLayerItem(newItem, recordUndo = recordUndo)) {
             selectOverlay(newItem.id)
             newItem
         } else null
+    }
+
+    fun applyFilterLayerToAll(itemId: String): Boolean {
+        val target = _layerItems.firstOrNull { it.id == itemId && it.type == LayerType.FILTER } ?: return false
+        val totalUs = getProjectTotalDurationUs()
+        if (totalUs < OverlayItem.MIN_DURATION_US) return false
+        captureOverlayUndoIfNeeded()
+        // Maintain strict non-overlapping FILTER invariant by replacing any other filter pins
+        _layerItems.removeAll { it.type == LayerType.FILTER && it.id != itemId }
+        val idx = _layerItems.indexOfFirst { it.id == itemId }
+        if (idx >= 0) {
+            _layerItems[idx] = target.copy(startUs = 0L, endUs = totalUs, laneIndex = 0)
+        }
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
+        return true
     }
 
     fun addMosaicOverlay(startUs: Long, durationUs: Long = 3_000_000L): OverlayItem? {
@@ -595,7 +812,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             showToast(getLayerCapLimitMessage(LayerType.MOSAIC))
             return null
         }
-        val totalUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+        val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val clampedStart = startUs.coerceIn(0L, maxOf(0L, totalUs - OverlayItem.MIN_DURATION_US))
         val endUs = minOf(clampedStart + durationUs, totalUs).coerceAtLeast(clampedStart + OverlayItem.MIN_DURATION_US)
         val newItem = OverlayItem(
@@ -618,9 +835,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (idx < 0) return null
         val item = _layerItems[idx]
         if (item.type != LayerType.FILTER) return null
+        captureOverlayUndoIfNeeded()
         val updated = item.copy(filterPresetId = presetId, filterIntensity = intensity)
         _layerItems[idx] = updated
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
         return updated
     }
 
@@ -630,9 +848,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (idx < 0) return null
         val item = _layerItems[idx]
         if (item.type != LayerType.EFFECT) return null
+        captureOverlayUndoIfNeeded()
         val updated = item.copy(effectPresetId = presetId, effectIntensity = intensity)
         _layerItems[idx] = updated
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
         return updated
     }
 
@@ -640,20 +859,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val selectedId = _uiState.value.selectedOverlayId ?: return
         val idx = _layerItems.indexOfFirst { it.id == selectedId }
         if (idx < 0) return
-        pushUndoState()
+        pushOverlayUndoFromPendingOrNow()
         val item = _layerItems[idx]
         _layerItems[idx] = item.copy(filterPresetId = presetId, filterIntensity = intensity)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
     }
 
     fun commitSelectedEffectLayer(presetId: Int, intensity: Float) {
         val selectedId = _uiState.value.selectedOverlayId ?: return
         val idx = _layerItems.indexOfFirst { it.id == selectedId }
         if (idx < 0) return
-        pushUndoState()
+        pushOverlayUndoFromPendingOrNow()
         val item = _layerItems[idx]
         _layerItems[idx] = item.copy(effectPresetId = presetId, effectIntensity = intensity)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
     }
 
     fun getClipTransform(clipId: String): ClipTransform =
@@ -781,22 +1000,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return (_layerItems.maxOfOrNull { it.zIndex } ?: 0) + 1
     }
 
-    fun addLayerItem(item: OverlayItem): Boolean {
+    fun addLayerItem(item: OverlayItem, recordUndo: Boolean = true): Boolean {
         if (!canAddLayerItem(_layerItems, item.type)) {
             showToast(getLayerCapLimitMessage(item.type))
             return false
         }
-        if (item.type == LayerType.FILTER || item.type == LayerType.EFFECT) {
-            val hasSameTypeOverlap = _layerItems.any {
-                it.id != item.id && it.type == item.type && it.startUs < item.endUs && it.endUs > item.startUs
-            }
-            if (hasSameTypeOverlap) {
-                showToast("Not enough space between existing filters/effects at this position")
-                return false
-            }
-        }
         val trackGrp = item.trackGroup()
-        val totalDurationUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+        val totalDurationUs = getProjectTotalDurationUs()
 
         val resolvedStartUs: Long
         val resolvedEndUs: Long
@@ -820,10 +1030,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             resolvedStartUs = alloc.startUs
             resolvedEndUs = alloc.endUs
         } else {
-            // Text or Sticker or Mosaic (Row A Pins / Row B Bar)
-            assignedLane = if (item.laneIndex < 0) findNextAvailableLane(item.startUs, item.endUs) else item.laneIndex
-            resolvedStartUs = item.startUs
-            resolvedEndUs = item.endUs
+            // Text, Sticker, Mosaic, Filter, Effect: clamp strictly to ProgramTimeline total (Fix H9)
+            val safeTotal = totalDurationUs.coerceAtLeast(OverlayItem.MIN_DURATION_US)
+            resolvedStartUs = item.startUs.coerceIn(0L, maxOf(0L, safeTotal - OverlayItem.MIN_DURATION_US))
+            resolvedEndUs = item.endUs.coerceIn(resolvedStartUs + OverlayItem.MIN_DURATION_US, safeTotal)
+            if (item.type == LayerType.FILTER || item.type == LayerType.EFFECT) {
+                val hasSameTypeOverlap = _layerItems.any {
+                    it.id != item.id && it.type == item.type && it.startUs < resolvedEndUs && it.endUs > resolvedStartUs
+                }
+                if (hasSameTypeOverlap) {
+                    showToast("Not enough space between existing filters/effects at this position")
+                    return false
+                }
+                assignedLane = 0
+            } else {
+                assignedLane = if (item.laneIndex < 0) findNextAvailableLane(resolvedStartUs, resolvedEndUs) else item.laneIndex
+            }
         }
 
         val assignedZ = if (item.zIndex <= 0) getTopZIndex() else item.zIndex
@@ -834,9 +1056,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             zIndex = assignedZ
         )
 
-        pushUndoState()
+        if (recordUndo) {
+            pushUndoState()
+        }
         _layerItems.add(resolvedItem)
-        syncLayerPlan()
+        val affectsAudio = resolvedItem.type == LayerType.AUDIO || resolvedItem.type == LayerType.VIDEO
+        syncLayerPlan(audioChanged = affectsAudio, scheduleSave = recordUndo)
         val newFocus = when (resolvedItem.type) {
             LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(resolvedItem.id)
             LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(resolvedItem.id)
@@ -853,7 +1078,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 focusMode = newFocus
             )
         }
-        updateProject(_uiState.value.project, recordUndo = false)
+        if (recordUndo) {
+            updateProject(_uiState.value.project, recordUndo = false)
+        }
         return true
     }
 
@@ -973,10 +1200,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun liveUpdateMosaic(itemId: String, style: Int, intensity: Float, feather: Float) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx >= 0) {
+            captureOverlayUndoIfNeeded()
             val old = _layerItems[idx]
             val updated = old.copy(mosaicStyle = style, mosaicIntensity = intensity, mosaicFeather = feather)
             _layerItems[idx] = updated
-            syncLayerPlan()
+            syncLayerPlan(audioChanged = false, scheduleSave = false)
         }
     }
 
@@ -1339,6 +1567,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         val updated = cur.copy(
             textColorArgb = textColor,
@@ -1351,7 +1580,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             shadowAlpha = shadowAlpha
         )
         _layerItems[idx] = updated
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updateTextColorAndAlpha(
@@ -1378,6 +1607,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         val updated = when (tabIndex) {
             0 -> cur.copy(textColorArgb = colorArgb, textAlpha = alpha)
@@ -1386,7 +1616,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             else -> cur.copy(shadowColorArgb = colorArgb, shadowAlpha = alpha)
         }
         _layerItems[idx] = updated
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updateTextFont(itemId: String, fontName: String, customPath: String = ""): Boolean {
@@ -1424,6 +1654,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             animInType = inType,
@@ -1432,7 +1663,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             animOutDurationUs = outDurUs,
             animLoopType = loopType
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updateTextAdjust(
@@ -1473,6 +1704,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             textAlign = textAlign,
@@ -1484,7 +1716,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             isUnderline = isUnderline,
             isUppercase = isUppercase
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun cycleSelectedTextFont(): Int {
@@ -1498,6 +1730,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun liveUpdateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int = 0) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             text = text,
@@ -1505,39 +1738,42 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             bgStyle = bgStyle,
             fontIndex = fontIndex
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
-    fun removeLayerItem(itemId: String): Boolean {
+    fun removeLayerItem(itemId: String, recordUndo: Boolean = true): Boolean {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return false
         val itemToRemove = _layerItems[idx]
-        pushUndoState()
+        if (recordUndo) {
+            pushUndoState()
+        }
         _layerItems.removeAt(idx)
-        syncLayerPlan()
+        releaseLayerItemResources(itemToRemove)
+        val affectsAudio = itemToRemove.type == LayerType.AUDIO || itemToRemove.type == LayerType.VIDEO
+        syncLayerPlan(audioChanged = affectsAudio, scheduleSave = recordUndo)
         _uiState.update {
-            if (it.selectedOverlayId == itemId) {
-                it.copy(selectedOverlayId = null)
+            if (it.selectedOverlayId == itemId || it.focusMode.currentSelectedItemId == itemId) {
+                it.copy(selectedOverlayId = null, focusMode = TimelineFocusState.S0_NONE)
             } else {
                 it
             }
         }
-        updateProject(_uiState.value.project, recordUndo = false)
-        if (itemToRemove.type == LayerType.VIDEO && itemToRemove.mediaPath.isNotEmpty()) {
-            val stillUsed = _layerItems.any { it.type == LayerType.VIDEO && it.mediaPath == itemToRemove.mediaPath }
-            if (!stillUsed) {
-                proxyStore.deleteProxyFor(itemToRemove.mediaPath)
-            }
+        if (recordUndo) {
+            updateProject(_uiState.value.project, recordUndo = false)
         }
         return true
     }
 
-    fun updateLayerItem(item: OverlayItem): Boolean {
+    fun updateLayerItem(item: OverlayItem, recordUndo: Boolean = true): Boolean {
         val idx = _layerItems.indexOfFirst { it.id == item.id }
         if (idx < 0) return false
-        pushUndoState()
+        if (recordUndo) {
+            pushOverlayUndoFromPendingOrNow()
+        }
         _layerItems[idx] = item
-        syncLayerPlan()
+        val affectsAudio = item.type == LayerType.AUDIO || item.type == LayerType.VIDEO
+        syncLayerPlan(audioChanged = affectsAudio, scheduleSave = recordUndo)
         _uiState.update {
             it.copy(
                 selectedOverlayId = item.id,
@@ -1545,7 +1781,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 selectedJunctionIndex = null
             )
         }
-        updateProject(_uiState.value.project, recordUndo = false)
+        if (recordUndo) {
+            updateProject(_uiState.value.project, recordUndo = false)
+        }
         return true
     }
 
@@ -1553,13 +1791,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun liveUpdatePipMask(itemId: String, maskType: Int, maskFeather: Float, maskInvert: Boolean) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             maskType = maskType,
             maskFeather = maskFeather,
             maskInvert = maskInvert
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updatePipMask(itemId: String, maskType: Int, maskFeather: Float, maskInvert: Boolean): Boolean {
@@ -1574,6 +1813,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun liveUpdatePipCrop(itemId: String, cropLeft: Float, cropTop: Float, cropRight: Float, cropBottom: Float) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             cropLeft = cropLeft,
@@ -1581,7 +1821,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             cropRight = cropRight,
             cropBottom = cropBottom
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updatePipCrop(itemId: String, cropLeft: Float, cropTop: Float, cropRight: Float, cropBottom: Float): Boolean {
@@ -1597,6 +1837,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun liveUpdatePipCutout(itemId: String, chromaEnabled: Boolean, chromaColorArgb: Int, chromaThreshold: Float, chromaBlend: Float) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             chromaEnabled = chromaEnabled,
@@ -1604,7 +1845,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             chromaThreshold = chromaThreshold,
             chromaBlend = chromaBlend
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updatePipCutout(itemId: String, chromaEnabled: Boolean, chromaColorArgb: Int, chromaThreshold: Float, chromaBlend: Float): Boolean {
@@ -1656,6 +1897,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             transform = cur.transform.copy(opacity = opacity.coerceIn(0f, 1f)),
@@ -1663,7 +1905,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             adjustContrast = contrast.coerceIn(0.5f, 1.8f),
             adjustSaturation = saturation.coerceIn(0.0f, 2.0f)
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun updateOverlayAdjust(
@@ -1687,9 +1929,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         startUs: Long = 0L,
         endUs: Long = 0L
     ): Int {
-        val timelineDuration = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(1_000_000L)
+        val timelineDuration = getProjectTotalDurationUs().coerceAtLeast(1_000_000L)
         val effectiveStart = startUs.coerceAtLeast(0L)
-        val effectiveEnd = if (endUs > effectiveStart) endUs else timelineDuration
+        val effectiveEnd = if (endUs > effectiveStart) minOf(endUs, timelineDuration) else timelineDuration
         val cues = CaptionParser.parseInputToTimedCues(
             input = rawText,
             startUs = effectiveStart,
@@ -1704,9 +1946,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         startUs: Long = 0L,
         endUs: Long = 0L
     ): Int {
-        val timelineDuration = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(1_000_000L)
+        val timelineDuration = getProjectTotalDurationUs().coerceAtLeast(1_000_000L)
         val effectiveStart = startUs.coerceAtLeast(0L)
-        val effectiveEnd = if (endUs > effectiveStart) endUs else timelineDuration
+        val effectiveEnd = if (endUs > effectiveStart) minOf(endUs, timelineDuration) else timelineDuration
         val cues = CaptionParser.distributePhrasesToTimedCues(
             phrases = phrases,
             startUs = effectiveStart,
@@ -1784,7 +2026,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newEndUs: Long
 
         if (existing.type == LayerType.FILTER || existing.type == LayerType.EFFECT) {
-            val totalUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+            val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
             val sameType = _layerItems.filter { it.type == existing.type }.sortedBy { it.startUs }
 
             var foundSlot: Pair<Long, Long>? = null
@@ -1950,17 +2192,63 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState()
 
         val splitOffsetUs = playheadUs - item.startUs
-        val leftKeyframes = item.keyframes.filter { it.offsetUs <= splitOffsetUs }
+        val leftDurationUs = playheadUs - item.startUs
+        val rightDurationUs = item.endUs - playheadUs
+
+        val leftKeyframes = item.keyframes.filter { it.offsetUs <= splitOffsetUs }.toMutableList()
         val rightKeyframes = item.keyframes.filter { it.offsetUs >= splitOffsetUs }.map {
             it.copy(offsetUs = (it.offsetUs - splitOffsetUs).coerceAtLeast(0L))
+        }.toMutableList()
+
+        // Interpolate boundary keyframe at split point if keyframes span across it (Fix M2)
+        if (item.keyframes.size >= 2) {
+            val firstKf = item.keyframes.first()
+            val lastKf = item.keyframes.last()
+            if (splitOffsetUs > firstKf.offsetUs && splitOffsetUs < lastKf.offsetUs) {
+                val eff = animEvaluator.evaluate(item, playheadUs)
+                if (leftKeyframes.none { kotlin.math.abs(it.offsetUs - splitOffsetUs) <= 1_000L }) {
+                    leftKeyframes.add(
+                        OverlayKeyframe(
+                            offsetUs = splitOffsetUs,
+                            panX = eff.panX,
+                            panY = eff.panY,
+                            scale = eff.scale,
+                            rotationDeg = eff.rotationDeg,
+                            opacity = eff.opacity
+                        )
+                    )
+                }
+                if (rightKeyframes.none { it.offsetUs <= 1_000L }) {
+                    rightKeyframes.add(
+                        0,
+                        OverlayKeyframe(
+                            offsetUs = 0L,
+                            panX = eff.panX,
+                            panY = eff.panY,
+                            scale = eff.scale,
+                            rotationDeg = eff.rotationDeg,
+                            opacity = eff.opacity
+                        )
+                    )
+                }
+            }
         }
 
-        val leftItem = item.copy(endUs = playheadUs, naturalDurationUs = item.naturalDurationUs, keyframes = leftKeyframes)
+        val leftMaxFade = (leftDurationUs / 2L).coerceAtLeast(0L)
+        val rightMaxFade = (rightDurationUs / 2L).coerceAtLeast(0L)
+
+        val leftItem = item.copy(
+            endUs = playheadUs,
+            naturalDurationUs = item.naturalDurationUs,
+            keyframes = leftKeyframes,
+            fadeInUs = item.fadeInUs.coerceIn(0L, leftMaxFade),
+            fadeOutUs = 0L,
+            animOutType = 0
+        )
         val rightId = UUID.randomUUID().toString()
         val topZ = getTopZIndex()
-        val leftDurationUs = playheadUs - item.startUs
         val rightSourceInUs = if (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) {
-            item.sourceInUs + (leftDurationUs.toDouble() * item.speed.toDouble()).toLong()
+            item.sourceInUs + kotlin.math.round(leftDurationUs.toDouble() * item.speed.toDouble()).toLong()
         } else {
             item.sourceInUs
         }
@@ -1971,12 +2259,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             sourceInUs = rightSourceInUs,
             naturalDurationUs = item.naturalDurationUs,
             zIndex = topZ,
-            keyframes = rightKeyframes
+            keyframes = rightKeyframes,
+            fadeInUs = 0L,
+            fadeOutUs = item.fadeOutUs.coerceIn(0L, rightMaxFade),
+            animInType = 0
         )
 
         _layerItems[idx] = leftItem
         _layerItems.add(rightItem)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO))
 
         val newFocus = when (item.type) {
             LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(rightId)
@@ -2012,7 +2303,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         pushUndoState()
         _layerItems.removeAt(idx)
-        syncLayerPlan()
+        releaseLayerItemResources(item)
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO))
 
         val nextFocus = when (item.type) {
             LayerType.AUDIO -> TimelineFocusState.S5_AUDIO_GROUP
@@ -2085,7 +2377,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         val item = _layerItems[idx]
-        val totalDurationUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+        captureOverlayUndoIfNeeded()
+        if (trimAnchorItemId != itemId) {
+            trimAnchorItemId = itemId
+            trimAnchorStartUs = item.startUs
+            trimAnchorSourceInUs = item.sourceInUs
+            trimAnchorKeyframes = item.keyframes
+        }
+        val totalDurationUs = getProjectTotalDurationUs()
         val (clampedStartUs, clampedEndUs) = clampItemTrimBoundsOnRow(
             items = _layerItems,
             itemId = itemId,
@@ -2093,20 +2392,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             candidateEndUs = newEndUs,
             totalProjectDurationUs = totalDurationUs
         )
-        if (clampedEndUs - clampedStartUs < OverlayItem.MIN_DURATION_US) return
-        val deltaStartUs = clampedStartUs - item.startUs
+        val newDurUs = clampedEndUs - clampedStartUs
+        if (newDurUs < OverlayItem.MIN_DURATION_US) return
+        val deltaFromAnchor = clampedStartUs - trimAnchorStartUs
         val newSourceInUs = if (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) {
-            (item.sourceInUs + (deltaStartUs.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
+            (trimAnchorSourceInUs + kotlin.math.round(deltaFromAnchor.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
         } else item.sourceInUs
-        _layerItems[idx] = item.copy(startUs = clampedStartUs, endUs = clampedEndUs, sourceInUs = newSourceInUs)
-        syncLayerPlan()
+        val newKeyframes = shiftKeyframesForTrim(trimAnchorKeyframes, deltaFromAnchor, newDurUs)
+        val maxFade = (newDurUs / 2L).coerceAtLeast(0L)
+        _layerItems[idx] = item.copy(
+            startUs = clampedStartUs,
+            endUs = clampedEndUs,
+            sourceInUs = newSourceInUs,
+            keyframes = newKeyframes,
+            fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
+            fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade)
+        )
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = false)
     }
 
     fun commitOverlayTrim(itemId: String, newStartUs: Long, newEndUs: Long) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
-        if (idx < 0) return
+        if (idx < 0) {
+            trimAnchorItemId = null
+            trimAnchorKeyframes = emptyList()
+            pendingOverlayUndoSnapshot = null
+            return
+        }
         val item = _layerItems[idx]
-        val totalDurationUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+        val totalDurationUs = getProjectTotalDurationUs()
         val (clampedStartUs, clampedEndUs) = clampItemTrimBoundsOnRow(
             items = _layerItems,
             itemId = itemId,
@@ -2114,16 +2428,39 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             candidateEndUs = newEndUs,
             totalProjectDurationUs = totalDurationUs
         )
-        if (clampedEndUs - clampedStartUs < OverlayItem.MIN_DURATION_US) return
+        val newDurUs = clampedEndUs - clampedStartUs
+        if (newDurUs < OverlayItem.MIN_DURATION_US) {
+            trimAnchorItemId = null
+            trimAnchorKeyframes = emptyList()
+            pendingOverlayUndoSnapshot = null
+            return
+        }
 
-        pushUndoState()
+        val hasAnchor = trimAnchorItemId == itemId
+        val baseStartUs = if (hasAnchor) trimAnchorStartUs else item.startUs
+        val baseSourceInUs = if (hasAnchor) trimAnchorSourceInUs else item.sourceInUs
+        val baseKeyframes = if (hasAnchor) trimAnchorKeyframes else item.keyframes
+        trimAnchorItemId = null
+        trimAnchorKeyframes = emptyList()
+
+        pushOverlayUndoFromPendingOrNow()
         val topZ = getTopZIndex()
-        val deltaStartUs = clampedStartUs - item.startUs
+        val deltaFromBase = clampedStartUs - baseStartUs
         val newSourceInUs = if (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) {
-            (item.sourceInUs + (deltaStartUs.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
+            (baseSourceInUs + kotlin.math.round(deltaFromBase.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
         } else item.sourceInUs
-        _layerItems[idx] = item.copy(startUs = clampedStartUs, endUs = clampedEndUs, sourceInUs = newSourceInUs, zIndex = topZ)
-        syncLayerPlan()
+        val newKeyframes = shiftKeyframesForTrim(baseKeyframes, deltaFromBase, newDurUs)
+        val maxFade = (newDurUs / 2L).coerceAtLeast(0L)
+        _layerItems[idx] = item.copy(
+            startUs = clampedStartUs,
+            endUs = clampedEndUs,
+            sourceInUs = newSourceInUs,
+            keyframes = newKeyframes,
+            fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
+            fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade),
+            zIndex = topZ
+        )
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = true)
         _uiState.update {
             it.copy(
                 selectedOverlayId = itemId,
@@ -2168,17 +2505,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState()
         val topZ = getTopZIndex()
         val deltaStartUs = clampedStartUs - item.startUs
+        val newDurUs = clampedEndUs - clampedStartUs
         val newSourceInUs = if (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) {
-            (item.sourceInUs + (deltaStartUs.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
+            (item.sourceInUs + kotlin.math.round(deltaStartUs.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
         } else item.sourceInUs
+        val newKeyframes = shiftKeyframesForTrim(item.keyframes, deltaStartUs, newDurUs)
+        val maxFade = (newDurUs / 2L).coerceAtLeast(0L)
 
         _layerItems[idx] = item.copy(
             startUs = clampedStartUs,
             endUs = clampedEndUs,
             sourceInUs = newSourceInUs,
+            keyframes = newKeyframes,
+            fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
+            fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade),
             zIndex = topZ
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO))
         _uiState.update {
             it.copy(
                 selectedOverlayId = itemId,
@@ -2212,57 +2555,77 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         val item = _layerItems[idx]
+        captureOverlayUndoIfNeeded()
 
-        val totalTimelineUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
-        var clampedStartUs = newStartUs
-        var clampedEndUs = newEndUs
+        val totalTimelineUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
+        val dur = item.durationUs
+        val clampedStartUs: Long
+        val clampedEndUs: Long
+        val resolvedLane: Int
         if (item.type == LayerType.FILTER || item.type == LayerType.EFFECT) {
-            val sameTypeNeighbors = _layerItems.filter { it.id != itemId && it.type == item.type }
-            val prevSameTypeEndUs = sameTypeNeighbors.filter { it.endUs <= item.startUs }.maxOfOrNull { it.endUs } ?: 0L
-            val nextSameTypeStartUs = sameTypeNeighbors.filter { it.startUs >= item.endUs }.minOfOrNull { it.startUs } ?: totalTimelineUs
-            val dur = item.durationUs
-            val minStart = maxOf(0L, prevSameTypeEndUs)
-            val maxStart = (minOf(nextSameTypeStartUs, totalTimelineUs) - dur).coerceAtLeast(minStart)
-            clampedStartUs = newStartUs.coerceIn(minStart, maxStart)
+            clampedStartUs = resolveValidFilterEffectMoveStart(
+                itemId = itemId,
+                type = item.type,
+                durUs = dur,
+                desiredStartUs = newStartUs,
+                totalTimelineUs = totalTimelineUs
+            )
             clampedEndUs = clampedStartUs + dur
+            resolvedLane = 0
+        } else {
+            val maxStart = (totalTimelineUs - dur).coerceAtLeast(0L)
+            clampedStartUs = newStartUs.coerceIn(0L, maxStart)
+            clampedEndUs = clampedStartUs + dur
+            resolvedLane = newLaneIndex
         }
 
         _layerItems[idx] = item.copy(
-            laneIndex = newLaneIndex,
+            laneIndex = resolvedLane,
             startUs = clampedStartUs,
             endUs = clampedEndUs
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = false)
     }
 
     fun commitOverlayMove(itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
-        if (idx < 0) return
+        if (idx < 0) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
         val item = _layerItems[idx]
 
-        val totalTimelineUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs }).coerceAtLeast(OverlayItem.MIN_DURATION_US)
-        var clampedStartUs = newStartUs
-        var clampedEndUs = newEndUs
+        val totalTimelineUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
+        val dur = item.durationUs
+        val clampedStartUs: Long
+        val clampedEndUs: Long
+        val resolvedLane: Int
         if (item.type == LayerType.FILTER || item.type == LayerType.EFFECT) {
-            val sameTypeNeighbors = _layerItems.filter { it.id != itemId && it.type == item.type }
-            val prevSameTypeEndUs = sameTypeNeighbors.filter { it.endUs <= item.startUs }.maxOfOrNull { it.endUs } ?: 0L
-            val nextSameTypeStartUs = sameTypeNeighbors.filter { it.startUs >= item.endUs }.minOfOrNull { it.startUs } ?: totalTimelineUs
-            val dur = item.durationUs
-            val minStart = maxOf(0L, prevSameTypeEndUs)
-            val maxStart = (minOf(nextSameTypeStartUs, totalTimelineUs) - dur).coerceAtLeast(minStart)
-            clampedStartUs = newStartUs.coerceIn(minStart, maxStart)
+            clampedStartUs = resolveValidFilterEffectMoveStart(
+                itemId = itemId,
+                type = item.type,
+                durUs = dur,
+                desiredStartUs = newStartUs,
+                totalTimelineUs = totalTimelineUs
+            )
             clampedEndUs = clampedStartUs + dur
+            resolvedLane = 0
+        } else {
+            val maxStart = (totalTimelineUs - dur).coerceAtLeast(0L)
+            clampedStartUs = newStartUs.coerceIn(0L, maxStart)
+            clampedEndUs = clampedStartUs + dur
+            resolvedLane = newLaneIndex
         }
 
-        pushUndoState()
+        pushOverlayUndoFromPendingOrNow()
         val topZ = getTopZIndex()
         _layerItems[idx] = item.copy(
-            laneIndex = newLaneIndex,
+            laneIndex = resolvedLane,
             startUs = clampedStartUs,
             endUs = clampedEndUs,
             zIndex = topZ
         )
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = true)
         _uiState.update {
             it.copy(
                 selectedOverlayId = itemId,
@@ -2280,7 +2643,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val clamped = volume.coerceIn(0.0f, 2.0f)
         pushUndoState()
         _layerItems[idx] = item.copy(volume = clamped)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = true)
         updateProject(_uiState.value.project, recordUndo = false)
         return true
     }
@@ -2295,7 +2658,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val clampedOut = fadeOutUs.coerceIn(0L, maxFade)
         pushUndoState()
         _layerItems[idx] = item.copy(fadeInUs = clampedIn, fadeOutUs = clampedOut)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = true)
         updateProject(_uiState.value.project, recordUndo = false)
         return true
     }
@@ -2307,8 +2670,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val clampedSpeed = speed.coerceIn(0.2f, 4.0f)
         pushUndoState()
 
-        val newEndUs = if (item.type == LayerType.VIDEO) {
-            val totalProjectDurationUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+        val newEndUs = if (item.type == LayerType.VIDEO || item.type == LayerType.AUDIO) {
+            val totalProjectDurationUs = getProjectTotalDurationUs()
                 .coerceAtLeast(OverlayItem.MIN_DURATION_US)
             val currentItemDurationUs = (item.endUs - item.startUs).coerceAtLeast(OverlayItem.MIN_DURATION_US)
             val currentSpeed = if (item.speed > 0f) item.speed.toDouble() else 1.0
@@ -2316,19 +2679,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val newDurationUs = (sourceDurationUs.toDouble() / clampedSpeed.toDouble()).toLong()
                 .coerceAtLeast(OverlayItem.MIN_DURATION_US)
 
-            // Clamp against neighbor items on the same PIP row (laneIndex)
+            // Clamp strictly against neighbor items in the SAME track group and laneIndex (Fix M1)
+            val itemGroup = item.trackGroup()
             val nextNeighbor = _layerItems.filter {
-                it.laneIndex == item.laneIndex && it.id != item.id && it.startUs >= item.endUs
+                it.trackGroup() == itemGroup && it.laneIndex == item.laneIndex && it.id != item.id && it.startUs >= item.endUs
             }.minByOrNull { it.startUs }
-            val maxAllowedEndUs = nextNeighbor?.startUs ?: totalProjectDurationUs
+            val maxAllowedEndUs = minOf(nextNeighbor?.startUs ?: totalProjectDurationUs, totalProjectDurationUs)
             minOf(item.startUs + newDurationUs, maxAllowedEndUs)
                 .coerceAtLeast(item.startUs + OverlayItem.MIN_DURATION_US)
         } else {
             item.endUs
         }
 
-        _layerItems[idx] = item.copy(speed = clampedSpeed, endUs = newEndUs)
-        syncLayerPlan()
+        val updatedDur = (newEndUs - item.startUs).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+        val maxFade = (updatedDur / 2L).coerceAtLeast(0L)
+        _layerItems[idx] = item.copy(
+            speed = clampedSpeed,
+            endUs = newEndUs,
+            fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
+            fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade)
+        )
+        syncLayerPlan(audioChanged = true)
         updateProject(_uiState.value.project, recordUndo = false)
         return true
     }
@@ -2336,21 +2707,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun setOverlayOpacityLive(itemId: String, opacity: Float) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val item = _layerItems[idx]
         val clamped = opacity.coerceIn(0f, 1f)
         _layerItems[idx] = item.copy(transform = item.transform.copy(opacity = clamped))
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun commitOverlayOpacity(itemId: String, opacity: Float) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
-        if (idx < 0) return
+        if (idx < 0) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
         val item = _layerItems[idx]
         val clamped = opacity.coerceIn(0f, 1f)
 
-        pushUndoState()
+        pushOverlayUndoFromPendingOrNow()
         _layerItems[idx] = item.copy(transform = item.transform.copy(opacity = clamped))
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
         updateProject(_uiState.value.project, recordUndo = false)
     }
 
@@ -2367,7 +2742,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (idx >= 0) {
                 val item = _layerItems[idx]
                 if (item.type == LayerType.TEXT || item.type == LayerType.STICKER ||
-                    item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
+                    item.type == LayerType.MOSAIC || item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
                     return Pair(idx, item)
                 }
             }
@@ -2378,7 +2753,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for (i in _layerItems.indices) {
             val item = _layerItems[i]
             if (item.type == LayerType.TEXT || item.type == LayerType.STICKER ||
-                item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
+                item.type == LayerType.MOSAIC || item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
                 if (playheadUs in item.startUs..item.endUs) {
                     if (topItem == null || item.zIndex > topItem.zIndex) {
                         topItem = item
@@ -2415,7 +2790,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updated.sortBy { it.offsetUs }
 
         _layerItems[idx] = item.copy(keyframes = updated)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false)
         _uiState.update {
             it.copy(
                 selectedOverlayId = item.id,
@@ -2424,7 +2799,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 focusMode = when (item.type) {
                     LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(item.id)
                     LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(item.id)
-                    LayerType.STICKER -> TimelineFocusState.S3_STICKER_ITEM(item.id)
+                    LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(item.id)
                     else -> it.focusMode
                 }
             )
@@ -2447,7 +2822,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState()
         val updated = item.keyframes.filterNot { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }
         _layerItems[idx] = item.copy(keyframes = updated)
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false)
         _uiState.update {
             it.copy(
                 selectedOverlayId = item.id,
@@ -2456,7 +2831,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 focusMode = when (item.type) {
                     LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(item.id)
                     LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(item.id)
-                    LayerType.STICKER -> TimelineFocusState.S3_STICKER_ITEM(item.id)
+                    LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(item.id)
                     else -> it.focusMode
                 }
             )
@@ -2468,6 +2843,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun setOverlayTransformLive(itemId: String, transform: ClipTransform, playheadUs: Long? = null) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
+        captureOverlayUndoIfNeeded()
         val item = _layerItems[idx]
         if (item.keyframes.isNotEmpty() && playheadUs != null && playheadUs >= item.startUs && playheadUs <= item.endUs) {
             val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
@@ -2486,15 +2862,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             _layerItems[idx] = item.copy(transform = transform)
         }
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     fun commitOverlayTransform(itemId: String, transform: ClipTransform, playheadUs: Long? = null) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
-        if (idx < 0) return
+        if (idx < 0) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
         val item = _layerItems[idx]
 
-        pushUndoState()
+        pushOverlayUndoFromPendingOrNow()
         val topZ = getTopZIndex()
         if (item.keyframes.isNotEmpty() && playheadUs != null && playheadUs >= item.startUs && playheadUs <= item.endUs) {
             val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
@@ -2513,7 +2892,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             _layerItems[idx] = item.copy(transform = transform, zIndex = topZ)
         }
-        syncLayerPlan()
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
         _uiState.update {
             it.copy(
                 selectedOverlayId = itemId,
@@ -2780,6 +3159,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
         pushUndoState(projectSnapshot = currentProject)
         clipTimeMaps[newClip.id] = finalMap
+        reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
     }
 
@@ -2874,6 +3254,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
+        reconcileLayerItemsToProject(newProject, shiftDeltaUs = -clampedStart)
         updateProject(newProject, recordUndo = false)
         return true
     }
@@ -2955,6 +3336,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = snapProject, timeMapsSnapshot = snapTimeMaps)
 
         setLiveClipSpeed(clipIndex, speed)
+        reconcileLayerItemsToProject(_uiState.value.project)
     }
 
     fun commitApplySpeedToAll(
@@ -3017,6 +3399,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clampAdjacentTransitionDurations(newClips, newTransitions)
 
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
+        reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
     }
 
@@ -3299,6 +3682,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         RenderStateStore.setClipBackground(newClipId, ClipBackground.DEFAULT)
         RenderStateStore.setClipVolume(newClipId, origVol)
 
+        reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
 
         _uiState.update {
@@ -3499,6 +3883,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultProxyStore = proxyStore
         OverlayTextureCache.defaultMaxByteBudget = qualityBudget.overlayTexBudgetMb * 1024L * 1024L
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
+        OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
+        ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
         ThumbnailService.defaultMaxMemEntries = qualityBudget.thumbnailMemEntries
         ThumbnailService.defaultMaxMemBytes = (qualityBudget.thumbnailMemEntries.toLong() * 32L * 1024L)
             .coerceIn(3L * 1024L * 1024L, 12L * 1024L * 1024L)
@@ -3998,6 +4384,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
         val isAllMuted = newProject.clips.isNotEmpty() && newProject.clips.all { (clipVolumes[it.id] ?: 1.0f) <= 0.0001f }
         RenderStateStore.isMainTrackMuted = isAllMuted
+        reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
         _uiState.update {
             it.copy(
@@ -4479,6 +4866,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         setTransitionLive(junctionIndex, mode, durationMs)
+        reconcileLayerItemsToProject(_uiState.value.project)
     }
 
     fun commitApplyTransitionToAll(mode: Int, durationMs: Long) {
@@ -4506,6 +4894,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         val newProject = currentProject.copy(transitions = newTransitions)
+        reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
     }
 
@@ -4553,6 +4942,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newProject = _uiState.value.project.copy(transitions = newTransitions)
 
         updateProject(newProject, recordUndo = true)
+        reconcileLayerItemsToProject(newProject)
 
         // Auto-play preview:
         // overlapStart - 700 ms to overlapEnd + 700 ms, then pause
@@ -4606,6 +4996,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         updateTransitionDurationLive(finalMs)
+        reconcileLayerItemsToProject(_uiState.value.project)
     }
 
     fun removeTransition() {

@@ -265,7 +265,7 @@ class AudioEngine(
                     0
                 }
                 if (written > 0) {
-                    currentTimelineFrame += BLOCK_FRAMES
+                    currentTimelineFrame += (written / CHANNELS).toLong()
                 }
             }
         } finally {

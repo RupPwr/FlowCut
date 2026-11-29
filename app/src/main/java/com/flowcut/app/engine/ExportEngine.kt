@@ -281,11 +281,11 @@ class ExportEngine(private val context: Context) {
         val audioContributor = ClipAudioContributor(snapshotHolder)
         val activeLayerSet = ActiveLayerSet()
 
-        val plan = PreviewRenderer.currentLayerPlan
-        val audioOverlays = plan.items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
-        if (audioOverlays.isNotEmpty()) {
-            ClipAudioContributor.syncAudioOverlays(audioOverlays)
-        }
+        val exportPlan = PreviewRenderer.currentLayerPlan
+        val previousAudioOverlays = ClipAudioContributor.activeAudioOverlays
+        val audioOverlays = exportPlan.items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
+        ClipAudioContributor.syncAudioOverlays(audioOverlays)
+        val exportPipMaxDim = minOf(maxOf(width, height), OverlayTextureCache.defaultExportPipMaxDim).coerceIn(640, 1920)
 
         var muxerStarted = false
         var muxerReleased = false
@@ -872,13 +872,12 @@ class ExportEngine(private val context: Context) {
                 drawSpec.aspectRatio = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
 
                 val timeSec = (res.tUs.toDouble() / 1_000_000.0).toFloat()
-                val plan = PreviewRenderer.currentLayerPlan
                 val resolvedFilter = PreviewRenderer.resolveFilterAndEffectState(
                     clip = clipA,
                     liveOverride = if (PreviewRenderer.liveFilterOverrides.isNotEmpty()) {
                         PreviewRenderer.liveFilterOverrides[clipA.id]
                     } else null,
-                    plan = plan,
+                    plan = exportPlan,
                     tUs = res.tUs,
                     activeLayerSet = activeLayerSet
                 )
@@ -908,21 +907,27 @@ class ExportEngine(private val context: Context) {
                         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
                     }
                 }
-                Matrix.multiplyMM(matA, 0, rawMatA, 0, fgNormMatA, 0)
+                val mosaicUseClipB = isTransition && res.easedP >= 0.5f
+                if (mosaicUseClipB) {
+                    Matrix.multiplyMM(matB, 0, rawMatB, 0, fgNormMatB, 0)
+                } else {
+                    Matrix.multiplyMM(matA, 0, rawMatA, 0, fgNormMatA, 0)
+                }
 
                 // Overlay compositor hook: render active overlay layers for this timestamp
-                if (plan.segments.isNotEmpty() && activeLayerSet.visualCount > 0) {
-                    for (v in 0 until activeLayerSet.visualCount) {
+                if (exportPlan.segments.isNotEmpty() && activeLayerSet.visualCount > 0) {
+                    val safeVisualCount = activeLayerSet.visualCount.coerceAtMost(activeLayerSet.activeVisualIndices.size)
+                    for (v in 0 until safeVisualCount) {
                             val itemIndex = activeLayerSet.activeVisualIndices[v]
-                            val item = plan.items.getOrNull(itemIndex) ?: continue
+                            val item = exportPlan.items.getOrNull(itemIndex) ?: continue
                             val effTransform = animEvaluator.evaluate(item, res.tUs)
                             if (effTransform.opacity <= 0.001f) continue
 
                             if (item.type == LayerType.MOSAIC) {
                                 rnd.drawMosaicRegion(
-                                    videoTexId = rnd.textureIdA(),
-                                    videoMat = matA,
-                                    crop = cropA,
+                                    videoTexId = if (mosaicUseClipB) rnd.textureIdB() else rnd.textureIdA(),
+                                    videoMat = if (mosaicUseClipB) matB else matA,
+                                    crop = if (mosaicUseClipB) cropB else cropA,
                                     transform = effTransform,
                                     mosaicStyle = item.mosaicStyle,
                                     mosaicIntensity = item.mosaicIntensity,
@@ -935,7 +940,13 @@ class ExportEngine(private val context: Context) {
                             }
 
                             val cached = if (item.type == LayerType.VIDEO) {
-                                otc.getOrUpdateVideoTexture(item, res.tUs, isSynchronous = true)
+                                otc.getOrUpdateVideoTexture(
+                                    item = item,
+                                    timelineUs = res.tUs,
+                                    isSynchronous = true,
+                                    exportFpsOverride = fps,
+                                    exportMaxDimOverride = exportPipMaxDim
+                                )
                             } else {
                                 otc.getOrBakeTexture(item)
                             } ?: continue
@@ -1066,6 +1077,9 @@ class ExportEngine(private val context: Context) {
             }
 
         } finally {
+            try {
+                ClipAudioContributor.syncAudioOverlays(previousAudioOverlays)
+            } catch (_: Exception) {}
             try {
                 PreviewRenderer.setCanvasAspectRatio(prevCanvasAspect)
                 TransitionRenderer.canvasAspect = prevCanvasAspect

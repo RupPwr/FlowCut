@@ -427,6 +427,11 @@ class PreviewRenderer(
     @Volatile var trimPreviewTimeUs: Long = -1L
     private var activeSet: ActiveSet = ActiveSet(holder.current.lanes.size)
     override val activeLayerSet: ActiveLayerSet = ActiveLayerSet()
+    private var lastResolvedLayerPlan: CompiledLayerPlan? = null
+    private var lastResolvedLayerPlanTimeUs: Long = Long.MIN_VALUE
+    override val resolvedLayerPlanForFrame: CompiledLayerPlan? get() = lastResolvedLayerPlan
+    override val resolvedLayerPlanTimeUs: Long get() = lastResolvedLayerPlanTimeUs
+    private val resolvedFilterOut = MutableFilterEffectOut()
     private val resolvedFrame = ResolvedFrame()
     private val frameCtx = MutableFrameCtx()
 
@@ -980,6 +985,8 @@ class PreviewRenderer(
         var showedNewFrame = false
         try {
             if (isReleased) return
+            lastResolvedLayerPlan = null
+            lastResolvedLayerPlanTimeUs = Long.MIN_VALUE
             if (isSuspendedForExport) {
                 PreviewEventLog.onBlackoutClearBranch("isSuspendedForExport", "isSuspended=true")
                 GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -2509,18 +2516,22 @@ class PreviewRenderer(
     }
 
     internal fun resolveFilterAndEffect(clip: com.flowcut.app.core.model.Clip?, tUs: Long) {
-        // Note: Transition branch asymmetry currently resolves and applies clipA's filter across the entire transition pass (Step 15: intentionally preserved, to be addressed in a future task).
-        val resolved = resolveFilterAndEffectState(
+        // Snapshot plan once per frame so Base Pass + OverlayStagePass evaluate the exact same plan and reuse activeLayerSet (Rule R10 / P5)
+        val plan = currentLayerPlan
+        resolveFilterAndEffectInto(
             clip = clip,
             liveOverride = if (clip?.id != null && liveFilterOverrides.isNotEmpty()) liveFilterOverrides[clip.id] else null,
-            plan = currentLayerPlan,
+            plan = plan,
             tUs = tUs,
-            activeLayerSet = activeLayerSet
+            activeLayerSet = activeLayerSet,
+            out = resolvedFilterOut
         )
-        drawSpec.filterPresetId = resolved.filterPresetId
-        drawSpec.filterIntensity = resolved.filterIntensity
-        drawSpec.effectPresetId = resolved.effectPresetId
-        drawSpec.effectIntensity = resolved.effectIntensity
+        lastResolvedLayerPlan = plan
+        lastResolvedLayerPlanTimeUs = tUs
+        drawSpec.filterPresetId = resolvedFilterOut.filterPresetId
+        drawSpec.filterIntensity = resolvedFilterOut.filterIntensity
+        drawSpec.effectPresetId = resolvedFilterOut.effectPresetId
+        drawSpec.effectIntensity = resolvedFilterOut.effectIntensity
         drawSpec.timeSec = (tUs.toDouble() / 1_000_000.0).toFloat()
     }
 
@@ -2787,13 +2798,21 @@ class PreviewRenderer(
             liveFilterOverrides[clipId] = existing.copy(effectPresetId = presetId, effectIntensity = intensity)
         }
 
-        fun resolveFilterAndEffectState(
+        class MutableFilterEffectOut {
+            var filterPresetId: Int = 0
+            var filterIntensity: Float = 1.0f
+            var effectPresetId: Int = 0
+            var effectIntensity: Float = 1.0f
+        }
+
+        fun resolveFilterAndEffectInto(
             clip: com.flowcut.app.core.model.Clip?,
             liveOverride: ClipFilterState? = null,
             plan: CompiledLayerPlan? = null,
             tUs: Long = 0L,
-            activeLayerSet: ActiveLayerSet? = null
-        ): ClipFilterState {
+            activeLayerSet: ActiveLayerSet? = null,
+            out: MutableFilterEffectOut
+        ) {
             val clipId = clip?.id
             val st = liveOverride
                 ?: (if (clipId != null && liveFilterOverrides.isNotEmpty()) liveFilterOverrides[clipId] else null)
@@ -2807,25 +2826,50 @@ class PreviewRenderer(
             if (plan != null && plan.segments.isNotEmpty() && activeLayerSet != null) {
                 val found = plan.resolveAt(tUs, activeLayerSet)
                 if (found && activeLayerSet.filterCount > 0) {
-                    for (f in 0 until activeLayerSet.filterCount) {
+                    val safeFilterCount = activeLayerSet.filterCount.coerceAtMost(activeLayerSet.activeFilterIndices.size)
+                    for (f in 0 until safeFilterCount) {
                         val idx = activeLayerSet.activeFilterIndices[f]
                         val item = plan.items.getOrNull(idx) ?: continue
-                        if (item.type == LayerType.FILTER && item.filterPresetId > 0) {
+                        if (item.type == LayerType.FILTER) {
                             filterId = item.filterPresetId
-                            filterInt = item.filterIntensity
+                            filterInt = if (item.filterPresetId == 0) 0f else item.filterIntensity
                         }
-                        if (item.type == LayerType.EFFECT && item.effectPresetId > 0) {
+                        if (item.type == LayerType.EFFECT) {
                             effectId = item.effectPresetId
-                            effectInt = item.effectIntensity
+                            effectInt = if (item.effectPresetId == 0) 0f else item.effectIntensity
                         }
                     }
                 }
+            } else if (activeLayerSet != null) {
+                activeLayerSet.reset()
             }
+            out.filterPresetId = filterId
+            out.filterIntensity = filterInt
+            out.effectPresetId = effectId
+            out.effectIntensity = effectInt
+        }
+
+        fun resolveFilterAndEffectState(
+            clip: com.flowcut.app.core.model.Clip?,
+            liveOverride: ClipFilterState? = null,
+            plan: CompiledLayerPlan? = null,
+            tUs: Long = 0L,
+            activeLayerSet: ActiveLayerSet? = null
+        ): ClipFilterState {
+            val out = MutableFilterEffectOut()
+            resolveFilterAndEffectInto(
+                clip = clip,
+                liveOverride = liveOverride,
+                plan = plan,
+                tUs = tUs,
+                activeLayerSet = activeLayerSet,
+                out = out
+            )
             return com.flowcut.app.core.model.ClipFilterParams(
-                filterPresetId = filterId,
-                filterIntensity = filterInt,
-                effectPresetId = effectId,
-                effectIntensity = effectInt
+                filterPresetId = out.filterPresetId,
+                filterIntensity = out.filterIntensity,
+                effectPresetId = out.effectPresetId,
+                effectIntensity = out.effectIntensity
             )
         }
 
