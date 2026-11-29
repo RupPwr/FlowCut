@@ -9,51 +9,58 @@
 package com.flowcut.app.features.trim
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.model.map
 import com.flowcut.app.core.time.msToUs
+import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.engine.FrameDriver
 import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.shared.SharedConstants
 import com.flowcut.app.shared.TimeFormatters
 import com.flowcut.app.ui.EditorBottomSheet
 import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutTheme
+import com.flowcut.app.ui.media.ThumbnailService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private const val TRIM_FILMSTRIP_SLOT_COUNT = 10
 
 @Composable
 fun TrimSheetUi(
@@ -68,62 +75,282 @@ fun TrimSheetUi(
     modifier: Modifier = Modifier
 ) {
     val colors = FlowCutTheme.colors
-    val originalSnapshot = remember { snapshotHolder.current }
+    val originalSnapshot = remember(clipIndex) { snapshotHolder.current }
     val isGlobal = clipIndex < 0
 
     val clip = if (!isGlobal) originalSnapshot.project.clips.getOrNull(clipIndex) else null
     if (!isGlobal && clip == null) {
-        onDismiss()
+        LaunchedEffect(clipIndex) {
+            onDismiss()
+        }
         return
     }
 
-    val initialMap = remember(clip) { clip?.map() }
-    val maxSourceUs = remember(clipIndex, clip, initialMap, isGlobal, originalSnapshot) {
-        if (isGlobal) {
-            maxOf(msToUs(originalSnapshot.main.totalMs), 200_000L)
-        } else {
-            val reported = getClipNaturalDurationUs(clipIndex)
-            maxOf(initialMap?.outUs ?: 200_000L, reported, msToUs(clip?.durationMs ?: 200L), 200_000L)
+    val initialMap = remember(clipIndex, clip) { clip?.map() }
+    val isFreezeClip = !isGlobal && (initialMap?.speedNum == 0)
+    val speedNum = if (isGlobal || isFreezeClip) 1 else (initialMap?.speedNum ?: 1)
+    val speedDen = if (isGlobal || isFreezeClip) 1 else (initialMap?.speedDen ?: 1)
+
+    // Offload MediaMetadataRetriever I/O off the Main thread (BUG-24)
+    var resolvedNaturalDurationUs by remember(clipIndex) { mutableLongStateOf(0L) }
+    LaunchedEffect(clipIndex, isGlobal, isFreezeClip) {
+        if (!isGlobal && !isFreezeClip) {
+            val loadedUs = withContext(Dispatchers.IO) {
+                runCatching { getClipNaturalDurationUs(clipIndex) }.getOrDefault(0L)
+            }
+            if (loadedUs > 0L) {
+                resolvedNaturalDurationUs = loadedUs
+            }
         }
     }
 
-    var tempInUs by remember {
-        mutableLongStateOf(
-            if (isGlobal) 0L else (initialMap?.inUs?.coerceIn(0L, maxOf(0L, (initialMap.outUs) - 200_000L)) ?: 0L)
+    val maxSourceUs = remember(clipIndex, clip, initialMap, isGlobal, originalSnapshot, resolvedNaturalDurationUs) {
+        if (isGlobal) {
+            maxOf(msToUs(originalSnapshot.main.totalMs), SharedConstants.MIN_TRIM_DURATION_US)
+        } else {
+            TrimLogic.resolveClipMaxSourceUs(
+                initialMap = initialMap,
+                reportedNaturalUs = resolvedNaturalDurationUs,
+                clipDurationMs = clip?.durationMs ?: 200L
+            )
+        }
+    }
+
+    val minDurationUs = remember(isGlobal, isFreezeClip, speedNum, speedDen, maxSourceUs) {
+        val rawMin = if (isGlobal || isFreezeClip) {
+            SharedConstants.MIN_TRIM_DURATION_US
+        } else {
+            TrimLogic.minSourceDurationUsForSpeed(speedNum, speedDen)
+        }
+        rawMin.coerceAtMost(maxSourceUs)
+    }
+
+    val maxAllowedSpanUs = remember(clipIndex, isGlobal, isFreezeClip, speedNum, speedDen, maxSourceUs, originalSnapshot) {
+        if (isGlobal) {
+            maxSourceUs
+        } else {
+            val otherClipsMs = originalSnapshot.project.clips
+                .filterIndexed { idx, _ -> idx != clipIndex }
+                .sumOf { it.durationMs }
+            val remainingProjectUs = msToUs((SharedConstants.MAX_PROJECT_DURATION_MS - otherClipsMs).coerceAtLeast(0L))
+            val allowedByCapUs = if (isFreezeClip) {
+                minOf(TrimLogic.FREEZE_MAX_DURATION_US, remainingProjectUs)
+            } else {
+                TrimLogic.maxSourceSpanUsForSpeed(speedNum, speedDen, remainingProjectUs)
+            }
+            val currentSpanUs = if (isFreezeClip) {
+                msToUs(clip?.durationMs ?: 200L)
+            } else {
+                (initialMap?.let { it.outUs - it.inUs } ?: maxSourceUs).coerceAtLeast(minDurationUs)
+            }
+            maxOf(allowedByCapUs, currentSpanUs).coerceIn(minDurationUs, maxSourceUs)
+        }
+    }
+
+    val initialBounds = remember(clipIndex, isGlobal, isFreezeClip, initialMap, clip, maxSourceUs, minDurationUs, maxAllowedSpanUs) {
+        when {
+            isGlobal -> Pair(0L, maxSourceUs)
+            isFreezeClip -> {
+                val curFreezeUs = msToUs(clip?.durationMs ?: 200L)
+                TrimLogic.clampTrimRange(
+                    desiredInUs = 0L,
+                    desiredOutUs = curFreezeUs,
+                    maxSourceUs = maxSourceUs,
+                    minDurationUs = minDurationUs,
+                    maxSpanUs = maxAllowedSpanUs
+                )
+            }
+            else -> TrimLogic.clampTrimRange(
+                desiredInUs = initialMap?.inUs ?: 0L,
+                desiredOutUs = initialMap?.outUs ?: maxSourceUs,
+                maxSourceUs = maxSourceUs,
+                minDurationUs = minDurationUs,
+                maxSpanUs = maxAllowedSpanUs
+            )
+        }
+    }
+
+    var tempInUs by remember(clipIndex) { mutableLongStateOf(initialBounds.first) }
+    var tempOutUs by remember(clipIndex) { mutableLongStateOf(initialBounds.second) }
+    var didCommit by remember(clipIndex) { mutableStateOf(false) }
+    var isPreviewPlaying by remember(clipIndex) { mutableStateOf(false) }
+    var previewPlayheadTrackUs by remember(clipIndex) { mutableStateOf<Long?>(null) }
+
+    // Filmstrip thumbnail slots + background decoding via ThumbnailService.activeInstance (BUG-04)
+    val filmstripSlots = remember(originalSnapshot, isGlobal, isFreezeClip, clip, initialMap, maxSourceUs) {
+        val globalClips = if (isGlobal) {
+            originalSnapshot.project.clips.mapIndexed { idx, c ->
+                GlobalFilmstripClip(
+                    path = c.path,
+                    startUs = msToUs(originalSnapshot.main.startMs.getOrElse(idx) { 0L }),
+                    endUs = msToUs(originalSnapshot.main.endMs.getOrElse(idx) { 0L }),
+                    map = c.map()
+                )
+            }
+        } else emptyList()
+        TrimLogic.buildFilmstripSlots(
+            slotCount = TRIM_FILMSTRIP_SLOT_COUNT,
+            maxSourceUs = maxSourceUs,
+            isGlobal = isGlobal,
+            isFreezeClip = isFreezeClip,
+            singleClipPath = clip?.path.orEmpty(),
+            singleClipFreezeUs = initialMap?.inUs ?: 0L,
+            globalClips = globalClips
         )
     }
-    var tempOutUs by remember {
-        mutableLongStateOf(
-            if (isGlobal) maxSourceUs else (initialMap?.outUs?.coerceIn(tempInUs + 200_000L, maxSourceUs) ?: maxSourceUs)
-        )
+
+    var thumbVersion by remember { mutableIntStateOf(0) }
+    LaunchedEffect(filmstripSlots) {
+        val service = ThumbnailService.activeInstance
+        if (service != null && filmstripSlots.isNotEmpty()) {
+            val requests = filmstripSlots.map { slot ->
+                ThumbnailService.TileRequest(slot.path, slot.sourceTimeUs)
+            }
+            service.requestTiles(requests) {
+                thumbVersion++
+            }
+        }
+    }
+
+    val applyTrimToPreviewSnapshot: (Long, Long) -> Unit = { inUs, outUs ->
+        if (!isGlobal && clip != null) {
+            val newProject = if (isFreezeClip) {
+                val freezeDurMs = usToMs((outUs - inUs).coerceAtLeast(SharedConstants.MIN_TRIM_DURATION_US))
+                    .coerceIn(200L, usToMs(TrimLogic.FREEZE_MAX_DURATION_US))
+                val updatedClips = originalSnapshot.project.clips.toMutableList()
+                updatedClips[clipIndex] = clip.copy(durationMs = freezeDurMs)
+                val updatedTransitions = originalSnapshot.project.transitions.toMutableList()
+                for (j in maxOf(0, clipIndex - 1)..minOf(updatedTransitions.size - 1, clipIndex)) {
+                    val maxAllowed = minOf(updatedClips[j].durationMs, updatedClips[j + 1].durationMs) / 2L
+                    if (updatedTransitions[j].durationMs > maxAllowed) {
+                        updatedTransitions[j] = updatedTransitions[j].copy(durationMs = maxAllowed)
+                    }
+                }
+                originalSnapshot.project.copy(clips = updatedClips, transitions = updatedTransitions)
+            } else {
+                val cmd = TrimCommands.createTrimCommand(
+                    clipIndex = clipIndex,
+                    clip = clip,
+                    newInUs = inUs,
+                    newOutUs = outUs,
+                    maxSourceUs = maxSourceUs
+                )
+                cmd.apply(originalSnapshot.project)
+            }
+            snapshotHolder.current = TimelineSnapshot(System.nanoTime(), newProject)
+        }
     }
 
     LaunchedEffect(clipIndex) {
-        previewRenderer.trimPreviewTimeUs = if (isGlobal) 0L else msToUs(snapshotHolder.current.main.startMs.getOrElse(clipIndex) { 0L })
-        frameDriver.wake()
+        if (!isGlobal) {
+            previewRenderer.trimPreviewTimeUs = msToUs(snapshotHolder.current.main.startMs.getOrElse(clipIndex) { 0L })
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
     }
 
-    DisposableEffect(Unit) {
+    // In-sheet segment Play/Pause preview loop driven by vsync (BUG-20)
+    LaunchedEffect(isPreviewPlaying, clipIndex) {
+        if (!isPreviewPlaying) return@LaunchedEffect
+        if (!isGlobal) {
+            applyTrimToPreviewSnapshot(tempInUs, tempOutUs)
+        }
+        val activeSnapshot = snapshotHolder.current
+        val segmentTimelineStartUs = if (isGlobal) {
+            tempInUs
+        } else {
+            msToUs(activeSnapshot.main.startMs.getOrElse(clipIndex) { 0L })
+        }
+        val segmentTimelineEndUs = if (isGlobal) {
+            tempOutUs
+        } else {
+            msToUs(activeSnapshot.main.endMs.getOrElse(clipIndex) { 0L })
+        }
+        val segmentDurationUs = (segmentTimelineEndUs - segmentTimelineStartUs).coerceAtLeast(0L)
+        if (segmentDurationUs <= 0L) {
+            isPreviewPlaying = false
+            previewPlayheadTrackUs = null
+            return@LaunchedEffect
+        }
+
+        val trackStartUs = tempInUs
+        val trackEndUs = tempOutUs
+        var elapsedUs = 0L
+        var lastFrameNanos = 0L
+
+        previewPlayheadTrackUs = trackStartUs
+        previewRenderer.trimPreviewTimeUs = segmentTimelineStartUs
+        previewRenderer.requestRender()
+        frameDriver.wake()
+
+        while (isPreviewPlaying) {
+            val frameNanos = withFrameNanos { it }
+            if (lastFrameNanos != 0L) {
+                val dtUs = ((frameNanos - lastFrameNanos) / 1_000L).coerceIn(0L, 100_000L)
+                elapsedUs += dtUs
+            }
+            lastFrameNanos = frameNanos
+
+            if (elapsedUs >= segmentDurationUs) {
+                previewPlayheadTrackUs = trackEndUs
+                previewRenderer.trimPreviewTimeUs = maxOf(segmentTimelineStartUs, segmentTimelineEndUs - 1_000L)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+                isPreviewPlaying = false
+                previewPlayheadTrackUs = null
+                break
+            }
+
+            val currentTimelineUs = (segmentTimelineStartUs + elapsedUs)
+                .coerceIn(segmentTimelineStartUs, maxOf(segmentTimelineStartUs, segmentTimelineEndUs - 1_000L))
+            val fraction = elapsedUs.toDouble() / segmentDurationUs.toDouble()
+            previewPlayheadTrackUs = (trackStartUs + ((trackEndUs - trackStartUs).toDouble() * fraction).toLong())
+                .coerceIn(trackStartUs, trackEndUs)
+
+            previewRenderer.trimPreviewTimeUs = currentTimelineUs
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+
+    DisposableEffect(clipIndex) {
         onDispose {
+            isPreviewPlaying = false
+            previewPlayheadTrackUs = null
+            if (!didCommit) {
+                snapshotHolder.current = originalSnapshot
+            }
             previewRenderer.trimPreviewTimeUs = -1L
+            previewRenderer.requestAccurateSeek()
+            previewRenderer.requestRender()
             frameDriver.wake()
         }
     }
 
     val handleClose = {
+        isPreviewPlaying = false
+        previewPlayheadTrackUs = null
+        didCommit = false
         previewRenderer.trimPreviewTimeUs = -1L
         snapshotHolder.current = originalSnapshot
+        previewRenderer.requestAccurateSeek()
+        previewRenderer.requestRender()
         frameDriver.wake()
         onDismiss()
     }
 
     val handleDone = {
+        isPreviewPlaying = false
+        previewPlayheadTrackUs = null
+        didCommit = true
         previewRenderer.trimPreviewTimeUs = -1L
         if (isGlobal) {
             onCommitGlobalTrim(tempInUs, tempOutUs)
         } else {
             onCommitTrim(clipIndex, tempInUs, tempOutUs)
         }
+        previewRenderer.requestAccurateSeek()
+        previewRenderer.requestRender()
         frameDriver.wake()
         onDismiss()
     }
@@ -132,19 +359,20 @@ fun TrimSheetUi(
 
     val junctionTicksUs = remember(originalSnapshot, isGlobal) {
         if (isGlobal && originalSnapshot.main.n > 1) {
-            (0 until originalSnapshot.main.n - 1).map { msToUs(originalSnapshot.main.endMs[it]) }
+            (0 until originalSnapshot.main.n - 1).map { idx ->
+                val transHalfMs = originalSnapshot.main.dMs.getOrElse(idx) { 0L } / 2L
+                msToUs((originalSnapshot.main.endMs[idx] - transHalfMs).coerceAtLeast(0L))
+            }
         } else emptyList()
     }
 
     val updateSnapshotAndPreview: (Long, Long, Boolean) -> Unit = { inUs, outUs, isLeft ->
         if (isGlobal) {
             previewRenderer.trimPreviewTimeUs = if (isLeft) inUs else maxOf(0L, outUs - 1_000L)
+            previewRenderer.requestRender()
             frameDriver.wake()
         } else if (clip != null) {
-            val cmd = TrimCommands.createTrimCommand(clipIndex, clip, inUs, outUs)
-            val newProject = cmd.apply(snapshotHolder.current.project)
-            snapshotHolder.current = TimelineSnapshot(System.nanoTime(), newProject)
-
+            applyTrimToPreviewSnapshot(inUs, outUs)
             val trimmedEdgeUs = if (isLeft) {
                 msToUs(snapshotHolder.current.main.startMs.getOrElse(clipIndex) { 0L })
             } else {
@@ -153,9 +381,25 @@ fun TrimSheetUi(
                 maxOf(msToUs(startMs), msToUs(endMs) - 1_000L)
             }
             previewRenderer.trimPreviewTimeUs = trimmedEdgeUs
+            previewRenderer.requestRender()
             frameDriver.wake()
         }
     }
+
+    val selectedTimelineDurationUs = TrimLogic.timelineDurationUsForRange(
+        inUs = tempInUs,
+        outUs = tempOutUs,
+        speedNum = speedNum,
+        speedDen = speedDen
+    )
+    val maxTimelineDurationUs = TrimLogic.timelineDurationUsForRange(
+        inUs = 0L,
+        outUs = maxSourceUs,
+        speedNum = speedNum,
+        speedDen = speedDen
+    )
+    val displayInUs = TrimLogic.timelineDurationUsForRange(0L, tempInUs, speedNum, speedDen)
+    val displayOutUs = TrimLogic.timelineDurationUsForRange(0L, tempOutUs, speedNum, speedDen)
 
     val trackMarginDp = 28.dp
     EditorBottomSheet(
@@ -167,63 +411,129 @@ fun TrimSheetUi(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(top = 8.dp, bottom = 12.dp),
+                .padding(top = 6.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    IconButton(onClick = handleClose) {
-                        Icon(imageVector = Icons.Default.Close, contentDescription = "Discard trim and close", tint = colors.textPrimary, modifier = Modifier.size(24.dp))
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                        Text(text = if (isGlobal) "Trim Timeline" else "Trim Clip", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "${TimeFormatters.formatDurationUs(tempOutUs - tempInUs)} / ${TimeFormatters.formatDurationUs(maxSourceUs)}",
-                            color = colors.textSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Normal
-                        )
-                    }
-
-                    IconButton(onClick = handleDone) {
-                        Icon(imageVector = Icons.Default.Check, contentDescription = "Commit trim", tint = colors.accent, modifier = Modifier.size(24.dp))
-                    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(onClick = handleClose) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Discard trim and close",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                    Text(
+                        text = when {
+                            isGlobal -> "Trim Timeline"
+                            isFreezeClip -> "Trim Freeze"
+                            else -> "Trim Clip"
+                        },
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${TimeFormatters.formatDurationUs(selectedTimelineDurationUs)} / ${TimeFormatters.formatDurationUs(maxTimelineDurationUs)}",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal
+                    )
+                }
 
-                TrimTrackCanvas(
-                    tempInUs = tempInUs,
-                    tempOutUs = tempOutUs,
-                    maxSourceUs = maxSourceUs,
-                    isGlobal = isGlobal,
-                    junctionTicksUs = junctionTicksUs,
-                    onTrimChange = { newIn, newOut, isLeft ->
-                        tempInUs = newIn
-                        tempOutUs = newOut
-                        updateSnapshotAndPreview(newIn, newOut, isLeft)
-                    },
-                    trackMarginDp = trackMarginDp
+                IconButton(onClick = handleDone) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Commit trim",
+                        tint = colors.accent,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            TrimTrackCanvas(
+                tempInUs = tempInUs,
+                tempOutUs = tempOutUs,
+                maxSourceUs = maxSourceUs,
+                isGlobal = isGlobal,
+                junctionTicksUs = junctionTicksUs,
+                minDurationUs = minDurationUs,
+                maxSpanUs = maxAllowedSpanUs,
+                lockLeftHandle = isFreezeClip,
+                onTrimChange = { newIn, newOut, isLeft ->
+                    if (isPreviewPlaying) {
+                        isPreviewPlaying = false
+                    }
+                    previewPlayheadTrackUs = null
+                    tempInUs = newIn
+                    tempOutUs = newOut
+                    updateSnapshotAndPreview(newIn, newOut, isLeft)
+                },
+                onDragEnd = {
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                },
+                filmstripSlots = filmstripSlots,
+                thumbnailVersion = thumbVersion,
+                resolveThumbnail = { path, timeUs ->
+                    ThumbnailService.activeInstance?.peek(path, timeUs)
+                },
+                previewPlayheadUs = previewPlayheadTrackUs,
+                trackMarginDp = trackMarginDp
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .padding(horizontal = trackMarginDp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "In ${TimeFormatters.formatDurationUs(displayInUs)}",
+                    color = colors.textSecondary,
+                    fontSize = 11.sp
                 )
 
-                Row(
+                IconButton(
+                    onClick = {
+                        if (isPreviewPlaying) {
+                            isPreviewPlaying = false
+                            previewPlayheadTrackUs = null
+                        } else {
+                            isPreviewPlaying = true
+                        }
+                    },
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = trackMarginDp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(if (isPreviewPlaying) colors.accent else colors.surface2)
                 ) {
-                    Text(text = "0:00.0", color = colors.textSecondary, fontSize = 11.sp)
-                    Text(text = TimeFormatters.formatDurationUs(maxSourceUs), color = colors.textSecondary, fontSize = 11.sp)
+                    Icon(
+                        imageVector = if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPreviewPlaying) "Pause trimmed preview" else "Play trimmed preview",
+                        tint = if (isPreviewPlaying) colors.onAccent else colors.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
+
+                Text(
+                    text = "Out ${TimeFormatters.formatDurationUs(displayOutUs)}",
+                    color = colors.textSecondary,
+                    fontSize = 11.sp
+                )
+            }
         }
     }
 }

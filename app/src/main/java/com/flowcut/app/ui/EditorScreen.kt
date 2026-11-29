@@ -304,9 +304,11 @@ fun EditorScreen(
     }
 
     val resolvedViewModel = runCatching { androidx.lifecycle.viewmodel.compose.viewModel<com.flowcut.app.editor.EditorViewModel>() }.getOrNull()
+    val vmUiState = resolvedViewModel?.uiState?.collectAsState()?.value
+    val projectRevision = vmUiState?.projectRevision ?: 0L
 
     // New Core Foundation wiring (Section 8, 10, 15)
-    val coreProject = remember(timeline.project) {
+    val coreProject = remember(timeline.project, projectRevision) {
         com.flowcut.app.editor.toCoreProject(
             project = timeline.project,
             clipTimeMaps = resolvedViewModel?.clipTimeMaps ?: emptyMap()
@@ -1077,8 +1079,9 @@ fun EditorScreen(
 
     val handleOpenTrim: () -> Unit = {
         if (hasClips) {
-            if (playbackController.playhead.mode == PlayMode.PLAYING) {
+            if (playbackController.playhead.mode != PlayMode.PAUSED) {
                 playbackController.pause()
+                isTimelineScrolling = false
                 frameDriver.wake()
                 onPlaybackStateChange(false)
             }
@@ -1088,6 +1091,27 @@ fun EditorScreen(
             isAdjustSheetVisible = false
             isBackgroundSheetVisible = false
             isOpacitySheetVisible = false
+            isTextSheetVisible = false
+            isTextToolbarActive = false
+            isStickerSheetVisible = false
+            isTextColorSheetVisible = false
+            isTextFontSheetVisible = false
+            isTextAnimationSheetVisible = false
+            isTextAdjustSheetVisible = false
+            isAudioSoundsSheetVisible = false
+            isAudioEffectsSheetVisible = false
+            isAudioRecordSheetVisible = false
+            isAudioFadeSheetVisible = false
+            isAudioVolumeSheetVisible = false
+            isAudioSpeedSheetVisible = false
+            isPipMaskSheetVisible = false
+            isPipCropSheetVisible = false
+            isPipCutoutSheetVisible = false
+            isFilterSheetVisible = false
+            isEffectSheetVisible = false
+            isOverlayAdjustSheetVisible = false
+            isAutoCaptionsSheetVisible = false
+            isAspectRatioSheetVisible = false
             isTrimSheetVisible = true
         } else {
             Toast.makeText(context, "No clips in project", Toast.LENGTH_SHORT).show()
@@ -1129,7 +1153,6 @@ fun EditorScreen(
         }
     }
 
-    val vmUiState = resolvedViewModel?.uiState?.collectAsState()?.value
     val isMainTrackMuted = vmUiState?.isMainTrackMuted ?: false
     val currentFocus = vmUiState?.focusMode ?: com.flowcut.app.ui.timeline.TimelineFocusState.S0_NONE
 
@@ -3162,21 +3185,43 @@ fun EditorScreen(
                         }
                 },
                 onCommitTrim = { k, inUs, outUs ->
-                    val newDurMs = usToMs(outUs - inUs)
-                    resolvedViewModel?.commitClipTrim(k, inUs, outUs)
-                    onCommitTrim(k, inUs, outUs, newDurMs)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
+                    val vm = resolvedViewModel
+                    if (vm != null) {
+                        vm.commitClipTrim(k, inUs, outUs)
+                        val updatedSnapshot = vm.getSnapshot()
+                        val updatedDurMs = updatedSnapshot.project.clips.getOrNull(k)?.durationMs
+                            ?: usToMs((outUs - inUs).coerceAtLeast(0L))
+                        onCommitTrim(k, inUs, outUs, updatedDurMs)
+                        snapshotHolder.current = updatedSnapshot
+                        val newTotalUs = msToUs(updatedSnapshot.totalMs)
+                        val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, newTotalUs)
+                        playbackController.seekTo(clampedPlayheadUs)
+                        onPlayheadUpdate(usToMs(clampedPlayheadUs))
+                    } else {
+                        val fallbackDurMs = usToMs((outUs - inUs).coerceAtLeast(0L))
+                        onCommitTrim(k, inUs, outUs, fallbackDurMs)
                     }
+                    previewRenderer.requestAccurateSeek()
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
                 },
                 onCommitGlobalTrim = { startUs, endUs ->
-                    resolvedViewModel?.commitGlobalTimelineTrim(startUs, endUs)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
+                    val vm = resolvedViewModel
+                    if (vm != null) {
+                        vm.onPlayheadUpdate(usToMs(playbackController.playhead.timeUs))
+                        val committed = vm.commitGlobalTimelineTrim(startUs, endUs)
+                        val updatedSnapshot = vm.getSnapshot()
+                        snapshotHolder.current = updatedSnapshot
+                        if (committed) {
+                            val newTotalUs = msToUs(updatedSnapshot.totalMs)
+                            val targetPlayheadUs = msToUs(vm.uiState.value.currentMs).coerceIn(0L, newTotalUs)
+                            playbackController.seekTo(targetPlayheadUs)
+                            onPlayheadUpdate(usToMs(targetPlayheadUs))
+                        }
                     }
+                    previewRenderer.requestAccurateSeek()
                     previewRenderer.requestRender()
+                    frameDriver.wake()
                 },
                 onDismiss = {
                     isTrimSheetVisible = false

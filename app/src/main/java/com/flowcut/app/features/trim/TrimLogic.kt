@@ -9,45 +9,389 @@
 package com.flowcut.app.features.trim
 
 import com.flowcut.app.core.time.TimeMap
+import com.flowcut.app.core.time.msToUs
+import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.shared.SharedConstants
+
+data class GlobalTrimClipInput(
+    val originalIndex: Int,
+    val clipStartUs: Long,
+    val clipEndUs: Long,
+    val currentMap: TimeMap,
+    val durationMs: Long
+)
+
+data class GlobalTrimClipPlan(
+    val originalIndex: Int,
+    val newInUs: Long,
+    val newOutUs: Long,
+    val speedNum: Int,
+    val speedDen: Int,
+    val newDurationMs: Long
+)
+
+data class GlobalTrimPlan(
+    val clampedStartUs: Long,
+    val clampedEndUs: Long,
+    val effectiveShiftStartUs: Long,
+    val kept: List<GlobalTrimClipPlan>
+)
+
+data class GlobalFilmstripClip(
+    val path: String,
+    val startUs: Long,
+    val endUs: Long,
+    val map: TimeMap
+)
+
+data class FilmstripSlot(
+    val path: String,
+    val sourceTimeUs: Long
+)
 
 /**
  * Pure functions for trim calculations.
  */
 object TrimLogic {
 
+    const val FREEZE_MAX_DURATION_US: Long = 30_000_000L
+
     /**
-     * Calculates updated in/out points clamped to valid source range and minimum duration.
+     * Calculates updated in/out points clamped to valid source range, minimum duration,
+     * and optional maximum span. Never throws even when [maxSourceUs] < [minDurationUs].
      */
     fun clampTrimRange(
         desiredInUs: Long,
         desiredOutUs: Long,
         maxSourceUs: Long,
-        minDurationUs: Long = SharedConstants.MIN_TRIM_DURATION_US
+        minDurationUs: Long = SharedConstants.MIN_TRIM_DURATION_US,
+        maxSpanUs: Long = maxSourceUs
     ): Pair<Long, Long> {
-        val clampedIn = desiredInUs.coerceIn(0L, maxOf(0L, maxSourceUs - minDurationUs))
-        val clampedOut = desiredOutUs.coerceIn(clampedIn + minDurationUs, maxSourceUs)
+        if (maxSourceUs <= 0L) return Pair(0L, 0L)
+        val effectiveMin = minDurationUs.coerceIn(0L, maxSourceUs)
+        val effectiveMaxSpan = maxSpanUs.coerceIn(effectiveMin, maxSourceUs)
+        val clampedIn = desiredInUs.coerceIn(0L, maxSourceUs - effectiveMin)
+        val maxAllowedOut = minOf(maxSourceUs, clampedIn + effectiveMaxSpan)
+        val clampedOut = desiredOutUs.coerceIn(clampedIn + effectiveMin, maxAllowedOut)
         return Pair(clampedIn, clampedOut)
     }
 
     /**
-     * Generates a new [TimeMap] with updated trim boundaries, preserving existing playback speed.
+     * Computes the minimum source span (in microseconds) required so that the resulting
+     * timeline duration after applying playback speed is at least [minTimelineDurationUs].
+     */
+    fun minSourceDurationUsForSpeed(
+        speedNum: Int,
+        speedDen: Int,
+        minTimelineDurationUs: Long = SharedConstants.MIN_TRIM_DURATION_US
+    ): Long {
+        if (speedNum <= 0 || speedDen <= 0) return minTimelineDurationUs
+        val num = minTimelineDurationUs * speedNum.toLong()
+        val den = speedDen.toLong()
+        return (num + den - 1L) / den
+    }
+
+    /**
+     * Computes the maximum source span (in microseconds) corresponding to [maxTimelineDurationUs]
+     * at the given playback speed.
+     */
+    fun maxSourceSpanUsForSpeed(
+        speedNum: Int,
+        speedDen: Int,
+        maxTimelineDurationUs: Long
+    ): Long {
+        if (maxTimelineDurationUs <= 0L) return 0L
+        if (speedNum <= 0 || speedDen <= 0) return maxTimelineDurationUs
+        return (maxTimelineDurationUs * speedNum.toLong()) / speedDen.toLong()
+    }
+
+    /**
+     * Converts a source [inUs]..[outUs] range into its effective timeline duration in microseconds.
+     */
+    fun timelineDurationUsForRange(
+        inUs: Long,
+        outUs: Long,
+        speedNum: Int = 1,
+        speedDen: Int = 1
+    ): Long {
+        val spanUs = (outUs - inUs).coerceAtLeast(0L)
+        if (speedNum <= 0 || speedDen <= 0) return spanUs
+        return (spanUs * speedDen.toLong()) / speedNum.toLong()
+    }
+
+    /**
+     * Resolves the true maximum trimmable range in microseconds for a clip without mixing
+     * slow-motion timeline durations into source media bounds.
+     */
+    fun resolveClipMaxSourceUs(
+        initialMap: TimeMap?,
+        reportedNaturalUs: Long,
+        clipDurationMs: Long
+    ): Long {
+        if (initialMap?.speedNum == 0) {
+            return maxOf(FREEZE_MAX_DURATION_US, msToUs(clipDurationMs))
+        }
+        val fallbackSourceUs = initialMap?.outUs ?: msToUs(clipDurationMs)
+        return maxOf(
+            reportedNaturalUs,
+            initialMap?.outUs ?: 0L,
+            fallbackSourceUs,
+            SharedConstants.MIN_TRIM_DURATION_US
+        )
+    }
+
+    /**
+     * Generates a new [TimeMap] with updated trim boundaries, preserving existing playback speed
+     * and freeze-frame invariants, and allowing extension up to [maxSourceUs] when supplied.
      */
     fun createTrimmedTimeMap(
         currentMap: TimeMap?,
         clipDurationMs: Long,
         newInUs: Long,
-        newOutUs: Long
+        newOutUs: Long,
+        maxSourceUs: Long? = null
     ): TimeMap {
+        if (currentMap != null && currentMap.speedNum == 0) {
+            return TimeMap(
+                inUs = currentMap.inUs,
+                outUs = currentMap.inUs,
+                speedNum = 0,
+                speedDen = currentMap.speedDen
+            )
+        }
         val speedNum = currentMap?.speedNum ?: 1
         val speedDen = currentMap?.speedDen ?: 1
-        val maxUs = currentMap?.outUs ?: (clipDurationMs * 1000L)
-        val (safeIn, safeOut) = clampTrimRange(newInUs, newOutUs, maxUs)
+        val resolvedMaxUs = maxSourceUs ?: (currentMap?.outUs ?: msToUs(clipDurationMs))
+        val minSourceUs = minSourceDurationUsForSpeed(speedNum, speedDen)
+        val (safeIn, safeOut) = clampTrimRange(
+            desiredInUs = newInUs,
+            desiredOutUs = newOutUs,
+            maxSourceUs = resolvedMaxUs,
+            minDurationUs = minSourceUs
+        )
         return TimeMap(
             inUs = safeIn,
             outUs = safeOut,
             speedNum = speedNum,
             speedDen = speedDen
         )
+    }
+
+    /**
+     * Plans a global timeline trim across multiple clips safely without crashing on short timelines,
+     * out-of-bounds trim edges, non-1x speeds, freeze frames, or sub-minimum partial slivers.
+     *
+     * Returns `null` when the trim is invalid or a no-op (covers `[0, totalUs]`).
+     */
+    fun planGlobalTimelineTrim(
+        clips: List<GlobalTrimClipInput>,
+        totalUs: Long,
+        globalStartUs: Long,
+        globalEndUs: Long,
+        minDurationUs: Long = SharedConstants.MIN_TRIM_DURATION_US
+    ): GlobalTrimPlan? {
+        if (clips.isEmpty() || totalUs < minDurationUs) return null
+        val (clampedStart, clampedEnd) = clampTrimRange(
+            desiredInUs = globalStartUs,
+            desiredOutUs = globalEndUs,
+            maxSourceUs = totalUs,
+            minDurationUs = minDurationUs
+        )
+        if (clampedEnd - clampedStart < minDurationUs) return null
+        if (clampedStart == 0L && clampedEnd == totalUs) return null
+
+        val minDurMs = usToMs(minDurationUs).coerceAtLeast(1L)
+        val maxFreezeMs = usToMs(FREEZE_MAX_DURATION_US)
+        val kept = mutableListOf<GlobalTrimClipPlan>()
+        var firstKeptClipStartUs: Long? = null
+
+        var bestFallbackInput: GlobalTrimClipInput? = null
+        var bestFallbackRemainingUs = -1L
+
+        for (input in clips) {
+            if (input.clipEndUs <= clampedStart || input.clipStartUs >= clampedEnd) {
+                continue
+            }
+            val trimStartTimelineUs = maxOf(input.clipStartUs, clampedStart)
+            val trimEndTimelineUs = minOf(input.clipEndUs, clampedEnd)
+            val remainingTimelineUs = trimEndTimelineUs - trimStartTimelineUs
+
+            if (remainingTimelineUs > bestFallbackRemainingUs) {
+                bestFallbackRemainingUs = remainingTimelineUs
+                bestFallbackInput = input
+            }
+
+            // Drop sub-minimum slivers instead of inflating them into phantom 200ms clips
+            if (remainingTimelineUs < minDurationUs) {
+                continue
+            }
+
+            val plan = buildClipPlanForWindow(
+                input = input,
+                trimStartTimelineUs = trimStartTimelineUs,
+                trimEndTimelineUs = trimEndTimelineUs,
+                minDurationUs = minDurationUs,
+                minDurMs = minDurMs,
+                maxFreezeMs = maxFreezeMs
+            )
+            if (firstKeptClipStartUs == null) {
+                firstKeptClipStartUs = trimStartTimelineUs
+            }
+            kept.add(plan)
+        }
+
+        if (kept.isEmpty()) {
+            val midUs = clampedStart + (clampedEnd - clampedStart) / 2L
+            val fallbackInput = bestFallbackInput
+                ?: clips.firstOrNull { midUs in it.clipStartUs..it.clipEndUs }
+                ?: clips[clips.size / 2]
+            val trimStartTimelineUs = maxOf(fallbackInput.clipStartUs, clampedStart)
+            val trimEndTimelineUs = minOf(fallbackInput.clipEndUs, clampedEnd)
+                .coerceAtLeast(trimStartTimelineUs)
+            val fallbackPlan = buildClipPlanForWindow(
+                input = fallbackInput,
+                trimStartTimelineUs = trimStartTimelineUs,
+                trimEndTimelineUs = trimEndTimelineUs,
+                minDurationUs = minDurationUs,
+                minDurMs = minDurMs,
+                maxFreezeMs = maxFreezeMs
+            )
+            firstKeptClipStartUs = trimStartTimelineUs
+            kept.add(fallbackPlan)
+        }
+
+        val effectiveShiftStartUs = firstKeptClipStartUs ?: clampedStart
+        return GlobalTrimPlan(
+            clampedStartUs = clampedStart,
+            clampedEndUs = clampedEnd,
+            effectiveShiftStartUs = effectiveShiftStartUs,
+            kept = kept
+        )
+    }
+
+    private fun buildClipPlanForWindow(
+        input: GlobalTrimClipInput,
+        trimStartTimelineUs: Long,
+        trimEndTimelineUs: Long,
+        minDurationUs: Long,
+        minDurMs: Long,
+        maxFreezeMs: Long
+    ): GlobalTrimClipPlan {
+        val oldMap = input.currentMap
+        val speedNum = oldMap.speedNum
+        val speedDen = oldMap.speedDen
+        val remainingTimelineUs = (trimEndTimelineUs - trimStartTimelineUs).coerceAtLeast(0L)
+
+        if (speedNum == 0) {
+            return GlobalTrimClipPlan(
+                originalIndex = input.originalIndex,
+                newInUs = oldMap.inUs,
+                newOutUs = oldMap.inUs,
+                speedNum = 0,
+                speedDen = speedDen,
+                newDurationMs = usToMs(remainingTimelineUs).coerceIn(minDurMs, maxFreezeMs)
+            )
+        }
+
+        val deltaStartTimelineUs = (trimStartTimelineUs - input.clipStartUs).coerceAtLeast(0L)
+        val deltaEndTimelineUs = (input.clipEndUs - trimEndTimelineUs).coerceAtLeast(0L)
+        val deltaStartSourceUs = (deltaStartTimelineUs * speedNum.toLong()) / speedDen.toLong()
+        val deltaEndSourceUs = (deltaEndTimelineUs * speedNum.toLong()) / speedDen.toLong()
+
+        val sourceSpanUs = (oldMap.outUs - oldMap.inUs).coerceAtLeast(0L)
+        val minSourceUs = minSourceDurationUsForSpeed(speedNum, speedDen, minDurationUs)
+        val desiredLocalIn = deltaStartSourceUs.coerceIn(0L, sourceSpanUs)
+        val desiredLocalOut = (sourceSpanUs - deltaEndSourceUs).coerceIn(0L, sourceSpanUs)
+        val (safeLocalIn, safeLocalOut) = clampTrimRange(
+            desiredInUs = desiredLocalIn,
+            desiredOutUs = desiredLocalOut,
+            maxSourceUs = sourceSpanUs,
+            minDurationUs = minSourceUs
+        )
+        val newInUs = oldMap.inUs + safeLocalIn
+        val newOutUs = oldMap.inUs + safeLocalOut
+        val timelineDurUs = timelineDurationUsForRange(newInUs, newOutUs, speedNum, speedDen)
+        val newDurationMs = usToMs(timelineDurUs).coerceAtLeast(minDurMs)
+
+        return GlobalTrimClipPlan(
+            originalIndex = input.originalIndex,
+            newInUs = newInUs,
+            newOutUs = newOutUs,
+            speedNum = speedNum,
+            speedDen = speedDen,
+            newDurationMs = newDurationMs
+        )
+    }
+
+    /**
+     * Remaps junction transition style modes for surviving clips after a global timeline trim.
+     * Only preserves junctions where both adjacent original clips survived consecutively.
+     */
+    fun remapJunctionModesForKeptClips(
+        existingModes: Map<Int, Int>,
+        keptOriginalIndices: List<Int>
+    ): Map<Int, Int> {
+        if (keptOriginalIndices.size < 2 || existingModes.isEmpty()) return emptyMap()
+        val remapped = mutableMapOf<Int, Int>()
+        for (j in 0 until keptOriginalIndices.size - 1) {
+            val origA = keptOriginalIndices[j]
+            val origB = keptOriginalIndices[j + 1]
+            if (origB == origA + 1) {
+                existingModes[origA]?.let { mode ->
+                    remapped[j] = mode
+                }
+            }
+        }
+        return remapped
+    }
+
+    /**
+     * Computes evenly distributed filmstrip thumbnail sample slots for the trim track across
+     * single-clip, freeze-frame, and multi-clip global timeline modes.
+     */
+    fun buildFilmstripSlots(
+        slotCount: Int,
+        maxSourceUs: Long,
+        isGlobal: Boolean,
+        isFreezeClip: Boolean,
+        singleClipPath: String,
+        singleClipFreezeUs: Long = 0L,
+        globalClips: List<GlobalFilmstripClip> = emptyList()
+    ): List<FilmstripSlot> {
+        if (slotCount <= 0 || maxSourceUs <= 0L) return emptyList()
+        if (!isGlobal) {
+            if (singleClipPath.isEmpty()) return emptyList()
+            if (isFreezeClip) {
+                val safeFreezeUs = singleClipFreezeUs.coerceAtLeast(0L)
+                return List(slotCount) { FilmstripSlot(singleClipPath, safeFreezeUs) }
+            }
+            return List(slotCount) { idx ->
+                val fraction = (idx + 0.5) / slotCount.toDouble()
+                val sampleUs = (fraction * maxSourceUs.toDouble()).toLong().coerceIn(0L, maxSourceUs)
+                FilmstripSlot(singleClipPath, sampleUs)
+            }
+        }
+
+        if (globalClips.isEmpty()) return emptyList()
+        return List(slotCount) { idx ->
+            val fraction = (idx + 0.5) / slotCount.toDouble()
+            val timelineUs = (fraction * maxSourceUs.toDouble()).toLong().coerceIn(0L, maxSourceUs)
+            val clip = globalClips.firstOrNull { timelineUs >= it.startUs && timelineUs < it.endUs }
+                ?: globalClips.minByOrNull { c ->
+                    when {
+                        timelineUs < c.startUs -> c.startUs - timelineUs
+                        timelineUs > c.endUs -> timelineUs - c.endUs
+                        else -> 0L
+                    }
+                }
+                ?: globalClips.first()
+            val sourceUs = if (clip.map.speedNum == 0) {
+                clip.map.inUs.coerceAtLeast(0L)
+            } else {
+                val localUs = (timelineUs - clip.startUs).coerceAtLeast(0L)
+                clip.map.sourceUs(localUs).coerceIn(clip.map.inUs, clip.map.outUs)
+            }
+            FilmstripSlot(clip.path, sourceUs)
+        }
     }
 }

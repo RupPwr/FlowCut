@@ -106,6 +106,7 @@ data class EditorUiState(
     val activeProjectTitle: String = "Project 1",
     val savedDrafts: List<ProjectDraftSummary> = emptyList(),
     val project: Project = Project(),
+    val projectRevision: Long = 0L,
     val currentMs: Long = 0L,
     val isPlaying: Boolean = false,
     val selectedClipIndex: Int? = null,
@@ -3103,6 +3104,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val speedNum = oldMap.speedNum
         val speedDen = oldMap.speedDen
 
+        val safeInUs = newInUs.coerceAtLeast(0L)
+        val safeOutUs = maxOf(safeInUs, newOutUs)
+
         val otherClipsDurUs = msToUs(currentProject.clips.filterIndexed { idx, _ -> idx != clipIndex }.sumOf { it.durationMs })
         val proposedTimelineDurUs = if (speedNum == 0) {
             // Freeze clip (speedNum == 0): inUs == outUs == freezeSourceUs.
@@ -3113,7 +3117,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             msToUs(dur.coerceIn(200L, 30_000L))
         } else {
-            ((newOutUs - newInUs) * speedDen.toLong()) / speedNum.toLong()
+            com.flowcut.app.features.trim.TrimLogic.timelineDurationUsForRange(
+                inUs = safeInUs,
+                outUs = safeOutUs,
+                speedNum = speedNum,
+                speedDen = speedDen
+            )
         }
 
         val effectiveTimelineDurUs: Long
@@ -3129,11 +3138,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             effectiveTimelineDurUs = remainingUs
             newDurationMs = usToMs(remainingUs)
             if (speedNum == 0) {
-                finalMap = TimeMap(oldMap.inUs, oldMap.inUs, 0, 100)
+                finalMap = TimeMap(oldMap.inUs, oldMap.inUs, 0, speedDen)
             } else {
                 val allowedMediaDeltaUs = (remainingUs * speedNum.toLong()) / speedDen.toLong()
-                val adjustedOutUs = newInUs + allowedMediaDeltaUs
-                finalMap = TimeMap(newInUs, adjustedOutUs, speedNum, speedDen)
+                val adjustedOutUs = safeInUs + allowedMediaDeltaUs
+                finalMap = TimeMap(safeInUs, adjustedOutUs, speedNum, speedDen)
             }
             showToast("Maximum timeline duration is 15 minutes")
         } else {
@@ -3141,22 +3150,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             newDurationMs = usToMs(effectiveTimelineDurUs)
             if (newDurationMs < 200L) return
             finalMap = if (speedNum == 0) {
-                TimeMap(oldMap.inUs, oldMap.inUs, 0, 100)
+                TimeMap(oldMap.inUs, oldMap.inUs, 0, speedDen)
             } else {
-                TimeMap(newInUs, newOutUs, speedNum, speedDen)
+                TimeMap(safeInUs, safeOutUs, speedNum, speedDen)
             }
+        }
+
+        // Skip no-op trim commits so unchanged Done taps do not pollute Undo history
+        if (newDurationMs == oldClip.durationMs && finalMap == oldMap) {
+            return
         }
 
         val newClip = oldClip.copy(durationMs = newDurationMs)
         val newClips = currentProject.clips.toMutableList()
         newClips[clipIndex] = newClip
-        clipTimeMaps[newClip.id] = finalMap
 
         // Adjust adjacent transitions if needed (Section 4 invariants: transition <= min(d1, d2) / 2)
         val newTransitions = currentProject.transitions.toMutableList()
         clampAdjacentTransitionDurations(newClips, newTransitions, clipIndex - 1, clipIndex)
 
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
+        // Capture Undo snapshot BEFORE mutating clipTimeMaps so Undo restores the original TimeMap
         pushUndoState(projectSnapshot = currentProject)
         clipTimeMaps[newClip.id] = finalMap
         reconcileLayerItemsToProject(newProject)
@@ -3171,69 +3185,33 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val mainIndex = snapshot.main
         val totalMs = mainIndex.totalMs
         val totalUs = msToUs(totalMs)
-        val clampedStart = globalStartUs.coerceIn(0L, totalUs)
-        val clampedEnd = globalEndUs.coerceIn(clampedStart + 200_000L, totalUs)
-        if (clampedEnd - clampedStart < 200_000L) return false
 
-        data class KeptClip(
-            val originalIndex: Int,
-            val clip: Clip,
-            val newInUs: Long,
-            val newOutUs: Long,
-            val newDurationMs: Long
-        )
-
-        val kept = mutableListOf<KeptClip>()
-        for (i in 0 until n) {
-            val clipStartUs = msToUs(mainIndex.startMs[i])
-            val clipEndUs = msToUs(mainIndex.endMs[i])
-
-            if (clipEndUs <= clampedStart || clipStartUs >= clampedEnd) {
-                continue
-            }
-
-            val oldClip = currentProject.clips[i]
-            val oldMap = clipTimeMaps[oldClip.id] ?: TimeMap(0L, msToUs(oldClip.durationMs))
-            val speedNum = oldMap.speedNum
-            val speedDen = oldMap.speedDen
-
-            val trimStartTimelineUs = maxOf(clipStartUs, clampedStart)
-            val trimEndTimelineUs = minOf(clipEndUs, clampedEnd)
-            val remainingTimelineUs = trimEndTimelineUs - trimStartTimelineUs
-
-            val deltaStartTimelineUs = trimStartTimelineUs - clipStartUs
-            val deltaEndTimelineUs = clipEndUs - trimEndTimelineUs
-
-            val newInUs: Long
-            val newOutUs: Long
-            val newDurationMs: Long
-
-            if (speedNum == 0) {
-                newInUs = oldMap.inUs
-                newOutUs = oldMap.inUs
-                newDurationMs = usToMs(remainingTimelineUs).coerceIn(200L, 30_000L)
-            } else {
-                val deltaStartSourceUs = (deltaStartTimelineUs * speedNum.toLong()) / speedDen.toLong()
-                val deltaEndSourceUs = (deltaEndTimelineUs * speedNum.toLong()) / speedDen.toLong()
-                newInUs = oldMap.inUs + deltaStartSourceUs
-                newOutUs = oldMap.outUs - deltaEndSourceUs
-                val timelineDurUs = ((newOutUs - newInUs) * speedDen.toLong()) / speedNum.toLong()
-                newDurationMs = usToMs(timelineDurUs).coerceAtLeast(200L)
-            }
-
-            kept.add(KeptClip(i, oldClip.copy(durationMs = newDurationMs), newInUs, newOutUs, newDurationMs))
-        }
-
-        if (kept.isEmpty()) {
-            val midIdx = (n / 2).coerceIn(0, n - 1)
-            val clip = currentProject.clips[midIdx]
+        val clipInputs = List(n) { i ->
+            val clip = currentProject.clips[i]
             val oldMap = clipTimeMaps[clip.id] ?: TimeMap(0L, msToUs(clip.durationMs))
-            kept.add(KeptClip(midIdx, clip.copy(durationMs = 200L), oldMap.inUs, oldMap.inUs + 200_000L, 200L))
+            com.flowcut.app.features.trim.GlobalTrimClipInput(
+                originalIndex = i,
+                clipStartUs = msToUs(mainIndex.startMs[i]),
+                clipEndUs = msToUs(mainIndex.endMs[i]),
+                currentMap = oldMap,
+                durationMs = clip.durationMs
+            )
         }
 
-        pushUndoState()
+        val plan = com.flowcut.app.features.trim.TrimLogic.planGlobalTimelineTrim(
+            clips = clipInputs,
+            totalUs = totalUs,
+            globalStartUs = globalStartUs,
+            globalEndUs = globalEndUs
+        ) ?: return false
 
-        val newClips = kept.map { it.clip }
+        // Capture Undo snapshot BEFORE mutating clipTimeMaps, metadata maps, or junction modes
+        pushUndoState(projectSnapshot = currentProject)
+
+        val kept = plan.kept
+        val newClips = kept.map { item ->
+            currentProject.clips[item.originalIndex].copy(durationMs = item.newDurationMs)
+        }
         val newTransitions = mutableListOf<Transition>()
         for (j in 0 until newClips.size - 1) {
             val origA = kept[j].originalIndex
@@ -3248,14 +3226,53 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             newTransitions.add(trans)
         }
 
-        for (k in kept) {
-            val oldMap = clipTimeMaps[k.clip.id] ?: TimeMap(0L, msToUs(k.clip.durationMs))
-            clipTimeMaps[k.clip.id] = TimeMap(k.newInUs, k.newOutUs, oldMap.speedNum, oldMap.speedDen)
+        val keptIds = newClips.mapTo(HashSet()) { it.id }
+        for (oldClip in currentProject.clips) {
+            if (oldClip.id !in keptIds) {
+                clipTimeMaps.remove(oldClip.id)
+                clipNaturalDurations.remove(oldClip.id)
+                clipVolumes.remove(oldClip.id)
+                savedPreMuteVolumes.remove(oldClip.id)
+                clipTransforms.remove(oldClip.id)
+                clipColorAdjusts.remove(oldClip.id)
+                clipBackgrounds.remove(oldClip.id)
+                RenderStateStore.removeClipMetadata(oldClip.id)
+            }
         }
 
+        for (k in kept) {
+            val clipId = currentProject.clips[k.originalIndex].id
+            clipTimeMaps[clipId] = TimeMap(k.newInUs, k.newOutUs, k.speedNum, k.speedDen)
+        }
+
+        val remappedModes = com.flowcut.app.features.trim.TrimLogic.remapJunctionModesForKeptClips(
+            existingModes = junctionTransitionModes,
+            keptOriginalIndices = kept.map { it.originalIndex }
+        )
+        junctionTransitionModes.clear()
+        junctionTransitionModes.putAll(remappedModes)
+        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+
+        val isAllMuted = newClips.isNotEmpty() && newClips.all { (clipVolumes[it.id] ?: 1.0f) <= 0.0001f }
+        RenderStateStore.isMainTrackMuted = isAllMuted
+        ClipAudioContributor.isMainTrackMuted = isAllMuted
+
+        val prevCurrentMs = _uiState.value.currentMs
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
-        reconcileLayerItemsToProject(newProject, shiftDeltaUs = -clampedStart)
+        reconcileLayerItemsToProject(newProject, shiftDeltaUs = -plan.effectiveShiftStartUs)
         updateProject(newProject, recordUndo = false)
+
+        val newTotalMs = ProgramTimeline(newProject).total
+        val shiftedCurrentMs = (prevCurrentMs - usToMs(plan.effectiveShiftStartUs)).coerceIn(0L, maxOf(0L, newTotalMs))
+        previewEngine?.seekTo(shiftedCurrentMs)
+        _uiState.update {
+            it.copy(
+                currentMs = shiftedCurrentMs,
+                selectedClipIndex = null,
+                selectedJunctionIndex = null,
+                isMainTrackMuted = isAllMuted
+            )
+        }
         return true
     }
 
@@ -4259,6 +4276,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 project = newProject,
+                projectRevision = it.projectRevision + 1L,
                 currentMs = clampedMs,
                 canUndo = undoHistory.canUndo,
                 canRedo = undoHistory.canRedo

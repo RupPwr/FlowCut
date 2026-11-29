@@ -2,6 +2,9 @@ package com.flowcut.app.features.trim
 
 import com.flowcut.app.core.time.TimeMap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrimLogicTest {
@@ -59,5 +62,348 @@ class TrimLogicTest {
         assertEquals(3_000_000L, trimmed.outUs)
         assertEquals(3, trimmed.speedNum)
         assertEquals(2, trimmed.speedDen)
+    }
+
+    @Test
+    fun `clampTrimRange does not crash when maxSourceUs is smaller than minDurationUs`() {
+        val (inUs, outUs) = TrimLogic.clampTrimRange(
+            desiredInUs = 50_000L,
+            desiredOutUs = 80_000L,
+            maxSourceUs = 100_000L,
+            minDurationUs = 200_000L
+        )
+        assertEquals(0L, inUs)
+        assertEquals(100_000L, outUs)
+    }
+
+    @Test
+    fun `clampTrimRange handles zero or negative maxSourceUs safely`() {
+        val (inUs, outUs) = TrimLogic.clampTrimRange(
+            desiredInUs = 100_000L,
+            desiredOutUs = 500_000L,
+            maxSourceUs = 0L
+        )
+        assertEquals(0L, inUs)
+        assertEquals(0L, outUs)
+    }
+
+    @Test
+    fun `clampTrimRange enforces maxSpanUs cap`() {
+        val (inUs, outUs) = TrimLogic.clampTrimRange(
+            desiredInUs = 1_000_000L,
+            desiredOutUs = 9_000_000L,
+            maxSourceUs = 10_000_000L,
+            minDurationUs = 200_000L,
+            maxSpanUs = 5_000_000L
+        )
+        assertEquals(1_000_000L, inUs)
+        assertEquals(6_000_000L, outUs)
+    }
+
+    @Test
+    fun `createTrimmedTimeMap allows extending previously trimmed clip when maxSourceUs is provided`() {
+        val trimmedClipMap = TimeMap(inUs = 2_000_000L, outUs = 6_000_000L, speedNum = 1, speedDen = 1)
+        val extended = TrimLogic.createTrimmedTimeMap(
+            currentMap = trimmedClipMap,
+            clipDurationMs = 4_000L,
+            newInUs = 1_000_000L,
+            newOutUs = 9_000_000L,
+            maxSourceUs = 10_000_000L
+        )
+        assertEquals(1_000_000L, extended.inUs)
+        assertEquals(9_000_000L, extended.outUs)
+    }
+
+    @Test
+    fun `createTrimmedTimeMap enforces speed-adjusted minimum source span at 4x`() {
+        val fastMap = TimeMap(inUs = 0L, outUs = 10_000_000L, speedNum = 400, speedDen = 100)
+        val trimmed = TrimLogic.createTrimmedTimeMap(
+            currentMap = fastMap,
+            clipDurationMs = 2_500L,
+            newInUs = 1_000_000L,
+            newOutUs = 1_200_000L, // only 50ms timeline at 4x
+            maxSourceUs = 10_000_000L
+        )
+        assertEquals(1_000_000L, trimmed.inUs)
+        assertEquals(1_800_000L, trimmed.outUs)
+        assertEquals(200_000L, trimmed.timelineDurationUs())
+    }
+
+    @Test
+    fun `createTrimmedTimeMap preserves freeze frame invariant`() {
+        val freezeMap = TimeMap(inUs = 5_000_000L, outUs = 5_000_000L, speedNum = 0, speedDen = 100)
+        val trimmed = TrimLogic.createTrimmedTimeMap(
+            currentMap = freezeMap,
+            clipDurationMs = 3_000L,
+            newInUs = 0L,
+            newOutUs = 6_000_000L,
+            maxSourceUs = 30_000_000L
+        )
+        assertEquals(5_000_000L, trimmed.inUs)
+        assertEquals(5_000_000L, trimmed.outUs)
+        assertEquals(0, trimmed.speedNum)
+        assertEquals(100, trimmed.speedDen)
+    }
+
+    @Test
+    fun `resolveClipMaxSourceUs does not inflate slow-motion clip beyond natural media duration`() {
+        // 10s source clip at 0.5x has 20s timeline durationMs
+        val slowMap = TimeMap(inUs = 0L, outUs = 10_000_000L, speedNum = 50, speedDen = 100)
+        val resolved = TrimLogic.resolveClipMaxSourceUs(
+            initialMap = slowMap,
+            reportedNaturalUs = 10_000_000L,
+            clipDurationMs = 20_000L
+        )
+        assertEquals(10_000_000L, resolved)
+    }
+
+    @Test
+    fun `resolveClipMaxSourceUs returns 30s ceiling for freeze clips`() {
+        val freezeMap = TimeMap(inUs = 4_000_000L, outUs = 4_000_000L, speedNum = 0, speedDen = 100)
+        val resolved = TrimLogic.resolveClipMaxSourceUs(
+            initialMap = freezeMap,
+            reportedNaturalUs = 10_000_000L,
+            clipDurationMs = 3_000L
+        )
+        assertEquals(30_000_000L, resolved)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim returns null without crashing when timeline is shorter than min duration`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 150_000L,
+                currentMap = TimeMap(0L, 150_000L),
+                durationMs = 150L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 150_000L,
+            globalStartUs = 0L,
+            globalEndUs = 150_000L
+        )
+        assertNull(plan)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim clamps start near timeline end without crashing`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 5_000_000L,
+                currentMap = TimeMap(0L, 5_000_000L),
+                durationMs = 5_000L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 5_000_000L,
+            globalStartUs = 4_950_000L, // > totalUs - 200ms
+            globalEndUs = 5_000_000L
+        )
+        assertNotNull(plan)
+        assertEquals(4_800_000L, plan!!.clampedStartUs)
+        assertEquals(5_000_000L, plan.clampedEndUs)
+        assertEquals(1, plan.kept.size)
+        assertEquals(200L, plan.kept[0].newDurationMs)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim returns null on no-op full range`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 5_000_000L,
+                currentMap = TimeMap(0L, 5_000_000L),
+                durationMs = 5_000L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 5_000_000L,
+            globalStartUs = 0L,
+            globalEndUs = 5_000_000L
+        )
+        assertNull(plan)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim drops sub-minimum leading sliver and advances effectiveShiftStartUs`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 5_000_000L,
+                currentMap = TimeMap(0L, 5_000_000L),
+                durationMs = 5_000L
+            ),
+            GlobalTrimClipInput(
+                originalIndex = 1,
+                clipStartUs = 5_000_000L,
+                clipEndUs = 10_000_000L,
+                currentMap = TimeMap(0L, 5_000_000L),
+                durationMs = 5_000L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 10_000_000L,
+            globalStartUs = 4_950_000L, // leaves only 50ms sliver of clip 0
+            globalEndUs = 10_000_000L
+        )
+        assertNotNull(plan)
+        assertEquals(1, plan!!.kept.size)
+        assertEquals(1, plan.kept[0].originalIndex)
+        assertEquals(5_000L, plan.kept[0].newDurationMs)
+        assertEquals(5_000_000L, plan.effectiveShiftStartUs)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim preserves freeze frame invariant and non-1x speed bounds`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 2_000_000L,
+                currentMap = TimeMap(inUs = 3_000_000L, outUs = 3_000_000L, speedNum = 0, speedDen = 100),
+                durationMs = 2_000L
+            ),
+            GlobalTrimClipInput(
+                originalIndex = 1,
+                clipStartUs = 2_000_000L,
+                clipEndUs = 4_500_000L,
+                currentMap = TimeMap(inUs = 0L, outUs = 5_000_000L, speedNum = 200, speedDen = 100),
+                durationMs = 2_500L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 4_500_000L,
+            globalStartUs = 500_000L,
+            globalEndUs = 4_000_000L
+        )
+        assertNotNull(plan)
+        assertEquals(2, plan!!.kept.size)
+        val freezePlan = plan.kept[0]
+        assertEquals(3_000_000L, freezePlan.newInUs)
+        assertEquals(3_000_000L, freezePlan.newOutUs)
+        assertEquals(0, freezePlan.speedNum)
+        assertEquals(1_500L, freezePlan.newDurationMs)
+
+        val fastPlan = plan.kept[1]
+        assertEquals(0L, fastPlan.newInUs)
+        assertEquals(4_000_000L, fastPlan.newOutUs)
+        assertEquals(200, fastPlan.speedNum)
+        assertEquals(2_000L, fastPlan.newDurationMs)
+        assertTrue(fastPlan.newOutUs >= fastPlan.newInUs)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim fallback preserves freeze invariant when only slivers overlap`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 120_000L,
+                currentMap = TimeMap(inUs = 2_000_000L, outUs = 2_000_000L, speedNum = 0, speedDen = 100),
+                durationMs = 120L
+            ),
+            GlobalTrimClipInput(
+                originalIndex = 1,
+                clipStartUs = 120_000L,
+                clipEndUs = 250_000L,
+                currentMap = TimeMap(inUs = 4_000_000L, outUs = 4_000_000L, speedNum = 0, speedDen = 100),
+                durationMs = 130L
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 250_000L,
+            globalStartUs = 20_000L,
+            globalEndUs = 240_000L
+        )
+        assertNotNull(plan)
+        assertEquals(1, plan!!.kept.size)
+        assertEquals(1, plan.kept[0].originalIndex)
+        assertEquals(4_000_000L, plan.kept[0].newInUs)
+        assertEquals(4_000_000L, plan.kept[0].newOutUs)
+        assertEquals(200L, plan.kept[0].newDurationMs)
+    }
+
+    @Test
+    fun `remapJunctionModesForKeptClips preserves only consecutive surviving junctions`() {
+        val existing = mapOf(0 to 3, 1 to 7, 2 to 11, 3 to 15)
+        // Original clips 1, 2, and 4 survived -> junction 1->2 becomes index 0 (mode 7), 2->4 has no junction
+        val remapped = TrimLogic.remapJunctionModesForKeptClips(existing, listOf(1, 2, 4))
+        assertEquals(mapOf(0 to 7), remapped)
+    }
+
+    @Test
+    fun `buildFilmstripSlots distributes samples evenly across single clip`() {
+        val slots = TrimLogic.buildFilmstripSlots(
+            slotCount = 4,
+            maxSourceUs = 8_000_000L,
+            isGlobal = false,
+            isFreezeClip = false,
+            singleClipPath = "/tmp/a.mp4"
+        )
+        assertEquals(4, slots.size)
+        assertEquals(1_000_000L, slots[0].sourceTimeUs)
+        assertEquals(3_000_000L, slots[1].sourceTimeUs)
+        assertEquals(5_000_000L, slots[2].sourceTimeUs)
+        assertEquals(7_000_000L, slots[3].sourceTimeUs)
+        assertTrue(slots.all { it.path == "/tmp/a.mp4" })
+    }
+
+    @Test
+    fun `buildFilmstripSlots pins all slots to freeze timestamp for freeze clips`() {
+        val slots = TrimLogic.buildFilmstripSlots(
+            slotCount = 3,
+            maxSourceUs = 30_000_000L,
+            isGlobal = false,
+            isFreezeClip = true,
+            singleClipPath = "/tmp/freeze.mp4",
+            singleClipFreezeUs = 4_250_000L
+        )
+        assertEquals(3, slots.size)
+        assertTrue(slots.all { it.path == "/tmp/freeze.mp4" && it.sourceTimeUs == 4_250_000L })
+    }
+
+    @Test
+    fun `buildFilmstripSlots maps global timeline slots across multi-clip speeds`() {
+        val globalClips = listOf(
+            GlobalFilmstripClip(
+                path = "/tmp/c1.mp4",
+                startUs = 0L,
+                endUs = 2_000_000L,
+                map = TimeMap(inUs = 1_000_000L, outUs = 3_000_000L, speedNum = 1, speedDen = 1)
+            ),
+            GlobalFilmstripClip(
+                path = "/tmp/c2.mp4",
+                startUs = 2_000_000L,
+                endUs = 4_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 4_000_000L, speedNum = 200, speedDen = 100)
+            )
+        )
+        val slots = TrimLogic.buildFilmstripSlots(
+            slotCount = 2,
+            maxSourceUs = 4_000_000L,
+            isGlobal = true,
+            isFreezeClip = false,
+            singleClipPath = "",
+            globalClips = globalClips
+        )
+        assertEquals(2, slots.size)
+        // Slot 0 midpoint = 1.0s timeline -> clip 1 local 1.0s -> source 2.0s
+        assertEquals("/tmp/c1.mp4", slots[0].path)
+        assertEquals(2_000_000L, slots[0].sourceTimeUs)
+        // Slot 1 midpoint = 3.0s timeline -> clip 2 local 1.0s at 2x -> source 2.0s
+        assertEquals("/tmp/c2.mp4", slots[1].path)
+        assertEquals(2_000_000L, slots[1].sourceTimeUs)
     }
 }

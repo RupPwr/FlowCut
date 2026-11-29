@@ -25,13 +25,15 @@ object TrimCommands {
         clipIndex: Int,
         clip: Clip,
         newInUs: Long,
-        newOutUs: Long
+        newOutUs: Long,
+        maxSourceUs: Long? = null
     ): Command {
         val newMap = TrimLogic.createTrimmedTimeMap(
             currentMap = clip.map(),
             clipDurationMs = clip.durationMs,
             newInUs = newInUs,
-            newOutUs = newOutUs
+            newOutUs = newOutUs,
+            maxSourceUs = maxSourceUs
         )
         return SetTimeMapCommand(
             clipIndex = clipIndex,
