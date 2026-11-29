@@ -37,8 +37,6 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -55,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.timeline.SnapshotHolder
+import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -172,7 +171,7 @@ fun VolumeSheetUi(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                Slider(
+                FlowCutSlider(
                     value = sliderVolume,
                     onValueChange = { newVal ->
                         sliderVolume = newVal
@@ -180,7 +179,7 @@ fun VolumeSheetUi(
                         applyLive(newVal, isApplyToAll)
                     },
                     valueRange = 0f..2.0f,
-                    colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent, inactiveTrackColor = colors.borderStrong),
+                    valueLabel = "$percentageInt%",
                     modifier = Modifier.fillMaxWidth()
                 )
 

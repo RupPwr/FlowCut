@@ -69,8 +69,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -2128,7 +2126,7 @@ fun EditorScreen(
                                                 val topRightCenter = Offset(hLeft + handleBoxW, hTop)
                                                 if (selOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
                                                     drawCircle(
-                                                        color = Color(0xFFFF2D55),
+                                                        color = FlowCutAccentEnd,
                                                         radius = cornerBadgeRadius,
                                                         center = topRightCenter
                                                     )
@@ -2149,10 +2147,10 @@ fun EditorScreen(
                                                     )
                                                 }
 
-                                                // 3. Bottom-Left: Duplicate / Copy Button (❐) - Pink circle + overlapping squares
+                                                // 3. Bottom-Left: Duplicate / Copy Button (❐)
                                                 val bottomLeftCenter = Offset(hLeft, hTop + handleBoxH)
                                                 drawCircle(
-                                                    color = Color(0xFFFF2D55),
+                                                    color = FlowCutAccentEnd,
                                                     radius = cornerBadgeRadius,
                                                     center = bottomLeftCenter
                                                 )
@@ -2164,7 +2162,7 @@ fun EditorScreen(
                                                     style = Stroke(width = 1.2.dp.toPx())
                                                 )
                                                 drawRect(
-                                                    color = Color(0xFFFF2D55),
+                                                    color = FlowCutAccentEnd,
                                                     topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
                                                     size = Size(sqSize, sqSize)
                                                 )
@@ -2175,10 +2173,10 @@ fun EditorScreen(
                                                     style = Stroke(width = 1.2.dp.toPx())
                                                 )
 
-                                                // 4. Bottom-Right: 1-Finger Scale & Rotate Handle (⤡) - Pink circle + diagonal double arrow
+                                                // 4. Bottom-Right: 1-Finger Scale & Rotate Handle (⤡)
                                                 val bottomRightCenter = Offset(hLeft + handleBoxW, hTop + handleBoxH)
                                                 drawCircle(
-                                                    color = Color(0xFFFF2D55),
+                                                    color = FlowCutAccentEnd,
                                                     radius = cornerBadgeRadius,
                                                     center = bottomRightCenter
                                                 )
@@ -2223,10 +2221,10 @@ fun EditorScreen(
                                                     cap = StrokeCap.Round
                                                 )
 
-                                                // 5. Edge Midpoint: ONLY ONE Solid Red/Pink Handle Dot (●) on the RIGHT edge
+                                                // 5. Edge Midpoint: Solid Accent Handle Dot (●) on the RIGHT edge
                                                 val edgeDotRadius = 6.dp.toPx()
                                                 val edgeDotStroke = 1.dp.toPx()
-                                                val pinkDotColor = Color(0xFFFF2D55)
+                                                val pinkDotColor = FlowCutAccentEnd
                                                 val dotBorderColor = Color.White.copy(alpha = 0.5f)
 
                                                 // Right-Mid
@@ -3798,7 +3796,7 @@ private fun EditorTimelineCanvasHost(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                     contentDescription = "Clip Start",
-                                    tint = Color(0xFFFF2D55),
+                                    tint = FlowCutAccentEnd,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
@@ -3827,7 +3825,7 @@ private fun EditorTimelineCanvasHost(
                                 Icon(
                                     imageVector = Icons.Filled.FirstPage,
                                     contentDescription = "Video Start",
-                                    tint = Color(0xFFFF2D55),
+                                    tint = FlowCutAccentEnd,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
@@ -3851,7 +3849,7 @@ private fun EditorTimelineCanvasHost(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                                     contentDescription = "Clip End",
-                                    tint = Color(0xFFFF2D55),
+                                    tint = FlowCutAccentEnd,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
@@ -3880,7 +3878,7 @@ private fun EditorTimelineCanvasHost(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.LastPage,
                                     contentDescription = "Video End",
-                                    tint = Color(0xFFFF2D55),
+                                    tint = FlowCutAccentEnd,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
@@ -4183,7 +4181,7 @@ private fun TransportControlsRow(
         ) {
             Canvas(modifier = Modifier.size(24.dp)) {
                 val alpha = if (canKeyframe) 1f else 0.35f
-                val diamondColor = if (hasKeyframeAtPlayhead) Color(0xFFFF2D55).copy(alpha = alpha) else Color.White.copy(alpha = alpha)
+                val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
                 val badgeColor = diamondColor
 
                 val cx = size.width * 0.42f
@@ -4557,18 +4555,19 @@ private fun OverlayOpacitySheetHost(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Bottom
             ) {
                 Text(
                     text = "0%",
                     color = colors.textSecondary,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 7.dp)
                 )
 
                 Spacer(modifier = Modifier.width(12.dp))
 
-                Slider(
+                FlowCutSlider(
                     value = sliderOpacity,
                     onValueChange = { newOp ->
                         sliderOpacity = newOp
@@ -4582,11 +4581,7 @@ private fun OverlayOpacitySheetHost(
                         onWakeFrameDriver()
                     },
                     valueRange = 0.0f..1.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.surface2
-                    ),
+                    valueLabel = "${(sliderOpacity * 100f).roundToInt()}",
                     modifier = Modifier.weight(1f)
                 )
 
@@ -4596,7 +4591,8 @@ private fun OverlayOpacitySheetHost(
                     text = "100%",
                     color = colors.textSecondary,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 7.dp)
                 )
             }
         }
@@ -5445,7 +5441,7 @@ private fun EditorTopBar(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            Button(
+            FlowCutGradientButton(
                 onClick = {
                     if (!hasClips) {
                         Toast.makeText(context, "Add clips first", Toast.LENGTH_SHORT).show()
@@ -5453,10 +5449,6 @@ private fun EditorTopBar(
                         onExportButtonClick()
                     }
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent
-                ),
                 shape = RoundedCornerShape(8.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier.height(32.dp)

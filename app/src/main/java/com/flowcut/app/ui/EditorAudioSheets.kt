@@ -37,8 +37,6 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -851,18 +849,14 @@ internal fun AudioFadeSheet(
                     Text("Fade in", color = colors.textPrimary, fontSize = 14.sp)
                     Text(String.format(Locale.US, "%.1fs", fadeInSec), color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Slider(
+                FlowCutSlider(
                     value = fadeInSec,
                     onValueChange = {
                         fadeInSec = it
                         onUpdateFade((it * 1_000_000L).toLong(), (fadeOutSec * 1_000_000L).toLong())
                     },
                     valueRange = 0f..maxFadeSec,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.border
-                    )
+                    valueLabel = String.format(Locale.US, "%.1fs", fadeInSec)
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -876,18 +870,14 @@ internal fun AudioFadeSheet(
                     Text("Fade out", color = colors.textPrimary, fontSize = 14.sp)
                     Text(String.format(Locale.US, "%.1fs", fadeOutSec), color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Slider(
+                FlowCutSlider(
                     value = fadeOutSec,
                     onValueChange = {
                         fadeOutSec = it
                         onUpdateFade((fadeInSec * 1_000_000L).toLong(), (it * 1_000_000L).toLong())
                     },
                     valueRange = 0f..maxFadeSec,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.border
-                    )
+                    valueLabel = String.format(Locale.US, "%.1fs", fadeOutSec)
                 )
             }
         }
@@ -967,18 +957,14 @@ internal fun AudioVolumeSheet(
                     Text("${(volume * 100f).roundToInt()}%", color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
 
-                Slider(
+                FlowCutSlider(
                     value = volume,
                     onValueChange = {
                         volume = it
                         onUpdateVolume(it)
                     },
                     valueRange = 0.0f..2.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.border
-                    )
+                    valueLabel = "${(volume * 100f).roundToInt()}%"
                 )
 
                 Row(
@@ -1067,18 +1053,14 @@ internal fun AudioSpeedSheet(
                     Text(String.format(Locale.US, "%.1fx", speed), color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
 
-                Slider(
+                FlowCutSlider(
                     value = speed,
                     onValueChange = {
                         speed = it
                         onUpdateSpeed(it)
                     },
                     valueRange = 0.2f..4.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.border
-                    )
+                    valueLabel = String.format(Locale.US, "%.1fx", speed)
                 )
 
                 Row(

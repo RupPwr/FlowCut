@@ -37,8 +37,6 @@ import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +60,7 @@ import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.Project
 import com.flowcut.app.shared.TimeFormatters
+import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 import kotlin.math.abs
 
@@ -230,11 +229,15 @@ fun SpeedSheetUi(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(when {
-                                    isSelected -> colors.accent
-                                    isEnabled -> colors.surface2
-                                    else -> colors.surface2.copy(alpha = 0.4f)
-                                })
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.background(colors.accentGradient)
+                                    } else {
+                                        Modifier.background(
+                                            if (isEnabled) colors.surface2 else colors.surface2.copy(alpha = 0.4f)
+                                        )
+                                    }
+                                )
                                 .clickable(enabled = isEnabled) {
                                     hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val targetSpeed = preset.coerceAtMost(maxSpeed)
@@ -249,7 +252,7 @@ fun SpeedSheetUi(
                             Text(
                                 text = label,
                                 color = when {
-                                    isSelected -> Color.Black
+                                    isSelected -> Color.White
                                     isEnabled -> colors.textPrimary
                                     else -> colors.textSecondary.copy(alpha = 0.5f)
                                 },
@@ -263,7 +266,7 @@ fun SpeedSheetUi(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    Slider(
+                    FlowCutSlider(
                         value = SpeedLogic.speedToSlider(currentSpeed),
                         onValueChange = { sliderPos ->
                             val newSpeed = SpeedLogic.sliderToSpeed(sliderPos, maxSpeed)
@@ -276,7 +279,7 @@ fun SpeedSheetUi(
                             }
                         },
                         valueRange = 0.0f..1.0f,
-                        colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent, inactiveTrackColor = colors.surface2),
+                        valueLabel = "${TimeFormatters.formatSpeed(currentSpeed)}x",
                         modifier = Modifier.fillMaxWidth()
                     )
 

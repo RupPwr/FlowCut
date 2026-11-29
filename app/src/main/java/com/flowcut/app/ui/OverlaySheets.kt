@@ -101,8 +101,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -481,7 +479,7 @@ fun StickerPickerSheet(
 // ---------------------------------------------------------------------------
 // Design Constants for Text Tool Suite Sheets (Matches CapCut / Reference UI)
 // ---------------------------------------------------------------------------
-val PINK_RED_ACCENT = Color(0xFFFF2D55)
+val PINK_RED_ACCENT = FlowCutAccentEnd
 val DARK_SHEET_BG = Color(0xFF1C1C1E)
 val DARK_CARD_BG = Color(0xFF2B2B2E)
 val DARK_SURFACE_BORDER = Color(0xFF38383A)
@@ -848,14 +846,13 @@ fun TextColorSheet(
 
                                 // Continuous Rainbow Hue Slider
                                 Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(28.dp),
-                                    contentAlignment = Alignment.Center
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.BottomCenter
                                 ) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .padding(bottom = 10.dp)
                                             .height(10.dp)
                                             .clip(RoundedCornerShape(5.dp))
                                             .background(
@@ -867,7 +864,7 @@ fun TextColorSheet(
                                                 )
                                             )
                                     )
-                                    Slider(
+                                    FlowCutSlider(
                                         value = customHue,
                                         onValueChange = { h ->
                                             customHue = h
@@ -876,12 +873,9 @@ fun TextColorSheet(
                                             pickColor(rgb)
                                         },
                                         valueRange = 0f..360f,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = Color.White,
-                                            activeTrackColor = Color.Transparent,
-                                            inactiveTrackColor = Color.Transparent
-                                        )
+                                        valueLabel = "${customHue.roundToInt()}°",
+                                        showTrack = false,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
                                 }
 
@@ -953,16 +947,12 @@ fun TextColorSheet(
                         )
                     }
 
-                    Slider(
+                    FlowCutSlider(
                         value = currentSelectedAlpha,
                         onValueChange = { changeAlpha(it) },
                         valueRange = 0.0f..1.0f,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = PINK_RED_ACCENT,
-                            activeTrackColor = PINK_RED_ACCENT,
-                            inactiveTrackColor = Color(0xFF3A3A3C)
-                        )
+                        valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}",
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -1290,12 +1280,12 @@ fun TextFontSheet(
                             }
                         }
 
-                        // Pink (+) FAB
+                        // Blue Gradient (+) FAB
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .background(PINK_RED_ACCENT)
+                                .background(FlowCutAccentGradient)
                                 .clickable { onPickCustomFont() },
                             contentAlignment = Alignment.Center
                         ) {
@@ -1574,7 +1564,7 @@ fun TextAnimationSheet(
                             )
                         }
 
-                        Slider(
+                        FlowCutSlider(
                             value = currentDurSec,
                             onValueChange = { newSec ->
                                 val newUs = (newSec * 1_000_000L).toLong()
@@ -1586,12 +1576,8 @@ fun TextAnimationSheet(
                                 notifyChange()
                             },
                             valueRange = 0.1f..2.0f,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            )
+                            valueLabel = String.format(Locale.US, "%.1fs", currentDurSec),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     } else {
                         Spacer(modifier = Modifier.height(20.dp))
@@ -1819,19 +1805,15 @@ fun TextAdjustSheet(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    Slider(
+                    FlowCutSlider(
                         value = letterSpacing,
                         onValueChange = {
                             letterSpacing = it
                             notifyChange()
                         },
                         valueRange = -0.08f..1.40f,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = PINK_RED_ACCENT,
-                            activeTrackColor = PINK_RED_ACCENT,
-                            inactiveTrackColor = Color(0xFF3A3A3C)
-                        )
+                        valueLabel = "${(letterSpacing * 100).roundToInt()}",
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
@@ -1855,19 +1837,15 @@ fun TextAdjustSheet(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    Slider(
+                    FlowCutSlider(
                         value = lineSpacing,
                         onValueChange = {
                             lineSpacing = it
                             notifyChange()
                         },
                         valueRange = 0.55f..2.80f,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = PINK_RED_ACCENT,
-                            activeTrackColor = PINK_RED_ACCENT,
-                            inactiveTrackColor = Color(0xFF3A3A3C)
-                        )
+                        valueLabel = String.format(Locale.US, "%.1fx", lineSpacing),
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
@@ -1891,19 +1869,15 @@ fun TextAdjustSheet(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    Slider(
+                    FlowCutSlider(
                         value = textAlpha,
                         onValueChange = {
                             textAlpha = it
                             notifyChange()
                         },
                         valueRange = 0.0f..1.0f,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = PINK_RED_ACCENT,
-                            activeTrackColor = PINK_RED_ACCENT,
-                            inactiveTrackColor = Color(0xFF3A3A3C)
-                        )
+                        valueLabel = "${(textAlpha * 100).roundToInt()}",
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2200,27 +2174,24 @@ fun FilterSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = currentIntensity,
                             onValueChange = { newIntensity ->
                                 currentIntensity = newIntensity
                                 applyLive(selectedPresetId, newIntensity, isApplyToAll)
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -2228,7 +2199,9 @@ fun FilterSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
+                            modifier = Modifier
+                                .width(36.dp)
+                                .padding(bottom = 7.dp)
                         )
                     }
 
@@ -2449,27 +2422,24 @@ fun EffectSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = currentIntensity,
                             onValueChange = { newIntensity ->
                                 currentIntensity = newIntensity
                                 applyLive(selectedPresetId, newIntensity)
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -2477,7 +2447,9 @@ fun EffectSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
+                            modifier = Modifier
+                                .width(36.dp)
+                                .padding(bottom = 7.dp)
                         )
                     }
 
@@ -2641,27 +2613,25 @@ fun PipMaskSheet(
                     if (selectedMaskType > 0) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.Bottom
                         ) {
                             Text(
                                 text = "Feather",
                                 color = Color.White.copy(alpha = 0.8f),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                modifier = Modifier.width(60.dp)
+                                modifier = Modifier
+                                    .width(60.dp)
+                                    .padding(bottom = 7.dp)
                             )
-                            Slider(
+                            FlowCutSlider(
                                 value = feather / 0.5f,
                                 onValueChange = { norm ->
                                     feather = norm * 0.5f
                                     notifyChange()
                                 },
                                 valueRange = 0f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = PINK_RED_ACCENT,
-                                    activeTrackColor = PINK_RED_ACCENT,
-                                    inactiveTrackColor = Color(0xFF3A3A3C)
-                                ),
+                                valueLabel = "${(feather / 0.5f * 100f).roundToInt()}",
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
@@ -2669,7 +2639,9 @@ fun PipMaskSheet(
                                 color = PINK_RED_ACCENT,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(42.dp)
+                                modifier = Modifier
+                                    .width(42.dp)
+                                    .padding(bottom = 7.dp)
                             )
                         }
                         Spacer(modifier = Modifier.height(10.dp))
@@ -2927,67 +2899,67 @@ fun PipCropSheet(
 
                     // 4 Sliders (Left, Top, Right, Bottom)
                     // Left Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Left", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        Slider(
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                        Text("Left", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                        FlowCutSlider(
                             value = cropLeft,
                             onValueChange = { v ->
                                 cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
                                 notifyChange()
                             },
                             valueRange = 0f..0.92f,
-                            colors = SliderDefaults.colors(thumbColor = PINK_RED_ACCENT, activeTrackColor = PINK_RED_ACCENT, inactiveTrackColor = Color(0xFF3A3A3C)),
+                            valueLabel = "${(cropLeft * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${(cropLeft * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
+                        Text("${(cropLeft * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
                     }
 
                     // Top Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Top", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        Slider(
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                        Text("Top", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                        FlowCutSlider(
                             value = cropTop,
                             onValueChange = { v ->
                                 cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
                                 notifyChange()
                             },
                             valueRange = 0f..0.92f,
-                            colors = SliderDefaults.colors(thumbColor = PINK_RED_ACCENT, activeTrackColor = PINK_RED_ACCENT, inactiveTrackColor = Color(0xFF3A3A3C)),
+                            valueLabel = "${(cropTop * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${(cropTop * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
+                        Text("${(cropTop * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
                     }
 
                     // Right Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Right", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        Slider(
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                        Text("Right", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                        FlowCutSlider(
                             value = 1.0f - cropRight,
                             onValueChange = { trim ->
                                 cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
                                 notifyChange()
                             },
                             valueRange = 0f..0.92f,
-                            colors = SliderDefaults.colors(thumbColor = PINK_RED_ACCENT, activeTrackColor = PINK_RED_ACCENT, inactiveTrackColor = Color(0xFF3A3A3C)),
+                            valueLabel = "${((1.0f - cropRight) * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${((1.0f - cropRight) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
+                        Text("${((1.0f - cropRight) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
                     }
 
                     // Bottom Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Bottom", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        Slider(
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                        Text("Bottom", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                        FlowCutSlider(
                             value = 1.0f - cropBottom,
                             onValueChange = { trim ->
                                 cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
                                 notifyChange()
                             },
                             valueRange = 0f..0.92f,
-                            colors = SliderDefaults.colors(thumbColor = PINK_RED_ACCENT, activeTrackColor = PINK_RED_ACCENT, inactiveTrackColor = Color(0xFF3A3A3C)),
+                            valueLabel = "${((1.0f - cropBottom) * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${((1.0f - cropBottom) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
+                        Text("${((1.0f - cropBottom) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
                     }
                 }
             }
@@ -3131,26 +3103,22 @@ fun PipCutoutSheet(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Intensity Slider (Threshold: 0.0f..0.8f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Intensity",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp)
+                            modifier = Modifier.width(68.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = threshold / 0.8f,
                             onValueChange = { norm ->
                                 threshold = norm * 0.8f
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(threshold / 0.8f * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -3158,33 +3126,29 @@ fun PipCutoutSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp)
+                            modifier = Modifier.width(42.dp).padding(bottom = 7.dp)
                         )
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     // Edge Feather Slider (Blend: 0.01f..0.4f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Feather",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp)
+                            modifier = Modifier.width(68.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = (blend - 0.01f) / 0.39f,
                             onValueChange = { norm ->
                                 blend = 0.01f + norm * 0.39f
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -3192,7 +3156,7 @@ fun PipCutoutSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp)
+                            modifier = Modifier.width(42.dp).padding(bottom = 7.dp)
                         )
                     }
                 }
@@ -3301,26 +3265,22 @@ fun OverlayAdjustSheet(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // 1. Opacity Slider (0.0f..1.0f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Opacity",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
+                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = opacity,
                             onValueChange = {
                                 opacity = it
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(opacity * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -3328,112 +3288,100 @@ fun OverlayAdjustSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
+                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
                         )
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val bDisplay = (brightness * 100f).roundToInt()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Brightness",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
+                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = (brightness + 0.5f),
                             onValueChange = { norm ->
                                 brightness = norm - 0.5f
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = if (bDisplay > 0) "+$bDisplay" else "$bDisplay",
                             modifier = Modifier.weight(1f)
                         )
-                        val bDisplay = (brightness * 100f).roundToInt()
                         Text(
                             text = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
+                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
                         )
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Contrast",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
+                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = (contrast - 0.5f) / 1.3f,
                             onValueChange = { norm ->
                                 contrast = 0.5f + norm * 1.3f
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = if (cDisplay > 0) "+$cDisplay" else "$cDisplay",
                             modifier = Modifier.weight(1f)
                         )
-                        val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
                         Text(
                             text = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
+                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
                         )
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = "Saturation",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
+                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = saturation / 2.0f,
                             onValueChange = { norm ->
                                 saturation = norm * 2.0f
                                 notifyChange()
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = if (sDisplay > 0) "+$sDisplay" else "$sDisplay",
                             modifier = Modifier.weight(1f)
                         )
-                        val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
                         Text(
                             text = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
+                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
                         )
                     }
                 }
@@ -3651,7 +3599,7 @@ fun AutoCaptionsSheet(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    Button(
+                    FlowCutGradientButton(
                         onClick = {
                             if (canGenerate) {
                                 if (onGenerateFromText != null) {
@@ -3667,11 +3615,7 @@ fun AutoCaptionsSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PINK_RED_ACCENT,
-                            disabledContainerColor = Color(0xFF3A3A3C)
-                        )
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
                             text = when {
@@ -3869,15 +3813,11 @@ fun MosaicSheet(
                     )
                 }
 
-                Slider(
+                FlowCutSlider(
                     value = intensity,
                     onValueChange = { notifyChange(style, it, feather) },
                     valueRange = 0.10f..1.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = DARK_SURFACE_BORDER
-                    ),
+                    valueLabel = "${(intensity * 100).roundToInt()}",
                     modifier = Modifier.fillMaxWidth()
                 )
 
@@ -3904,15 +3844,11 @@ fun MosaicSheet(
                     )
                 }
 
-                Slider(
+                FlowCutSlider(
                     value = feather,
                     onValueChange = { notifyChange(style, intensity, it) },
                     valueRange = 0.0f..0.3f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = DARK_SURFACE_BORDER
-                    ),
+                    valueLabel = "$featherDisplay",
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -4684,7 +4620,7 @@ fun TransitionSheet(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                Slider(
+                FlowCutSlider(
                     value = durSec,
                     onValueChange = { newSec ->
                         val newMs = (newSec * 1000f).toLong().coerceIn(100L, maxDurationMs)
@@ -4692,12 +4628,8 @@ fun TransitionSheet(
                     },
                     valueRange = 0.1f..maxSec,
                     enabled = selectedMode > 0,
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = DARK_SURFACE_BORDER
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(36.dp)
+                    valueLabel = String.format(java.util.Locale.US, "%.1fs", durSec),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -4912,8 +4844,8 @@ fun ClipAdjustSheet(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                // Smooth Pink Slider
-                Slider(
+                // Custom Blue Gradient Slider
+                FlowCutSlider(
                     value = currentPercent,
                     onValueChange = { newVal ->
                         val updated = when (selectedParamIndex) {
@@ -4928,12 +4860,8 @@ fun ClipAdjustSheet(
                         onAdjustChanged(updated)
                     },
                     valueRange = paramRange,
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = DARK_SURFACE_BORDER
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(36.dp)
+                    valueLabel = displayValue,
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -5027,17 +4955,14 @@ fun ClipAdjustSheet(
                         )
                     }
 
-                    Button(
+                    FlowCutGradientButton(
                         onClick = {
                             onApplyToAll(adjust)
                         },
                         modifier = Modifier
                             .weight(1.3f)
                             .height(40.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PINK_RED_ACCENT
-                        )
+                        shape = RoundedCornerShape(8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,

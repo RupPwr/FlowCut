@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,6 +32,8 @@ import androidx.compose.ui.unit.sp
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.shared.TimeFormatters
+import com.flowcut.app.ui.FlowCutGradientButton
+import com.flowcut.app.ui.FlowCutGradientProgressBar
 import com.flowcut.app.ui.FlowCutTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,9 +81,8 @@ fun ExportSheetUi(
                         TextButton(onClick = onDismiss) {
                             Text(text = "Cancel", color = colors.textSecondary, fontSize = 14.sp)
                         }
-                        Button(
-                            onClick = onStartExport,
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+                        FlowCutGradientButton(
+                            onClick = onStartExport
                         ) {
                             Text(text = "Start export", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         }
@@ -93,10 +93,9 @@ fun ExportSheetUi(
                     Text(text = "Exporting...", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
                     Spacer(modifier = Modifier.height(16.dp))
                     val percent = ExportLogic.progressToPercent(state.progress)
-                    LinearProgressIndicator(
-                        progress = { state.progress },
+                    FlowCutGradientProgressBar(
+                        progress = state.progress,
                         modifier = Modifier.fillMaxWidth().height(6.dp),
-                        color = colors.accent,
                         trackColor = colors.borderStrong
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -132,9 +131,8 @@ fun ExportSheetUi(
                         TextButton(onClick = onDismiss) {
                             Text(text = "Close", color = colors.textSecondary, fontSize = 14.sp)
                         }
-                        Button(
-                            onClick = onShare,
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+                        FlowCutGradientButton(
+                            onClick = onShare
                         ) {
                             Text(text = "Share", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         }
@@ -152,9 +150,8 @@ fun ExportSheetUi(
                         TextButton(onClick = onDismiss) {
                             Text(text = "Close", color = colors.textSecondary, fontSize = 14.sp)
                         }
-                        Button(
-                            onClick = onStartExport,
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+                        FlowCutGradientButton(
+                            onClick = onStartExport
                         ) {
                             Text(text = "Try again", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         }

@@ -7,12 +7,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -73,7 +70,7 @@ fun DurationSheet(
 
             // Slider: min 0.3, max = maxDuration, step 0.1 s
             val steps = ((maxSec - minSec) / 0.1f).roundToInt() - 1
-            Slider(
+            FlowCutSlider(
                 value = sliderValue,
                 onValueChange = { newVal ->
                     val rounded = (newVal * 10f).roundToInt() / 10f
@@ -86,16 +83,12 @@ fun DurationSheet(
                 },
                 valueRange = minSec..maxSec,
                 steps = if (steps > 0) steps else 0,
-                colors = SliderDefaults.colors(
-                    thumbColor = colors.accent,
-                    activeTrackColor = colors.accent,
-                    inactiveTrackColor = colors.borderStrong
-                )
+                valueLabel = "${formattedSec}s"
             )
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Buttons: left "Remove transition" (danger text button), right "Done" (filled button)
+            // Buttons: left "Remove transition" (danger text button), right "Done" (gradient filled button)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -115,12 +108,9 @@ fun DurationSheet(
                     )
                 }
 
-                Button(
+                FlowCutGradientButton(
                     onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.onAccent
-                    )
+                    shape = RoundedCornerShape(20.dp)
                 ) {
                     Text(
                         text = "Done",

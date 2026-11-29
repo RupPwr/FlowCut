@@ -26,8 +26,6 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -264,30 +262,27 @@ fun OpacitySheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Bottom
                 ) {
                     Text(
                         text = "0%",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(bottom = 7.dp)
                     )
 
                     Spacer(modifier = Modifier.width(12.dp))
 
-                    Slider(
+                    FlowCutSlider(
                         value = sliderOpacity,
                         onValueChange = { newVal ->
                             sliderOpacity = newVal
                             applyLive(newVal, isApplyToAll)
                         },
                         valueRange = 0.0f..1.0f,
-                        modifier = Modifier.weight(1f),
-                        colors = SliderDefaults.colors(
-                            thumbColor = colors.accent,
-                            activeTrackColor = colors.accent,
-                            inactiveTrackColor = colors.surface2
-                        )
+                        valueLabel = "$percentageInt",
+                        modifier = Modifier.weight(1f)
                     )
 
                     Spacer(modifier = Modifier.width(12.dp))
@@ -296,7 +291,8 @@ fun OpacitySheet(
                         text = "100%",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(bottom = 7.dp)
                     )
                 }
             }

@@ -38,8 +38,6 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 import kotlin.math.roundToInt
 
@@ -217,14 +216,20 @@ fun AdjustSheetUi(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.BottomCenter) {
                     if (selectedTool.isBipolar) {
-                        Box(modifier = Modifier.width(2.dp).height(14.dp).background(colors.border, RoundedCornerShape(1.dp)))
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .width(2.dp)
+                                .height(14.dp)
+                                .background(colors.border, RoundedCornerShape(1.dp))
+                        )
                     }
 
                     var lastSnappedZero by remember(selectedTool) { mutableStateOf(false) }
 
-                    Slider(
+                    FlowCutSlider(
                         value = currentUiValue.toFloat(),
                         onValueChange = { newVal ->
                             val snappedVal = if (selectedTool.isBipolar) {
@@ -251,7 +256,7 @@ fun AdjustSheetUi(
                             applyLive(newAdjust, isApplyToAll)
                         },
                         valueRange = if (selectedTool.isBipolar) -50f..50f else 0f..100f,
-                        colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent, inactiveTrackColor = colors.borderStrong),
+                        valueLabel = if (selectedTool.isBipolar && currentUiValue > 0) "+$currentUiValue" else "$currentUiValue",
                         modifier = Modifier.fillMaxWidth()
                     )
                 }

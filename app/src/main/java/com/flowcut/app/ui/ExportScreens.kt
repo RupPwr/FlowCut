@@ -36,15 +36,10 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -243,7 +238,7 @@ fun ExportConfigSheet(
                     fontWeight = FontWeight.Bold
                 )
 
-                Button(
+                FlowCutGradientButton(
                     onClick = {
                         if (isSupported) {
                             onStartExport(currentResolution, currentFps, targetBitrateBps)
@@ -252,12 +247,7 @@ fun ExportConfigSheet(
                     enabled = isSupported,
                     modifier = Modifier.height(34.dp),
                     shape = RoundedCornerShape(17.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PINK_RED_ACCENT,
-                        disabledContainerColor = PINK_RED_ACCENT.copy(alpha = 0.38f),
-                        disabledContentColor = Color.White.copy(alpha = 0.38f)
-                    )
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Check,
@@ -295,19 +285,15 @@ fun ExportConfigSheet(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Slider(
+                FlowCutSlider(
                     value = resolutionIndex,
                     onValueChange = { newVal ->
                         resolutionIndex = newVal
                     },
                     valueRange = 0f..4f,
                     steps = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = Color(0xFF262833)
-                    )
+                    valueLabel = currentResolutionLabel,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -354,19 +340,15 @@ fun ExportConfigSheet(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Slider(
+                FlowCutSlider(
                     value = fpsIndex,
                     onValueChange = { newVal ->
                         fpsIndex = newVal
                     },
                     valueRange = 0f..4f,
                     steps = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = Color(0xFF262833)
-                    )
+                    valueLabel = "$currentFps",
+                    modifier = Modifier.fillMaxWidth()
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -413,19 +395,15 @@ fun ExportConfigSheet(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Slider(
+                FlowCutSlider(
                     value = qualityIndex,
                     onValueChange = { newVal ->
                         qualityIndex = newVal
                     },
                     valueRange = 0f..4f,
                     steps = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = PINK_RED_ACCENT,
-                        activeTrackColor = PINK_RED_ACCENT,
-                        inactiveTrackColor = Color(0xFF262833)
-                    )
+                    valueLabel = currentQualityLabel,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -778,14 +756,13 @@ fun ExportScreen(
             ) {
                 when (state) {
                     is ExportState.Exporting -> {
-                        LinearProgressIndicator(
-                            progress = { progress },
+                        FlowCutGradientProgressBar(
+                            progress = progress,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = PINK_RED_ACCENT,
-                            trackColor = Color(0xFF262833)
+                                .height(6.dp),
+                            trackColor = Color(0xFF262833),
+                            shape = RoundedCornerShape(3.dp)
                         )
 
                         Text(
@@ -829,15 +806,12 @@ fun ExportScreen(
 
                         Spacer(modifier = Modifier.height(4.dp))
 
-                        Button(
+                        FlowCutGradientButton(
                             onClick = onShareExport,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PINK_RED_ACCENT
-                            )
+                            shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Share,
@@ -888,15 +862,12 @@ fun ExportScreen(
 
                         Spacer(modifier = Modifier.height(4.dp))
 
-                        Button(
+                        FlowCutGradientButton(
                             onClick = onRetryExport,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PINK_RED_ACCENT
-                            )
+                            shape = RoundedCornerShape(12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,

@@ -1641,7 +1641,7 @@ private fun MosaicToolbarContent(
     onDeleteOverlayClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val accentColor = Color(0xFFFF2D55)
+    val accentColor = colors.accent
 
     Row(
         modifier = Modifier

@@ -151,11 +151,7 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        colors = listOf(Color(0xFFFF2D55), Color(0xFFFF6B35))
-                                    )
-                                ),
+                                .background(colors.accentGradient),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -206,11 +202,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(Color(0xFFFF2D55), Color(0xFFFF5E3A))
-                            )
-                        )
+                        .background(colors.accentGradient)
                         .clickable { onNewProjectClick() }
                         .padding(horizontal = 20.dp, vertical = 24.dp)
                 ) {

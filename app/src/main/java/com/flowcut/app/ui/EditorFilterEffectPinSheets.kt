@@ -30,8 +30,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -252,27 +250,24 @@ internal fun FilterPinLayerSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = currentIntensity,
                             onValueChange = { newIntensity ->
                                 currentIntensity = newIntensity
                                 applyLive(selectedPresetId, newIntensity)
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -280,7 +275,9 @@ internal fun FilterPinLayerSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
+                            modifier = Modifier
+                                .width(36.dp)
+                                .padding(bottom = 7.dp)
                         )
                     }
 
@@ -508,27 +505,24 @@ internal fun EffectPinLayerSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(bottom = 7.dp)
                         )
-                        Slider(
+                        FlowCutSlider(
                             value = currentIntensity,
                             onValueChange = { newIntensity ->
                                 currentIntensity = newIntensity
                                 applyLive(selectedPresetId, newIntensity)
                             },
                             valueRange = 0f..1f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PINK_RED_ACCENT,
-                                activeTrackColor = PINK_RED_ACCENT,
-                                inactiveTrackColor = Color(0xFF3A3A3C)
-                            ),
+                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
                         Text(
@@ -536,7 +530,9 @@ internal fun EffectPinLayerSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
+                            modifier = Modifier
+                                .width(36.dp)
+                                .padding(bottom = 7.dp)
                         )
                     }
 

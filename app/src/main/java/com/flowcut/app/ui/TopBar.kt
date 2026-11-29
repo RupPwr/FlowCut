@@ -60,12 +60,8 @@ fun TopBar(
         )
 
         // Right: Export button
-        Button(
+        FlowCutGradientButton(
             onClick = onExportClick,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = colors.accent,
-                contentColor = colors.onAccent
-            ),
             shape = RoundedCornerShape(8.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
             modifier = Modifier

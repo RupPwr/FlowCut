@@ -1,6 +1,17 @@
 package com.flowcut.app.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -8,7 +19,28 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+
+/**
+ * Primary FlowCut Blue Accent Gradient (Left to Right / 90°).
+ */
+val FlowCutAccentStart = Color(0xFF0251C0)
+val FlowCutAccentEnd = Color(0xFF297CE8)
+
+val FlowCutAccentGradient: Brush = Brush.horizontalGradient(
+    colors = listOf(FlowCutAccentStart, FlowCutAccentEnd)
+)
+
+val FlowCutAccentGradientDisabled: Brush = Brush.horizontalGradient(
+    colors = listOf(FlowCutAccentStart.copy(alpha = 0.38f), FlowCutAccentEnd.copy(alpha = 0.38f))
+)
 
 @Immutable
 data class FlowCutColors(
@@ -21,6 +53,9 @@ data class FlowCutColors(
     val border: Color,
     val borderStrong: Color,
     val accent: Color,
+    val accentStart: Color = FlowCutAccentStart,
+    val accentEnd: Color = FlowCutAccentEnd,
+    val accentGradient: Brush = FlowCutAccentGradient,
     val onAccent: Color,
     val bgAccent: Color,
     val danger: Color
@@ -41,9 +76,12 @@ val LightColors = FlowCutColors(
     textMuted = Color(0xFF8C8B94),
     border = Color(0x26141416),
     borderStrong = Color(0x40141416),
-    accent = Color(0xFFFF2D55),
+    accent = FlowCutAccentStart,
+    accentStart = FlowCutAccentStart,
+    accentEnd = FlowCutAccentEnd,
+    accentGradient = FlowCutAccentGradient,
     onAccent = Color(0xFFFFFFFF),
-    bgAccent = Color(0xFFFFE5EB),
+    bgAccent = Color(0xFFE5F0FF),
     danger = Color(0xFFDC2626)
 )
 
@@ -56,9 +94,12 @@ val DarkColors = FlowCutColors(
     textMuted = Color(0xFF71717A),
     border = Color(0x24FFFFFF),
     borderStrong = Color(0x3DFFFFFF),
-    accent = Color(0xFFFF2D55),
+    accent = FlowCutAccentEnd,
+    accentStart = FlowCutAccentStart,
+    accentEnd = FlowCutAccentEnd,
+    accentGradient = FlowCutAccentGradient,
     onAccent = Color(0xFFFFFFFF),
-    bgAccent = Color(0x2EFF2D55),
+    bgAccent = Color(0x2E297CE8),
     danger = Color(0xFFEF4444)
 )
 
@@ -90,6 +131,66 @@ object FlowCutTheme {
         get() = LocalFlowCutColors.current
 }
 
+/**
+ * Primary filled button styled with the FlowCut Blue Accent Gradient (#0251C0 -> #297CE8, Left to Right).
+ */
+@Composable
+fun FlowCutGradientButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = RoundedCornerShape(8.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    val brush = if (enabled) FlowCutAccentGradient else FlowCutAccentGradientDisabled
+    val contentColor = if (enabled) Color.White else Color.White.copy(alpha = 0.38f)
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(brush = brush, shape = shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(contentPadding),
+        contentAlignment = Alignment.Center
+    ) {
+        CompositionLocalProvider(LocalContentColor provides contentColor) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                content = content
+            )
+        }
+    }
+}
+
+/**
+ * Horizontal progress bar filled with the FlowCut Blue Accent Gradient (#0251C0 -> #297CE8, Left to Right).
+ */
+@Composable
+fun FlowCutGradientProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+    trackColor: Color = Color(0xFF262833),
+    shape: Shape = RoundedCornerShape(50)
+) {
+    val clamped = progress.coerceIn(0f, 1f)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(trackColor, shape)
+    ) {
+        if (clamped > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(clamped)
+                    .fillMaxHeight()
+                    .background(FlowCutAccentGradient, shape)
+            )
+        }
+    }
+}
+
 @Composable
 fun FlowCutTheme(
     darkTheme: Boolean = true,
@@ -119,4 +220,3 @@ fun FlowCutTheme(
         )
     }
 }
-

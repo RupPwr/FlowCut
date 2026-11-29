@@ -489,12 +489,12 @@ fun TimelineCanvas(
     val clipCellDividerColor = remember { Color(0x2EFFFFFF) }
     val clipSprocketColor = remember { Color(0x55FFFFFF) }
     val clipBorderColor = remember { Color(0xFF34495E) }
-    val junctionBgColor = remember { Color(0xFFFF2D55) }
+    val junctionBgColor = remember { Color(0xFF297CE8) }
     val junctionNoneColor = remember { Color(0xFF1E1F26) }
-    val junctionSelectedColor = remember { Color(0xFFFF2D55) }
+    val junctionSelectedColor = remember { Color(0xFF297CE8) }
     val junctionCharcoalBg = remember { Color(0xFF1E1F26) }
-    val junctionActivePinkBg = remember { Color(0xFFFF2D55) }
-    val playheadColor = remember { Color(0xFFFF2D55) }
+    val junctionActivePinkBg = remember { Color(0xFF297CE8) }
+    val playheadColor = remember { Color(0xFF297CE8) }
     val whiteColor = remember { Color.White }
     val chevronColor = remember { Color(0xFF141414) }
     val junctionBoxBorderColor = remember { Color(0x33000000) }
@@ -513,7 +513,7 @@ fun TimelineCanvas(
     val pipTileDstSize = remember(pipExpandedLaneHeightPx) { IntSize(pipExpandedLaneHeightPx.toInt(), pipExpandedLaneHeightPx.toInt()) }
     val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val pipGripColor = remember { Color(0xFF141414) }
-    val colorPinkAddBtn = remember { Color(0xFFFF2D55) }
+    val colorPinkAddBtn = remember { Color(0xFF297CE8) }
     val colorCoverCardBg = remember { Color(0xFF1E1E24) }
     val colorSoundBarBg = remember { Color(0xFF1F1F24) }
 
@@ -610,7 +610,7 @@ fun TimelineCanvas(
     val soundBarPath = remember { Path() }
 
     val keyframeDiamondPath = remember { Path() }
-    val keyframeDiamondFillColor = remember { Color(0xFFFF2D55) }
+    val keyframeDiamondFillColor = remember { Color(0xFF297CE8) }
     val keyframeDiamondStrokeColor = remember { Color.White }
     val keyframeDiamondStroke = remember(density) { Stroke(width = 1.2f * density) }
     val keyframeGlowStroke = remember(density) { Stroke(width = 2.2f * density) }

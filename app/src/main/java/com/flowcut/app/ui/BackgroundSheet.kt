@@ -32,8 +32,6 @@ import androidx.compose.material.icons.filled.NotInterested
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -254,7 +252,10 @@ fun BackgroundSheet(
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (isApplyToAll) colors.accent else colors.surface2)
+                                .then(
+                                    if (isApplyToAll) Modifier.background(colors.accentGradient)
+                                    else Modifier.background(colors.surface2)
+                                )
                                 .clickable {
                                     isApplyToAll = !isApplyToAll
                                     hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -266,13 +267,13 @@ fun BackgroundSheet(
                             Icon(
                                 imageVector = Icons.Default.DoneAll,
                                 contentDescription = "Apply to All",
-                                tint = if (isApplyToAll) Color.Black else colors.textSecondary,
+                                tint = if (isApplyToAll) colors.onAccent else colors.textSecondary,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "All",
-                                color = if (isApplyToAll) Color.Black else colors.textSecondary,
+                                color = if (isApplyToAll) colors.onAccent else colors.textSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -399,7 +400,7 @@ fun BackgroundSheet(
                                 currentBackground.blurLevel.coerceIn(0f, 1f)
                             }
 
-                            Slider(
+                            FlowCutSlider(
                                 value = sliderVal,
                                 onValueChange = { newVal ->
                                     val newBg = if (newVal <= 0.005f) {
@@ -414,11 +415,7 @@ fun BackgroundSheet(
                                     applyLive(newBg, isApplyToAll)
                                 },
                                 valueRange = 0.0f..1.0f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = colors.accent,
-                                    activeTrackColor = colors.accent,
-                                    inactiveTrackColor = colors.borderStrong
-                                ),
+                                valueLabel = "$percentInt",
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
