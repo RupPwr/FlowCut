@@ -1833,6 +1833,7 @@ fun EditorScreen(
                 currentPlayheadUs <= (selectedAudioItem.endUs - 200_000L)
 
             val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem
+            val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
 
             Box(modifier = Modifier.fillMaxWidth()) {
                 BottomToolbar(
@@ -1981,7 +1982,7 @@ fun EditorScreen(
                     frameDriver.wake()
                 },
                 onSplitClick = onSplitClick ?: {
-                    if (isTextToolbarActive) {
+                    if (isTextToolbarMode) {
                         val textItem = resolveTextOverlayOrToast()
                         if (textItem != null) {
                             val playheadUs = playbackController.playhead.timeUs
@@ -2024,13 +2025,14 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    if (isTextToolbarActive) {
+                    if (isTextToolbarMode) {
                         val textItem = resolveTextOverlayOrToast()
                         if (textItem != null) {
                             activeTextOverlayId = textItem.id
                             isVolumeSheetVisible = false
                             isSpeedSheetVisible = false
                             isAdjustSheetVisible = false
+                            isOverlayAdjustSheetVisible = false
                             isBackgroundSheetVisible = false
                             isTrimSheetVisible = false
                             isOpacitySheetVisible = false
@@ -2101,13 +2103,14 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    if (isTextToolbarActive) {
+                    if (isTextToolbarMode) {
                         val textItem = resolveTextOverlayOrToast()
                         if (textItem != null) {
                             activeTextOverlayId = textItem.id
                             isVolumeSheetVisible = false
                             isSpeedSheetVisible = false
                             isAdjustSheetVisible = false
+                            isOverlayAdjustSheetVisible = false
                             isBackgroundSheetVisible = false
                             isTrimSheetVisible = false
                             isOpacitySheetVisible = false
@@ -2126,7 +2129,7 @@ fun EditorScreen(
                     }
                 },
                 onCopyClick = {
-                    if (isTextToolbarActive) {
+                    if (isTextToolbarMode) {
                         val textItem = resolveTextOverlayOrToast()
                         if (textItem != null) {
                             resolvedViewModel?.copySelectedOverlay()
@@ -2168,7 +2171,7 @@ fun EditorScreen(
                         }
                     }
                 },
-                onDeleteClipClick = if (isTextToolbarActive) {
+                onDeleteClipClick = if (isTextToolbarMode) {
                     {
                         val textItem = resolveTextOverlayOrToast()
                         if (textItem != null) {
