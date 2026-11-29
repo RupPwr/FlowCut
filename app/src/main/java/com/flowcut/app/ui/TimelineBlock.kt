@@ -114,7 +114,7 @@ fun TimelineBlock(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(224.dp)
+            .height(260.dp)
             .pointerInput(density) {
                 detectHorizontalDragGestures(
                     onDragStart = {

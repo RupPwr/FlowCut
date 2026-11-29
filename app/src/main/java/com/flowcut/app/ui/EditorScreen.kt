@@ -2916,7 +2916,7 @@ private fun EditorTimelineCanvasHost(
     modifier: Modifier = Modifier
 ) {
     val colors = FlowCutTheme.colors
-    val timelineHeight = 224.dp
+    val timelineHeight = 260.dp
 
     var showOverlayTrimMenu by remember { mutableStateOf(false) }
     var trimMenuTargetOverlayId by remember { mutableStateOf<String?>(null) }
@@ -4163,7 +4163,7 @@ private fun TextAndStickerSheetsHost(
             val origAlign = remember(targetId) { textItem.textAlign }
             val origLetter = remember(targetId) { textItem.letterSpacing }
             val origLine = remember(targetId) { textItem.lineSpacing }
-            val origAlpha = remember(targetId) { textItem.textAlpha }
+            val origAlpha = remember(targetId) { textItem.transform.opacity }
             val origBold = remember(targetId) { textItem.isBold }
             val origItalic = remember(targetId) { textItem.isItalic }
             val origUnderline = remember(targetId) { textItem.isUnderline }
@@ -4173,7 +4173,7 @@ private fun TextAndStickerSheetsHost(
                 initialTextAlign = textItem.textAlign,
                 initialLetterSpacing = textItem.letterSpacing,
                 initialLineSpacing = textItem.lineSpacing,
-                initialTextAlpha = textItem.textAlpha,
+                initialTextAlpha = textItem.transform.opacity,
                 initialIsBold = textItem.isBold,
                 initialIsItalic = textItem.isItalic,
                 initialIsUnderline = textItem.isUnderline,

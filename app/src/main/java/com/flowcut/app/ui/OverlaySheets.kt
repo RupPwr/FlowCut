@@ -1605,10 +1605,10 @@ private fun AnimationGridBox(
 }
 
 /**
- * 4. TextAdjustSheet (Matches Screenshot 4):
- * - Top bar: Alignment icons (Left, Center, Right) with pink active tint.
- * - 3 Pink sliders: Character (-0.05f..0.5f), Line (0.7f..2.0f), Opacity (0.0f..1.0f).
- * - 4 Format toggle buttons: B, I, U, AA.
+ * 4. TextAdjustSheet:
+ * - Compact edge-to-edge layout matching Font, Color, and Animation sheets.
+ * - Top: Text Alignment options (Left, Center, Right) + 3 sliders in order (Line, Character, Opacity).
+ * - Bottom: 4 Formatting toggle buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA).
  */
 @Composable
 fun TextAdjustSheet(
@@ -1654,239 +1654,260 @@ fun TextAdjustSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
         ) {
-            // Header Row (Close ✕, Title, Done ✓)
-            Row(
+            // Compact Header Row (Close ✕ | Adjust Title | Done ✓)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .height(36.dp)
             ) {
-                IconButton(onClick = onCancel) {
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 Text(
                     text = "Adjust",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
                 )
 
                 IconButton(
                     onClick = {
                         onDone(textAlign, letterSpacing, lineSpacing, textAlpha, isBold, isItalic, isUnderline, isUppercase)
-                    }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(36.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Done",
                         tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
+            // Top Section: Text Alignment (Left, Center, Right) + 3 Sliders (Line, Character, Opacity)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
-                    // Top Row: Alignment Icons (Left, Center, Right)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val aligns = listOf(
-                            0 to Icons.AutoMirrored.Filled.FormatAlignLeft,
-                            1 to Icons.Default.FormatAlignCenter,
-                            2 to Icons.AutoMirrored.Filled.FormatAlignRight
-                        )
-                        aligns.forEach { (alignVal, icon) ->
-                            val isSelected = textAlign == alignVal
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(38.dp)
-                                    .clickable {
-                                        textAlign = alignVal
-                                        notifyChange()
-                                    },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected) PINK_RED_ACCENT else Color.Transparent
-                                )
+                // Alignment Options Row (Left | Center | Right)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val aligns = listOf(
+                        Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
+                        Triple(1, "Center", Icons.Default.FormatAlignCenter),
+                        Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
+                    )
+                    aligns.forEach { (alignVal, alignLabel, icon) ->
+                        val isSelected = textAlign == alignVal
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clickable {
+                                    textAlign = alignVal
+                                    notifyChange()
+                                },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = "Align",
-                                        tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = alignLabel,
+                                    tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = alignLabel,
+                                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
                             }
                         }
                     }
+                }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Slider 1: Character Spacing (-0.05f..0.5f)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Character",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "${(letterSpacing * 100).toInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                // 1. Line Slider
+                AdjustInlineSliderRow(
+                    label = "Line",
+                    value = lineSpacing,
+                    valueRange = 0.55f..2.80f,
+                    valueText = String.format(Locale.US, "%.1fx", lineSpacing),
+                    onValueChange = {
+                        lineSpacing = it
+                        notifyChange()
                     }
-                    FlowCutSlider(
-                        value = letterSpacing,
-                        onValueChange = {
-                            letterSpacing = it
-                            notifyChange()
-                        },
-                        valueRange = -0.08f..1.40f,
-                        valueLabel = "${(letterSpacing * 100).roundToInt()}",
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                )
 
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Slider 2: Line Spacing (0.55f..2.80f)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Line",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.1fx", lineSpacing),
-                            color = PINK_RED_ACCENT,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                // 2. Character Slider
+                AdjustInlineSliderRow(
+                    label = "Character",
+                    value = letterSpacing,
+                    valueRange = -0.08f..1.40f,
+                    valueText = "${(letterSpacing * 100).roundToInt()}%",
+                    onValueChange = {
+                        letterSpacing = it
+                        notifyChange()
                     }
-                    FlowCutSlider(
-                        value = lineSpacing,
-                        onValueChange = {
-                            lineSpacing = it
-                            notifyChange()
-                        },
-                        valueRange = 0.55f..2.80f,
-                        valueLabel = String.format(Locale.US, "%.1fx", lineSpacing),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                )
 
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    // Slider 3: Opacity (0.0f..1.0f)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Opacity",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "${(textAlpha * 100).toInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                // 3. Opacity Slider
+                AdjustInlineSliderRow(
+                    label = "Opacity",
+                    value = textAlpha,
+                    valueRange = 0.0f..1.0f,
+                    valueText = "${(textAlpha * 100).roundToInt()}%",
+                    onValueChange = {
+                        textAlpha = it
+                        notifyChange()
                     }
-                    FlowCutSlider(
-                        value = textAlpha,
-                        onValueChange = {
-                            textAlpha = it
-                            notifyChange()
-                        },
-                        valueRange = 0.0f..1.0f,
-                        valueLabel = "${(textAlpha * 100).roundToInt()}",
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                )
+            }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-                    // Format Toggle Buttons: B, I, U, AA
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val toggles = listOf(
-                            "B" to isBold,
-                            "I" to isItalic,
-                            "U" to isUnderline,
-                            "AA" to isUppercase
-                        )
-                        toggles.forEachIndexed { idx, (label, active) ->
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(36.dp)
-                                    .clickable {
-                                        when (idx) {
-                                            0 -> isBold = !isBold
-                                            1 -> isItalic = !isItalic
-                                            2 -> isUnderline = !isUnderline
-                                            3 -> isUppercase = !isUppercase
-                                        }
-                                        notifyChange()
-                                    },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (active) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (active) PINK_RED_ACCENT else Color.Transparent
-                                )
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        color = if (active) PINK_RED_ACCENT else Color.White,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (active || idx == 0) FontWeight.Bold else FontWeight.Medium,
-                                        fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
-                                        textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
-                                    )
+            // Bottom Section: 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val toggles = listOf(
+                    Triple("B", "Bold", isBold),
+                    Triple("I", "Italic", isItalic),
+                    Triple("U", "Underline", isUnderline),
+                    Triple("AA", "Uppercase", isUppercase)
+                )
+                toggles.forEachIndexed { idx, (symbol, caption, active) ->
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .clickable {
+                                when (idx) {
+                                    0 -> isBold = !isBold
+                                    1 -> isItalic = !isItalic
+                                    2 -> isUnderline = !isUnderline
+                                    3 -> isUppercase = !isUppercase
                                 }
-                            }
+                                notifyChange()
+                            },
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (active) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                        border = BorderStroke(
+                            width = if (active) 1.5.dp else 0.75.dp,
+                            color = if (active) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                text = symbol,
+                                color = if (active) PINK_RED_ACCENT else Color.White,
+                                fontSize = if (idx == 3) 14.sp else 15.sp,
+                                lineHeight = 17.sp,
+                                fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
+                                fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = caption,
+                                color = if (active) PINK_RED_ACCENT else Color.White.copy(alpha = 0.65f),
+                                fontSize = 9.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun AdjustInlineSliderRow(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.82f),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(62.dp)
+        )
+        FlowCutSlider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            valueLabel = valueText,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = valueText,
+            color = PINK_RED_ACCENT,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(40.dp)
+        )
     }
 }
 
