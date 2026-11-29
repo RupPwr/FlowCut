@@ -245,8 +245,7 @@ fun BottomToolbar(
                             onSplitClick = onSplitClick,
                             onDeleteClipClick = onDeleteClipClick,
                             onOpacityClick = onOpacityClick,
-                            onCopyClick = onCopyClick,
-                            onCaptionsClick = onCaptionsClick
+                            onCopyClick = onCopyClick
                         )
                     }
                     ToolbarMode.S3_STICKER -> {
@@ -1108,8 +1107,7 @@ private fun TextToolbarContent(
     onSplitClick: () -> Unit,
     onDeleteClipClick: (() -> Unit)?,
     onOpacityClick: () -> Unit,
-    onCopyClick: () -> Unit,
-    onCaptionsClick: () -> Unit = {}
+    onCopyClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
             Row(
@@ -1171,34 +1169,6 @@ private fun TextToolbarContent(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "Add text",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 1b. Captions Action
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onCaptionsClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Subtitles,
-                            contentDescription = "CAPTIONS",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "CAPTIONS",
                             color = colors.textPrimary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,

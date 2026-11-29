@@ -25,6 +25,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -931,9 +934,10 @@ fun TextColorSheet(
 }
 
 /**
- * 2. TextFontSheet (Matches Screenshot 2):
- * - Vertical list of fonts rendered in actual Typeface at 20sp.
- * - Bottom bar: RECENT and FONTS tabs, plus pink (+) FAB for .ttf/.otf document picker.
+ * 2. TextFontSheet:
+ * - Compact 4-column vertical grid where each font is rendered inside its own balanced box.
+ * - Maximizes visible font count with tight spacing and zero unused bottom chrome.
+ * - Includes compact (+ Add) custom .ttf/.otf font import action in the header.
  */
 @Composable
 fun TextFontSheet(
@@ -948,18 +952,38 @@ fun TextFontSheet(
 ) {
     var selectedFontName by remember { mutableStateOf(initialFontName) }
     var selectedCustomPath by remember { mutableStateOf(initialCustomFontPath) }
-    var selectedTab by remember { mutableIntStateOf(1) } // 0: RECENT, 1: FONTS
+
+    LaunchedEffect(initialFontName, initialCustomFontPath) {
+        selectedFontName = initialFontName
+        selectedCustomPath = initialCustomFontPath
+    }
 
     val builtInPresets = remember {
         listOf(
-            FontPreset("Roboto-Medium", "Roboto Medium", "The quick brown fox jumps", android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)),
-            FontPreset("PermanentMarker", "Permanent Marker", "FlowCut Creative Video", android.graphics.Typeface.create("casual", android.graphics.Typeface.NORMAL)),
-            FontPreset("BEBAS", "Bebas Bold", "HEADLINE BLOCK TITLE", android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)),
-            FontPreset("Aileron", "Aileron Light", "Clean Modern Aesthetic", android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL)),
-            FontPreset("Roboto-Thin", "Roboto Thin", "Minimal Elegance", android.graphics.Typeface.create("sans-serif-thin", android.graphics.Typeface.NORMAL)),
-            FontPreset("Serif-Bold", "Serif Bold", "Classic Editorial Type", android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD)),
-            FontPreset("Monospace", "Monospace Code", "0123456789 ABCDEF", android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.NORMAL))
+            FontPreset("Roboto-Medium", "Roboto", "Aa", android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)),
+            FontPreset("Roboto-Black", "Heavy", "Aa", android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.NORMAL)),
+            FontPreset("BEBAS", "Bebas", "AA", android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)),
+            FontPreset("Condensed", "Narrow", "Aa", android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.NORMAL)),
+            FontPreset("Aileron", "Aileron", "Aa", android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)),
+            FontPreset("Roboto-Thin", "Thin", "Aa", android.graphics.Typeface.create("sans-serif-thin", android.graphics.Typeface.NORMAL)),
+            FontPreset("Roboto-Italic", "Slant", "Aa", android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.ITALIC)),
+            FontPreset("SmallCaps", "Caps", "Aa", android.graphics.Typeface.create("sans-serif-smallcaps", android.graphics.Typeface.NORMAL)),
+            FontPreset("Serif-Bold", "Serif Bold", "Aa", android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD)),
+            FontPreset("Serif-Classic", "Classic", "Aa", android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.NORMAL)),
+            FontPreset("Serif-Italic", "Editorial", "Aa", android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.ITALIC)),
+            FontPreset("PermanentMarker", "Marker", "Aa", android.graphics.Typeface.create("casual", android.graphics.Typeface.NORMAL)),
+            FontPreset("Cursive", "Script", "Aa", android.graphics.Typeface.create("cursive", android.graphics.Typeface.NORMAL)),
+            FontPreset("Monospace", "Mono", "Aa", android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.NORMAL)),
+            FontPreset("Mono-Bold", "Code", "Aa", android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)),
+            FontPreset("Slab-Mono", "Typewriter", "Aa", android.graphics.Typeface.create("serif-monospace", android.graphics.Typeface.NORMAL))
         )
+    }
+
+    val validCustomFonts = remember(customFonts) {
+        customFonts.mapNotNull { path ->
+            val file = File(path)
+            if (file.exists()) path to file.nameWithoutExtension else null
+        }
     }
 
     fun selectBuiltin(preset: FontPreset) {
@@ -984,221 +1008,200 @@ fun TextFontSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
         ) {
-            // Header Row (Close ✕, Title, Done ✓)
-            Row(
+            // Compact Header Row (Close ✕ | Font Title | + Import & Done ✓)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .height(36.dp)
             ) {
-                IconButton(onClick = onCancel) {
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 Text(
                     text = "Font",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
                 )
 
-                IconButton(
-                    onClick = {
-                        onDone(selectedFontName, selectedCustomPath)
-                    }
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Scrollable vertical list of fonts filling available Large sheet height
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                        // Custom fonts (if any)
-                        customFonts.forEach { customPath ->
-                            val file = File(customPath)
-                            if (file.exists()) {
-                                val fontName = file.nameWithoutExtension
-                                val isSelected = selectedCustomPath == customPath
-                                val customTf = remember(customPath) {
-                                    try {
-                                        android.graphics.Typeface.createFromFile(file)
-                                    } catch (_: Exception) {
-                                        android.graphics.Typeface.DEFAULT
-                                    }
-                                }
-
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { selectCustom(customPath) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.15f) else DARK_CARD_BG,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isSelected) PINK_RED_ACCENT else Color.Transparent
-                                    )
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = fontName,
-                                                color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = "Custom Imported Font",
-                                                color = Color.White.copy(alpha = 0.85f),
-                                                fontSize = 20.sp,
-                                                fontFamily = FontFamily(customTf)
-                                            )
-                                        }
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = "Selected",
-                                                tint = PINK_RED_ACCENT,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Built-in presets
-                        builtInPresets.forEach { preset ->
-                            val isSelected = selectedFontName == preset.id && selectedCustomPath.isEmpty()
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { selectBuiltin(preset) },
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.15f) else DARK_CARD_BG,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected) PINK_RED_ACCENT else Color.Transparent
-                                )
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = preset.displayName,
-                                            color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.6f),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = preset.previewText,
-                                            color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                            fontSize = 20.sp,
-                                            fontFamily = FontFamily(preset.typeface)
-                                        )
-                                    }
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = "Selected",
-                                            tint = PINK_RED_ACCENT,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Bottom Row: [RECENT | FONTS] Tabs + Pink (+) FAB for custom .ttf/.otf
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    Surface(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clickable { onPickCustomFont() },
+                        shape = RoundedCornerShape(7.dp),
+                        color = DARK_CARD_BG,
+                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf("RECENT", "FONTS").forEachIndexed { idx, tabTitle ->
-                                val isTabSelected = selectedTab == idx
-                                Surface(
-                                    modifier = Modifier
-                                        .height(36.dp)
-                                        .clickable { selectedTab = idx },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isTabSelected) PINK_RED_ACCENT else Color.Transparent
-                                    )
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = tabTitle,
-                                            color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.6f),
-                                            fontSize = 12.sp,
-                                            fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Blue Gradient (+) FAB
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .background(FlowCutAccentGradient)
-                                .clickable { onPickCustomFont() },
-                            contentAlignment = Alignment.Center
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Add,
                                 contentDescription = "Import Font (.ttf, .otf)",
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
+                                tint = PINK_RED_ACCENT,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Import",
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
+
+                    IconButton(
+                        onClick = { onDone(selectedFontName, selectedCustomPath) },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Done",
+                            tint = PINK_RED_ACCENT,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // 4-Column Vertical Grid filling the full available bottom sheet height
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(
+                    items = validCustomFonts,
+                    key = { (path, _) -> "custom:$path" }
+                ) { (customPath, fontName) ->
+                    val isSelected = selectedCustomPath == customPath
+                    val customTf = remember(customPath) {
+                        try {
+                            android.graphics.Typeface.createFromFile(File(customPath))
+                        } catch (_: Exception) {
+                            android.graphics.Typeface.DEFAULT
+                        }
+                    }
+
+                    FontGridBox(
+                        previewGlyph = "Aa",
+                        displayName = fontName,
+                        typeface = customTf,
+                        isSelected = isSelected,
+                        onClick = { selectCustom(customPath) }
+                    )
+                }
+
+                items(
+                    items = builtInPresets,
+                    key = { preset -> "builtin:${preset.id}" }
+                ) { preset ->
+                    val isSelected = selectedFontName == preset.id && selectedCustomPath.isEmpty()
+
+                    FontGridBox(
+                        previewGlyph = preset.previewText,
+                        displayName = preset.displayName,
+                        typeface = preset.typeface,
+                        isSelected = isSelected,
+                        onClick = { selectBuiltin(preset) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FontGridBox(
+    previewGlyph: String,
+    displayName: String,
+    typeface: android.graphics.Typeface,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(58.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 0.75.dp,
+            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+        ) {
+            if (isSelected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = PINK_RED_ACCENT,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(12.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = previewGlyph,
+                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                    fontSize = 18.sp,
+                    lineHeight = 20.sp,
+                    fontFamily = FontFamily(typeface),
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = displayName,
+                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }

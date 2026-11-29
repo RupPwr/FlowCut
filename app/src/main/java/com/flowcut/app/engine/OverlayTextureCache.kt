@@ -378,13 +378,27 @@ class OverlayTextureCache(
             }
         }
 
+        val boldStyle = if (isItalic) Typeface.BOLD_ITALIC else Typeface.BOLD
+        val italicStyle = if (isBold) Typeface.BOLD_ITALIC else Typeface.ITALIC
+
         return when (fontName.lowercase()) {
             "permanentmarker", "marker", "casual" -> Typeface.create("casual", style)
-            "bebas", "condensed" -> Typeface.create("sans-serif-condensed", if (isBold) Typeface.BOLD else style)
+            "bebas", "bebas-bold" -> Typeface.create("sans-serif-condensed", boldStyle)
+            "condensed" -> Typeface.create("sans-serif-condensed", style)
+            "condensed-light" -> Typeface.create("sans-serif-condensed-light", style)
             "aileron" -> Typeface.create("sans-serif", style)
-            "roboto-thin", "thin" -> Typeface.create("sans-serif-light", style)
-            "serif-bold", "serif" -> Typeface.create(Typeface.SERIF, if (isBold) Typeface.BOLD else style)
+            "roboto-thin", "thin" -> Typeface.create("sans-serif-thin", style)
+            "roboto-light", "light" -> Typeface.create("sans-serif-light", style)
+            "roboto-black", "heavy" -> Typeface.create("sans-serif-black", style)
+            "roboto-italic", "slant" -> Typeface.create("sans-serif", italicStyle)
+            "serif-bold" -> Typeface.create(Typeface.SERIF, boldStyle)
+            "serif-classic", "serif" -> Typeface.create(Typeface.SERIF, style)
+            "serif-italic", "editorial" -> Typeface.create(Typeface.SERIF, italicStyle)
             "monospace", "mono" -> Typeface.create(Typeface.MONOSPACE, style)
+            "mono-bold" -> Typeface.create(Typeface.MONOSPACE, boldStyle)
+            "slab-mono", "typewriter" -> Typeface.create("serif-monospace", style)
+            "cursive", "script" -> Typeface.create("cursive", style)
+            "smallcaps", "caps" -> Typeface.create("sans-serif-smallcaps", style)
             else -> Typeface.create("sans-serif-medium", style)
         }
     }
