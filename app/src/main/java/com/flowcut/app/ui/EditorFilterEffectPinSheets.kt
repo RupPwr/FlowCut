@@ -133,47 +133,17 @@ internal fun FilterPinLayerSheet(
         }
     }
 
-    Dialog(
-        onDismissRequest = handleClose,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
     ) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .imePadding(),
-            contentAlignment = Alignment.BottomCenter
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) { handleClose() }
-            )
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) {},
-                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-                color = DARK_SHEET_BG,
-                tonalElevation = 8.dp,
-                shadowElevation = 16.dp,
-                border = BorderStroke(0.5.dp, DARK_SURFACE_BORDER)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 16.dp)
-                ) {
                     // Top Actions Row
                     Row(
                         modifier = Modifier
@@ -342,8 +312,6 @@ internal fun FilterPinLayerSheet(
                             }
                         }
                     }
-                }
-            }
         }
     }
 }
@@ -425,47 +393,17 @@ internal fun EffectPinLayerSheet(
         }
     }
 
-    Dialog(
-        onDismissRequest = handleClose,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
     ) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .imePadding(),
-            contentAlignment = Alignment.BottomCenter
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 10.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) { handleClose() }
-            )
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) {},
-                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-                color = DARK_SHEET_BG,
-                tonalElevation = 8.dp,
-                shadowElevation = 16.dp,
-                border = BorderStroke(0.5.dp, DARK_SURFACE_BORDER)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 16.dp)
-                ) {
                     // Top Actions Row
                     Row(
                         modifier = Modifier
@@ -595,8 +533,6 @@ internal fun EffectPinLayerSheet(
                             }
                         }
                     }
-                }
-            }
         }
     }
 }

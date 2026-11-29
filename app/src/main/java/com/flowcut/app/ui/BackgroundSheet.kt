@@ -188,34 +188,17 @@ fun BackgroundSheet(
         }
     }
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.BottomCenter
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
     ) {
-        // Scrim above sheet: dismisses without modifying project on outside tap
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { handleClose() }
-        )
-
-        // Bottom Sheet Panel anchored at the bottom
-        Surface(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars),
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface1,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 10.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 12.dp)
-            ) {
                 // Header Row: Close ✕ | "Background" | Apply to All | Done ✓
                 Row(
                     modifier = Modifier
@@ -526,7 +509,6 @@ fun BackgroundSheet(
                         }
                     }
                 }
-            }
         }
     }
 }

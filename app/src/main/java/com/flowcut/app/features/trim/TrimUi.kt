@@ -51,6 +51,8 @@ import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.engine.FrameDriver
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.shared.TimeFormatters
+import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutTheme
 
 @Composable
@@ -156,29 +158,18 @@ fun TrimSheetUi(
     }
 
     val trackMarginDp = 28.dp
-    Box(modifier = modifier.fillMaxSize()) {
-        Box(
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
+    ) {
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { handleClose() }
-        )
-
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(top = 10.dp, bottom = 16.dp)
-            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -233,7 +224,6 @@ fun TrimSheetUi(
                     Text(text = "0:00.0", color = colors.textSecondary, fontSize = 11.sp)
                     Text(text = TimeFormatters.formatDurationUs(maxSourceUs), color = colors.textSecondary, fontSize = 11.sp)
                 }
-            }
         }
     }
 }

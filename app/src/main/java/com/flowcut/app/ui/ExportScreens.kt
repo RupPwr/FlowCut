@@ -196,26 +196,22 @@ fun ExportConfigSheet(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(Color(0xFF14151C), RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-            .border(
-                BorderStroke(1.dp, Color(0xFF262833)),
-                RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-            )
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+    BackHandler { onDismiss() }
+
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
-            // Top Header: Cancel (✕), Title ("Export Settings"), and Done / "Export" button in #FF2D55
+            // Top Header: Cancel (✕), Title ("Export Settings"), and Export button
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().height(44.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -264,6 +260,16 @@ fun ExportConfigSheet(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
 
             // Slider 1 — Resolution (Quality)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -494,6 +500,7 @@ fun ExportConfigSheet(
             }
 
             Spacer(modifier = Modifier.height(4.dp))
+            }
         }
     }
 }

@@ -60,6 +60,8 @@ import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.Project
 import com.flowcut.app.shared.TimeFormatters
+import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 import kotlin.math.abs
@@ -134,20 +136,12 @@ fun SpeedSheetUi(
         }
     }
 
-    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { handleClose() }
-        )
-
-        Surface(
-            modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars),
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface1,
-            border = BorderStroke(0.5.dp, colors.border)
-        ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 12.dp)) {
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 8.dp, bottom = 10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -289,7 +283,6 @@ fun SpeedSheetUi(
                         }
                     }
                 }
-            }
         }
     }
 }

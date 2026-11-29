@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -75,37 +77,17 @@ internal fun CoverSelectionSheet(
 ) {
     val colors = FlowCutTheme.colors
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -196,8 +178,7 @@ internal fun CoverSelectionSheet(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
-            }
+                Spacer(modifier = Modifier.height(8.dp))
         }
     }
 }
@@ -264,53 +245,40 @@ internal fun AudioSoundsSheet(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Sound Collection",
+                    color = colors.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp)
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Sound Collection",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
 
                 beats.forEach { beat ->
                     Row(
@@ -412,53 +380,40 @@ internal fun AudioEffectsSheet(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Sound Effects",
+                    color = colors.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp)
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Sound Effects",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
 
                 effects.chunked(2).forEach { rowFxs ->
                     Row(
@@ -600,46 +555,26 @@ internal fun AudioVoiceRecordSheet(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {
-                    if (isRecording) {
-                        try { activeRecorder?.stop() } catch (_: Exception) {}
-                        try { activeRecorder?.release() } catch (_: Exception) {}
-                        activeRecorder = null
-                        recordFile?.delete()
-                    }
-                    onDismiss()
-                }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = {
+            if (isRecording) {
+                try { activeRecorder?.stop() } catch (_: Exception) {}
+                try { activeRecorder?.release() } catch (_: Exception) {}
+                activeRecorder = null
+                recordFile?.delete()
+            }
+            onDismiss()
+        },
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -768,8 +703,7 @@ internal fun AudioVoiceRecordSheet(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
+                Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
@@ -785,37 +719,17 @@ internal fun AudioFadeSheet(
     var fadeInSec by remember(item.id) { mutableFloatStateOf((item.fadeInUs / 1_000_000f).coerceIn(0f, maxFadeSec)) }
     var fadeOutSec by remember(item.id) { mutableFloatStateOf((item.fadeOutUs / 1_000_000f).coerceIn(0f, maxFadeSec)) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -879,7 +793,6 @@ internal fun AudioFadeSheet(
                     valueRange = 0f..maxFadeSec,
                     valueLabel = String.format(Locale.US, "%.1fs", fadeOutSec)
                 )
-            }
         }
     }
 }
@@ -893,37 +806,17 @@ internal fun AudioVolumeSheet(
     val colors = FlowCutTheme.colors
     var volume by remember(item.id) { mutableFloatStateOf(item.volume) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -975,7 +868,6 @@ internal fun AudioVolumeSheet(
                     Text("100%", color = colors.textSecondary, fontSize = 11.sp)
                     Text("200%", color = colors.textSecondary, fontSize = 11.sp)
                 }
-            }
         }
     }
 }
@@ -989,37 +881,17 @@ internal fun AudioSpeedSheet(
     val colors = FlowCutTheme.colors
     var speed by remember(item.id) { mutableFloatStateOf(item.speed) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
-
-        Surface(
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = onDismiss,
+        scrimColor = Color.Black.copy(alpha = 0.45f)
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(20.dp)
-            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1072,7 +944,6 @@ internal fun AudioSpeedSheet(
                     Text("2.0x", color = colors.textSecondary, fontSize = 11.sp)
                     Text("4.0x", color = colors.textSecondary, fontSize = 11.sp)
                 }
-            }
         }
     }
 }

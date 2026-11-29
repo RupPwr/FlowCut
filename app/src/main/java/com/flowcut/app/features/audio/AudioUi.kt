@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -37,7 +39,6 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -53,6 +54,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.timeline.SnapshotHolder
+import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 
@@ -138,39 +141,43 @@ fun VolumeSheetUi(
     val percentageInt = AudioLogic.volumeToPercentage(sliderVolume)
     val isClipMuted = sliderVolume <= 0.0001f
 
-    Box(modifier = modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier.fillMaxSize().clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { handleClose() }
-        )
-
-        Surface(
-            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) {},
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 12.dp, start = 16.dp, end = 16.dp)
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(top = 10.dp, bottom = 20.dp, start = 16.dp, end = 16.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(modifier = Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    IconButton(onClick = handleClose) {
-                        Icon(imageVector = Icons.Default.Close, contentDescription = "Discard volume and close", tint = colors.textPrimary, modifier = Modifier.size(24.dp))
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                        Text(text = "Volume", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(text = "$percentageInt%", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    }
-
-                    IconButton(onClick = handleDone) {
-                        Icon(imageVector = Icons.Default.Check, contentDescription = "Commit volume", tint = colors.accent, modifier = Modifier.size(24.dp))
-                    }
+                IconButton(onClick = handleClose, modifier = Modifier.size(36.dp)) {
+                    Icon(imageVector = Icons.Default.Close, contentDescription = "Discard volume and close", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(text = "Volume", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(text = "$percentageInt%", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
 
+                IconButton(onClick = handleDone, modifier = Modifier.size(36.dp)) {
+                    Icon(imageVector = Icons.Default.Check, contentDescription = "Commit volume", tint = colors.accent, modifier = Modifier.size(22.dp))
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.Center
+            ) {
                 FlowCutSlider(
                     value = sliderVolume,
                     onValueChange = { newVal ->
@@ -189,13 +196,13 @@ fun VolumeSheetUi(
                     Text(text = "200%", color = colors.textSecondary, fontSize = 11.sp)
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(
                         modifier = Modifier
-                            .weight(1f).height(44.dp).clip(RoundedCornerShape(8.dp))
-                            .background(if (isClipMuted) colors.surface2 else colors.surface1)
+                            .weight(1f).height(40.dp).clip(RoundedCornerShape(8.dp))
+                            .background(if (isClipMuted) colors.surface2 else colors.surface0)
                             .border(width = 1.dp, color = if (isClipMuted) colors.danger else colors.border, shape = RoundedCornerShape(8.dp))
                             .clickable {
                                 if (isClipMuted) {
@@ -219,8 +226,8 @@ fun VolumeSheetUi(
 
                     Box(
                         modifier = Modifier
-                            .weight(1f).height(44.dp).clip(RoundedCornerShape(8.dp))
-                            .background(if (isApplyToAll) colors.accent.copy(alpha = 0.15f) else colors.surface1)
+                            .weight(1f).height(40.dp).clip(RoundedCornerShape(8.dp))
+                            .background(if (isApplyToAll) colors.accent.copy(alpha = 0.15f) else colors.surface0)
                             .border(width = 1.dp, color = if (isApplyToAll) colors.accent else colors.border, shape = RoundedCornerShape(8.dp))
                             .clickable {
                                 isApplyToAll = !isApplyToAll

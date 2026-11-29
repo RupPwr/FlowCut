@@ -8,20 +8,21 @@
  */
 package com.flowcut.app.features.export
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,11 +33,12 @@ import androidx.compose.ui.unit.sp
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.shared.TimeFormatters
+import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutGradientButton
 import com.flowcut.app.ui.FlowCutGradientProgressBar
 import com.flowcut.app.ui.FlowCutTheme
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportSheetUi(
     state: ExportState,
@@ -48,31 +50,30 @@ fun ExportSheetUi(
 ) {
     val colors = FlowCutTheme.colors
     val isExporting = state is ExportState.Exporting
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { !isExporting }
-    )
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!isExporting) onDismiss() },
-        sheetState = sheetState,
-        containerColor = colors.surface0
+    BackHandler(enabled = !isExporting) { onDismiss() }
+
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = { if (!isExporting) onDismiss() }
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 12.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.Center
         ) {
             when (state) {
                 is ExportState.Ready -> {
                     Text(text = "Export video", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                     Text(text = "Duration: ${TimeFormatters.formatDurationMs(totalDurationMs)}", fontSize = 13.sp, color = colors.textSecondary)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(text = "1080 x 1920 (9:16)", fontSize = 13.sp, color = colors.textSecondary)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(text = "30 fps, MP4", fontSize = 13.sp, color = colors.textSecondary)
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -91,7 +92,7 @@ fun ExportSheetUi(
 
                 is ExportState.Exporting -> {
                     Text(text = "Exporting...", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     val percent = ExportLogic.progressToPercent(state.progress)
                     FlowCutGradientProgressBar(
                         progress = state.progress,
@@ -105,7 +106,7 @@ fun ExportSheetUi(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(text = fallbackNotice, fontSize = 12.sp, color = Color(0xFFFFD54F), fontWeight = FontWeight.Medium)
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Button(
                         onClick = onCancelExport,
                         colors = ButtonDefaults.buttonColors(containerColor = colors.danger, contentColor = colors.onAccent),
@@ -122,7 +123,7 @@ fun ExportSheetUi(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(text = fallbackNotice, fontSize = 12.sp, color = Color(0xFFFFD54F), fontWeight = FontWeight.Medium)
                     }
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -141,7 +142,7 @@ fun ExportSheetUi(
 
                 is ExportState.Failed -> {
                     Text(text = "Export failed. Try again.", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.danger)
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
@@ -158,7 +159,6 @@ fun ExportSheetUi(
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }

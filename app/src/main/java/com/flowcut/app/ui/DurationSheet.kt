@@ -1,18 +1,17 @@
 package com.flowcut.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -27,7 +26,6 @@ import com.flowcut.app.model.TransitionType
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DurationSheet(
     transitionType: TransitionType,
@@ -39,7 +37,6 @@ fun DurationSheet(
     onDismiss: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val minSec = 0.3f
     val maxSec = maxOf(minSec, maxDurationMs / 1000f)
@@ -47,15 +44,17 @@ fun DurationSheet(
 
     var sliderValue by remember(currentDurationMs) { mutableFloatStateOf(initialSec) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.surface0
+    BackHandler { onDismiss() }
+
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = onDismiss
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .fillMaxSize()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
             // Title: "{Type name} · {d} s" (16 sp medium)
             val formattedSec = String.format(Locale.US, "%.1f", sliderValue)
@@ -65,8 +64,6 @@ fun DurationSheet(
                 fontWeight = FontWeight.Medium,
                 color = colors.textPrimary
             )
-
-            Spacer(modifier = Modifier.height(16.dp))
 
             // Slider: min 0.3, max = maxDuration, step 0.1 s
             val steps = ((maxSec - minSec) / 0.1f).roundToInt() - 1
@@ -85,8 +82,6 @@ fun DurationSheet(
                 steps = if (steps > 0) steps else 0,
                 valueLabel = "${formattedSec}s"
             )
-
-            Spacer(modifier = Modifier.height(16.dp))
 
             // Buttons: left "Remove transition" (danger text button), right "Done" (gradient filled button)
             Row(
@@ -119,8 +114,6 @@ fun DurationSheet(
                     )
                 }
             }
-
-            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }

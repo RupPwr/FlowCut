@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
@@ -1326,10 +1327,29 @@ fun EditorScreen(
         }
     }
 
+    var editorRootBottomPx by remember { mutableFloatStateOf(0f) }
+    var controlBarBottomPx by remember { mutableFloatStateOf(0f) }
+    val sheetDensity = androidx.compose.ui.platform.LocalDensity.current
+    val navBarBottomPx = WindowInsets.navigationBars.getBottom(sheetDensity).toFloat()
+    val editorSheetMetrics = remember(editorRootBottomPx, controlBarBottomPx, navBarBottomPx, sheetDensity.density) {
+        EditorSheetMetrics(
+            largeSheetHeightDp = EditorBottomSheetMath.computeLargeSheetHeightDp(
+                editorRootBottomPx = editorRootBottomPx,
+                controlBarBottomPx = controlBarBottomPx,
+                navBarBottomPx = navBarBottomPx,
+                density = sheetDensity.density
+            )
+        )
+    }
+
+    CompositionLocalProvider(LocalEditorSheetMetrics provides editorSheetMetrics) {
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surface0)
+            .onGloballyPositioned { coords ->
+                editorRootBottomPx = coords.boundsInRoot().bottom
+            }
             .editorTouchInterceptor(
                 isActivelyScrolling = {
                     isTimelineScrolling ||
@@ -2390,7 +2410,13 @@ fun EditorScreen(
                         ?: TimelineSelection.None
                 }
 
-                Box(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            controlBarBottomPx = coords.boundsInRoot().bottom
+                        }
+                ) {
                     TransportControlsRow(
                         vmUiState = vmUiState,
                         resolvedViewModel = resolvedViewModel,
@@ -3547,6 +3573,7 @@ fun EditorScreen(
             )
         }
     }
+    }
 }
 
 @Composable
@@ -4035,58 +4062,38 @@ private fun ExportConfigSheetHost(
 ) {
     if (!exportSheetVisible) return
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                onCloseExportSheet()
-            },
-        contentAlignment = Alignment.BottomCenter
-    ) {
-        Box(
-            modifier = Modifier.clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { /* Consume clicks inside sheet so scrim is not triggered */ }
-        ) {
-            val res = resolvedViewModel?.uiState?.value?.exportResolution ?: 1080
-            val fps = resolvedViewModel?.uiState?.value?.exportFps ?: 30
-            val bitrateBps = resolvedViewModel?.uiState?.value?.exportBitrateBps ?: 14_000_000
-            val ratioMode = resolvedViewModel?.uiState?.value?.aspectRatioMode ?: AspectRatioMode.RATIO_9_16
-            val exportAspect = if (ratioMode == AspectRatioMode.ORIGINAL) {
-                val clip0 = resolvedViewModel?.uiState?.value?.project?.clips?.firstOrNull()
-                if (clip0 != null) {
-                    val rot = clip0.rotation
-                    val dispW = if (rot == 90 || rot == 270) clip0.height else clip0.width
-                    val dispH = if (rot == 90 || rot == 270) clip0.width else clip0.height
-                    Aspect(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
-                } else {
-                    Aspect.R9_16
-                }
-            } else {
-                Aspect(ratioMode.ratioWidth.coerceAtLeast(1), ratioMode.ratioHeight.coerceAtLeast(1))
-            }
-            ExportConfigSheet(
-                exportAspect = exportAspect,
-                initialResolution = res,
-                initialFps = fps,
-                initialBitrateBps = bitrateBps,
-                totalDurationMs = timelineTotal,
-                onStartExport = { selectedRes, selectedFps, selectedBitrate ->
-                    if (resolvedViewModel != null) {
-                        resolvedViewModel.startExportWithConfig(selectedRes, selectedFps, selectedBitrate)
-                    } else {
-                        onStartExport()
-                    }
-                },
-                onDismiss = onCloseExportSheet
-            )
+    val res = resolvedViewModel?.uiState?.value?.exportResolution ?: 1080
+    val fps = resolvedViewModel?.uiState?.value?.exportFps ?: 30
+    val bitrateBps = resolvedViewModel?.uiState?.value?.exportBitrateBps ?: 14_000_000
+    val ratioMode = resolvedViewModel?.uiState?.value?.aspectRatioMode ?: AspectRatioMode.RATIO_9_16
+    val exportAspect = if (ratioMode == AspectRatioMode.ORIGINAL) {
+        val clip0 = resolvedViewModel?.uiState?.value?.project?.clips?.firstOrNull()
+        if (clip0 != null) {
+            val rot = clip0.rotation
+            val dispW = if (rot == 90 || rot == 270) clip0.height else clip0.width
+            val dispH = if (rot == 90 || rot == 270) clip0.width else clip0.height
+            Aspect(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
+        } else {
+            Aspect.R9_16
         }
+    } else {
+        Aspect(ratioMode.ratioWidth.coerceAtLeast(1), ratioMode.ratioHeight.coerceAtLeast(1))
     }
+    ExportConfigSheet(
+        exportAspect = exportAspect,
+        initialResolution = res,
+        initialFps = fps,
+        initialBitrateBps = bitrateBps,
+        totalDurationMs = timelineTotal,
+        onStartExport = { selectedRes, selectedFps, selectedBitrate ->
+            if (resolvedViewModel != null) {
+                resolvedViewModel.startExportWithConfig(selectedRes, selectedFps, selectedBitrate)
+            } else {
+                onStartExport()
+            }
+        },
+        onDismiss = onCloseExportSheet
+    )
 }
 
 @Composable
@@ -4466,21 +4473,22 @@ private fun OverlayOpacitySheetHost(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars),
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface1,
-            shadowElevation = 16.dp,
-            border = BorderStroke(1.dp, colors.border)
-        ) {
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = {
+            if (!isCommitted) {
+                resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            }
+            onDismiss()
+        }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp)
+                .weight(1f)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
             // Header: Close (✕), Title + live %, Reset (100%), Done (✓)
             Row(
@@ -4597,7 +4605,6 @@ private fun OverlayOpacitySheetHost(
             }
         }
     }
-}
 }
 
 /**

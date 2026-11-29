@@ -132,40 +132,17 @@ fun OpacitySheet(
 
     val percentageInt = (sliderOpacity * 100f).roundToInt().coerceIn(0, 100)
 
-    Box(
-        modifier = modifier.fillMaxSize(),
-        contentAlignment = Alignment.BottomCenter
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleClose,
+        modifier = modifier
     ) {
-        // Scrim above sheet
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { handleClose() }
-        )
-
-        // Bottom Sheet Surface container
-        Surface(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { /* Consume clicks inside sheet */ },
-            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-            color = colors.surface0,
-            tonalElevation = 8.dp,
-            shadowElevation = 16.dp,
-            border = BorderStroke(0.5.dp, colors.border)
+                .weight(1f)
+                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 20.dp, start = 16.dp, end = 16.dp)
-            ) {
                 // 1. Header Row
                 Row(
                     modifier = Modifier
@@ -295,7 +272,6 @@ fun OpacitySheet(
                         modifier = Modifier.padding(bottom = 7.dp)
                     )
                 }
-            }
         }
     }
 }
