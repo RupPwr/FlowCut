@@ -27,6 +27,11 @@ class LayerPlanRowEngineTest {
         assertEquals(28f, TimelineHitTester.LOWER_ROW_STEP_DP, 0.01f)
         assertEquals(112f, TimelineHitTester.LOWER_4_ROWS_TOTAL_HEIGHT_DP, 0.01f)
 
+        // Row C unified heights: Main Video Clip, Mute Clip button, and Cover box must be strictly equal
+        assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.MAIN_CLIP_HEIGHT_DP, 0.01f)
+        assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.COVER_BOX_HEIGHT_DP, 0.01f)
+        assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.MUTE_BTN_SIZE_DP, 0.01f)
+
         // When Row B is closed: State A Row C sits at 58..100dp, Row D at 106..218dp <= 224dp
         assertEquals(58f, TimelineHitTester.ROW_C_TOP_STATE_A_DP, 0.01f)
         assertEquals(100f, TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP, 0.01f)

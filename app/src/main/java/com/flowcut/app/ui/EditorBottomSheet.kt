@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -185,6 +186,7 @@ fun EditorBottomSheet(
     scrimColor: Color = Color.Transparent,
     applyImePadding: Boolean = false,
     scrollContent: Boolean = false,
+    fitContent: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
@@ -229,8 +231,14 @@ fun EditorBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.navigationBars)
-                    .height(resolvedHeightDp)
-                    .then(if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                    .then(
+                        if (fitContent) {
+                            Modifier.heightIn(min = resolvedHeightDp)
+                        } else {
+                            Modifier.height(resolvedHeightDp)
+                        }
+                    )
+                    .then(if (scrollContent && !fitContent) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 content = content
             )
         }

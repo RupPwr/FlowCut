@@ -194,7 +194,7 @@ fun BottomToolbar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .height(56.dp)
         ) {
             AnimatedContent(
                 targetState = currentMode,
@@ -384,7 +384,7 @@ private fun SelectedClipToolbar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp),
+                    .height(56.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 1. Back / Dismiss button on the far left
@@ -1115,7 +1115,7 @@ private fun TextToolbarContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp),
+                    .height(56.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 1. Back / Dismiss button on the far left
@@ -1452,7 +1452,7 @@ private fun FilterEffectToolbarContent(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp),
+            .height(56.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // 1. Back / Dismiss button on the far left
@@ -1646,7 +1646,7 @@ private fun MosaicToolbarContent(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(64.dp),
+            .height(56.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // 1. Back / Dismiss button on the far left (⌄)
@@ -1853,7 +1853,7 @@ private fun PipToolbarContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp),
+                    .height(56.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 1. Left ⌄ collapse chevron (returns to S0_NONE)
@@ -2325,7 +2325,7 @@ private fun AudioToolbarContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp),
+                        .height(56.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Left ⌄ chevron (steps back to S5_AUDIO_GROUP)
@@ -2592,7 +2592,7 @@ private fun AudioToolbarContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp),
+                        .height(56.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     // Left ⌄ dismiss chevron (returns to S0_NONE)
@@ -2791,7 +2791,7 @@ private fun SelectedOverlayToolbar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp),
+                    .height(56.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 1. Back / Dismiss button on the far left
@@ -3078,7 +3078,7 @@ private fun MainToolbarContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(64.dp)
+                    .height(56.dp)
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),

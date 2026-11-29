@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -1367,12 +1368,12 @@ fun EditorScreen(
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
         ) {
-            // Main content with 12 dp horizontal padding
+            // Main content with balanced 10 dp horizontal padding
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
+                    .padding(horizontal = 10.dp)
             ) {
                 val currentAspectRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode
                 val currentRatioLabel = currentAspectRatioMode.label
@@ -1448,7 +1449,7 @@ fun EditorScreen(
                     isAspectRatioSheetVisible = true
                 }
 
-                // 1. Top bar: 48 dp (Left: [←  Project Title], Right: [Ratio] [Export])
+                // 1. Top bar: 42 dp (Left: [←  Project Title], Right: [Ratio] [Export])
                 EditorTopBar(
                     projectTitle = vmUiState?.activeProjectTitle ?: "Project 1",
                     hasClips = hasClips,
@@ -1461,13 +1462,13 @@ fun EditorScreen(
                     onExportButtonClick = onExportButtonClick
                 )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
-                // 2. Preview box: weight 1f, minimum 220 dp
+                // 2. Preview box: weight 1f, minimum 200 dp (claims maximum usable vertical area)
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 220.dp)
+                        .heightIn(min = 200.dp)
                         .fillMaxWidth()
                         .background(Color(0xFF0E0F13))
                 ) {
@@ -2412,9 +2413,9 @@ fun EditorScreen(
                     TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(3.dp))
 
-                // 3. Playback row: 40 dp with Diamond Keyframe Button to the left of Undo
+                // 3. Control bar: compact 34 dp height with Diamond Keyframe Button to the left of Undo
                 val currentFocus = vmUiState?.focusMode ?: TimelineFocusState.S0_NONE
                 val selection = remember(selectedClipIndex, selectedJunctionIndex, vmUiState?.selectedOverlayId) {
                     selectedClipIndex?.let { TimelineSelection.ClipSelected(it) }
@@ -2458,7 +2459,7 @@ fun EditorScreen(
                     TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(3.dp))
 
                 // 4. Timeline block: constant fixed height (New Core TimelineCanvas or legacy TimelineBlock)
                 if (USE_NEW_CORE) {
@@ -2520,9 +2521,9 @@ fun EditorScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            // 7. Bottom toolbar: 64 dp + navigation bar inset (Contextual Main vs Clip vs Overlay toolbar)
+            // 7. Bottom toolbar: 56 dp + navigation bar inset (Contextual Main vs Clip vs Overlay toolbar)
             val activeOverlayForToolbar = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
             val isTextOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.TEXT
             val isPipActive = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S1_PIP_GROUP ||
@@ -4136,7 +4137,7 @@ private fun TransportControlsRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(40.dp),
+            .height(EditorControlBarHeight),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val tick = frameTick.longValue
@@ -4182,41 +4183,44 @@ private fun TransportControlsRow(
             kotlin.math.abs(it.offsetUs - localUs) <= 50_000L
         }
 
-        IconButton(
-            onClick = {
-                if (targetKeyframeOverlay != null) {
-                    if (vmUiState?.selectedOverlayId != targetKeyframeOverlay.id) {
-                        resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
-                    }
-                    val effectivePlayheadUs = currentPlayheadUs.coerceIn(targetKeyframeOverlay.startUs, targetKeyframeOverlay.endUs)
-                    if (currentPlayheadUs != effectivePlayheadUs) {
-                        playbackController.seekTo(effectivePlayheadUs)
+        Box(
+            modifier = Modifier
+                .width(38.dp)
+                .fillMaxHeight()
+                .clip(CircleShape)
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                    if (targetKeyframeOverlay != null) {
+                        if (vmUiState?.selectedOverlayId != targetKeyframeOverlay.id) {
+                            resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
+                        }
+                        val effectivePlayheadUs = currentPlayheadUs.coerceIn(targetKeyframeOverlay.startUs, targetKeyframeOverlay.endUs)
+                        if (currentPlayheadUs != effectivePlayheadUs) {
+                            playbackController.seekTo(effectivePlayheadUs)
+                            frameDriver.wake()
+                        }
+                        val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                        val hasMatch = targetKeyframeOverlay.keyframes.any { kotlin.math.abs(it.offsetUs - effLocalUs) <= 50_000L }
+                        if (hasMatch) {
+                            resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
+                        } else {
+                            resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
+                        }
+                        previewRenderer.requestRender()
                         frameDriver.wake()
-                    }
-                    val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                    val hasMatch = targetKeyframeOverlay.keyframes.any { kotlin.math.abs(it.offsetUs - effLocalUs) <= 50_000L }
-                    if (hasMatch) {
-                        resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
                     } else {
-                        resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
+                        Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
                     }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                } else {
-                    Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
-                }
-            },
-            enabled = true,
-            modifier = Modifier.size(40.dp)
+                },
+            contentAlignment = Alignment.Center
         ) {
-            Canvas(modifier = Modifier.size(24.dp)) {
+            Canvas(modifier = Modifier.size(22.dp)) {
                 val alpha = if (canKeyframe) 1f else 0.35f
                 val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
                 val badgeColor = diamondColor
 
                 val cx = size.width * 0.42f
                 val cy = size.height * 0.5f
-                val r = 6f * density
+                val r = 5.5f * density
 
                 val path = Path()
                 path.moveTo(cx, cy - r)
@@ -4234,14 +4238,14 @@ private fun TransportControlsRow(
                 // Badge + or - at upper right
                 val badgeX = size.width * 0.74f
                 val badgeY = size.height * 0.36f
-                val armLen = 2.8f * density
+                val armLen = 2.6f * density
 
                 // Minus arm (horizontal line)
                 drawLine(
                     color = badgeColor,
                     start = Offset(badgeX - armLen, badgeY),
                     end = Offset(badgeX + armLen, badgeY),
-                    strokeWidth = 1.8f * density,
+                    strokeWidth = 1.7f * density,
                     cap = StrokeCap.Round
                 )
 
@@ -4251,7 +4255,7 @@ private fun TransportControlsRow(
                         color = badgeColor,
                         start = Offset(badgeX, badgeY - armLen),
                         end = Offset(badgeX, badgeY + armLen),
-                        strokeWidth = 1.8f * density,
+                        strokeWidth = 1.7f * density,
                         cap = StrokeCap.Round
                     )
                 }
@@ -5417,20 +5421,24 @@ private fun EditorTopBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(42.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(
-                onClick = onBackClick,
-                modifier = Modifier.size(40.dp)
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .clickable(role = androidx.compose.ui.semantics.Role.Button) { onBackClick() },
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "Back",
-                    tint = colors.textPrimary
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Box(

@@ -131,9 +131,13 @@ object TimelineHitTester {
     const val ROW_E_TOP_STATE_B_DP = 170f
     const val ROW_E_BOTTOM_STATE_B_DP = 196f
     const val ROW_E_SOUND_BAR_HEIGHT_DP = 24f
-    const val COVER_BOX_WIDTH_DP = 38f
-    const val COVER_BOX_HEIGHT_DP = 42f
-    const val MUTE_BTN_SIZE_DP = 36f
+    // Row C unified heights: Main Video Clip, Mute Clip button, and Cover card all match MAIN_TRACK_HEIGHT_DP (42.dp)
+    const val MAIN_CLIP_VERTICAL_INSET_DP = 0f
+    const val MAIN_CLIP_HEIGHT_DP = MAIN_TRACK_HEIGHT_DP - (MAIN_CLIP_VERTICAL_INSET_DP * 2f)
+    const val COVER_BOX_WIDTH_DP = MAIN_TRACK_HEIGHT_DP
+    const val COVER_BOX_HEIGHT_DP = MAIN_TRACK_HEIGHT_DP
+    const val MUTE_BTN_SIZE_DP = MAIN_TRACK_HEIGHT_DP
+    const val MUTE_TO_COVER_GAP_DP = 10f
     const val COVER_GAP_TO_CLIP0_DP = 22f
     const val ADD_BTN_WIDTH_DP = 26f
     const val ADD_BTN_HEIGHT_DP = 26f
@@ -144,7 +148,7 @@ object TimelineHitTester {
     const val PIN_STICKY_HALF_W_DP = 16f
     const val PIN_STACK_CLUSTER_DP = 8f
     const val TRIM_HANDLE_WIDTH_DP = 15f
-    const val TRIM_HANDLE_HEIGHT_DP = 26f
+    const val TRIM_HANDLE_HEIGHT_DP = 32f
     const val TRIM_HANDLE_TOUCH_TARGET_DP = 28f
     const val LANE_HEIGHT_DP = 40f
     const val LANES_PADDING_TOP_DP = 8f
@@ -318,15 +322,14 @@ object TimelineHitTester {
         val clip0LeftX = zoomState.timeUsToX(0L, playheadUs, halfWidthPx, density)
         val coverRight = clip0LeftX - (COVER_GAP_TO_CLIP0_DP * density)
         val coverLeft = coverRight - (COVER_BOX_WIDTH_DP * density)
-        val muteBtnRight = coverLeft - (10f * density)
+        val muteBtnRight = coverLeft - (MUTE_TO_COVER_GAP_DP * density)
         val muteBtnLeft = muteBtnRight - (MUTE_BTN_SIZE_DP * density)
-        val muteBtnCenterX = (muteBtnLeft + muteBtnRight) / 2f
-        val muteBtnCenterY = rowCTopPx + mainTrackHeightPx / 2f
+        val muteBtnTop = rowCTopPx + (mainTrackHeightPx - (MUTE_BTN_SIZE_DP * density)) / 2f
+        val muteBtnBottom = muteBtnTop + (MUTE_BTN_SIZE_DP * density)
+        val margin = 5f * density
 
-        val touchRadiusPx = (MUTE_BTN_SIZE_DP / 2f + 6f) * density
-        val dx = abs(tapX - muteBtnCenterX)
-        val dy = abs(tapY - muteBtnCenterY)
-        return dx <= touchRadiusPx && dy <= touchRadiusPx
+        return tapX in (muteBtnLeft - margin)..(muteBtnRight + margin) &&
+                tapY in (muteBtnTop - margin)..(muteBtnBottom + margin)
     }
 
     fun hitTestCoverButton(
@@ -344,7 +347,7 @@ object TimelineHitTester {
         val coverLeft = coverRight - (COVER_BOX_WIDTH_DP * density)
         val coverTop = rowCTopPx + (mainTrackHeightPx - (COVER_BOX_HEIGHT_DP * density)) / 2f
         val coverBottom = coverTop + (COVER_BOX_HEIGHT_DP * density)
-        val margin = 6f * density
+        val margin = 5f * density
 
         return tapX in (coverLeft - margin)..(coverRight + margin) &&
                 tapY in (coverTop - margin)..(coverBottom + margin)

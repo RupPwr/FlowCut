@@ -22,10 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
@@ -201,17 +199,19 @@ fun ExportConfigSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
-        scrimColor = Color.Black.copy(alpha = 0.45f)
+        scrimColor = Color.Black.copy(alpha = 0.45f),
+        fitContent = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .padding(horizontal = 18.dp, vertical = 10.dp)
         ) {
             // Top Header: Cancel (✕), Title ("Export Settings"), and Export button
             Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -230,7 +230,7 @@ fun ExportConfigSheet(
                 Text(
                     text = "Export Settings",
                     color = Color.White,
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold
                 )
 
@@ -261,245 +261,240 @@ fun ExportConfigSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
+            // All 3 sliders + summary banner rendered directly with zero scrolling required
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
-            // Slider 1 — Resolution (Quality)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Resolution",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = currentResolutionLabel,
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                FlowCutSlider(
-                    value = resolutionIndex,
-                    onValueChange = { newVal ->
-                        resolutionIndex = newVal
-                    },
-                    valueRange = 0f..4f,
-                    steps = 3,
-                    valueLabel = currentResolutionLabel,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    resolutionOptions.forEachIndexed { idx, pair ->
-                        val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 4)
-                        val testSpec = OutputSpec(exportAspect, pair.first, currentFps, currentQuality, OutCodec.AVC)
-                        val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                        val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                        val isOptSupported = optChoice != null && !isOptExcluded
-
+                // Slider 1 — Resolution (Quality)
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = pair.second,
-                            color = when {
-                                isSelected -> Color.White
-                                !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                else -> Color.White.copy(alpha = 0.6f)
-                            },
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            text = "Resolution",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = currentResolutionLabel,
+                            color = PINK_RED_ACCENT,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                }
-            }
-
-            // Slider 2 — Frame Rate (FPS)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Frame Rate",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                    FlowCutSlider(
+                        value = resolutionIndex,
+                        onValueChange = { newVal ->
+                            resolutionIndex = newVal
+                        },
+                        valueRange = 0f..4f,
+                        steps = 3,
+                        valueLabel = currentResolutionLabel,
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        text = "${currentFps} FPS",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                FlowCutSlider(
-                    value = fpsIndex,
-                    onValueChange = { newVal ->
-                        fpsIndex = newVal
-                    },
-                    valueRange = 0f..4f,
-                    steps = 3,
-                    valueLabel = "$currentFps",
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    fpsOptions.forEachIndexed { idx, fpsVal ->
-                        val isSelected = idx == fpsIndex.roundToInt().coerceIn(0, 4)
-                        val testSpec = OutputSpec(exportAspect, currentResolution, fpsVal, currentQuality, OutCodec.AVC)
-                        val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                        val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                        val isOptSupported = optChoice != null && !isOptExcluded
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        resolutionOptions.forEachIndexed { idx, pair ->
+                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 4)
+                            val testSpec = OutputSpec(exportAspect, pair.first, currentFps, currentQuality, OutCodec.AVC)
+                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
+                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
+                            val isOptSupported = optChoice != null && !isOptExcluded
 
-                        Text(
-                            text = "$fpsVal",
-                            color = when {
-                                isSelected -> Color.White
-                                !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                else -> Color.White.copy(alpha = 0.6f)
-                            },
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                        )
+                            Text(
+                                text = pair.second,
+                                color = when {
+                                    isSelected -> Color.White
+                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
+                                    else -> Color.White.copy(alpha = 0.6f)
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
                     }
                 }
-            }
 
-            // Slider 3 — Quality / Bitrate
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Quality",
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$currentQualityLabel • ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                FlowCutSlider(
-                    value = qualityIndex,
-                    onValueChange = { newVal ->
-                        qualityIndex = newVal
-                    },
-                    valueRange = 0f..4f,
-                    steps = 3,
-                    valueLabel = currentQualityLabel,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    qualityOptions.forEachIndexed { idx, qPair ->
-                        val isSelected = idx == qualityIndex.roundToInt().coerceIn(0, 4)
-                        val testSpec = OutputSpec(exportAspect, currentResolution, currentFps, qPair.first, OutCodec.AVC)
-                        val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                        val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                        val isOptSupported = optChoice != null && !isOptExcluded
-
+                // Slider 2 — Frame Rate (FPS)
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = qPair.second,
-                            color = when {
-                                isSelected -> Color.White
-                                !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                else -> Color.White.copy(alpha = 0.6f)
-                            },
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            text = "Frame Rate",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${currentFps} FPS",
+                            color = PINK_RED_ACCENT,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                }
-            }
+                    FlowCutSlider(
+                        value = fpsIndex,
+                        onValueChange = { newVal ->
+                            fpsIndex = newVal
+                        },
+                        valueRange = 0f..4f,
+                        steps = 3,
+                        valueLabel = "$currentFps",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        fpsOptions.forEachIndexed { idx, fpsVal ->
+                            val isSelected = idx == fpsIndex.roundToInt().coerceIn(0, 4)
+                            val testSpec = OutputSpec(exportAspect, currentResolution, fpsVal, currentQuality, OutCodec.AVC)
+                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
+                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
+                            val isOptSupported = optChoice != null && !isOptExcluded
 
-            // Unsupported or Crash-Excluded Warning Banner
-            if (!isSupported && unsupportedReason != null) {
+                            Text(
+                                text = "$fpsVal",
+                                color = when {
+                                    isSelected -> Color.White
+                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
+                                    else -> Color.White.copy(alpha = 0.6f)
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
+                // Slider 3 — Quality / Bitrate
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Quality",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "$currentQualityLabel • ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
+                            color = PINK_RED_ACCENT,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    FlowCutSlider(
+                        value = qualityIndex,
+                        onValueChange = { newVal ->
+                            qualityIndex = newVal
+                        },
+                        valueRange = 0f..4f,
+                        steps = 3,
+                        valueLabel = currentQualityLabel,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        qualityOptions.forEachIndexed { idx, qPair ->
+                            val isSelected = idx == qualityIndex.roundToInt().coerceIn(0, 4)
+                            val testSpec = OutputSpec(exportAspect, currentResolution, currentFps, qPair.first, OutCodec.AVC)
+                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
+                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
+                            val isOptSupported = optChoice != null && !isOptExcluded
+
+                            Text(
+                                text = qPair.second,
+                                color = when {
+                                    isSelected -> Color.White
+                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
+                                    else -> Color.White.copy(alpha = 0.6f)
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
+                // Unsupported or Crash-Excluded Warning Banner
+                if (!isSupported && unsupportedReason != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0x33FF453A), RoundedCornerShape(10.dp))
+                            .border(BorderStroke(1.dp, Color(0x66FF453A)), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Warning",
+                                tint = Color(0xFFFF453A),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "$unsupportedReason for ${currentResolution}p @ ${currentFps}fps",
+                                color = Color(0xFFFF8B8B),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                // Live Approximate File Size and ETA Banner below sliders
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0x33FF453A), RoundedCornerShape(10.dp))
-                        .border(BorderStroke(1.dp, Color(0x66FF453A)), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                        .background(Color(0xFF1A1D27), RoundedCornerShape(10.dp))
+                        .border(BorderStroke(1.dp, Color(0xFF2B2E3D)), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Warning,
-                            contentDescription = "Warning",
-                            tint = Color(0xFFFF453A),
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .background(PINK_RED_ACCENT.copy(alpha = 0.15f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "File Size Info",
+                                tint = PINK_RED_ACCENT,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "$unsupportedReason for ${currentResolution}p @ ${currentFps}fps",
-                            color = Color(0xFFFF8B8B),
-                            fontSize = 12.sp,
+                            text = "Estimated Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB  •  Duration: $formattedDuration  •  Est. Time: $formattedEta",
+                            color = Color.White.copy(alpha = 0.95f),
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
-            }
-
-            // Live Approximate File Size and ETA Banner below sliders
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF1A1D27), RoundedCornerShape(12.dp))
-                    .border(BorderStroke(1.dp, Color(0xFF2B2E3D)), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .background(PINK_RED_ACCENT.copy(alpha = 0.15f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Info,
-                            contentDescription = "File Size Info",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Estimated Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB  •  Duration: $formattedDuration  •  Est. Time: $formattedEta",
-                        color = Color.White.copy(alpha = 0.95f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
             }
         }
     }

@@ -589,14 +589,14 @@ fun TimelineCanvas(
     val editPencilPainter = rememberVectorPainter(Icons.Default.Edit)
     val whiteColorFilter = remember { ColorFilter.tint(Color.White) }
     val mutedColorFilter = remember { ColorFilter.tint(Color(0xFF8E8E93)) }
-    val muteIconSize = remember(density) { Size(14f * density, 14f * density) }
+    val muteIconSize = remember(density) { Size(15f * density, 15f * density) }
     val editPencilIconSize = remember(density) { Size(9f * density, 9f * density) }
     val muteLabelStyle = remember {
         TextStyle(
-            fontSize = 6.5.sp,
+            fontSize = 6.8.sp,
             color = Color(0xCCFFFFFF),
             fontWeight = FontWeight.Normal,
-            lineHeight = 7.5.sp,
+            lineHeight = 7.8.sp,
             textAlign = TextAlign.Center
         )
     }
@@ -2295,10 +2295,11 @@ fun TimelineCanvas(
         }
 
         // =========================================================================================
-        // ROW C: Main Video Track with Left "Cover" Box & Right Pink "+" Button
+        // ROW C: Main Video Track, Cover Box & Mute Clip Audio (Unified equal height: 42.dp)
         // =========================================================================================
-        val mainClipTop = rowCTop + (3f * density)
-        val mainClipBottom = rowCBottom - (3f * density)
+        val mainClipInsetPx = TimelineHitTester.MAIN_CLIP_VERTICAL_INSET_DP * density
+        val mainClipTop = rowCTop + mainClipInsetPx
+        val mainClipBottom = rowCBottom - mainClipInsetPx
         val mainClipHeight = mainClipBottom - mainClipTop
         val n = snapshot.main.n
 
@@ -2338,19 +2339,19 @@ fun TimelineCanvas(
                 drawPath(path = coverCardPath, color = colorCoverCardBg)
                 drawPath(path = coverCardPath, color = Color(0x33FFFFFF), style = unselectedStroke)
 
-                // Vector landscape icon: Sun + Mountains
+                // Vector landscape icon: Sun + Mountains (centered in 42.dp x 42.dp card)
                 drawCircle(
                     color = Color(0xCCFFFFFF),
                     radius = 2.2f * density,
-                    center = Offset(coverLeft + (12f * density), coverTop + (12f * density))
+                    center = Offset(coverLeft + (13f * density), coverTop + (11.5f * density))
                 )
 
                 coverLandscapePath.reset()
-                coverLandscapePath.moveTo(coverLeft + (7f * density), coverTop + (24f * density))
-                coverLandscapePath.lineTo(coverLeft + (15f * density), coverTop + (15f * density))
-                coverLandscapePath.lineTo(coverLeft + (21f * density), coverTop + (21f * density))
-                coverLandscapePath.lineTo(coverLeft + (26f * density), coverTop + (16f * density))
-                coverLandscapePath.lineTo(coverLeft + (31f * density), coverTop + (24f * density))
+                coverLandscapePath.moveTo(coverLeft + (8f * density), coverTop + (23.5f * density))
+                coverLandscapePath.lineTo(coverLeft + (16.5f * density), coverTop + (14.5f * density))
+                coverLandscapePath.lineTo(coverLeft + (23f * density), coverTop + (20.5f * density))
+                coverLandscapePath.lineTo(coverLeft + (28.5f * density), coverTop + (15.5f * density))
+                coverLandscapePath.lineTo(coverLeft + (34f * density), coverTop + (23.5f * density))
                 coverLandscapePath.close()
                 drawPath(path = coverLandscapePath, color = Color(0x99FFFFFF))
             }
@@ -2380,14 +2381,14 @@ fun TimelineCanvas(
                 textMeasurer = textMeasurer,
                 text = "Cover",
                 x = coverLeft + (4f * density),
-                y = coverBottom - (12f * density),
+                y = coverBottom - (12.5f * density),
                 style = coverLabelStyle
             )
 
-            // Track Audio Mute Button (placed to the left of Cover card with 10.dp gap)
+            // Track Audio Mute Button (placed to the left of Cover card with 10.dp gap, same 42.dp height)
             val muteBtnW = TimelineHitTester.MUTE_BTN_SIZE_DP * density
             val muteBtnH = TimelineHitTester.MUTE_BTN_SIZE_DP * density
-            val muteBtnRight = coverLeft - (10f * density)
+            val muteBtnRight = coverLeft - (TimelineHitTester.MUTE_TO_COVER_GAP_DP * density)
             val muteBtnLeft = muteBtnRight - muteBtnW
             val muteBtnTop = rowCTop + (mainTrackHeightPx - muteBtnH) / 2f
             val muteBtnBottom = muteBtnTop + muteBtnH
@@ -2410,11 +2411,9 @@ fun TimelineCanvas(
                 style = muteBtnBorderStroke
             )
 
-            // Official Google Material Icons for Mute/Unmute:
-            // Unmuted: Icons.AutoMirrored.Filled.VolumeUp tinted white, with "Mute clip\naudio" label below it.
-            // Muted: Icons.AutoMirrored.Filled.VolumeOff with "Unmute clip\naudio" label below it.
+            // Official Google Material Icons for Mute/Unmute centered cleanly inside 42.dp x 42.dp card
             val iconX = muteBtnLeft + (muteBtnW - muteIconSize.width) / 2f
-            val iconY = muteBtnTop + (4f * density)
+            val iconY = muteBtnTop + (5f * density)
             val activePainter = if (isMuted) volumeOffPainter else volumeUpPainter
             val activeFilter = if (isMuted) mutedColorFilter else whiteColorFilter
 
@@ -2425,11 +2424,13 @@ fun TimelineCanvas(
             }
 
             val muteLabelText = if (isMuted) "Unmute clip\naudio" else "Mute clip\naudio"
+            val muteLabelLayout = textLayoutCache.getOrMeasure(textMeasurer, muteLabelText, muteLabelStyle, 2)
+            val muteLabelX = muteBtnLeft + ((muteBtnW - muteLabelLayout.size.width) / 2f).coerceAtLeast(1f * density)
             drawTextSafe(
                 textMeasurer = textMeasurer,
                 text = muteLabelText,
-                x = muteBtnLeft + (1f * density),
-                y = iconY + muteIconSize.height + (2f * density),
+                x = muteLabelX,
+                y = iconY + muteIconSize.height + (2.5f * density),
                 style = muteLabelStyle,
                 maxLines = 2
             )
