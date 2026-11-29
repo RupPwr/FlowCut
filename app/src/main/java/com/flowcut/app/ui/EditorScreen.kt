@@ -1327,28 +1327,21 @@ fun EditorScreen(
         }
     }
 
-    var editorRootBottomPx by remember { mutableFloatStateOf(0f) }
-    var controlBarBottomPx by remember { mutableFloatStateOf(0f) }
-    val sheetDensity = androidx.compose.ui.platform.LocalDensity.current
-    val navBarBottomPx = WindowInsets.navigationBars.getBottom(sheetDensity).toFloat()
-    val editorSheetMetrics = remember(editorRootBottomPx, controlBarBottomPx, navBarBottomPx, sheetDensity.density) {
-        EditorSheetMetrics(
-            largeSheetHeightDp = EditorBottomSheetMath.computeLargeSheetHeightDp(
-                editorRootBottomPx = editorRootBottomPx,
-                controlBarBottomPx = controlBarBottomPx,
-                navBarBottomPx = navBarBottomPx,
-                density = sheetDensity.density
-            )
-        )
+    val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(androidx.compose.ui.platform.LocalDensity.current).toFloat()
+    DisposableEffect(Unit) {
+        onDispose { EditorSheetMetricsHost.reset() }
     }
 
-    CompositionLocalProvider(LocalEditorSheetMetrics provides editorSheetMetrics) {
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surface0)
             .onGloballyPositioned { coords ->
-                editorRootBottomPx = coords.boundsInRoot().bottom
+                EditorSheetMetricsHost.updateRoot(
+                    bottomPx = coords.boundsInRoot().bottom,
+                    navBottomPx = sheetNavBarBottomPx,
+                    density = density
+                )
             }
             .editorTouchInterceptor(
                 isActivelyScrolling = {
@@ -2414,7 +2407,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onGloballyPositioned { coords ->
-                            controlBarBottomPx = coords.boundsInRoot().bottom
+                            EditorSheetMetricsHost.updateControlBar(coords.boundsInRoot().bottom)
                         }
                 ) {
                     TransportControlsRow(
@@ -3572,7 +3565,6 @@ fun EditorScreen(
                 onDismiss = { showCoverDialog = false }
             )
         }
-    }
     }
 }
 

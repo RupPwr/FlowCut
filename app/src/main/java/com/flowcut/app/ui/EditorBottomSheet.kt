@@ -20,7 +20,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -116,7 +119,55 @@ data class EditorSheetMetrics(
     val largeSheetHeightDp: Float = EditorBottomSheetTokens.DefaultLargeHeightDp
 )
 
-val LocalEditorSheetMetrics = staticCompositionLocalOf { EditorSheetMetrics() }
+val LocalEditorSheetMetrics = staticCompositionLocalOf<EditorSheetMetrics?> { null }
+
+/**
+ * Scoped layout metrics state updated by EditorScreen's root and Control Bar bounds.
+ * Avoids wrapping EditorScreen's full body in a high-capture CompositionLocalProvider lambda
+ * (which causes excessive DEX register pressure in debug builds) while keeping sheet sizing
+ * reactive and strictly scoped to the active EditorScreen session.
+ */
+internal object EditorSheetMetricsHost {
+    private var rootBottomPx: Float = 0f
+    private var controlBarBottomPx: Float = 0f
+    private var navBarBottomPx: Float = 0f
+    private var screenDensity: Float = 0f
+
+    var current: EditorSheetMetrics by mutableStateOf(EditorSheetMetrics())
+        private set
+
+    fun updateRoot(bottomPx: Float, navBottomPx: Float, density: Float) {
+        rootBottomPx = bottomPx
+        navBarBottomPx = navBottomPx
+        screenDensity = density
+        recompute()
+    }
+
+    fun updateControlBar(bottomPx: Float) {
+        controlBarBottomPx = bottomPx
+        recompute()
+    }
+
+    fun reset() {
+        rootBottomPx = 0f
+        controlBarBottomPx = 0f
+        navBarBottomPx = 0f
+        screenDensity = 0f
+        current = EditorSheetMetrics()
+    }
+
+    private fun recompute() {
+        val computed = EditorBottomSheetMath.computeLargeSheetHeightDp(
+            editorRootBottomPx = rootBottomPx,
+            controlBarBottomPx = controlBarBottomPx,
+            navBarBottomPx = navBarBottomPx,
+            density = screenDensity
+        )
+        if (current.largeSheetHeightDp != computed) {
+            current = EditorSheetMetrics(largeSheetHeightDp = computed)
+        }
+    }
+}
 
 /**
  * Uniform Editor Screen Bottom Sheet container.
@@ -137,7 +188,7 @@ fun EditorBottomSheet(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val metrics = LocalEditorSheetMetrics.current
+    val metrics = LocalEditorSheetMetrics.current ?: EditorSheetMetricsHost.current
     val resolvedHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(
         size = size,
         measuredLargeHeightDp = metrics.largeSheetHeightDp
