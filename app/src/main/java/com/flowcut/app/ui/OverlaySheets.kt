@@ -226,12 +226,13 @@ fun TextEditorSheet(
             size = EditorSheetSize.SMALL,
             onDismiss = onCancel,
             modifier = modifier,
-            applyImePadding = true
+            applyImePadding = true,
+            wrapContentHeight = true
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 12.dp, start = 16.dp, end = 16.dp)
             ) {
                 // 1. Header Row (Cancel ✕, Title, Done ✓)
                 Row(

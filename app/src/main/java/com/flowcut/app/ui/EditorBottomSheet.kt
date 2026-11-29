@@ -187,6 +187,7 @@ fun EditorBottomSheet(
     applyImePadding: Boolean = false,
     scrollContent: Boolean = false,
     fitContent: Boolean = false,
+    wrapContentHeight: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
@@ -232,13 +233,13 @@ fun EditorBottomSheet(
                     .fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.navigationBars)
                     .then(
-                        if (fitContent) {
-                            Modifier.heightIn(min = resolvedHeightDp)
-                        } else {
-                            Modifier.height(resolvedHeightDp)
+                        when {
+                            wrapContentHeight -> Modifier
+                            fitContent -> Modifier.heightIn(min = resolvedHeightDp)
+                            else -> Modifier.height(resolvedHeightDp)
                         }
                     )
-                    .then(if (scrollContent && !fitContent) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                    .then(if (scrollContent && !fitContent && !wrapContentHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 content = content
             )
         }
