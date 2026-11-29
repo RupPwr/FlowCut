@@ -214,11 +214,10 @@ fun AdjustSheetUi(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.BottomCenter) {
+                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                     if (selectedTool.isBipolar) {
                         Box(
                             modifier = Modifier
-                                .padding(bottom = 8.dp)
                                 .width(2.dp)
                                 .height(14.dp)
                                 .background(colors.border, RoundedCornerShape(1.dp))

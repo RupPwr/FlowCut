@@ -215,15 +215,14 @@ internal fun FilterPinLayerSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(bottom = 7.dp)
+                            fontWeight = FontWeight.SemiBold
                         )
                         FlowCutSlider(
                             value = currentIntensity,
@@ -240,9 +239,7 @@ internal fun FilterPinLayerSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .width(36.dp)
-                                .padding(bottom = 7.dp)
+                            modifier = Modifier.width(36.dp)
                         )
                     }
 
@@ -438,15 +435,14 @@ internal fun EffectPinLayerSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(bottom = 7.dp)
+                            fontWeight = FontWeight.SemiBold
                         )
                         FlowCutSlider(
                             value = currentIntensity,
@@ -463,9 +459,7 @@ internal fun EffectPinLayerSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .width(36.dp)
-                                .padding(bottom = 7.dp)
+                            modifier = Modifier.width(36.dp)
                         )
                     }
 

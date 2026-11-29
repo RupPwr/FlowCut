@@ -239,14 +239,13 @@ fun OpacitySheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.Bottom
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "0%",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(bottom = 7.dp)
+                        fontWeight = FontWeight.Medium
                     )
 
                     Spacer(modifier = Modifier.width(12.dp))
@@ -268,8 +267,7 @@ fun OpacitySheet(
                         text = "100%",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(bottom = 7.dp)
+                        fontWeight = FontWeight.Medium
                     )
                 }
         }

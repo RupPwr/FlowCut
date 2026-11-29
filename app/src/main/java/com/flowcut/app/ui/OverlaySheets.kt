@@ -781,12 +781,11 @@ fun TextColorSheet(
                                 // Continuous Rainbow Hue Slider
                                 Box(
                                     modifier = Modifier.fillMaxWidth(),
-                                    contentAlignment = Alignment.BottomCenter
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(bottom = 10.dp)
                                             .height(10.dp)
                                             .clip(RoundedCornerShape(5.dp))
                                             .background(
@@ -2001,15 +2000,14 @@ fun FilterSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(bottom = 7.dp)
+                            fontWeight = FontWeight.SemiBold
                         )
                         FlowCutSlider(
                             value = currentIntensity,
@@ -2026,9 +2024,7 @@ fun FilterSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .width(36.dp)
-                                .padding(bottom = 7.dp)
+                            modifier = Modifier.width(36.dp)
                         )
                     }
 
@@ -2225,15 +2221,14 @@ fun EffectSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
                             text = "Intensity",
                             color = Color.White,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(bottom = 7.dp)
+                            fontWeight = FontWeight.SemiBold
                         )
                         FlowCutSlider(
                             value = currentIntensity,
@@ -2250,9 +2245,7 @@ fun EffectSheet(
                             color = Color(0xFF8E8E93),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .width(36.dp)
-                                .padding(bottom = 7.dp)
+                            modifier = Modifier.width(36.dp)
                         )
                     }
 
@@ -2412,16 +2405,14 @@ fun PipMaskSheet(
                     if (selectedMaskType > 0) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Bottom
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "Feather",
                                 color = Color.White.copy(alpha = 0.8f),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                modifier = Modifier
-                                    .width(60.dp)
-                                    .padding(bottom = 7.dp)
+                                modifier = Modifier.width(60.dp)
                             )
                             FlowCutSlider(
                                 value = feather / 0.5f,
@@ -2438,9 +2429,7 @@ fun PipMaskSheet(
                                 color = PINK_RED_ACCENT,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier
-                                    .width(42.dp)
-                                    .padding(bottom = 7.dp)
+                                modifier = Modifier.width(42.dp)
                             )
                         }
                         Spacer(modifier = Modifier.height(10.dp))
@@ -2693,8 +2682,8 @@ fun PipCropSheet(
 
                     // 4 Sliders (Left, Top, Right, Bottom)
                     // Left Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        Text("Left", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Left", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
                         FlowCutSlider(
                             value = cropLeft,
                             onValueChange = { v ->
@@ -2705,12 +2694,12 @@ fun PipCropSheet(
                             valueLabel = "${(cropLeft * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${(cropLeft * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
+                        Text("${(cropLeft * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
                     }
 
                     // Top Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        Text("Top", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Top", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
                         FlowCutSlider(
                             value = cropTop,
                             onValueChange = { v ->
@@ -2721,12 +2710,12 @@ fun PipCropSheet(
                             valueLabel = "${(cropTop * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${(cropTop * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
+                        Text("${(cropTop * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
                     }
 
                     // Right Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        Text("Right", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Right", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
                         FlowCutSlider(
                             value = 1.0f - cropRight,
                             onValueChange = { trim ->
@@ -2737,12 +2726,12 @@ fun PipCropSheet(
                             valueLabel = "${((1.0f - cropRight) * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${((1.0f - cropRight) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
+                        Text("${((1.0f - cropRight) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
                     }
 
                     // Bottom Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                        Text("Bottom", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp).padding(bottom = 7.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Bottom", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
                         FlowCutSlider(
                             value = 1.0f - cropBottom,
                             onValueChange = { trim ->
@@ -2753,7 +2742,7 @@ fun PipCropSheet(
                             valueLabel = "${((1.0f - cropBottom) * 100f).roundToInt()}",
                             modifier = Modifier.weight(1f)
                         )
-                        Text("${((1.0f - cropBottom) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp).padding(bottom = 7.dp))
+                        Text("${((1.0f - cropBottom) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
                     }
             }
         }
@@ -2892,13 +2881,13 @@ fun PipCutoutSheet(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Intensity Slider (Threshold: 0.0f..0.8f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Intensity",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(68.dp)
                         )
                         FlowCutSlider(
                             value = threshold / 0.8f,
@@ -2915,20 +2904,20 @@ fun PipCutoutSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(42.dp)
                         )
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
                     // Edge Feather Slider (Blend: 0.01f..0.4f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Feather",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(68.dp)
                         )
                         FlowCutSlider(
                             value = (blend - 0.01f) / 0.39f,
@@ -2945,7 +2934,7 @@ fun PipCutoutSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(42.dp)
                         )
                     }
             }
@@ -3049,13 +3038,13 @@ fun OverlayAdjustSheet(
             ) {
 
                     // 1. Opacity Slider (0.0f..1.0f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Opacity",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(76.dp)
                         )
                         FlowCutSlider(
                             value = opacity,
@@ -3072,7 +3061,7 @@ fun OverlayAdjustSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(44.dp)
                         )
                     }
 
@@ -3080,13 +3069,13 @@ fun OverlayAdjustSheet(
 
                     // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
                     val bDisplay = (brightness * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Brightness",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(76.dp)
                         )
                         FlowCutSlider(
                             value = (brightness + 0.5f),
@@ -3103,7 +3092,7 @@ fun OverlayAdjustSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(44.dp)
                         )
                     }
 
@@ -3111,13 +3100,13 @@ fun OverlayAdjustSheet(
 
                     // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
                     val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Contrast",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(76.dp)
                         )
                         FlowCutSlider(
                             value = (contrast - 0.5f) / 1.3f,
@@ -3134,7 +3123,7 @@ fun OverlayAdjustSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(44.dp)
                         )
                     }
 
@@ -3142,13 +3131,13 @@ fun OverlayAdjustSheet(
 
                     // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
                     val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "Saturation",
                             color = Color.White.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(76.dp)
                         )
                         FlowCutSlider(
                             value = saturation / 2.0f,
@@ -3165,7 +3154,7 @@ fun OverlayAdjustSheet(
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp).padding(bottom = 7.dp)
+                            modifier = Modifier.width(44.dp)
                         )
                     }
             }
