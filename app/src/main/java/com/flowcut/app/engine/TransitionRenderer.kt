@@ -79,6 +79,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         var uBgModeALoc = -1
         var uBgParamsALoc = -1
         var uTexelSizeLoc = -1
+        var uBlurTexALoc = -1
+        var uUseBlurTexALoc = -1
     }
 
     private class GradeEffectUniforms {
@@ -92,6 +94,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         var uBgModeALoc = -1
         var uBgParamsALoc = -1
         var uTexelSizeLoc = -1
+        var uBlurTexALoc = -1
+        var uUseBlurTexALoc = -1
         var uAdjA0Loc = -1
         var uAdjA1Loc = -1
         var uAdjA2Loc = -1
@@ -128,6 +132,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         var uBgModeBLoc = -1
         var uBgParamsALoc = -1
         var uBgParamsBLoc = -1
+        var uBlurTexALoc = -1
+        var uBlurTexBLoc = -1
+        var uUseBlurTexALoc = -1
+        var uUseBlurTexBLoc = -1
         var uOpacityALoc = -1
         var uOpacityBLoc = -1
         var uFilterPresetIdLoc = -1
@@ -140,6 +148,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private val baseUniforms = BaseUniforms()
     private val gradeEffectUniforms = GradeEffectUniforms()
     private val transitionUniforms = TransitionUniforms()
+    private val blurPipeline = GaussianBlurPipeline { name, vs, fs -> buildProgram(name, vs, fs) }
 
     // Overlay compositor program and uniforms
     private var overlayProgramId = 0
@@ -170,6 +179,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var uMosaicFeatherLoc = -1
     private var uMosaicOpacityLoc = -1
     private var uMosaicTexelSizeLoc = -1
+    private var uMosaicBlurTexLoc = -1
+    private var uMosaicUseBlurTexLoc = -1
     private val mosaicTexelSize = FloatArray(2)
     private val defaultCrop = floatArrayOf(1f, 1f)
 
@@ -198,6 +209,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         precision highp float;
 
         uniform samplerExternalOES uTexA;
+        uniform sampler2D uBlurTexA;
+        uniform int uUseBlurTexA;
         uniform mat4 uMatA;
         uniform vec2 uCropA;
         uniform mat4 uFgNormMatA;
@@ -210,20 +223,16 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         in vec2 vUV;
         out vec4 outColor;
 
-        vec4 sampleBlur4(samplerExternalOES tex, vec2 uv, float blurLevel, vec2 texelSize) {
-            if (blurLevel <= 0.001) {
-                return texture(tex, uv) * 0.88;
+        vec4 sampleGaussianBg(vec2 canvasUv, vec2 bgUv, float blurLevel) {
+            if (blurLevel <= 0.001 || uUseBlurTexA == 0) {
+                return vec4(texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb * 0.88, 1.0);
             }
-            float radius = max(1.0, blurLevel * 16.0);
-            vec2 stride = texelSize * radius;
-            vec4 sum = texture(tex, uv) * 0.28;
-            sum += texture(tex, clamp(uv + vec2( stride.x,  stride.y), 0.001, 0.999)) * 0.18;
-            sum += texture(tex, clamp(uv + vec2(-stride.x,  stride.y), 0.001, 0.999)) * 0.18;
-            sum += texture(tex, clamp(uv + vec2( stride.x, -stride.y), 0.001, 0.999)) * 0.18;
-            sum += texture(tex, clamp(uv + vec2(-stride.x, -stride.y), 0.001, 0.999)) * 0.18;
-            sum.rgb *= 0.88;
-            sum.a = 1.0;
-            return sum;
+            vec3 blurred = texture(uBlurTexA, clamp(canvasUv, 0.0, 1.0)).rgb;
+            if (blurLevel < 0.06) {
+                vec3 sharp = texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb;
+                blurred = mix(sharp, blurred, smoothstep(0.0, 0.06, blurLevel));
+            }
+            return vec4(blurred * 0.88, 1.0);
         }
 
         void main() {
@@ -247,7 +256,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     bg = vec4(uBgParamsA.rgb, 1.0);
                 } else if (uBgModeA == 2) {
                     vec2 bgUv = (uBgMatA * vec4(cropUv, 0.0, 1.0)).xy;
-                    bg = sampleBlur4(uTexA, bgUv, uBgParamsA.a, uTexelSize);
+                    bg = sampleGaussianBg(vUV, bgUv, uBgParamsA.a);
                 } else if (uBgModeA == 3) {
                     int gIdx = int(uBgParamsA.r + 0.5);
                     vec3 cTop = vec3(0.12, 0.05, 0.25);
@@ -291,6 +300,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         precision highp float;
 
         uniform samplerExternalOES uTexA;
+        uniform sampler2D uBlurTexA;
+        uniform int uUseBlurTexA;
         uniform mat4 uMatA;
         uniform vec2 uCropA;
         uniform mat4 uFgNormMatA;
@@ -375,26 +386,16 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             return color;
         }
 
-        vec4 sampleBlur(samplerExternalOES tex, vec2 uv, float blurLevel, vec2 texelSize) {
-            if (blurLevel <= 0.001) {
-                return texture(tex, uv) * 0.88;
+        vec4 sampleGaussianBg(vec2 canvasUv, vec2 bgUv, float blurLevel) {
+            if (blurLevel <= 0.001 || uUseBlurTexA == 0) {
+                return vec4(texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb * 0.88, 1.0);
             }
-            float radius = max(1.0, blurLevel * 20.0);
-            vec2 stride = (texelSize * 4.0) * radius;
-            vec4 sum = texture(tex, uv) * 0.20;
-            vec2 r1 = stride * 0.5;
-            sum += texture(tex, clamp(uv + vec2( r1.x,  0.0 ), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2(-r1.x,  0.0 ), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2( 0.0,   r1.y), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2( 0.0,  -r1.y), 0.001, 0.999)) * 0.11;
-            vec2 r2 = stride * 0.7071;
-            sum += texture(tex, clamp(uv + vec2( r2.x,  r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2(-r2.x,  r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2( r2.x, -r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2(-r2.x, -r2.y), 0.001, 0.999)) * 0.09;
-            sum.rgb *= 0.88;
-            sum.a = 1.0;
-            return sum;
+            vec3 blurred = texture(uBlurTexA, clamp(canvasUv, 0.0, 1.0)).rgb;
+            if (blurLevel < 0.06) {
+                vec3 sharp = texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb;
+                blurred = mix(sharp, blurred, smoothstep(0.0, 0.06, blurLevel));
+            }
+            return vec4(blurred * 0.88, 1.0);
         }
 
         vec4 sampleClip(vec2 uv) {
@@ -417,7 +418,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     bg = vec4(uBgParamsA.rgb, 1.0);
                 } else if (uBgModeA == 2) {
                     vec2 bgUv = (uBgMatA * vec4(cropUv, 0.0, 1.0)).xy;
-                    bg = sampleBlur(uTexA, bgUv, uBgParamsA.a, uTexelSize);
+                    bg = sampleGaussianBg(uv, bgUv, uBgParamsA.a);
                 } else if (uBgModeA == 3) {
                     int gIdx = int(uBgParamsA.r + 0.5);
                     vec3 cTop = vec3(0.12, 0.05, 0.25);
@@ -575,6 +576,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
         uniform samplerExternalOES uTexA;
         uniform samplerExternalOES uTexB;
+        uniform sampler2D uBlurTexA;
+        uniform sampler2D uBlurTexB;
+        uniform int uUseBlurTexA;
+        uniform int uUseBlurTexB;
         uniform mat4 uMatA;
         uniform mat4 uMatB;
         uniform vec2 uCropA;
@@ -667,26 +672,28 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             return color;
         }
 
-        vec4 sampleBlur(samplerExternalOES tex, vec2 uv, float blurLevel, vec2 texelSize) {
-            if (blurLevel <= 0.001) {
-                return texture(tex, uv) * 0.88;
+        vec4 sampleGaussianBgA(vec2 canvasUv, vec2 bgUv, float blurLevel) {
+            if (blurLevel <= 0.001 || uUseBlurTexA == 0) {
+                return vec4(texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb * 0.88, 1.0);
             }
-            float radius = max(1.0, blurLevel * 20.0);
-            vec2 stride = (texelSize * 4.0) * radius;
-            vec4 sum = texture(tex, uv) * 0.20;
-            vec2 r1 = stride * 0.5;
-            sum += texture(tex, clamp(uv + vec2( r1.x,  0.0 ), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2(-r1.x,  0.0 ), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2( 0.0,   r1.y), 0.001, 0.999)) * 0.11;
-            sum += texture(tex, clamp(uv + vec2( 0.0,  -r1.y), 0.001, 0.999)) * 0.11;
-            vec2 r2 = stride * 0.7071;
-            sum += texture(tex, clamp(uv + vec2( r2.x,  r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2(-r2.x,  r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2( r2.x, -r2.y), 0.001, 0.999)) * 0.09;
-            sum += texture(tex, clamp(uv + vec2(-r2.x, -r2.y), 0.001, 0.999)) * 0.09;
-            sum.rgb *= 0.88;
-            sum.a = 1.0;
-            return sum;
+            vec3 blurred = texture(uBlurTexA, clamp(canvasUv, 0.0, 1.0)).rgb;
+            if (blurLevel < 0.06) {
+                vec3 sharp = texture(uTexA, clamp(bgUv, 0.001, 0.999)).rgb;
+                blurred = mix(sharp, blurred, smoothstep(0.0, 0.06, blurLevel));
+            }
+            return vec4(blurred * 0.88, 1.0);
+        }
+
+        vec4 sampleGaussianBgB(vec2 canvasUv, vec2 bgUv, float blurLevel) {
+            if (blurLevel <= 0.001 || uUseBlurTexB == 0) {
+                return vec4(texture(uTexB, clamp(bgUv, 0.001, 0.999)).rgb * 0.88, 1.0);
+            }
+            vec3 blurred = texture(uBlurTexB, clamp(canvasUv, 0.0, 1.0)).rgb;
+            if (blurLevel < 0.06) {
+                vec3 sharp = texture(uTexB, clamp(bgUv, 0.001, 0.999)).rgb;
+                blurred = mix(sharp, blurred, smoothstep(0.0, 0.06, blurLevel));
+            }
+            return vec4(blurred * 0.88, 1.0);
         }
 
         vec4 sampleClipA(vec2 uv) {
@@ -709,7 +716,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     bg = vec4(uBgParamsA.rgb, 1.0);
                 } else if (uBgModeA == 2) {
                     vec2 bgUv = (uBgMatA * vec4(cropUv, 0.0, 1.0)).xy;
-                    bg = sampleBlur(uTexA, bgUv, uBgParamsA.a, uTexelSize);
+                    bg = sampleGaussianBgA(uv, bgUv, uBgParamsA.a);
                 } else if (uBgModeA == 3) {
                     int gIdx = int(uBgParamsA.r + 0.5);
                     vec3 cTop = vec3(0.12, 0.05, 0.25);
@@ -761,7 +768,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     bg = vec4(uBgParamsB.rgb, 1.0);
                 } else if (uBgModeB == 2) {
                     vec2 bgUv = (uBgMatB * vec4(cropUv, 0.0, 1.0)).xy;
-                    bg = sampleBlur(uTexB, bgUv, uBgParamsB.a, uTexelSize);
+                    bg = sampleGaussianBgB(uv, bgUv, uBgParamsB.a);
                 } else if (uBgModeB == 3) {
                     int gIdx = int(uBgParamsB.r + 0.5);
                     vec3 cTop = vec3(0.12, 0.05, 0.25);
@@ -987,6 +994,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         precision highp float;
 
         uniform samplerExternalOES uVideoTex;
+        uniform sampler2D uBlurTex;
+        uniform int uUseBlurTex;
         uniform mat4 uVideoMat;
         uniform vec2 uCrop;
         uniform int uMosaicStyle;
@@ -1020,19 +1029,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 vec2 blockUv = floor(vScreenUV / blockSpan) * blockSpan + blockSpan * 0.5;
                 finalColor = sampleVid(blockUv);
             } else if (uMosaicStyle == 1) {
-                float radius = max(1.0, uMosaicIntensity * 16.0);
-                vec2 stride = uTexelSize * radius;
-                vec4 sum = sampleVid(vScreenUV) * 0.24;
-                sum += sampleVid(vScreenUV + vec2( stride.x,  0.0)) * 0.12;
-                sum += sampleVid(vScreenUV + vec2(-stride.x,  0.0)) * 0.12;
-                sum += sampleVid(vScreenUV + vec2( 0.0,  stride.y)) * 0.12;
-                sum += sampleVid(vScreenUV + vec2( 0.0, -stride.y)) * 0.12;
-                vec2 r2 = stride * 0.7071;
-                sum += sampleVid(vScreenUV + vec2( r2.x,  r2.y)) * 0.10;
-                sum += sampleVid(vScreenUV + vec2(-r2.x,  r2.y)) * 0.10;
-                sum += sampleVid(vScreenUV + vec2( r2.x, -r2.y)) * 0.10;
-                sum += sampleVid(vScreenUV + vec2(-r2.x, -r2.y)) * 0.10;
-                finalColor = sum;
+                if (uUseBlurTex == 1) {
+                    finalColor = vec4(texture(uBlurTex, clamp(vScreenUV, 0.0, 1.0)).rgb, 1.0);
+                } else {
+                    finalColor = sampleVid(vScreenUV);
+                }
             } else if (uMosaicStyle == 2) {
                 float dotSpacing = max(0.008, uMosaicIntensity * 0.045);
                 vec2 cell = fract(vScreenUV / dotSpacing) - 0.5;
@@ -1074,6 +1075,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         glRenderer = ""
         glVersion = ""
         programBinarySupported = null
+        blurPipeline.resetHandlesOnContextLost()
 
         // Base passthrough program: compiled immediately in < 10ms
         baseUniforms.programId = buildProgram("BasePassthrough", vertexShaderSource, baseFragmentShaderSource)
@@ -1138,6 +1140,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         baseUniforms.uBgModeALoc = GLES30.glGetUniformLocation(p, "uBgModeA")
         baseUniforms.uBgParamsALoc = GLES30.glGetUniformLocation(p, "uBgParamsA")
         baseUniforms.uTexelSizeLoc = GLES30.glGetUniformLocation(p, "uTexelSize")
+        baseUniforms.uBlurTexALoc = GLES30.glGetUniformLocation(p, "uBlurTexA")
+        baseUniforms.uUseBlurTexALoc = GLES30.glGetUniformLocation(p, "uUseBlurTexA")
     }
 
     private fun getOrCompileGradeEffectProgram(): Int {
@@ -1155,6 +1159,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         gradeEffectUniforms.uBgModeALoc = GLES30.glGetUniformLocation(p, "uBgModeA")
         gradeEffectUniforms.uBgParamsALoc = GLES30.glGetUniformLocation(p, "uBgParamsA")
         gradeEffectUniforms.uTexelSizeLoc = GLES30.glGetUniformLocation(p, "uTexelSize")
+        gradeEffectUniforms.uBlurTexALoc = GLES30.glGetUniformLocation(p, "uBlurTexA")
+        gradeEffectUniforms.uUseBlurTexALoc = GLES30.glGetUniformLocation(p, "uUseBlurTexA")
         gradeEffectUniforms.uAdjA0Loc = GLES30.glGetUniformLocation(p, "uAdjA0")
         gradeEffectUniforms.uAdjA1Loc = GLES30.glGetUniformLocation(p, "uAdjA1")
         gradeEffectUniforms.uAdjA2Loc = GLES30.glGetUniformLocation(p, "uAdjA2")
@@ -1198,6 +1204,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         transitionUniforms.uBgModeBLoc = GLES30.glGetUniformLocation(p, "uBgModeB")
         transitionUniforms.uBgParamsALoc = GLES30.glGetUniformLocation(p, "uBgParamsA")
         transitionUniforms.uBgParamsBLoc = GLES30.glGetUniformLocation(p, "uBgParamsB")
+        transitionUniforms.uBlurTexALoc = GLES30.glGetUniformLocation(p, "uBlurTexA")
+        transitionUniforms.uBlurTexBLoc = GLES30.glGetUniformLocation(p, "uBlurTexB")
+        transitionUniforms.uUseBlurTexALoc = GLES30.glGetUniformLocation(p, "uUseBlurTexA")
+        transitionUniforms.uUseBlurTexBLoc = GLES30.glGetUniformLocation(p, "uUseBlurTexB")
         transitionUniforms.uOpacityALoc = GLES30.glGetUniformLocation(p, "uOpacityA")
         transitionUniforms.uOpacityBLoc = GLES30.glGetUniformLocation(p, "uOpacityB")
         transitionUniforms.uFilterPresetIdLoc = GLES30.glGetUniformLocation(p, "uFilterPresetId")
@@ -1244,6 +1254,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uMosaicFeatherLoc = GLES30.glGetUniformLocation(mosaicProgramId, "uMosaicFeather")
         uMosaicOpacityLoc = GLES30.glGetUniformLocation(mosaicProgramId, "uOpacity")
         uMosaicTexelSizeLoc = GLES30.glGetUniformLocation(mosaicProgramId, "uTexelSize")
+        uMosaicBlurTexLoc = GLES30.glGetUniformLocation(mosaicProgramId, "uBlurTex")
+        uMosaicUseBlurTexLoc = GLES30.glGetUniformLocation(mosaicProgramId, "uUseBlurTex")
         return mosaicProgramId
     }
 
@@ -1320,14 +1332,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     }
 
     private fun drawBase(spec: DrawSpec, isSlotBPrimary: Boolean) {
-        val p = baseUniforms.programId
-        GLES30.glUseProgram(p)
-
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         val activeTexId = if (isSlotBPrimary) texBId else texAId
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
-        GLES30.glUniform1i(baseUniforms.uTexALoc, 0)
-
         val mat = if (isSlotBPrimary) spec.matB else spec.matA
         val crop = if (isSlotBPrimary) spec.cropB else spec.cropA
         val opacity = if (isSlotBPrimary) spec.opacityB else spec.opacityA
@@ -1335,6 +1340,24 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         val bgMat = if (isSlotBPrimary) (spec.bgMatB ?: defaultIdentityMat) else (spec.bgMatA ?: defaultIdentityMat)
         val bgMode = if (isSlotBPrimary) spec.bgModeB else spec.bgModeA
         val bgParams = if (isSlotBPrimary) (spec.bgParamsB ?: defaultBgParams) else (spec.bgParamsA ?: defaultBgParams)
+
+        val blurTexId = if (bgMode == 2 && bgParams[3] > 0.001f) {
+            blurPipeline.renderBlur(vaoId, activeTexId, bgMat, crop, bgParams[3], slotIndex = 0)
+        } else {
+            0
+        }
+
+        val p = baseUniforms.programId
+        GLES30.glUseProgram(p)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
+        GLES30.glUniform1i(baseUniforms.uTexALoc, 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        GLES30.glUniform1i(baseUniforms.uBlurTexALoc, 1)
+        GLES30.glUniform1i(baseUniforms.uUseBlurTexALoc, if (blurTexId != 0) 1 else 0)
 
         GLES30.glUniformMatrix4fv(baseUniforms.uMatALoc, 1, false, mat, 0)
         GLES30.glUniform2fv(baseUniforms.uCropALoc, 1, crop, 0)
@@ -1349,18 +1372,16 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
 
+        if (blurTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUseProgram(0)
     }
 
     private fun drawGradeEffect(spec: DrawSpec, isSlotBPrimary: Boolean) {
-        val p = gradeEffectUniforms.programId
-        GLES30.glUseProgram(p)
-
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         val activeTexId = if (isSlotBPrimary) texBId else texAId
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
-        GLES30.glUniform1i(gradeEffectUniforms.uTexALoc, 0)
-
         val mat = if (isSlotBPrimary) spec.matB else spec.matA
         val crop = if (isSlotBPrimary) spec.cropB else spec.cropA
         val opacity = if (isSlotBPrimary) spec.opacityB else spec.opacityA
@@ -1368,6 +1389,24 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         val bgMat = if (isSlotBPrimary) (spec.bgMatB ?: defaultIdentityMat) else (spec.bgMatA ?: defaultIdentityMat)
         val bgMode = if (isSlotBPrimary) spec.bgModeB else spec.bgModeA
         val bgParams = if (isSlotBPrimary) (spec.bgParamsB ?: defaultBgParams) else (spec.bgParamsA ?: defaultBgParams)
+
+        val blurTexId = if (bgMode == 2 && bgParams[3] > 0.001f) {
+            blurPipeline.renderBlur(vaoId, activeTexId, bgMat, crop, bgParams[3], slotIndex = 0)
+        } else {
+            0
+        }
+
+        val p = gradeEffectUniforms.programId
+        GLES30.glUseProgram(p)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
+        GLES30.glUniform1i(gradeEffectUniforms.uTexALoc, 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        GLES30.glUniform1i(gradeEffectUniforms.uBlurTexALoc, 1)
+        GLES30.glUniform1i(gradeEffectUniforms.uUseBlurTexALoc, if (blurTexId != 0) 1 else 0)
 
         GLES30.glUniformMatrix4fv(gradeEffectUniforms.uMatALoc, 1, false, mat, 0)
         GLES30.glUniform2fv(gradeEffectUniforms.uCropALoc, 1, crop, 0)
@@ -1394,15 +1433,35 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
 
+        if (blurTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUseProgram(0)
     }
 
     private fun drawTransition(spec: DrawSpec) {
-        val p = transitionUniforms.programId
-        GLES30.glUseProgram(p)
-
         val outgoingTex = if (spec.swapTextures) texBId else texAId
         val incomingTex = if (spec.swapTextures) texAId else texBId
+        val bgParamsA = spec.bgParamsA ?: defaultBgParams
+        val bgParamsB = spec.bgParamsB ?: defaultBgParams
+        val bgMatA = spec.bgMatA ?: defaultIdentityMat
+        val bgMatB = spec.bgMatB ?: defaultIdentityMat
+
+        val blurTexA = if (spec.bgModeA == 2 && bgParamsA[3] > 0.001f) {
+            blurPipeline.renderBlur(vaoId, outgoingTex, bgMatA, spec.cropA, bgParamsA[3], slotIndex = 0)
+        } else {
+            0
+        }
+        val blurTexB = if (spec.bgModeB == 2 && bgParamsB[3] > 0.001f) {
+            blurPipeline.renderBlur(vaoId, incomingTex, bgMatB, spec.cropB, bgParamsB[3], slotIndex = 1)
+        } else {
+            0
+        }
+
+        val p = transitionUniforms.programId
+        GLES30.glUseProgram(p)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, outgoingTex)
@@ -1411,6 +1470,16 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, incomingTex)
         GLES30.glUniform1i(transitionUniforms.uTexBLoc, 1)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
+        GLES30.glUniform1i(transitionUniforms.uBlurTexALoc, 2)
+        GLES30.glUniform1i(transitionUniforms.uUseBlurTexALoc, if (blurTexA != 0) 1 else 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexB)
+        GLES30.glUniform1i(transitionUniforms.uBlurTexBLoc, 3)
+        GLES30.glUniform1i(transitionUniforms.uUseBlurTexBLoc, if (blurTexB != 0) 1 else 0)
 
         GLES30.glUniformMatrix4fv(transitionUniforms.uMatALoc, 1, false, spec.matA, 0)
         GLES30.glUniformMatrix4fv(transitionUniforms.uMatBLoc, 1, false, spec.matB, 0)
@@ -1444,12 +1513,12 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform2fv(transitionUniforms.uTexelSizeLoc, 1, spec.texelSize ?: defaultTexelSize, 0)
         GLES30.glUniformMatrix4fv(transitionUniforms.uFgNormMatALoc, 1, false, spec.fgNormMatA ?: defaultIdentityMat, 0)
         GLES30.glUniformMatrix4fv(transitionUniforms.uFgNormMatBLoc, 1, false, spec.fgNormMatB ?: defaultIdentityMat, 0)
-        GLES30.glUniformMatrix4fv(transitionUniforms.uBgMatALoc, 1, false, spec.bgMatA ?: defaultIdentityMat, 0)
-        GLES30.glUniformMatrix4fv(transitionUniforms.uBgMatBLoc, 1, false, spec.bgMatB ?: defaultIdentityMat, 0)
+        GLES30.glUniformMatrix4fv(transitionUniforms.uBgMatALoc, 1, false, bgMatA, 0)
+        GLES30.glUniformMatrix4fv(transitionUniforms.uBgMatBLoc, 1, false, bgMatB, 0)
         GLES30.glUniform1i(transitionUniforms.uBgModeALoc, spec.bgModeA)
         GLES30.glUniform1i(transitionUniforms.uBgModeBLoc, spec.bgModeB)
-        GLES30.glUniform4fv(transitionUniforms.uBgParamsALoc, 1, spec.bgParamsA ?: defaultBgParams, 0)
-        GLES30.glUniform4fv(transitionUniforms.uBgParamsBLoc, 1, spec.bgParamsB ?: defaultBgParams, 0)
+        GLES30.glUniform4fv(transitionUniforms.uBgParamsALoc, 1, bgParamsA, 0)
+        GLES30.glUniform4fv(transitionUniforms.uBgParamsBLoc, 1, bgParamsB, 0)
         GLES30.glUniform1f(transitionUniforms.uOpacityALoc, spec.opacityA)
         GLES30.glUniform1f(transitionUniforms.uOpacityBLoc, spec.opacityB)
         GLES30.glUniform1i(transitionUniforms.uFilterPresetIdLoc, spec.filterPresetId)
@@ -1462,6 +1531,15 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
 
+        if (blurTexB != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+        if (blurTexA != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUseProgram(0)
     }
 
@@ -1566,6 +1644,22 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         val prog = getOrCompileMosaicProgram()
         if (prog == 0) return
 
+        val clampedIntensity = mosaicIntensity.coerceIn(0.1f, 1.0f)
+        val blurTexId = if (mosaicStyle == 1) {
+            blurPipeline.renderBlur(
+                vaoId = vaoId,
+                oesTexId = videoTexId,
+                mat = videoMat,
+                crop = crop,
+                blurLevel = clampedIntensity,
+                slotIndex = 0,
+                explicitWidth = displayWidth,
+                explicitHeight = displayHeight
+            )
+        } else {
+            0
+        }
+
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
@@ -1575,10 +1669,15 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTexId)
         GLES30.glUniform1i(uMosaicVideoTexLoc, 0)
 
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        GLES30.glUniform1i(uMosaicBlurTexLoc, 1)
+        GLES30.glUniform1i(uMosaicUseBlurTexLoc, if (blurTexId != 0) 1 else 0)
+
         GLES30.glUniformMatrix4fv(uMosaicVideoMatLoc, 1, false, videoMat, 0)
         GLES30.glUniform2fv(uMosaicCropLoc, 1, crop, 0)
         GLES30.glUniform1i(uMosaicStyleLoc, mosaicStyle)
-        GLES30.glUniform1f(uMosaicIntensityLoc, mosaicIntensity.coerceIn(0.1f, 1.0f))
+        GLES30.glUniform1f(uMosaicIntensityLoc, clampedIntensity)
         GLES30.glUniform1f(uMosaicFeatherLoc, mosaicFeather.coerceIn(0.0f, 0.3f))
         GLES30.glUniform1f(uMosaicOpacityLoc, effectiveOpacity)
 
@@ -1595,6 +1694,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
 
+        if (blurTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
         GLES30.glUseProgram(0)
         GLES30.glDisable(GLES30.GL_BLEND)
@@ -1667,6 +1771,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             texAId = 0
             texBId = 0
         }
+        blurPipeline.release(hasGl)
         programBinarySupported = null
     }
 
