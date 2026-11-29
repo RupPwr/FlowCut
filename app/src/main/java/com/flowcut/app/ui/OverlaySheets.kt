@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +32,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BrightnessMedium
@@ -122,14 +126,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -500,8 +509,8 @@ data class AnimPreset(
  * 1. TextColorSheet:
  * - Compact edge-to-edge space management matching TextFontSheet.
  * - 4 Mode tabs (TEXT | LABEL | BORDER | SHADOW) with active color indicators.
- * - Full 40-color boxed grid visible simultaneously (no horizontal scrolling or hidden popup).
- * - Inline continuous Rainbow Hue slider + Opacity slider for maximum visible options and zero wasted space.
+ * - Pure RGB color mixer with 3 sliders (Red, Green, Blue, 0..255) + direct numeric input fields.
+ * - Live color preview bar + inline Opacity slider with zero wasted space.
  */
 @Composable
 fun TextColorSheet(
@@ -528,6 +537,7 @@ fun TextColorSheet(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val focusManager = LocalFocusManager.current
     var textColor by remember { mutableIntStateOf(initialTextColor) }
     var textAlpha by remember { mutableFloatStateOf(initialTextAlpha) }
     var labelColor by remember { mutableIntStateOf(initialLabelColor) }
@@ -538,25 +548,12 @@ fun TextColorSheet(
     var shadowAlpha by remember { mutableFloatStateOf(initialShadowAlpha) }
 
     var activeTab by remember { mutableIntStateOf(0) } // 0: TEXT, 1: LABEL, 2: BORDER, 3: SHADOW
-    var customHue by remember {
-        val hsv = FloatArray(3)
-        android.graphics.Color.colorToHSV(initialTextColor, hsv)
-        mutableFloatStateOf(hsv[0])
-    }
-
-    fun syncHueFromColor(colorArgb: Int) {
-        val hsv = FloatArray(3)
-        android.graphics.Color.colorToHSV(colorArgb, hsv)
-        if (hsv[1] > 0.02f && hsv[2] > 0.02f) {
-            customHue = hsv[0]
-        }
-    }
 
     fun notifyChange() {
         onLiveChange(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
     }
 
-    fun pickColor(colorArgb: Int, updateHue: Boolean = true) {
+    fun pickColor(colorArgb: Int) {
         when (activeTab) {
             0 -> {
                 textColor = colorArgb
@@ -575,7 +572,6 @@ fun TextColorSheet(
                 if (shadowAlpha <= 0.01f) shadowAlpha = 0.8f
             }
         }
-        if (updateHue) syncHueFromColor(colorArgb)
         notifyChange()
     }
 
@@ -602,11 +598,24 @@ fun TextColorSheet(
         else -> shadowAlpha
     }
 
+    val currentRed = (currentSelectedColor shr 16) and 0xFF
+    val currentGreen = (currentSelectedColor shr 8) and 0xFF
+    val currentBlue = currentSelectedColor and 0xFF
+
+    fun updateRgb(r: Int = currentRed, g: Int = currentGreen, b: Int = currentBlue) {
+        val clampedR = r.coerceIn(0, 255)
+        val clampedG = g.coerceIn(0, 255)
+        val clampedB = b.coerceIn(0, 255)
+        val argb = (0xFF shl 24) or (clampedR shl 16) or (clampedG shl 8) or clampedB
+        pickColor(argb)
+    }
+
     BackHandler { onCancel() }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        applyImePadding = true,
         modifier = modifier
     ) {
         Column(
@@ -614,7 +623,7 @@ fun TextColorSheet(
                 .fillMaxSize()
                 .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
         ) {
-            // Compact Header Row (Close ✕ | Color Title | Active Hex Chip + Done ✓)
+            // Compact Header Row (Close ✕ | Color Title | Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -642,51 +651,21 @@ fun TextColorSheet(
                     modifier = Modifier.align(Alignment.Center)
                 )
 
-                Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                IconButton(
+                    onClick = {
+                        focusManager.clearFocus()
+                        onDone(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(36.dp)
                 ) {
-                    Surface(
-                        modifier = Modifier.height(24.dp),
-                        shape = RoundedCornerShape(6.dp),
-                        color = DARK_CARD_BG,
-                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(11.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(Color(currentSelectedColor or 0xFF000000.toInt()))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(3.dp))
-                            )
-                            Text(
-                                text = String.format(Locale.US, "#%06X", 0xFFFFFF and currentSelectedColor),
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = {
-                            onDone(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = PINK_RED_ACCENT,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 
@@ -710,8 +689,8 @@ fun TextColorSheet(
                             .weight(1f)
                             .height(30.dp)
                             .clickable {
+                                focusManager.clearFocus()
                                 activeTab = index
-                                syncHueFromColor(tabColor)
                             },
                         shape = RoundedCornerShape(7.dp),
                         color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
@@ -750,145 +729,252 @@ fun TextColorSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // 40-Color Spectrum Box Grid (8 Columns x 5 Rows — all colors visible at once, zero horizontal scroll)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(8),
+            // RGB Mixer Body (fills available height cleanly with scroll fallback on small viewports)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 1.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(
-                    items = RICH_CUSTOM_PALETTE_40,
-                    key = { cArgb -> "swatch:$cArgb" }
-                ) { cArgb ->
-                    val isPicked = currentSelectedColor == cArgb && currentSelectedAlpha > 0.01f
-                    val isDarkSwatch = (
-                        ((cArgb shr 16) and 0xFF) * 0.299f +
-                        ((cArgb shr 8) and 0xFF) * 0.587f +
-                        (cArgb and 0xFF) * 0.114f
-                    ) < 128f
-
-                    Box(
+                // Live Mixed Color Preview Card
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    color = DARK_CARD_BG,
+                    border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
+                ) {
+                    Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(27.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(cArgb))
-                            .border(
-                                BorderStroke(
-                                    width = if (isPicked) 2.dp else 0.75.dp,
-                                    color = if (isPicked) PINK_RED_ACCENT else Color.White.copy(alpha = if (isDarkSwatch) 0.28f else 0.16f)
-                                ),
-                                RoundedCornerShape(6.dp)
-                            )
-                            .clickable { pickColor(cArgb) },
-                        contentAlignment = Alignment.Center
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (isPicked) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Selected",
-                                tint = if (isDarkSwatch) Color.White else Color.Black,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(Color(currentSelectedColor or 0xFF000000.toInt()))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(5.dp))
+                        )
+                        Text(
+                            text = "RGB($currentRed, $currentGreen, $currentBlue)",
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = String.format(Locale.US, "#%06X", 0xFFFFFF and currentSelectedColor),
+                            color = PINK_RED_ACCENT,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Compact Inline Rainbow Hue Slider
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Hue",
-                    color = Color.White.copy(alpha = 0.78f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.width(46.dp)
+                // 3 RGB Sliders (Red, Green, Blue — Range 0..255 with Direct Numeric Input)
+                RgbChannelSliderRow(
+                    channelLabel = "R",
+                    badgeColor = Color(0xFFFF453A),
+                    value = currentRed,
+                    trackStartColor = Color(0, currentGreen, currentBlue),
+                    trackEndColor = Color(255, currentGreen, currentBlue),
+                    onValueChange = { newR -> updateRgb(r = newR) }
                 )
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.Center
+
+                RgbChannelSliderRow(
+                    channelLabel = "G",
+                    badgeColor = Color(0xFF32D74B),
+                    value = currentGreen,
+                    trackStartColor = Color(currentRed, 0, currentBlue),
+                    trackEndColor = Color(currentRed, 255, currentBlue),
+                    onValueChange = { newG -> updateRgb(g = newG) }
+                )
+
+                RgbChannelSliderRow(
+                    channelLabel = "B",
+                    badgeColor = Color(0xFF0A84FF),
+                    value = currentBlue,
+                    trackStartColor = Color(currentRed, currentGreen, 0),
+                    trackEndColor = Color(currentRed, currentGreen, 255),
+                    onValueChange = { newB -> updateRgb(b = newB) }
+                )
+
+                // Compact Inline Opacity Slider
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(
-                                        Color.Red, Color.Yellow, Color.Green,
-                                        Color.Cyan, Color.Blue, Color.Magenta, Color.Red
-                                    )
-                                )
-                            )
+                    Text(
+                        text = "Opacity",
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.width(46.dp)
                     )
                     FlowCutSlider(
-                        value = customHue,
-                        onValueChange = { h ->
-                            customHue = h
-                            val hsv = floatArrayOf(h, 1.0f, 1.0f)
-                            val rgb = android.graphics.Color.HSVToColor(hsv)
-                            pickColor(rgb, updateHue = false)
-                        },
-                        valueRange = 0f..360f,
-                        valueLabel = "${customHue.roundToInt()}°",
-                        showTrack = false,
-                        modifier = Modifier.fillMaxWidth()
+                        value = currentSelectedAlpha,
+                        onValueChange = { changeAlpha(it) },
+                        valueRange = 0.0f..1.0f,
+                        valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                        color = PINK_RED_ACCENT,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(46.dp)
                     )
                 }
-                Text(
-                    text = "${customHue.roundToInt()}°",
-                    color = PINK_RED_ACCENT,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.width(34.dp)
-                )
             }
+        }
+    }
+}
 
-            // Compact Inline Opacity Slider
-            Row(
+@Composable
+private fun RgbChannelSliderRow(
+    channelLabel: String,
+    badgeColor: Color,
+    value: Int,
+    trackStartColor: Color,
+    trackEndColor: Color,
+    onValueChange: (Int) -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    var textValue by remember { mutableStateOf(value.toString()) }
+    var isFocused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(value) {
+        val parsed = textValue.toIntOrNull()
+        val isEmptyWhileEditingZero = isFocused && textValue.isEmpty() && value == 0
+        if (!isEmptyWhileEditingZero && (!isFocused || parsed != value)) {
+            textValue = value.toString()
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Channel Badge (R / G / B)
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(badgeColor.copy(alpha = 0.18f))
+                .border(0.75.dp, badgeColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = channelLabel,
+                color = badgeColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        // Dynamic RGB Gradient Slider (0..255)
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(34.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Brush.horizontalGradient(listOf(trackStartColor, trackEndColor)))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+            )
+            FlowCutSlider(
+                value = value.toFloat(),
+                onValueChange = { raw ->
+                    val intVal = raw.roundToInt().coerceIn(0, 255)
+                    textValue = intVal.toString()
+                    onValueChange(intVal)
+                },
+                valueRange = 0f..255f,
+                valueLabel = "$value",
+                showTrack = false,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Editable 0..255 Numeric Value Box
+        Surface(
+            modifier = Modifier
+                .width(46.dp)
+                .height(30.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = DARK_CARD_BG,
+            border = BorderStroke(
+                width = if (isFocused) 1.5.dp else 0.75.dp,
+                color = if (isFocused) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+            )
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "Opacity",
-                    color = Color.White.copy(alpha = 0.78f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.width(46.dp)
-                )
-                FlowCutSlider(
-                    value = currentSelectedAlpha,
-                    onValueChange = { changeAlpha(it) },
-                    valueRange = 0.0f..1.0f,
-                    valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}%",
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${(currentSelectedAlpha * 100).roundToInt()}%",
-                    color = PINK_RED_ACCENT,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.width(34.dp)
+                BasicTextField(
+                    value = textValue,
+                    onValueChange = { input ->
+                        val digits = input.filter { it.isDigit() }.take(3)
+                        if (digits.isEmpty()) {
+                            textValue = ""
+                            onValueChange(0)
+                        } else {
+                            val clamped = (digits.toIntOrNull() ?: 0).coerceIn(0, 255)
+                            textValue = clamped.toString()
+                            onValueChange(clamped)
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    ),
+                    cursorBrush = SolidColor(PINK_RED_ACCENT),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (textValue.isEmpty()) textValue = value.toString()
+                            focusManager.clearFocus()
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { state ->
+                            isFocused = state.isFocused
+                            if (!state.isFocused) {
+                                textValue = value.toString()
+                            }
+                        }
                 )
             }
         }
@@ -1450,9 +1536,9 @@ private fun AnimationGridBox(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
+            .aspectRatio(1f)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.75.dp,
@@ -1462,7 +1548,7 @@ private fun AnimationGridBox(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .padding(6.dp)
         ) {
             if (isSelected) {
                 Icon(
@@ -1471,7 +1557,7 @@ private fun AnimationGridBox(
                     tint = PINK_RED_ACCENT,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .size(12.dp)
+                        .size(13.dp)
                 )
             }
 
@@ -1485,26 +1571,26 @@ private fun AnimationGridBox(
                         imageVector = Icons.Default.Block,
                         contentDescription = "None",
                         tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.65f),
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(24.dp)
                     )
                 } else {
                     Surface(
-                        shape = RoundedCornerShape(4.dp),
+                        shape = RoundedCornerShape(5.dp),
                         color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.12f)
                     ) {
                         Text(
                             text = "ABC",
                             color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = preset.name,
-                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.82f),
                     fontSize = 10.sp,
                     lineHeight = 12.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
