@@ -497,10 +497,11 @@ data class AnimPreset(
 )
 
 /**
- * 1. TextColorSheet (Matches Screenshot 1):
- * - Top horizontal scroll: Rainbow spectrum wheel + 16 circular swatches (38.dp) with pink active ring.
- * - Middle row: Opacity label + percentage + pink slider controlling active tab's alpha.
- * - Bottom row: 4 tabs (TEXT | LABEL | BORDER | SHADOW), auto-bumping alpha from 0 to 1.0f on color pick.
+ * 1. TextColorSheet:
+ * - Compact edge-to-edge space management matching TextFontSheet.
+ * - 4 Mode tabs (TEXT | LABEL | BORDER | SHADOW) with active color indicators.
+ * - Full 40-color boxed grid visible simultaneously (no horizontal scrolling or hidden popup).
+ * - Inline continuous Rainbow Hue slider + Opacity slider for maximum visible options and zero wasted space.
  */
 @Composable
 fun TextColorSheet(
@@ -537,14 +538,25 @@ fun TextColorSheet(
     var shadowAlpha by remember { mutableFloatStateOf(initialShadowAlpha) }
 
     var activeTab by remember { mutableIntStateOf(0) } // 0: TEXT, 1: LABEL, 2: BORDER, 3: SHADOW
-    var isCustomPaletteOpen by remember { mutableStateOf(false) }
-    var customHue by remember { mutableFloatStateOf(0f) }
+    var customHue by remember {
+        val hsv = FloatArray(3)
+        android.graphics.Color.colorToHSV(initialTextColor, hsv)
+        mutableFloatStateOf(hsv[0])
+    }
+
+    fun syncHueFromColor(colorArgb: Int) {
+        val hsv = FloatArray(3)
+        android.graphics.Color.colorToHSV(colorArgb, hsv)
+        if (hsv[1] > 0.02f && hsv[2] > 0.02f) {
+            customHue = hsv[0]
+        }
+    }
 
     fun notifyChange() {
         onLiveChange(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
     }
 
-    fun pickColor(colorArgb: Int) {
+    fun pickColor(colorArgb: Int, updateHue: Boolean = true) {
         when (activeTab) {
             0 -> {
                 textColor = colorArgb
@@ -563,6 +575,7 @@ fun TextColorSheet(
                 if (shadowAlpha <= 0.01f) shadowAlpha = 0.8f
             }
         }
+        if (updateHue) syncHueFromColor(colorArgb)
         notifyChange()
     }
 
@@ -599,335 +612,284 @@ fun TextColorSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
         ) {
-            // Header Row (Close ✕, Title, Done ✓)
-            Row(
+            // Compact Header Row (Close ✕ | Color Title | Active Hex Chip + Done ✓)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .height(36.dp)
             ) {
-                IconButton(onClick = onCancel) {
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 Text(
                     text = "Color",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
                 )
 
-                IconButton(
-                    onClick = {
-                        onDone(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
-                    }
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    Surface(
+                        modifier = Modifier.height(24.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        color = DARK_CARD_BG,
+                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(11.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(Color(currentSelectedColor or 0xFF000000.toInt()))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.45f), RoundedCornerShape(3.dp))
+                            )
+                            Text(
+                                text = String.format(Locale.US, "#%06X", 0xFFFFFF and currentSelectedColor),
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            onDone(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Done",
+                            tint = PINK_RED_ACCENT,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-            ) {
-
-                    // Row 1: Rainbow Spectrum Wheel + 16 Circular Color Swatches (Horizontal Scroll)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        // Rainbow Spectrum Wheel (Toggles interactive Custom Color Palette)
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.sweepGradient(
-                                        listOf(
-                                            Color.Red,
-                                            Color.Yellow,
-                                            Color.Green,
-                                            Color.Cyan,
-                                            Color.Blue,
-                                            Color.Magenta,
-                                            Color.Red
-                                        )
-                                    )
-                                )
-                                .border(
-                                    BorderStroke(
-                                        if (isCustomPaletteOpen) 2.5.dp else 1.dp,
-                                        if (isCustomPaletteOpen) PINK_RED_ACCENT else Color.White.copy(alpha = 0.4f)
-                                    ),
-                                    CircleShape
-                                )
-                                .clickable {
-                                    isCustomPaletteOpen = !isCustomPaletteOpen
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.9f))
-                            )
-                        }
-
-                        // 16 Curated Swatches
-                        TEXT_COLOR_PALETTE.forEach { colorArgb ->
-                            val isSelected = currentSelectedColor == colorArgb
-                            val isWhiteOrLight = colorArgb == 0xFFFFFFFF.toInt() || colorArgb == 0xFFD1D1D6.toInt()
-
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(colorArgb))
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 2.5.dp else 1.dp,
-                                            if (isSelected) PINK_RED_ACCENT else if (isWhiteOrLight) Color(0x33FFFFFF) else Color.Transparent
-                                        ),
-                                        CircleShape
-                                    )
-                                    .clickable {
-                                        pickColor(colorArgb)
-                                        isCustomPaletteOpen = false
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Selected",
-                                        tint = if (colorArgb == 0xFF000000.toInt()) Color.White else Color.Black,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Interactive Custom Color Palette (40-Color Spectrum Grid + Continuous Rainbow Hue Bar)
-                    if (isCustomPaletteOpen) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = DARK_CARD_BG,
-                            border = BorderStroke(1.dp, DARK_SURFACE_BORDER)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                // Swatch & Hex preview row
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(24.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(currentSelectedColor))
-                                                .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
-                                        )
-                                        val hexStr = String.format(Locale.US, "#%06X", 0xFFFFFF and currentSelectedColor)
-                                        Text(
-                                            text = hexStr,
-                                            color = Color.White,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .height(28.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(PINK_RED_ACCENT.copy(alpha = 0.15f))
-                                            .clickable { isCustomPaletteOpen = false }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("Close", color = PINK_RED_ACCENT, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-
-                                // Continuous Rainbow Hue Slider
-                                Box(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(10.dp)
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(
-                                                Brush.horizontalGradient(
-                                                    listOf(
-                                                        Color.Red, Color.Yellow, Color.Green,
-                                                        Color.Cyan, Color.Blue, Color.Magenta, Color.Red
-                                                    )
-                                                )
-                                            )
-                                    )
-                                    FlowCutSlider(
-                                        value = customHue,
-                                        onValueChange = { h ->
-                                            customHue = h
-                                            val hsv = floatArrayOf(h, 1.0f, 1.0f)
-                                            val rgb = android.graphics.Color.HSVToColor(hsv)
-                                            pickColor(rgb)
-                                        },
-                                        valueRange = 0f..360f,
-                                        valueLabel = "${customHue.roundToInt()}°",
-                                        showTrack = false,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-
-                                // 40-Color Full Spectrum Grid
-                                val gridRows = RICH_CUSTOM_PALETTE_40.chunked(8)
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    gridRows.forEach { rowColors ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            rowColors.forEach { cArgb ->
-                                                val isPicked = currentSelectedColor == cArgb
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(28.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color(cArgb))
-                                                        .border(
-                                                            BorderStroke(
-                                                                if (isPicked) 2.dp else 0.5.dp,
-                                                                if (isPicked) PINK_RED_ACCENT else Color.White.copy(alpha = 0.2f)
-                                                            ),
-                                                            CircleShape
-                                                        )
-                                                        .clickable { pickColor(cArgb) },
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    if (isPicked) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(6.dp)
-                                                                .clip(CircleShape)
-                                                                .background(if (cArgb == 0xFF000000.toInt()) Color.White else Color.Black)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    // Row 2: Opacity Slider (Pink)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Opacity",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "${(currentSelectedAlpha * 100).toInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    FlowCutSlider(
-                        value = currentSelectedAlpha,
-                        onValueChange = { changeAlpha(it) },
-                        valueRange = 0.0f..1.0f,
-                        valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Row 3: 4 Tabs (TEXT | LABEL | BORDER | SHADOW)
+            // Compact 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val tabs = listOf("TEXT", "LABEL", "BORDER", "SHADOW")
-                tabs.forEachIndexed { index, title ->
+                val tabs = listOf(
+                    Triple("TEXT", textColor, textAlpha),
+                    Triple("LABEL", labelColor, labelAlpha),
+                    Triple("BORDER", borderColor, borderAlpha),
+                    Triple("SHADOW", shadowColor, shadowAlpha)
+                )
+                tabs.forEachIndexed { index, (title, tabColor, tabAlpha) ->
                     val isTabSelected = activeTab == index
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(36.dp)
+                            .height(30.dp)
                             .clickable {
                                 activeTab = index
-                                isCustomPaletteOpen = false
+                                syncHueFromColor(tabColor)
                             },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
-                            1.dp,
-                            if (isTabSelected) PINK_RED_ACCENT else Color.Transparent
+                            width = if (isTabSelected) 1.5.dp else 0.75.dp,
+                            color = if (isTabSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
                         )
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            if (tabAlpha > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tabColor or 0xFF000000.toInt()))
+                                        .border(0.5.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
                             Text(
                                 text = title,
-                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.6f),
-                                fontSize = 12.sp,
-                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
+                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                                fontSize = 11.sp,
+                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 40-Color Spectrum Box Grid (8 Columns x 5 Rows — all colors visible at once, zero horizontal scroll)
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(8),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                items(
+                    items = RICH_CUSTOM_PALETTE_40,
+                    key = { cArgb -> "swatch:$cArgb" }
+                ) { cArgb ->
+                    val isPicked = currentSelectedColor == cArgb && currentSelectedAlpha > 0.01f
+                    val isDarkSwatch = (
+                        ((cArgb shr 16) and 0xFF) * 0.299f +
+                        ((cArgb shr 8) and 0xFF) * 0.587f +
+                        (cArgb and 0xFF) * 0.114f
+                    ) < 128f
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(27.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(cArgb))
+                            .border(
+                                BorderStroke(
+                                    width = if (isPicked) 2.dp else 0.75.dp,
+                                    color = if (isPicked) PINK_RED_ACCENT else Color.White.copy(alpha = if (isDarkSwatch) 0.28f else 0.16f)
+                                ),
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable { pickColor(cArgb) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isPicked) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                tint = if (isDarkSwatch) Color.White else Color.Black,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Compact Inline Rainbow Hue Slider
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Hue",
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.width(46.dp)
+                )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        Color.Red, Color.Yellow, Color.Green,
+                                        Color.Cyan, Color.Blue, Color.Magenta, Color.Red
+                                    )
+                                )
+                            )
+                    )
+                    FlowCutSlider(
+                        value = customHue,
+                        onValueChange = { h ->
+                            customHue = h
+                            val hsv = floatArrayOf(h, 1.0f, 1.0f)
+                            val rgb = android.graphics.Color.HSVToColor(hsv)
+                            pickColor(rgb, updateHue = false)
+                        },
+                        valueRange = 0f..360f,
+                        valueLabel = "${customHue.roundToInt()}°",
+                        showTrack = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    text = "${customHue.roundToInt()}°",
+                    color = PINK_RED_ACCENT,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(34.dp)
+                )
+            }
+
+            // Compact Inline Opacity Slider
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Opacity",
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.width(46.dp)
+                )
+                FlowCutSlider(
+                    value = currentSelectedAlpha,
+                    onValueChange = { changeAlpha(it) },
+                    valueRange = 0.0f..1.0f,
+                    valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                    color = PINK_RED_ACCENT,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(34.dp)
+                )
             }
         }
     }
@@ -1207,10 +1169,10 @@ private fun FontGridBox(
 }
 
 /**
- * 3. TextAnimationSheet (Matches Screenshot 3):
- * - Horizontal cards (72.dp x 72.dp, 0xFF2B2B2E) with "ABC" badge, IN/OUT/LOOP presets.
- * - Pink Color(0xFFFF2D55) active selection and live evaluation on GL canvas.
- * - Duration slider for IN and OUT tabs.
+ * 3. TextAnimationSheet:
+ * - Compact 4-column vertical grid layout matching TextFontSheet (zero horizontal scrolling).
+ * - Compact IN | OUT | LOOP tab bar with active indicators.
+ * - Balanced individual animation boxes with inline Duration slider for IN/OUT tabs.
  */
 @Composable
 fun TextAnimationSheet(
@@ -1267,13 +1229,25 @@ fun TextAnimationSheet(
             AnimPreset(3, "Float"),
             AnimPreset(4, "Spin"),
             AnimPreset(5, "Flash"),
-            AnimPreset(6, "Rainbow Glow")
+            AnimPreset(6, "Rainbow")
         )
     }
 
     fun notifyChange() {
         onLiveChange(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
     }
+
+    val currentPresets = when (activeTab) {
+        0 -> inPresets
+        1 -> outPresets
+        else -> loopPresets
+    }
+    val currentSelectedPresetId = when (activeTab) {
+        0 -> animInType
+        1 -> animOutType
+        else -> animLoopType
+    }
+    val showDurationSlider = (activeTab == 0 && animInType > 0) || (activeTab == 1 && animOutType > 0)
 
     BackHandler { onCancel() }
 
@@ -1285,216 +1259,260 @@ fun TextAnimationSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
         ) {
-            // Header Row (Close ✕, Title, Done ✓)
-            Row(
+            // Compact Header Row (Close ✕ | Animation Title | Done ✓)
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .height(36.dp)
             ) {
-                IconButton(onClick = onCancel) {
+                IconButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(36.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 Text(
                     text = "Animation",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center)
                 )
 
                 IconButton(
                     onClick = {
                         onDone(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
-                    }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(36.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Done",
                         tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-            ) {
-
-                    // Horizontal cards row (72.dp x 72.dp, 0xFF2B2B2E)
-                    val currentPresets = when (activeTab) {
-                        0 -> inPresets
-                        1 -> outPresets
-                        else -> loopPresets
-                    }
-                    val currentSelectedPresetId = when (activeTab) {
-                        0 -> animInType
-                        1 -> animOutType
-                        else -> animLoopType
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        currentPresets.forEach { preset ->
-                            val isSelected = currentSelectedPresetId == preset.id
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(DARK_CARD_BG)
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 2.dp else 1.dp,
-                                            if (isSelected) PINK_RED_ACCENT else Color.Transparent
-                                        ),
-                                        RoundedCornerShape(12.dp)
-                                    )
-                                    .clickable {
-                                        when (activeTab) {
-                                            0 -> animInType = preset.id
-                                            1 -> animOutType = preset.id
-                                            2 -> animLoopType = preset.id
-                                        }
-                                        notifyChange()
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
-                                    modifier = Modifier.padding(4.dp)
-                                ) {
-                                    if (preset.id == 0) {
-                                        Icon(
-                                            imageVector = Icons.Default.Block,
-                                            contentDescription = "None",
-                                            tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.6f),
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    } else {
-                                        Surface(
-                                            shape = RoundedCornerShape(4.dp),
-                                            color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.12f)
-                                        ) {
-                                            Text(
-                                                text = "ABC",
-                                                color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = preset.name,
-                                        color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                        fontSize = 10.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Optional Duration Slider for IN or OUT
-                    val showDurationSlider = (activeTab == 0 && animInType > 0) || (activeTab == 1 && animOutType > 0)
-                    if (showDurationSlider) {
-                        val currentDurUs = if (activeTab == 0) animInDurationUs else animOutDurationUs
-                        val currentDurSec = currentDurUs / 1_000_000.0f
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Duration",
-                                color = Color.White.copy(alpha = 0.8f),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.1fs", currentDurSec),
-                                color = PINK_RED_ACCENT,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        FlowCutSlider(
-                            value = currentDurSec,
-                            onValueChange = { newSec ->
-                                val newUs = (newSec * 1_000_000L).toLong()
-                                if (activeTab == 0) {
-                                    animInDurationUs = newUs
-                                } else {
-                                    animOutDurationUs = newUs
-                                }
-                                notifyChange()
-                            },
-                            valueRange = 0.1f..2.0f,
-                            valueLabel = String.format(Locale.US, "%.1fs", currentDurSec),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Bottom Row: 3 Tabs (IN | OUT | LOOP)
+            // Compact 3 Mode Tabs (IN | OUT | LOOP)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val tabs = listOf("IN", "OUT", "LOOP")
-                tabs.forEachIndexed { idx, tabTitle ->
+                val tabs = listOf(
+                    "IN" to (animInType > 0),
+                    "OUT" to (animOutType > 0),
+                    "LOOP" to (animLoopType > 0)
+                )
+                tabs.forEachIndexed { idx, (tabTitle, hasActiveAnim) ->
                     val isTabSelected = activeTab == idx
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(36.dp)
+                            .height(30.dp)
                             .clickable { activeTab = idx },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
-                            1.dp,
-                            if (isTabSelected) PINK_RED_ACCENT else Color.Transparent
+                            width = if (isTabSelected) 1.5.dp else 0.75.dp,
+                            color = if (isTabSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
                         )
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            if (hasActiveAnim) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(PINK_RED_ACCENT)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                            }
                             Text(
                                 text = tabTitle,
-                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.6f),
-                                fontSize = 12.sp,
-                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
+                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                                fontSize = 11.sp,
+                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 4-Column Vertical Grid of Animation Boxes (Zero Horizontal Scrolling)
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(
+                    items = currentPresets,
+                    key = { preset -> "anim:$activeTab:${preset.id}" }
+                ) { preset ->
+                    val isSelected = currentSelectedPresetId == preset.id
+                    AnimationGridBox(
+                        preset = preset,
+                        isSelected = isSelected,
+                        onClick = {
+                            when (activeTab) {
+                                0 -> animInType = preset.id
+                                1 -> animOutType = preset.id
+                                2 -> animLoopType = preset.id
+                            }
+                            notifyChange()
+                        }
+                    )
+                }
+            }
+
+            // Compact Inline Duration Slider for active IN or OUT animations
+            if (showDurationSlider) {
+                val currentDurUs = if (activeTab == 0) animInDurationUs else animOutDurationUs
+                val currentDurSec = currentDurUs / 1_000_000.0f
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Duration",
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.width(52.dp)
+                    )
+                    FlowCutSlider(
+                        value = currentDurSec,
+                        onValueChange = { newSec ->
+                            val newUs = (newSec * 1_000_000L).toLong()
+                            if (activeTab == 0) {
+                                animInDurationUs = newUs
+                            } else {
+                                animOutDurationUs = newUs
+                            }
+                            notifyChange()
+                        },
+                        valueRange = 0.1f..2.0f,
+                        valueLabel = String.format(Locale.US, "%.1fs", currentDurSec),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.1fs", currentDurSec),
+                        color = PINK_RED_ACCENT,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(34.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnimationGridBox(
+    preset: AnimPreset,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 0.75.dp,
+            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp, vertical = 4.dp)
+        ) {
+            if (isSelected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = PINK_RED_ACCENT,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(12.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                if (preset.id == 0) {
+                    Icon(
+                        imageVector = Icons.Default.Block,
+                        contentDescription = "None",
+                        tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.65f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.12f)
+                    ) {
+                        Text(
+                            text = "ABC",
+                            color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = preset.name,
+                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
             }
         }
     }
