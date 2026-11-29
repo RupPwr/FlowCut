@@ -23,13 +23,16 @@ object PreviewOverlayBoxMath {
 
     const val MIN_OVERLAY_SCALE: Float = 0.2f
     const val MAX_OVERLAY_SCALE: Float = 6.0f
+    const val MIN_WRAP_COMPENSATED_SCALE: Float = 0.05f
+    const val MAX_WRAP_COMPENSATED_SCALE: Float = 8.0f
+    const val WRAP_WIDTH_QUANT_STEP_PX: Int = 4
 
     const val HANDLE_BODY: Int = 0
     const val HANDLE_DELETE: Int = 1       // Top-Left (✕)
     const val HANDLE_EDIT_TEXT: Int = 2    // Top-Right (✎, Text only)
     const val HANDLE_DUPLICATE: Int = 3    // Bottom-Left (❐)
     const val HANDLE_SCALE_ROTATE: Int = 4 // Bottom-Right (⤡)
-    const val HANDLE_RIGHT_SCALE: Int = 5  // Right Midpoint (●)
+    const val HANDLE_RIGHT_SCALE: Int = 5  // Right Midpoint (● — Text wrap width / Non-text scale)
 
     const val ROTATION_SNAP_THRESHOLD_DEG: Float = 3.0f
     const val SCALE_100_SNAP_THRESHOLD: Float = 0.04f
@@ -295,7 +298,9 @@ object PreviewOverlayBoxMath {
     ): Float {
         val startDist = (downPos - center).getDistance().coerceAtLeast(minAnchorDistPx)
         val currDist = (currPos - center).getDistance().coerceAtLeast(minAnchorDistPx * 0.25f)
-        return (initialScale * (currDist / startDist)).coerceIn(MIN_OVERLAY_SCALE, MAX_OVERLAY_SCALE)
+        val minBound = minOf(MIN_OVERLAY_SCALE, initialScale.coerceAtLeast(MIN_WRAP_COMPENSATED_SCALE))
+        val maxBound = maxOf(MAX_OVERLAY_SCALE, initialScale.coerceAtMost(MAX_WRAP_COMPENSATED_SCALE))
+        return (initialScale * (currDist / startDist)).coerceIn(minBound, maxBound)
     }
 
     /**
@@ -485,6 +490,81 @@ object PreviewOverlayBoxMath {
             }
             else -> null
         }
+    }
+
+    /**
+     * Projects a Right-Mid Circular Button drag onto the text overlay's rotated local +X axis
+     * and converts the symmetric horizontal drag delta directly into the target unscaled text
+     * wrap width (in effScale=1 bake pixels), clamped to [minWrapWidthPx..maxWrapWidthPx].
+     *
+     * Returns 0 when widened back to the full natural unwrapped width so future edits expand cleanly.
+     */
+    fun computeDesiredTextWrapWidthPx(
+        downPos: Offset,
+        currPos: Offset,
+        rotationDeg: Float,
+        initialQuadWidthPx: Float,
+        initialBmpWidthPx: Int,
+        initialPadXPx: Int,
+        effScale: Float,
+        minWrapWidthPx: Int,
+        maxWrapWidthPx: Int
+    ): Int {
+        if (maxWrapWidthPx <= minWrapWidthPx) return 0
+        val safeEffScale = effScale.coerceIn(1.0f, 2.5f)
+        val safeBmpW = initialBmpWidthPx.coerceAtLeast(1).toFloat()
+        val safeQuadW = initialQuadWidthPx.coerceAtLeast(1f)
+        val pxPerScaledBakePx = safeQuadW / safeBmpW
+
+        val rad = rotationDeg.toDouble() * PI / 180.0
+        val axisX = cos(rad).toFloat()
+        val axisY = sin(rad).toFloat()
+        val deltaProjPx = (currPos.x - downPos.x) * axisX + (currPos.y - downPos.y) * axisY
+
+        val desiredQuadW = safeQuadW + 2f * deltaProjPx
+        val desiredBmpW = desiredQuadW / pxPerScaledBakePx
+        val desiredScaledTextW = desiredBmpW - 2f * initialPadXPx
+        val desiredUnscaledW = (desiredScaledTextW / safeEffScale).roundToInt()
+        val clamped = desiredUnscaledW.coerceIn(minWrapWidthPx, maxWrapWidthPx)
+
+        if (clamped >= maxWrapWidthPx - 2) return 0
+        if (clamped <= minWrapWidthPx + 2) return minWrapWidthPx
+        val quantized = ((clamped + WRAP_WIDTH_QUANT_STEP_PX / 2) / WRAP_WIDTH_QUANT_STEP_PX) * WRAP_WIDTH_QUANT_STEP_PX
+        return quantized.coerceIn(minWrapWidthPx, maxWrapWidthPx)
+    }
+
+    /**
+     * Computes the exact ClipTransform.scale needed after re-wrapping text from
+     * (initialBmpW, initialBmpH) to (newBmpW, newBmpH) so the rendered visual font size
+     * (screen pixels per baked glyph pixel) stays 100% constant in both Preview and Export.
+     */
+    fun computeConstantFontScale(
+        initialScale: Float,
+        initialBmpW: Int,
+        initialBmpH: Int,
+        newBmpW: Int,
+        newBmpH: Int,
+        canvasAspect: Float
+    ): Float {
+        val safeInitW = initialBmpW.coerceAtLeast(1).toFloat()
+        val safeInitH = initialBmpH.coerceAtLeast(1).toFloat()
+        val safeNewW = newBmpW.coerceAtLeast(1).toFloat()
+        val safeNewH = newBmpH.coerceAtLeast(1).toFloat()
+
+        val (baseHw0, _) = computeBaseHalfExtents(safeInitW / safeInitH, canvasAspect)
+        val (baseHw1, _) = computeBaseHalfExtents(safeNewW / safeNewH, canvasAspect)
+        val widthRatio = safeNewW / safeInitW
+        val baseHwRatio = if (baseHw1 > 0.0001f) baseHw0 / baseHw1 else 1f
+        return (initialScale * widthRatio * baseHwRatio)
+            .coerceIn(MIN_WRAP_COMPENSATED_SCALE, MAX_WRAP_COMPENSATED_SCALE)
+    }
+
+    /**
+     * Formats the live HUD badge while dragging the Text Right-Mid Circular Button.
+     */
+    fun formatTextWrapBadge(lineCount: Int): String {
+        val safeLines = lineCount.coerceAtLeast(1)
+        return if (safeLines == 1) "1 line" else "$safeLines lines"
     }
 
     /**

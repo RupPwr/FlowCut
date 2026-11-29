@@ -161,6 +161,7 @@ class OverlayTextureCache(
         h = 31 * h + if (item.isItalic) 1 else 0
         h = 31 * h + if (item.isUnderline) 1 else 0
         h = 31 * h + if (item.isUppercase) 1 else 0
+        h = 31 * h + if (item.type == LayerType.TEXT) item.intrinsicWidth else 0
         h = 31 * h + (bakeScale.coerceIn(1.0f, 2.5f) * 100).toInt()
         return h
     }
@@ -242,12 +243,55 @@ class OverlayTextureCache(
     }
 
     /**
-     * Computes the exact aspect ratio (bmpW / bmpH) that [bakeText] produces for [item],
-     * using identical typeface, StaticLayout, letter/line spacing, border, and label padding math.
-     * Safe to call on the UI thread when the GPU texture has not yet been uploaded for a live edit.
+     * Deterministic text layout metrics matching [bakeText] 1:1, used for live preview sizing
+     * and real-time Right-Mid Circular Button width/word-wrapping drags.
      */
-    fun measureTextAspectRatio(item: OverlayItem): Float? {
-        if (item.type != LayerType.TEXT) return null
+    data class TextLayoutMetrics(
+        val textW: Int,
+        val textH: Int,
+        val padX: Int,
+        val padY: Int,
+        val bmpW: Int,
+        val bmpH: Int,
+        val effScale: Float,
+        val minWrapWidthPx: Int,
+        val maxWrapWidthPx: Int,
+        val effectiveWrapWidthPx: Int,
+        val lineCount: Int
+    ) {
+        val aspectRatio: Float get() = if (bmpH > 0) bmpW.toFloat() / bmpH.toFloat() else 1f
+    }
+
+    private data class BuiltTextLayout(
+        val rawText: String,
+        val textPaint: TextPaint,
+        val alignment: Layout.Alignment,
+        val lineSpacingMultiplier: Float,
+        val layout: StaticLayout,
+        val metrics: TextLayoutMetrics
+    )
+
+    private fun measureWidestWordWidthPx(rawText: String, paint: TextPaint): Int {
+        var maxWordW = 0f
+        var i = 0
+        val len = rawText.length
+        while (i < len) {
+            while (i < len && rawText[i].isWhitespace()) i++
+            if (i >= len) break
+            val start = i
+            while (i < len && !rawText[i].isWhitespace()) i++
+            val w = StaticLayout.getDesiredWidth(rawText, start, i, paint)
+            if (w > maxWordW) maxWordW = w
+        }
+        return ceil(maxWordW).toInt()
+    }
+
+    private fun buildTextLayout(
+        item: OverlayItem,
+        overrideWrapWidthPx: Int?,
+        maxTexDim: Int,
+        fillColor: Int
+    ): BuiltTextLayout? {
         val displayText = if (item.text.isBlank()) "Your Text" else item.text
         val rawText = if (item.isUppercase) displayText.uppercase() else displayText
         if (rawText.isEmpty()) return null
@@ -255,29 +299,49 @@ class OverlayTextureCache(
         val effScale = bakeScale.coerceIn(1.0f, 2.5f)
         val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = fillColor
             textSize = 68f * effScale
             this.typeface = typeface
             letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
             isUnderlineText = item.isUnderline
             isFakeBoldText = item.isBold
         }
+
         val alignment = when (item.textAlign) {
             0 -> Layout.Alignment.ALIGN_NORMAL
             2 -> Layout.Alignment.ALIGN_OPPOSITE
             else -> Layout.Alignment.ALIGN_CENTER
         }
         val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
-        val maxTexDim = if (cachedMaxGlTextureSize > 0) cachedMaxGlTextureSize else 2048
+
         val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
         val maxTextW = (1920 * effScale).toInt().coerceIn(512, maxTexDim)
-        val textW = desiredWidth.coerceIn(1, maxTextW)
+        val maxWrapScaledW = desiredWidth.coerceIn(1, maxTextW)
+
+        val widestWordScaledW = measureWidestWordWidthPx(rawText, textPaint)
+        val minCharScaledW = ceil(textPaint.textSize * 1.15f).toInt().coerceAtLeast(1)
+        val widestWordCapScaledW = (480f * effScale).toInt().coerceAtLeast(minCharScaledW)
+        val minWrapScaledW = widestWordScaledW
+            .coerceAtMost(widestWordCapScaledW)
+            .coerceAtLeast(minCharScaledW)
+            .coerceAtMost(maxWrapScaledW)
+
+        val requestedWrapPx = overrideWrapWidthPx ?: item.intrinsicWidth
+        val textW = if (requestedWrapPx > 0) {
+            (requestedWrapPx * effScale).roundToInt().coerceIn(minWrapScaledW, maxWrapScaledW)
+        } else {
+            maxWrapScaledW
+        }
+
         val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
             .setAlignment(alignment)
             .setLineSpacing(0f, lineSpacingMultiplier)
             .setIncludePad(true)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
             .build()
-        val textH = layout.height.coerceAtLeast(1)
 
+        val textH = layout.height.coerceAtLeast(1)
         val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
         val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * effScale
         val padX = if (hasLabel) (64f * effScale).toInt() else (40f * effScale + strokeOffset).toInt()
@@ -285,7 +349,56 @@ class OverlayTextureCache(
 
         val bmpW = (textW + padX * 2).coerceIn(1, maxTexDim)
         val bmpH = (textH + padY * 2).coerceIn(1, maxTexDim)
-        return bmpW.toFloat() / bmpH.toFloat()
+
+        val minWrapUnscaled = ceil(minWrapScaledW / effScale).toInt().coerceAtLeast(1)
+        val maxWrapUnscaled = ceil(maxWrapScaledW / effScale).toInt().coerceAtLeast(minWrapUnscaled)
+        val effWrapUnscaled = (textW / effScale).roundToInt().coerceIn(minWrapUnscaled, maxWrapUnscaled)
+
+        return BuiltTextLayout(
+            rawText = rawText,
+            textPaint = textPaint,
+            alignment = alignment,
+            lineSpacingMultiplier = lineSpacingMultiplier,
+            layout = layout,
+            metrics = TextLayoutMetrics(
+                textW = textW,
+                textH = textH,
+                padX = padX,
+                padY = padY,
+                bmpW = bmpW,
+                bmpH = bmpH,
+                effScale = effScale,
+                minWrapWidthPx = minWrapUnscaled,
+                maxWrapWidthPx = maxWrapUnscaled,
+                effectiveWrapWidthPx = effWrapUnscaled,
+                lineCount = layout.lineCount.coerceAtLeast(1)
+            )
+        )
+    }
+
+    /**
+     * Measures exact text layout dimensions, wrapping bounds, and line count for [item],
+     * optionally previewing a candidate [overrideWrapWidthPx] (in unscaled effScale=1 bake units).
+     * Safe to call on the UI thread during interactive width-wrapping drags.
+     */
+    fun measureTextLayoutMetrics(item: OverlayItem, overrideWrapWidthPx: Int? = null): TextLayoutMetrics? {
+        if (item.type != LayerType.TEXT) return null
+        val maxTexDim = if (cachedMaxGlTextureSize > 0) cachedMaxGlTextureSize else 2048
+        return buildTextLayout(
+            item = item,
+            overrideWrapWidthPx = overrideWrapWidthPx,
+            maxTexDim = maxTexDim,
+            fillColor = 0xFFFFFFFF.toInt()
+        )?.metrics
+    }
+
+    /**
+     * Computes the exact aspect ratio (bmpW / bmpH) that [bakeText] produces for [item],
+     * using identical typeface, StaticLayout, letter/line spacing, wrap width, border, and label padding math.
+     * Safe to call on the UI thread when the GPU texture has not yet been uploaded for a live edit.
+     */
+    fun measureTextAspectRatio(item: OverlayItem): Float? {
+        return measureTextLayoutMetrics(item)?.aspectRatio
     }
 
     /**
@@ -404,54 +517,28 @@ class OverlayTextureCache(
     }
 
     private fun bakeText(item: OverlayItem): Bitmap? {
-        val displayText = if (item.text.isBlank()) "Your Text" else item.text
-        val rawText = if (item.isUppercase) displayText.uppercase() else displayText
-        if (rawText.isEmpty()) return null
-
-        val effScale = bakeScale.coerceIn(1.0f, 2.5f)
         val textA = (item.textAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
         val fillTextColor = (item.textColorArgb and 0x00FFFFFF) or (textA shl 24)
-
-        val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
-
-        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = fillTextColor
-            textSize = 68f * effScale
-            this.typeface = typeface
-            letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
-            isUnderlineText = item.isUnderline
-            isFakeBoldText = item.isBold
-        }
-
-        val alignment = when (item.textAlign) {
-            0 -> Layout.Alignment.ALIGN_NORMAL
-            2 -> Layout.Alignment.ALIGN_OPPOSITE
-            else -> Layout.Alignment.ALIGN_CENTER
-        }
-
-        val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
-
         val maxTexDim = maxSupportedTextureSize()
-        // Measure text using full desired width so wide character spacing never clips
-        val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
-        val maxTextW = (1920 * effScale).toInt().coerceIn(512, maxTexDim)
-        val textW = desiredWidth.coerceIn(1, maxTextW)
+        val built = buildTextLayout(
+            item = item,
+            overrideWrapWidthPx = null,
+            maxTexDim = maxTexDim,
+            fillColor = fillTextColor
+        ) ?: return null
 
-        val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
-            .setAlignment(alignment)
-            .setLineSpacing(0f, lineSpacingMultiplier)
-            .setIncludePad(true)
-            .build()
+        val rawText = built.rawText
+        val textPaint = built.textPaint
+        val alignment = built.alignment
+        val lineSpacingMultiplier = built.lineSpacingMultiplier
+        val layout = built.layout
+        val effScale = built.metrics.effScale
+        val textW = built.metrics.textW
+        val padX = built.metrics.padX
+        val padY = built.metrics.padY
+        val bmpW = built.metrics.bmpW
+        val bmpH = built.metrics.bmpH
 
-        val textH = layout.height.coerceAtLeast(1)
-
-        val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
-        val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * effScale
-        val padX = if (hasLabel) (64f * effScale).toInt() else (40f * effScale + strokeOffset).toInt()
-        val padY = if (hasLabel) (44f * effScale).toInt() else (28f * effScale + strokeOffset).toInt()
-
-        val bmpW = (textW + padX * 2).coerceIn(1, maxTexDim)
-        val bmpH = (textH + padY * 2).coerceIn(1, maxTexDim)
         val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
@@ -504,6 +591,8 @@ class OverlayTextureCache(
                 .setAlignment(alignment)
                 .setLineSpacing(0f, lineSpacingMultiplier)
                 .setIncludePad(true)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
 
             canvas.save()
@@ -526,6 +615,8 @@ class OverlayTextureCache(
                 .setAlignment(alignment)
                 .setLineSpacing(0f, lineSpacingMultiplier)
                 .setIncludePad(true)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
 
             canvas.save()

@@ -2938,6 +2938,97 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateProject(_uiState.value.project, recordUndo = false)
     }
 
+    /**
+     * Atomically updates a text overlay's explicit word-wrapping width (stored in [OverlayItem.intrinsicWidth]
+     * in unscaled effScale=1 bake pixels; 0 = natural unwrapped width) together with its constant-font-size
+     * compensated scale across both base transform and any keyframes so Preview renders smoothly without flicker.
+     */
+    fun setTextWrapWidthLive(
+        itemId: String,
+        wrapWidthPx: Int,
+        baseTransform: ClipTransform,
+        baseKeyframes: List<OverlayKeyframe>,
+        scaleMultiplier: Float
+    ) {
+        val idx = _layerItems.indexOfFirst { it.id == itemId }
+        if (idx < 0) return
+        val item = _layerItems[idx]
+        if (item.type != LayerType.TEXT) return
+        captureOverlayUndoIfNeeded()
+
+        val safeWrapW = wrapWidthPx.coerceAtLeast(0)
+        val safeMult = scaleMultiplier.coerceIn(0.05f, 20f)
+        val newTransform = baseTransform.copy(
+            scale = (baseTransform.scale * safeMult).coerceIn(0.05f, 8.0f)
+        )
+        val newKeyframes = if (baseKeyframes.isNotEmpty()) {
+            baseKeyframes.map { kf ->
+                kf.copy(scale = (kf.scale * safeMult).coerceIn(0.05f, 8.0f))
+            }
+        } else {
+            item.keyframes
+        }
+        _layerItems[idx] = item.copy(
+            intrinsicWidth = safeWrapW,
+            transform = newTransform,
+            keyframes = newKeyframes
+        )
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
+    }
+
+    /**
+     * Commits a text overlay's word-wrapping width and constant-font-size scale into a single Undo step
+     * and schedules draft persistence.
+     */
+    fun commitTextWrapWidth(
+        itemId: String,
+        wrapWidthPx: Int,
+        baseTransform: ClipTransform,
+        baseKeyframes: List<OverlayKeyframe>,
+        scaleMultiplier: Float
+    ) {
+        val idx = _layerItems.indexOfFirst { it.id == itemId }
+        if (idx < 0) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
+        val item = _layerItems[idx]
+        if (item.type != LayerType.TEXT) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
+
+        pushOverlayUndoFromPendingOrNow()
+        val topZ = getTopZIndex()
+        val safeWrapW = wrapWidthPx.coerceAtLeast(0)
+        val safeMult = scaleMultiplier.coerceIn(0.05f, 20f)
+        val newTransform = baseTransform.copy(
+            scale = (baseTransform.scale * safeMult).coerceIn(0.05f, 8.0f)
+        )
+        val newKeyframes = if (baseKeyframes.isNotEmpty()) {
+            baseKeyframes.map { kf ->
+                kf.copy(scale = (kf.scale * safeMult).coerceIn(0.05f, 8.0f))
+            }
+        } else {
+            item.keyframes
+        }
+        _layerItems[idx] = item.copy(
+            intrinsicWidth = safeWrapW,
+            transform = newTransform,
+            keyframes = newKeyframes,
+            zIndex = topZ
+        )
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
+        _uiState.update {
+            it.copy(
+                selectedOverlayId = itemId,
+                selectedClipIndex = null,
+                selectedJunctionIndex = null
+            )
+        }
+        updateProject(_uiState.value.project, recordUndo = false)
+    }
+
     fun applyTransformToAll(sourceClipId: String) {
         val currentProject = _uiState.value.project
         if (currentProject.clips.isEmpty()) return

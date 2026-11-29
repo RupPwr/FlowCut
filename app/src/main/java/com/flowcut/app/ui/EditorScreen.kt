@@ -5351,6 +5351,21 @@ private fun PreviewOverlayTransformBox(
                     val handleMoveSlopPx = 3.dp.toPx()
                     val doubleTapDistPx = 28.dp.toPx()
 
+                    // Right-Mid Circular Button (●) on Text overlays adjusts Text Width & real-time Word Wrapping
+                    val isTextWrapDrag = activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE &&
+                        curOverlay.type == com.flowcut.app.engine.LayerType.TEXT
+                    val initialTextLayout = if (isTextWrapDrag) {
+                        runCatching { previewRenderer.overlayTextureCache.measureTextLayoutMetrics(curOverlay) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val initialBaseTransform = curOverlay.transform.copy()
+                    val initialKeyframes = curOverlay.keyframes.toList()
+                    var lastAppliedWrapWidthPx = curOverlay.intrinsicWidth
+                    var lastWrapScaleMultiplier = 1.0f
+                    var lastWrapLineCount = initialTextLayout?.lineCount ?: 1
+                    var didUpdateTextWrap = false
+
                     var prevSnapCenterX = false
                     var prevSnapCenterY = false
                     var prevSnapEdgeLeft = false
@@ -5405,14 +5420,76 @@ private fun PreviewOverlayTransformBox(
                                         isDragOrTransform = true
                                         p.consume()
 
-                                        rawScale = PreviewOverlayBoxMath.computeRightMidHandleScale(
-                                            initialScale = initialTransform.scale,
-                                            center = centerOffset,
-                                            downPos = downPos,
-                                            currPos = p.position,
-                                            rotationDeg = initialTransform.rotationDeg,
-                                            minAnchorProjPx = minAnchorDistPx
-                                        )
+                                        if (isTextWrapDrag && initialTextLayout != null) {
+                                            val desiredWrapWidthPx = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+                                                downPos = downPos,
+                                                currPos = p.position,
+                                                rotationDeg = visualTransform.rotationDeg,
+                                                initialQuadWidthPx = visualMetrics.rawQuadW,
+                                                initialBmpWidthPx = initialTextLayout.bmpW,
+                                                initialPadXPx = initialTextLayout.padX,
+                                                effScale = initialTextLayout.effScale,
+                                                minWrapWidthPx = initialTextLayout.minWrapWidthPx,
+                                                maxWrapWidthPx = initialTextLayout.maxWrapWidthPx
+                                            )
+                                            if (!didUpdateTextWrap || desiredWrapWidthPx != lastAppliedWrapWidthPx) {
+                                                val newLayout = runCatching {
+                                                    previewRenderer.overlayTextureCache.measureTextLayoutMetrics(
+                                                        curOverlay,
+                                                        overrideWrapWidthPx = desiredWrapWidthPx
+                                                    )
+                                                }.getOrNull()
+                                                if (newLayout != null) {
+                                                    val compensatedVisualScale = PreviewOverlayBoxMath.computeConstantFontScale(
+                                                        initialScale = initialTransform.scale,
+                                                        initialBmpW = initialTextLayout.bmpW,
+                                                        initialBmpH = initialTextLayout.bmpH,
+                                                        newBmpW = newLayout.bmpW,
+                                                        newBmpH = newLayout.bmpH,
+                                                        canvasAspect = curAspect
+                                                    )
+                                                    val scaleMultiplier = if (initialTransform.scale > 0.0001f) {
+                                                        compensatedVisualScale / initialTransform.scale
+                                                    } else {
+                                                        1.0f
+                                                    }
+                                                    if (didUpdateTextWrap && newLayout.lineCount != lastWrapLineCount) {
+                                                        try {
+                                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        } catch (_: Throwable) {}
+                                                    }
+                                                    lastAppliedWrapWidthPx = desiredWrapWidthPx
+                                                    lastWrapScaleMultiplier = scaleMultiplier
+                                                    lastWrapLineCount = newLayout.lineCount
+                                                    didUpdateTextWrap = true
+
+                                                    isTransforming = true
+                                                    guideBadgeText = PreviewOverlayBoxMath.formatTextWrapBadge(newLayout.lineCount)
+
+                                                    curVm?.setTextWrapWidthLive(
+                                                        itemId = activeOverlayId,
+                                                        wrapWidthPx = desiredWrapWidthPx,
+                                                        baseTransform = initialBaseTransform,
+                                                        baseKeyframes = initialKeyframes,
+                                                        scaleMultiplier = scaleMultiplier
+                                                    )
+                                                    previewRenderer.requestRender()
+                                                    frameDriver.wake()
+                                                }
+                                            } else {
+                                                isTransforming = true
+                                                guideBadgeText = PreviewOverlayBoxMath.formatTextWrapBadge(lastWrapLineCount)
+                                            }
+                                        } else {
+                                            rawScale = PreviewOverlayBoxMath.computeRightMidHandleScale(
+                                                initialScale = initialTransform.scale,
+                                                center = centerOffset,
+                                                downPos = downPos,
+                                                currPos = p.position,
+                                                rotationDeg = initialTransform.rotationDeg,
+                                                minAnchorProjPx = minAnchorDistPx
+                                            )
+                                        }
                                     }
                                 }
                                 PreviewOverlayBoxMath.HANDLE_DELETE,
@@ -5451,15 +5528,20 @@ private fun PreviewOverlayTransformBox(
                             rawPanX = (rawPanX + dPan.x / previewW).coerceIn(-1.5f, 1.5f)
                             rawPanY = (rawPanY - dPan.y / previewH).coerceIn(-1.5f, 1.5f)
 
-                            // 2. Zoom (distance ratio, unified scale bounds)
+                            // 2. Zoom (distance ratio, preserving wrapped low scales smoothly)
                             val prevDist = (prevPos1 - prevPos2).getDistance()
                             val currDist = (currPos1 - currPos2).getDistance()
                             if (prevDist > 4f && currDist > 4f) {
                                 val zoomRatio = currDist / prevDist
-                                rawScale = (rawScale * zoomRatio).coerceIn(
+                                val minPinchScale = minOf(
                                     PreviewOverlayBoxMath.MIN_OVERLAY_SCALE,
-                                    PreviewOverlayBoxMath.MAX_OVERLAY_SCALE
+                                    initialTransform.scale.coerceAtLeast(PreviewOverlayBoxMath.MIN_WRAP_COMPENSATED_SCALE)
                                 )
+                                val maxPinchScale = maxOf(
+                                    PreviewOverlayBoxMath.MAX_OVERLAY_SCALE,
+                                    initialTransform.scale.coerceAtMost(PreviewOverlayBoxMath.MAX_WRAP_COMPENSATED_SCALE)
+                                )
+                                rawScale = (rawScale * zoomRatio).coerceIn(minPinchScale, maxPinchScale)
                             }
 
                             // 3. Twist (rotation delta)
@@ -5473,12 +5555,12 @@ private fun PreviewOverlayTransformBox(
 
                         val isTransformHandle = activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
                             activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
-                            activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE
+                            (activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE && !isTextWrapDrag)
 
                         if (isDragOrTransform && isTransformHandle) {
                             val allowPanSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_BODY
                             val allowScaleSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
-                                activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE ||
+                                (activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE && !isTextWrapDrag) ||
                                 pressedList.size >= 2
                             val allowRotationSnap = activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
                                 pressedList.size >= 2
@@ -5559,9 +5641,19 @@ private fun PreviewOverlayTransformBox(
 
                     // Gesture completed (all fingers up)
                     if (isDragOrTransform) {
-                        if (activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
+                        if (isTextWrapDrag && didUpdateTextWrap) {
+                            curVm?.commitTextWrapWidth(
+                                itemId = activeOverlayId,
+                                wrapWidthPx = lastAppliedWrapWidthPx,
+                                baseTransform = initialBaseTransform,
+                                baseKeyframes = initialKeyframes,
+                                scaleMultiplier = lastWrapScaleMultiplier
+                            )
+                            previewRenderer.requestRender()
+                            frameDriver.wake()
+                        } else if (activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
                             activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
-                            activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE) {
+                            (activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE && !isTextWrapDrag)) {
                             curVm?.commitOverlayTransform(activeOverlayId, currentTransform, currentPlayheadUs)
                             previewRenderer.requestRender()
                             frameDriver.wake()

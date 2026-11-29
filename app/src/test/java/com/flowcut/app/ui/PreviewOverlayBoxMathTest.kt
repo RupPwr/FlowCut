@@ -400,4 +400,164 @@ class PreviewOverlayBoxMathTest {
         assertTrue(dx2 < 0.40f && dx2 >= -0.45f)
         assertTrue(dy2 > -0.40f && dy2 <= 0.45f)
     }
+
+    @Test
+    fun computeDesiredTextWrapWidthPx_narrowsOnLeftDragWidensOnRightDragAndRespectsBounds() {
+        // 3-word text: unscaled textW=500, padX=50 -> bmpW=600, effScale=1.0, rendered quadW=600px (1:1)
+        val downPos = Offset(800f, 500f)
+
+        // Drag LEFT by 100px -> symmetric delta = -200px -> desired bmpW=400 -> textW=300
+        val narrowed = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+            downPos = downPos,
+            currPos = Offset(700f, 500f),
+            rotationDeg = 0f,
+            initialQuadWidthPx = 600f,
+            initialBmpWidthPx = 600,
+            initialPadXPx = 50,
+            effScale = 1.0f,
+            minWrapWidthPx = 180,
+            maxWrapWidthPx = 500
+        )
+        assertEquals(300, narrowed)
+
+        // Drag far LEFT past min -> clamps cleanly to minWrapWidthPx (180)
+        val clampedMin = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+            downPos = downPos,
+            currPos = Offset(400f, 500f),
+            rotationDeg = 0f,
+            initialQuadWidthPx = 600f,
+            initialBmpWidthPx = 600,
+            initialPadXPx = 50,
+            effScale = 1.0f,
+            minWrapWidthPx = 180,
+            maxWrapWidthPx = 500
+        )
+        assertEquals(180, clampedMin)
+
+        // Starting narrow (textW=200, padX=50 -> bmpW=300, quadW=300) and dragging RIGHT by 150px ->
+        // symmetric delta = +300 -> desired bmpW=600 -> textW=500 == maxWrapWidthPx -> returns 0 (natural unwrapped)
+        val unwrapped = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+            downPos = Offset(650f, 500f),
+            currPos = Offset(800f, 500f),
+            rotationDeg = 0f,
+            initialQuadWidthPx = 300f,
+            initialBmpWidthPx = 300,
+            initialPadXPx = 50,
+            effScale = 1.0f,
+            minWrapWidthPx = 180,
+            maxWrapWidthPx = 500
+        )
+        assertEquals(0, unwrapped)
+
+        // Single short word where min == max returns 0 cleanly
+        val singleWord = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+            downPos = downPos,
+            currPos = Offset(600f, 500f),
+            rotationDeg = 0f,
+            initialQuadWidthPx = 200f,
+            initialBmpWidthPx = 200,
+            initialPadXPx = 50,
+            effScale = 1.0f,
+            minWrapWidthPx = 100,
+            maxWrapWidthPx = 100
+        )
+        assertEquals(0, singleWord)
+    }
+
+    @Test
+    fun computeDesiredTextWrapWidthPx_projectsOntoRotatedLocalXAxisAndScalesByEffScale() {
+        // Text rotated 90° clockwise: local +X points straight down (+Y), horizontal wobble is ignored.
+        // effScale = 2.0: scaled textW=1000, padX=100 -> bmpW=1200, quadW=600 (0.5 screen px per scaled bake px)
+        val downPos = Offset(500f, 800f)
+        // Move UP by 50px along -Y (local -X -> narrow) with huge +300px perpendicular X wobble
+        // deltaProj = -50px -> desiredQuadW = 500 -> desiredBmpW = 1000 -> desiredScaledTextW = 800 -> unscaled = 400
+        val wrapped = PreviewOverlayBoxMath.computeDesiredTextWrapWidthPx(
+            downPos = downPos,
+            currPos = Offset(800f, 750f),
+            rotationDeg = 90f,
+            initialQuadWidthPx = 600f,
+            initialBmpWidthPx = 1200,
+            initialPadXPx = 100,
+            effScale = 2.0f,
+            minWrapWidthPx = 180,
+            maxWrapWidthPx = 500
+        )
+        assertEquals(400, wrapped)
+    }
+
+    @Test
+    fun computeConstantFontScale_keepsVisualFontSizeInvariantAcrossWrappingAndAspectRatios() {
+        // Case 1: 9:16 portrait canvas — 1-line "One Two Three" (600x150) wraps to 3 lines (280x380)
+        val aspect9x16 = 9f / 16f
+        val previewW = 1080f
+        val initScale = 1.0f
+        val (baseHw0, baseHh0) = PreviewOverlayBoxMath.computeBaseHalfExtents(600f / 150f, aspect9x16)
+        val initPxPerBakeW = (baseHw0 * initScale * previewW) / 600f
+        val initPxPerBakeH = (baseHh0 * initScale * previewW) / 150f
+
+        val newScale = PreviewOverlayBoxMath.computeConstantFontScale(
+            initialScale = initScale,
+            initialBmpW = 600,
+            initialBmpH = 150,
+            newBmpW = 280,
+            newBmpH = 380,
+            canvasAspect = aspect9x16
+        )
+        val (baseHw1, baseHh1) = PreviewOverlayBoxMath.computeBaseHalfExtents(280f / 380f, aspect9x16)
+        val newPxPerBakeW = (baseHw1 * newScale * previewW) / 280f
+        val newPxPerBakeH = (baseHh1 * newScale * previewW) / 380f
+
+        assertEquals(initPxPerBakeW, newPxPerBakeW, 0.001f)
+        assertEquals(initPxPerBakeH, newPxPerBakeH, 0.001f)
+
+        // Case 2: 16:9 landscape canvas where tall wrapped text hits hh * aScreen > 0.6f clamp
+        val aspect16x9 = 16f / 9f
+        val (landHw0, _) = PreviewOverlayBoxMath.computeBaseHalfExtents(600f / 150f, aspect16x9)
+        val landInitPxPerBake = (landHw0 * initScale * previewW) / 600f
+
+        val landNewScale = PreviewOverlayBoxMath.computeConstantFontScale(
+            initialScale = initScale,
+            initialBmpW = 600,
+            initialBmpH = 150,
+            newBmpW = 200,
+            newBmpH = 600,
+            canvasAspect = aspect16x9
+        )
+        val (landHw1, landHh1) = PreviewOverlayBoxMath.computeBaseHalfExtents(200f / 600f, aspect16x9)
+        assertEquals(landInitPxPerBake, (landHw1 * landNewScale * previewW) / 200f, 0.001f)
+        assertEquals(landInitPxPerBake, (landHh1 * landNewScale * previewW) / 600f, 0.001f)
+
+        // Round-trip back to original 600x150 recovers exact initialScale with zero drift
+        val roundTripScale = PreviewOverlayBoxMath.computeConstantFontScale(
+            initialScale = landNewScale,
+            initialBmpW = 200,
+            initialBmpH = 600,
+            newBmpW = 600,
+            newBmpH = 150,
+            canvasAspect = aspect16x9
+        )
+        assertEquals(initScale, roundTripScale, 0.001f)
+    }
+
+    @Test
+    fun computeBottomRightHandleScale_preservesLowCompensatedScaleWithoutJumping() {
+        val center = Offset(500f, 500f)
+        val downPos = Offset(600f, 500f)
+        val unchanged = PreviewOverlayBoxMath.computeBottomRightHandleScale(
+            initialScale = 0.12f,
+            center = center,
+            downPos = downPos,
+            currPos = downPos,
+            minAnchorDistPx = 16f
+        )
+        assertEquals(0.12f, unchanged, 0.0001f)
+    }
+
+    @Test
+    fun formatTextWrapBadge_formatsSingularAndPluralLineCounts() {
+        assertEquals("1 line", PreviewOverlayBoxMath.formatTextWrapBadge(1))
+        assertEquals("2 lines", PreviewOverlayBoxMath.formatTextWrapBadge(2))
+        assertEquals("3 lines", PreviewOverlayBoxMath.formatTextWrapBadge(3))
+    }
 }
+
