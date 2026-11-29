@@ -3,8 +3,6 @@ package com.flowcut.app.ui
 import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.aspectRatio
@@ -128,23 +126,6 @@ fun PreviewBox(
                     fontWeight = FontWeight.Medium
                 )
             }
-        }
-
-        // Top-right label: dynamic aspect ratio badge
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp)
-                .background(colors.surface2, RoundedCornerShape(6.dp))
-                .clickable(enabled = onRatioClick != null) { onRatioClick?.invoke() }
-                .padding(horizontal = 8.dp, vertical = 2.dp)
-        ) {
-            Text(
-                text = aspectRatioLabel,
-                color = colors.textPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
         }
     }
 }

@@ -887,7 +887,7 @@ private fun StickerToolbarContent(
                 .background(colors.border)
         )
 
-        // Actions: ADD, ANIMATION, AI, ADJUST, SPLIT, DELETE, REPLACE, COPY
+        // Actions: ADD, ANIMATION, ADJUST, SPLIT, DELETE, REPLACE, COPY
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -953,35 +953,7 @@ private fun StickerToolbarContent(
                 )
             }
 
-            // 3. AI (Grayed out per spec Section 3)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .alpha(0.35f)
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = "AI",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "AI",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 4. ADJUST (opens OverlayAdjustSheet)
+            // 3. ADJUST (opens OverlayAdjustSheet)
             Column(
                 modifier = Modifier
                     .widthIn(min = 52.dp)
@@ -3352,33 +3324,6 @@ private fun MainToolbarContent(
                     Text(
                         text = "MOSAIC",
                         color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 9. AI (Locked)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onLockedItemClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = "AI",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "AI",
-                        color = colors.textSecondary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,

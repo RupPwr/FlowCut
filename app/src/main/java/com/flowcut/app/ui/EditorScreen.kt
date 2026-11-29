@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -5402,36 +5403,43 @@ private fun EditorTopBar(
                     tint = colors.textPrimary
                 )
             }
-            Text(
-                text = projectTitle,
-                color = colors.textPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Box(
                 modifier = Modifier
-                    .weight(1f, fill = false)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable {
-                        renameDraftText = projectTitle
-                        showRenameDialog = true
-                    }
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
-            )
-
-            Spacer(modifier = Modifier.weight(1f))
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = projectTitle,
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            renameDraftText = projectTitle
+                            showRenameDialog = true
+                        }
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                )
+            }
 
             Box(
                 modifier = Modifier
+                    .widthIn(min = 48.dp)
                     .background(Color(0xFF24242A), RoundedCornerShape(14.dp))
                     .clickable { onRatioClick() }
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = aspectRatioLabel,
                     color = Color.White,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
                 )
             }
 
@@ -5456,7 +5464,8 @@ private fun EditorTopBar(
                 Text(
                     text = "Export",
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
                 )
             }
         }
