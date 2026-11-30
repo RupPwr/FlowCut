@@ -22,7 +22,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
-import com.flowcut.app.audio.WaveformService
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.engine.media.ColorInfoCheck
 import com.flowcut.app.model.Clip
@@ -55,7 +54,6 @@ sealed class ImportValidationResult {
 class ClipImporter(private val context: Context) {
 
     private val importerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val waveformService = WaveformService(context, importerScope)
 
     fun release() {
         importerScope.cancel()
@@ -80,7 +78,6 @@ class ClipImporter(private val context: Context) {
                 is ImportValidationResult.Success -> {
                     importedClips.add(res.clip)
                     runningTotalMs += res.clip.durationMs
-                    waveformService.ensure(listOf(res.clip.path)) {}
                 }
                 is ImportValidationResult.Error -> {
                     withContext(Dispatchers.Main) {

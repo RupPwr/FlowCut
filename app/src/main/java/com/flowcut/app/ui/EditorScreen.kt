@@ -348,6 +348,7 @@ fun EditorScreen(
     val frameDriver = remember(playbackController, previewRenderer) {
         var lastReportedSec = -1L
         var lastReportedMode = PlayMode.PAUSED
+        var lastInteractiveActive = false
         var lastRequestedTimeUs = -1L
         var lastRequestedTrimPreviewUs = -1L
         var lastRequestedMode = PlayMode.PAUSED
@@ -362,22 +363,29 @@ fun EditorScreen(
                 val curSec = tMs / 1000L
                 val mode = playbackController.playhead.mode
 
+                val interactiveActive = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING || previewRenderer.trimPreviewTimeUs >= 0L)
+                if (interactiveActive != lastInteractiveActive) {
+                    lastInteractiveActive = interactiveActive
+                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(interactiveActive)
+                }
+
                 if (mode != PlayMode.FLINGING && mode != PlayMode.SCRUBBING) {
                     if (isTimelineScrollingState.value) {
                         isTimelineScrollingState.value = false
                     }
                 }
 
-                // 1. Local fast state: updates on every frame for instant timecode display
+                // 1. Local fast state: updates on every frame (read strictly in draw phase / 1Hz leaf - Rule R3)
                 displayedMs.longValue = tMs
 
-                // 2. ViewModel state: throttle to whole seconds, or emit when scrubbing/flinging completes.
-                // Prevents full-screen Compose recomposition storms at 60-120fps during drag!
+                // 2. ViewModel state: NEVER trigger root UI state recomposition while actively scrolling,
+                // flinging, or playing! Sync to ViewModel only when settling to PAUSED (or paused discrete jumps).
                 val stoppedMoving = (lastReportedMode == PlayMode.SCRUBBING || lastReportedMode == PlayMode.FLINGING) && mode == PlayMode.PAUSED
                 if (stoppedMoving) {
                     previewRenderer.requestAccurateSeek()
                 }
-                if (curSec != lastReportedSec || stoppedMoving) {
+                val stoppedActive = (lastReportedMode != PlayMode.PAUSED) && mode == PlayMode.PAUSED
+                if (stoppedActive || (mode == PlayMode.PAUSED && curSec != lastReportedSec)) {
                     lastReportedSec = curSec
                     onPlayheadUpdateState.value.invoke(tMs)
                 }
@@ -454,6 +462,7 @@ fun EditorScreen(
                         playbackController.pause()
                         onPlaybackStateChangeState.value.invoke(false)
                     }
+                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
                     frameDriver.stop()
                 }
                 Lifecycle.Event.ON_STOP -> {
@@ -514,6 +523,7 @@ fun EditorScreen(
         }
         previewRenderer.startPrefetch(coroutineScope)
         onDispose {
+            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
             audioEngine.onAudioFocusLost = null
             frameDriver.stop()
             previewRenderer.release()
@@ -3431,134 +3441,24 @@ private fun TransportControlsRow(
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     onSetPlayPauseBounds: (androidx.compose.ui.geometry.Rect) -> Unit
 ) {
-    val context = LocalContext.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(EditorControlBarHeight),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val tick = frameTick.longValue
-        val currentMs = displayedMs.longValue
-        val currentPlayheadUs = playbackController.playhead.timeUs
-        val allOverlayItems = resolvedViewModel?.layerItems ?: emptyList()
-
-        val targetKeyframeOverlay = remember(allOverlayItems, vmUiState?.selectedOverlayId, selection, currentFocus, currentPlayheadUs) {
-            val explicitId = vmUiState?.selectedOverlayId
-                ?: (selection as? TimelineSelection.OverlaySelected)?.itemId
-                ?: when (val fm = currentFocus) {
-                    is TimelineFocusState.S2_PIP_ITEM -> fm.itemId
-                    is TimelineFocusState.S3_STICKER_ITEM -> fm.itemId
-                    is TimelineFocusState.S4_TEXT_ITEM -> fm.itemId
-                    else -> null
-                }
-            val byId = explicitId?.let { id -> allOverlayItems.firstOrNull { it.id == id } }
-            val visualCandidate = byId?.takeIf {
-                it.type == com.flowcut.app.engine.LayerType.TEXT ||
-                    it.type == com.flowcut.app.engine.LayerType.STICKER ||
-                    it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
-                    it.type == com.flowcut.app.engine.LayerType.IMAGE ||
-                    it.type == com.flowcut.app.engine.LayerType.VIDEO
-            }
-            visualCandidate ?: allOverlayItems
-                .filter {
-                    (it.type == com.flowcut.app.engine.LayerType.TEXT ||
-                        it.type == com.flowcut.app.engine.LayerType.STICKER ||
-                        it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
-                        it.type == com.flowcut.app.engine.LayerType.IMAGE ||
-                        it.type == com.flowcut.app.engine.LayerType.VIDEO) &&
-                        currentPlayheadUs in it.startUs..it.endUs
-                }
-                .maxByOrNull { it.zIndex }
-        }
-
-        val canKeyframe = targetKeyframeOverlay != null
-        val localUs = if (targetKeyframeOverlay != null) {
-            (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-        } else 0L
-        val isPlayheadInside = targetKeyframeOverlay != null && currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs
-        val hasKeyframeAtPlayhead = canKeyframe && isPlayheadInside && targetKeyframeOverlay!!.keyframes.any {
-            kotlin.math.abs(it.offsetUs - localUs) <= 50_000L
-        }
-
-        Box(
-            modifier = Modifier
-                .width(38.dp)
-                .fillMaxHeight()
-                .clip(CircleShape)
-                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
-                    if (targetKeyframeOverlay != null) {
-                        if (vmUiState?.selectedOverlayId != targetKeyframeOverlay.id) {
-                            resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
-                        }
-                        val effectivePlayheadUs = currentPlayheadUs.coerceIn(targetKeyframeOverlay.startUs, targetKeyframeOverlay.endUs)
-                        if (currentPlayheadUs != effectivePlayheadUs) {
-                            playbackController.seekTo(effectivePlayheadUs)
-                            frameDriver.wake()
-                        }
-                        val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                        val hasMatch = targetKeyframeOverlay.keyframes.any { kotlin.math.abs(it.offsetUs - effLocalUs) <= 50_000L }
-                        if (hasMatch) {
-                            resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
-                        } else {
-                            resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.size(22.dp)) {
-                val alpha = if (canKeyframe) 1f else 0.35f
-                val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
-                val badgeColor = diamondColor
-
-                val cx = size.width * 0.42f
-                val cy = size.height * 0.5f
-                val r = 5.5f * density
-
-                val path = Path()
-                path.moveTo(cx, cy - r)
-                path.lineTo(cx + r, cy)
-                path.lineTo(cx, cy + r)
-                path.lineTo(cx - r, cy)
-                path.close()
-
-                if (hasKeyframeAtPlayhead) {
-                    drawPath(path = path, color = diamondColor)
-                } else {
-                    drawPath(path = path, color = diamondColor, style = Stroke(width = 1.6f * density))
-                }
-
-                // Badge + or - at upper right
-                val badgeX = size.width * 0.74f
-                val badgeY = size.height * 0.36f
-                val armLen = 2.6f * density
-
-                // Minus arm (horizontal line)
-                drawLine(
-                    color = badgeColor,
-                    start = Offset(badgeX - armLen, badgeY),
-                    end = Offset(badgeX + armLen, badgeY),
-                    strokeWidth = 1.7f * density,
-                    cap = StrokeCap.Round
-                )
-
-                // Plus vertical arm (if not hasKeyframeAtPlayhead)
-                if (!hasKeyframeAtPlayhead) {
-                    drawLine(
-                        color = badgeColor,
-                        start = Offset(badgeX, badgeY - armLen),
-                        end = Offset(badgeX, badgeY + armLen),
-                        strokeWidth = 1.7f * density,
-                        cap = StrokeCap.Round
-                    )
-                }
-            }
-        }
+        KeyframeDiamondButton(
+            allOverlayItems = resolvedViewModel?.layerItems ?: emptyList(),
+            selectedOverlayId = vmUiState?.selectedOverlayId,
+            selection = selection,
+            currentFocus = currentFocus,
+            frameTick = frameTick,
+            playbackController = playbackController,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            frameDriver = frameDriver,
+            density = density
+        )
 
         PlaybackRow(
             modifier = Modifier
@@ -3597,7 +3497,7 @@ private fun TransportControlsRow(
                     }
                 }
             },
-            currentMs = displayedMs.longValue,
+            currentMsProvider = { displayedMs.longValue },
             totalMs = timelineTotalMs,
             isPlaying = isPlaying,
             onPlayPauseClick = {
@@ -3641,6 +3541,166 @@ private fun TransportControlsRow(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun KeyframeDiamondButton(
+    allOverlayItems: List<com.flowcut.app.engine.OverlayItem>,
+    selectedOverlayId: String?,
+    selection: TimelineSelection,
+    currentFocus: TimelineFocusState,
+    frameTick: MutableLongState,
+    playbackController: PlaybackController,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    density: Float
+) {
+    val context = LocalContext.current
+    val explicitVisualOverlay = remember(allOverlayItems, selectedOverlayId, selection, currentFocus) {
+        val explicitId = selectedOverlayId
+            ?: (selection as? TimelineSelection.OverlaySelected)?.itemId
+            ?: when (val fm = currentFocus) {
+                is TimelineFocusState.S2_PIP_ITEM -> fm.itemId
+                is TimelineFocusState.S3_STICKER_ITEM -> fm.itemId
+                is TimelineFocusState.S4_TEXT_ITEM -> fm.itemId
+                else -> null
+            }
+        explicitId?.let { id -> allOverlayItems.firstOrNull { it.id == id } }?.takeIf {
+            it.type == com.flowcut.app.engine.LayerType.TEXT ||
+                it.type == com.flowcut.app.engine.LayerType.STICKER ||
+                it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
+                it.type == com.flowcut.app.engine.LayerType.IMAGE ||
+                it.type == com.flowcut.app.engine.LayerType.VIDEO
+        }
+    }
+    val visualOverlays = remember(allOverlayItems) {
+        allOverlayItems.filter {
+            it.type == com.flowcut.app.engine.LayerType.TEXT ||
+                it.type == com.flowcut.app.engine.LayerType.STICKER ||
+                it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
+                it.type == com.flowcut.app.engine.LayerType.IMAGE ||
+                it.type == com.flowcut.app.engine.LayerType.VIDEO
+        }
+    }
+    val diamondPath = remember { Path() }
+
+    fun resolveTargetOverlay(playheadUs: Long): com.flowcut.app.engine.OverlayItem? {
+        if (explicitVisualOverlay != null) return explicitVisualOverlay
+        var best: com.flowcut.app.engine.OverlayItem? = null
+        for (i in visualOverlays.indices) {
+            val item = visualOverlays[i]
+            if (playheadUs in item.startUs..item.endUs) {
+                if (best == null || item.zIndex > best.zIndex) {
+                    best = item
+                }
+            }
+        }
+        return best
+    }
+
+    Box(
+        modifier = Modifier
+            .width(38.dp)
+            .fillMaxHeight()
+            .clip(CircleShape)
+            .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                val currentPlayheadUs = playbackController.playhead.timeUs
+                val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
+                if (targetKeyframeOverlay != null) {
+                    if (selectedOverlayId != targetKeyframeOverlay.id) {
+                        resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
+                    }
+                    val effectivePlayheadUs = currentPlayheadUs.coerceIn(targetKeyframeOverlay.startUs, targetKeyframeOverlay.endUs)
+                    if (currentPlayheadUs != effectivePlayheadUs) {
+                        playbackController.seekTo(effectivePlayheadUs)
+                        frameDriver.wake()
+                    }
+                    val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                    val hasMatch = targetKeyframeOverlay.keyframes.any { kotlin.math.abs(it.offsetUs - effLocalUs) <= 50_000L }
+                    if (hasMatch) {
+                        resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
+                    } else {
+                        resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
+                    }
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                } else {
+                    Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(22.dp)) {
+            // Read frameTick strictly inside draw phase (Rule R3), and skip observing it when no visual overlays exist
+            val targetKeyframeOverlay = if (visualOverlays.isEmpty() && explicitVisualOverlay == null) {
+                null
+            } else {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = frameTick.longValue
+                resolveTargetOverlay(playbackController.playhead.timeUs)
+            }
+            val currentPlayheadUs = if (targetKeyframeOverlay != null) playbackController.playhead.timeUs else 0L
+            val canKeyframe = targetKeyframeOverlay != null
+            var hasKeyframeAtPlayhead = false
+            if (targetKeyframeOverlay != null && currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs) {
+                val localUs = (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                val kfs = targetKeyframeOverlay.keyframes
+                for (i in kfs.indices) {
+                    if (kotlin.math.abs(kfs[i].offsetUs - localUs) <= 50_000L) {
+                        hasKeyframeAtPlayhead = true
+                        break
+                    }
+                }
+            }
+
+            val alpha = if (canKeyframe) 1f else 0.35f
+            val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
+            val badgeColor = diamondColor
+
+            val cx = size.width * 0.42f
+            val cy = size.height * 0.5f
+            val r = 5.5f * density
+
+            diamondPath.rewind()
+            diamondPath.moveTo(cx, cy - r)
+            diamondPath.lineTo(cx + r, cy)
+            diamondPath.lineTo(cx, cy + r)
+            diamondPath.lineTo(cx - r, cy)
+            diamondPath.close()
+
+            if (hasKeyframeAtPlayhead) {
+                drawPath(path = diamondPath, color = diamondColor)
+            } else {
+                drawPath(path = diamondPath, color = diamondColor, style = Stroke(width = 1.6f * density))
+            }
+
+            // Badge + or - at upper right
+            val badgeX = size.width * 0.74f
+            val badgeY = size.height * 0.36f
+            val armLen = 2.6f * density
+
+            // Minus arm (horizontal line)
+            drawLine(
+                color = badgeColor,
+                start = Offset(badgeX - armLen, badgeY),
+                end = Offset(badgeX + armLen, badgeY),
+                strokeWidth = 1.7f * density,
+                cap = StrokeCap.Round
+            )
+
+            // Plus vertical arm (if not hasKeyframeAtPlayhead)
+            if (!hasKeyframeAtPlayhead) {
+                drawLine(
+                    color = badgeColor,
+                    start = Offset(badgeX, badgeY - armLen),
+                    end = Offset(badgeX, badgeY + armLen),
+                    strokeWidth = 1.7f * density,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
     }
 }
 

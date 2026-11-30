@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Process
+import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -112,11 +113,15 @@ class WaveformService(
                     // 1. Try disk cache first
                     var data = readFromDisk(diskFile)
                     if (data == null) {
-                        // 2. Decode from media file (strictly 1 concurrent decode across the app)
+                        // 2. Yield while user is actively scrolling, flinging, or playing
+                        BackgroundWorkGate.awaitIdle()
+                        // 3. Decode from media file (strictly 1 concurrent decode across the app)
                         data = waveformSemaphore.withPermit {
+                            BackgroundWorkGate.awaitIdle()
                             decodeAudioWaveform(path)
                         }
                         if (data != null) {
+                            BackgroundWorkGate.awaitIdle()
                             try {
                                 writeToDisk(diskFile, data)
                             } catch (_: Throwable) {}
@@ -251,8 +256,12 @@ class WaveformService(
                 if (outIdx >= 0) {
                     madeProgress = true
                     outputBufferCount++
-                    if (outputBufferCount % 64 == 0) {
-                        yield()
+                    if (outputBufferCount % 16 == 0) {
+                        if (BackgroundWorkGate.shouldDeferHeavyWork()) {
+                            BackgroundWorkGate.awaitIdle()
+                        } else if (outputBufferCount % 64 == 0) {
+                            yield()
+                        }
                     }
                     val outBuf = dec.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0) {

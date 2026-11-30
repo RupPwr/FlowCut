@@ -3,6 +3,7 @@ package com.flowcut.app.storage
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Process
+import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.yield
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -20,6 +21,7 @@ object KeyframeIndex {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         } catch (_: Throwable) {}
+        BackgroundWorkGate.awaitIdle()
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(videoPath)
@@ -43,12 +45,17 @@ object KeyframeIndex {
                     syncTimes.add(sampleTime / 1000L) // in ms
                 }
                 frameCount++
-                if (frameCount % 400 == 0) {
-                    yield()
+                if (frameCount % 200 == 0) {
+                    if (BackgroundWorkGate.shouldDeferHeavyWork()) {
+                        BackgroundWorkGate.awaitIdle()
+                    } else {
+                        yield()
+                    }
                 }
                 if (!extractor.advance()) break
             }
 
+            BackgroundWorkGate.awaitIdle()
             val file = File(indexPath)
             val tempFile = File("$indexPath.tmp")
             DataOutputStream(FileOutputStream(tempFile).buffered()).use { out ->

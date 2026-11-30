@@ -682,19 +682,14 @@ fun TimelineCanvas(
             throttleMode = {
                 val m1 = playhead.mode
                 val m2 = controller.playhead.mode
-                when {
-                    m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING -> {
-                        if (scrollSpeedPxPerSecRef[0] > 1800f * density) {
-                            ThumbnailService.ThrottleMode.DISK_ONLY
-                        } else {
-                            ThumbnailService.ThrottleMode.SINGLE_LANE
-                        }
-                    }
+                if (m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING ||
                     m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING ||
-                    m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING -> {
-                        ThumbnailService.ThrottleMode.SINGLE_LANE
-                    }
-                    else -> ThumbnailService.ThrottleMode.FULL
+                    m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING ||
+                    com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+                ) {
+                    ThumbnailService.ThrottleMode.DISK_ONLY
+                } else {
+                    ThumbnailService.ThrottleMode.FULL
                 }
             }
         }
@@ -741,6 +736,7 @@ fun TimelineCanvas(
     // real-time streaming during scroll/play, velocity-adaptive throttling, directional lookahead,
     // and automatic coarse clip anchor prewarming)
     LaunchedEffect(thumbnailService, holder, density) {
+        withContext(Dispatchers.Default) {
         var lastSnapVersion = Long.MIN_VALUE
         var lastAnchorSnapVersion = Long.MIN_VALUE
         var lastZoomKey = Long.MIN_VALUE
@@ -758,7 +754,9 @@ fun TimelineCanvas(
         while (isActive) {
             val mode = playhead.mode
             if (lastMode == PlayMode.FLINGING && mode != PlayMode.FLINGING) {
-                currentOnScrollingStateChanged(false)
+                withContext(Dispatchers.Main) {
+                    currentOnScrollingStateChanged(false)
+                }
             }
 
             val snap = holder.current
@@ -921,12 +919,13 @@ fun TimelineCanvas(
             }
             lastMode = mode
             val pollDelayMs = when {
-                isActivelyMoving -> 40L
+                isActivelyMoving -> 60L
                 idleCycles < 4 -> 100L
                 idleCycles < 10 -> 250L
                 else -> 500L
             }
             delay(pollDelayMs)
+        }
         }
     }
 

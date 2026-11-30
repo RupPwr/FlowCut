@@ -22,6 +22,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -51,6 +54,37 @@ fun PlaybackRow(
     onUndoClick: () -> Unit,
     onRedoClick: () -> Unit,
     currentMs: Long,
+    totalMs: Long,
+    isPlaying: Boolean,
+    onPlayPauseClick: () -> Unit,
+    onSeekScrub: (Long) -> Unit,
+    onScrubStart: () -> Unit = {},
+    onScrubEnd: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    PlaybackRow(
+        canUndo = canUndo,
+        canRedo = canRedo,
+        onUndoClick = onUndoClick,
+        onRedoClick = onRedoClick,
+        currentMsProvider = { currentMs },
+        totalMs = totalMs,
+        isPlaying = isPlaying,
+        onPlayPauseClick = onPlayPauseClick,
+        onSeekScrub = onSeekScrub,
+        onScrubStart = onScrubStart,
+        onScrubEnd = onScrubEnd,
+        modifier = modifier
+    )
+}
+
+@Composable
+fun PlaybackRow(
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onUndoClick: () -> Unit,
+    onRedoClick: () -> Unit,
+    currentMsProvider: () -> Long,
     totalMs: Long,
     isPlaying: Boolean,
     onPlayPauseClick: () -> Unit,
@@ -102,8 +136,7 @@ fun PlaybackRow(
             )
         }
 
-        // 3. Seekbar (weight 1f, full 34 dp tall touch-scrub area)
-        val progress = if (totalMs > 0) (currentMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+        // 3. Seekbar (weight 1f, full 34 dp tall touch-scrub area; reads playhead strictly in draw phase - Rule R3)
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -140,6 +173,8 @@ fun PlaybackRow(
                     .fillMaxWidth()
                     .height(4.dp)
             ) {
+                val liveMs = currentMsProvider()
+                val progress = if (totalMs > 0) (liveMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
                 val corner = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                 // Track background
                 drawRoundRect(
@@ -160,15 +195,11 @@ fun PlaybackRow(
             }
         }
 
-        // 4. Time text "mm:ss / mm:ss" (only recomposes when whole second changes)
-        val timeString = remember(currentMs / 1000L, totalMs / 1000L) {
-            "${formatTimeMs(currentMs)} / ${formatTimeMs(totalMs)}"
-        }
-        Text(
-            text = timeString,
-            color = colors.textSecondary,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 4.dp)
+        // 4. Time text "mm:ss / mm:ss" isolated leaf (only recomposes once per whole second)
+        PlaybackTimeLabel(
+            currentMsProvider = currentMsProvider,
+            totalMs = totalMs,
+            color = colors.textSecondary
         )
 
         // 5. Play / Pause icon (38 dp x 34 dp comfortable touch target, 22 dp crisp icon)
@@ -188,4 +219,24 @@ fun PlaybackRow(
             )
         }
     }
+}
+
+@Composable
+private fun PlaybackTimeLabel(
+    currentMsProvider: () -> Long,
+    totalMs: Long,
+    color: Color
+) {
+    val currentSec by remember(currentMsProvider) {
+        derivedStateOf { currentMsProvider().coerceAtLeast(0L) / 1000L }
+    }
+    val timeString = remember(currentSec, totalMs / 1000L) {
+        "${formatTimeMs(currentSec * 1000L)} / ${formatTimeMs(totalMs)}"
+    }
+    Text(
+        text = timeString,
+        color = color,
+        fontSize = 11.sp,
+        modifier = Modifier.padding(horizontal = 4.dp)
+    )
 }

@@ -65,6 +65,16 @@ class FrameSource(
             val maxReuseUs = lastRenderedPtsUs + safeDurationUs - toleranceUs
             return localUs in minReuseUs until maxReuseUs
         }
+
+        /**
+         * Bounded decode deadline per onDrawFrame call.
+         * During active 60fps playback, keep decoder work strictly inside a 7ms slice
+         * so total GL frame time (decode + updateTexImage + base/overlay shader passes + swap)
+         * comfortably fits inside the 16.67ms 60fps vsync budget without dropping to 30fps.
+         */
+        internal fun decodeForwardDeadlineNs(mode: PlayMode): Long {
+            return if (mode == PlayMode.PLAYING) 7_000_000L else 12_000_000L
+        }
     }
 
     var slot: Int = -1
@@ -126,6 +136,7 @@ class FrameSource(
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
+    private val reusableBufferInfo: MediaCodec.BufferInfo = MediaCodec.BufferInfo()
     private var isPrepared = false
     private var inputEos = false
     private var outputEos = false
@@ -626,7 +637,7 @@ class FrameSource(
         }
     }
 
-    fun stepPrewarmTo(targetUs: Long): Boolean {
+    fun stepPrewarmTo(targetUs: Long, budgetNs: Long = 18_000_000L): Boolean {
         if (prewarmStage >= 3) return true
         if (prewarmStage < 2) return false
 
@@ -636,9 +647,9 @@ class FrameSource(
         var pendingIdx = -1
         var pendingPts = -1L
         try {
-            val bufferInfo = MediaCodec.BufferInfo()
+            val bufferInfo = reusableBufferInfo
             val clipDurationUs = effectiveMediaDurationUs
-            val deadlineNs = System.nanoTime() + 18_000_000L // 18ms bounded burst prewarm per tick
+            val deadlineNs = System.nanoTime() + budgetNs
             var eosTryAgain = 0
             var passCount = 0
 
@@ -984,7 +995,7 @@ class FrameSource(
             outputEos = false
             currentPtsUs = -1L
 
-            val bufferInfo = MediaCodec.BufferInfo()
+            val bufferInfo = reusableBufferInfo
             var rendered = false
             var attempts = 0
             val maxAttempts = if (isExport) 150 else 100
@@ -1397,7 +1408,7 @@ class FrameSource(
         dec: MediaCodec,
         clipDurationUs: Long
     ): Boolean {
-        val info = MediaCodec.BufferInfo()
+        val info = reusableBufferInfo
         val deadlineNs = System.nanoTime() + 22_000_000L // 22ms slice when paused settles accurate seeks 2-3x faster
         var reached = false
         var eosTryAgain = 0
@@ -1534,7 +1545,7 @@ class FrameSource(
         dec: MediaCodec,
         clipDurationUs: Long
     ): Boolean {
-        val info = MediaCodec.BufferInfo()
+        val info = reusableBufferInfo
         val deadlineNs = System.nanoTime() + 12_000_000L // 12ms slice keeps UI/timeline at 60fps
         var pendingIdx = -1
         var pendingPts = -1L
@@ -1672,8 +1683,8 @@ class FrameSource(
         isScrubbing: Boolean = false,
         mode: PlayMode = PlayMode.PLAYING
     ): Boolean {
-        val info = MediaCodec.BufferInfo()
-        val deadlineNs = System.nanoTime() + 20_000_000L
+        val info = reusableBufferInfo
+        val deadlineNs = System.nanoTime() + decodeForwardDeadlineNs(mode)
         var pendingIdx = -1
         var pendingPts = -1L
         var reached = false
@@ -1711,7 +1722,7 @@ class FrameSource(
                 while (true) {
                     val outTimeoutUs = when {
                         inputEos -> 2_000L
-                        first -> 1_500L
+                        first && pendingIdx < 0 -> 1_000L
                         else -> 0L
                     }
                     val outIdx = dec.dequeueOutputBuffer(info, outTimeoutUs)
@@ -2127,7 +2138,7 @@ class FrameSource(
                 return seekTo(localUs, fastKeyframeOnly = false, isExport = true)
             }
 
-            val bufferInfo = MediaCodec.BufferInfo()
+            val bufferInfo = reusableBufferInfo
             var attempts = 0
             val maxAttempts = 60
 

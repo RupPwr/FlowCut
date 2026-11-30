@@ -95,4 +95,12 @@ class FrameSourceTest {
         assertTrue(FrameSource.shouldReusePreviousFrame(lastPtsUs, 110_000L, durationUs, PlayMode.FLINGING))
         assertFalse(FrameSource.shouldReusePreviousFrame(lastPtsUs, 130_000L, durationUs, PlayMode.FLINGING))
     }
+
+    @Test
+    fun `decodeForwardDeadlineNs keeps PLAYING slice well inside 60fps vsync budget`() {
+        val playingDeadlineNs = FrameSource.decodeForwardDeadlineNs(PlayMode.PLAYING)
+        val pausedDeadlineNs = FrameSource.decodeForwardDeadlineNs(PlayMode.PAUSED)
+        assertTrue("PLAYING deadline must stay <= 8ms to preserve 60fps headroom", playingDeadlineNs in 1_000_000L..8_000_000L)
+        assertTrue("Non-playing deadline must stay bounded <= 16ms", pausedDeadlineNs in playingDeadlineNs..16_000_000L)
+    }
 }

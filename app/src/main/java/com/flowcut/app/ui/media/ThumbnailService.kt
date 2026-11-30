@@ -978,6 +978,18 @@ class ThumbnailService(
         } catch (_: Throwable) {}
 
         while (!poolCleared) {
+            coroutineContext.ensureActive()
+            if (currentThrottleMode() == ThrottleMode.DISK_ONLY ||
+                com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+            ) {
+                val hasWork = synchronized(diskWriteLock) { diskWriteQueue.isNotEmpty() }
+                if (!hasWork) {
+                    synchronized(diskWriteLock) { diskWriterJob = null }
+                    return
+                }
+                delay(PAUSE_POLL_MS * 2)
+                continue
+            }
             val item = synchronized(diskWriteLock) {
                 if (diskWriteQueue.isEmpty()) {
                     diskWriterJob = null
