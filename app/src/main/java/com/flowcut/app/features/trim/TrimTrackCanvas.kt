@@ -60,7 +60,8 @@ fun TrimTrackCanvas(
     filmstripSlots: List<FilmstripSlot> = emptyList(),
     thumbnailVersion: Int = 0,
     resolveThumbnail: (path: String, timeUs: Long) -> ImageBitmap? = { _, _ -> null },
-    previewPlayheadUs: Long? = null
+    previewPlayheadUs: Long? = null,
+    previewPlayheadUsProvider: () -> Long? = { previewPlayheadUs }
 ) {
     val density = LocalDensity.current.density
 
@@ -308,8 +309,9 @@ fun TrimTrackCanvas(
                 )
             }
 
-            if (previewPlayheadUs != null) {
-                val playX = (trackLeft + ((previewPlayheadUs.toDouble() / safeMaxUs) * trackW).toFloat())
+            val activePlayheadUs = previewPlayheadUsProvider()
+            if (activePlayheadUs != null) {
+                val playX = (trackLeft + ((activePlayheadUs.toDouble() / safeMaxUs) * trackW).toFloat())
                     .coerceIn(sLeftX, maxOf(sLeftX, sRightX))
                 drawLine(
                     color = Color(0x99000000),

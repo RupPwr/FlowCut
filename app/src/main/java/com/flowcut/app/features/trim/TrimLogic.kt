@@ -394,4 +394,90 @@ object TrimLogic {
             FilmstripSlot(clip.path, sourceUs)
         }
     }
+
+    /**
+     * Pure snapshot of a single vsync tick during Trim Tool segment preview playback.
+     */
+    data class TrimPreviewStep(
+        val elapsedUs: Long,
+        val timelineUs: Long,
+        val trackUs: Long,
+        val reachedEnd: Boolean
+    )
+
+    const val MAX_TRIM_PREVIEW_FRAME_DT_US: Long = 50_000L
+
+    /**
+     * Resolves the starting elapsed offset (in timeline microseconds) when pressing Play in Trim Tool:
+     * resumes cleanly from [pausedTrackUs] if paused strictly inside `[trackStartUs, trackEndUs)`,
+     * or restarts from `0L` if cleared, out of bounds, or within 1 frame of the end.
+     */
+    fun resolveTrimPreviewResumeElapsedUs(
+        pausedTrackUs: Long,
+        trackStartUs: Long,
+        trackEndUs: Long,
+        segmentDurationUs: Long
+    ): Long {
+        if (segmentDurationUs <= 0L || pausedTrackUs < 0L) return 0L
+        val trackSpanUs = trackEndUs - trackStartUs
+        if (trackSpanUs <= 0L) return 0L
+        if (pausedTrackUs <= trackStartUs || pausedTrackUs >= trackEndUs) return 0L
+        val fraction = (pausedTrackUs - trackStartUs).toDouble() / trackSpanUs.toDouble()
+        val resumedElapsedUs = (fraction * segmentDurationUs.toDouble()).toLong()
+            .coerceIn(0L, segmentDurationUs)
+        // If essentially at the end (<= 33ms left), restart cleanly from the beginning
+        return if (segmentDurationUs - resumedElapsedUs <= 33_333L) 0L else resumedElapsedUs
+    }
+
+    /**
+     * Advances the Trim Tool preview clock by one monotonic vsync step.
+     * Guarantees strictly non-decreasing [TrimPreviewStep.timelineUs] and [TrimPreviewStep.trackUs],
+     * clamps frame spikes to [MAX_TRIM_PREVIEW_FRAME_DT_US], and signals [TrimPreviewStep.reachedEnd]
+     * cleanly at the segment Out boundary without looping.
+     */
+    fun stepTrimPreviewPlayback(
+        prevElapsedUs: Long,
+        frameDeltaNs: Long,
+        segmentStartUs: Long,
+        segmentEndUs: Long,
+        trackStartUs: Long,
+        trackEndUs: Long
+    ): TrimPreviewStep {
+        val segmentDurationUs = (segmentEndUs - segmentStartUs).coerceAtLeast(0L)
+        val endFrameTimelineUs = maxOf(segmentStartUs, segmentEndUs - 1_000L)
+        if (segmentDurationUs <= 0L) {
+            return TrimPreviewStep(
+                elapsedUs = 0L,
+                timelineUs = endFrameTimelineUs,
+                trackUs = trackEndUs.coerceAtLeast(trackStartUs),
+                reachedEnd = true
+            )
+        }
+        val clampedDtUs = if (frameDeltaNs > 0L) {
+            (frameDeltaNs / 1_000L).coerceIn(0L, MAX_TRIM_PREVIEW_FRAME_DT_US)
+        } else {
+            0L
+        }
+        val nextElapsedUs = (prevElapsedUs.coerceAtLeast(0L) + clampedDtUs).coerceAtMost(segmentDurationUs)
+        val reachedEnd = nextElapsedUs >= segmentDurationUs
+        val timelineUs = if (reachedEnd) {
+            endFrameTimelineUs
+        } else {
+            (segmentStartUs + nextElapsedUs).coerceIn(segmentStartUs, endFrameTimelineUs)
+        }
+        val safeTrackEndUs = maxOf(trackStartUs, trackEndUs)
+        val trackUs = if (reachedEnd) {
+            safeTrackEndUs
+        } else {
+            val fraction = nextElapsedUs.toDouble() / segmentDurationUs.toDouble()
+            (trackStartUs + ((safeTrackEndUs - trackStartUs).toDouble() * fraction).toLong())
+                .coerceIn(trackStartUs, safeTrackEndUs)
+        }
+        return TrimPreviewStep(
+            elapsedUs = nextElapsedUs,
+            timelineUs = timelineUs,
+            trackUs = trackUs,
+            reachedEnd = reachedEnd
+        )
+    }
 }

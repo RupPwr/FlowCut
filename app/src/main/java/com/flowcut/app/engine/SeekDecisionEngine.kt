@@ -63,7 +63,11 @@ object SeekDecisionEngine {
         //    - Otherwise jump to the nearest sync frame (deduplicating when already rendered and not at EOS).
         if (isScrubbing) {
             if (!isEos && isForwardScrub) {
-                if (lastRenderedPtsUs != -1L && kotlin.math.abs(targetUs - lastRenderedPtsUs) <= halfFrameUs) {
+                val forwardHoldWindowUs = maxOf(frameDurationUs * 2L, 80_000L)
+                if (lastRenderedPtsUs != -1L &&
+                    (kotlin.math.abs(targetUs - lastRenderedPtsUs) <= halfFrameUs ||
+                        (lastRenderedPtsUs > targetUs && lastRenderedPtsUs - targetUs <= forwardHoldWindowUs))
+                ) {
                     return SeekDecision(
                         SeekAction.ACCEPT_CURRENT,
                         targetUs,

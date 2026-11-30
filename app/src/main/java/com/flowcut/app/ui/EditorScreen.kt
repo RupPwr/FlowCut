@@ -363,7 +363,9 @@ fun EditorScreen(
                 val curSec = tMs / 1000L
                 val mode = playbackController.playhead.mode
 
-                val interactiveActive = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING || previewRenderer.trimPreviewTimeUs >= 0L)
+                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
+                        previewRenderer.trimPreviewMode != PlayMode.PAUSED
+                val interactiveActive = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING || trimInteractiveActive)
                 if (interactiveActive != lastInteractiveActive) {
                     lastInteractiveActive = interactiveActive
                     com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(interactiveActive)
@@ -406,6 +408,8 @@ fun EditorScreen(
                 if (isPausedJump) {
                     previewRenderer.isWaitingForFrame = true
                 }
+                val isTrimPlaybackActive = currentTrimPreviewUs >= 0L &&
+                        previewRenderer.trimPreviewMode == PlayMode.PLAYING
                 val shouldRender = (mode != PlayMode.PAUSED) ||
                         (tUs != lastRequestedTimeUs) ||
                         trimPreviewChanged ||
@@ -413,7 +417,7 @@ fun EditorScreen(
                         previewRenderer.isWaitingForFrame ||
                         isDirty
 
-                if (shouldRender) {
+                if (shouldRender && !isTrimPlaybackActive) {
                     lastRequestedTimeUs = tUs
                     lastRequestedTrimPreviewUs = currentTrimPreviewUs
                     lastRequestedMode = mode
@@ -537,7 +541,7 @@ fun EditorScreen(
         val clipIdx = currentSelectedClipIndex
         if (clipIdx != null) {
             resolvedViewModel?.replaceSelectedClipUri(clipIdx, uri) {
-                previewRenderer.trimPreviewTimeUs = -1L
+                previewRenderer.clearTrimPreview()
                 if (USE_NEW_CORE) {
                     resolvedViewModel?.let { vm ->
                         snapshotHolder.current = vm.getSnapshot()
@@ -3023,7 +3027,7 @@ private fun EditorTimelineCanvasHost(
                 }
             },
             onCommitTrim = { k, inUs, outUs, durMs ->
-                previewRenderer.trimPreviewTimeUs = -1L
+                previewRenderer.clearTrimPreview()
                 resolvedViewModel?.commitClipTrim(k, inUs, outUs, durMs)
                 if (USE_NEW_CORE) {
                     resolvedViewModel?.let { vm ->
@@ -3056,6 +3060,7 @@ private fun EditorTimelineCanvasHost(
             },
             onTrimPreview = { previewUs ->
                 val prev = previewRenderer.trimPreviewTimeUs
+                previewRenderer.trimPreviewMode = if (previewUs >= 0L) PlayMode.SCRUBBING else PlayMode.PAUSED
                 previewRenderer.trimPreviewTimeUs = previewUs
                 if (previewUs >= 0L) {
                     if (previewUs != prev) {

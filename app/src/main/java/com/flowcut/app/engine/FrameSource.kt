@@ -75,6 +75,27 @@ class FrameSource(
         internal fun decodeForwardDeadlineNs(mode: PlayMode): Long {
             return if (mode == PlayMode.PLAYING) 7_000_000L else 12_000_000L
         }
+
+        /**
+         * True when playback is advancing monotonically and the decoder already rendered
+         * a frame slightly ahead of [localUs] (common on 24fps, 30fps, or VFR videos on
+         * 60Hz displays). Holding that frame prevents spurious backward flush/seek loops
+         * and frame jitter.
+         */
+        internal fun shouldHoldSlightlyAheadFrameDuringPlay(
+            lastRenderedPtsUs: Long,
+            localUs: Long,
+            lastRenderedLocalUs: Long,
+            frameDurationUs: Long
+        ): Boolean {
+            if (lastRenderedPtsUs < 0L || lastRenderedLocalUs < 0L) return false
+            if (localUs < lastRenderedLocalUs) return false
+            val aheadUs = lastRenderedPtsUs - localUs
+            if (aheadUs <= 0L) return false
+            val safeDurationUs = if (frameDurationUs > 0L) frameDurationUs else 33_333L
+            val maxHoldAheadUs = maxOf(safeDurationUs * 3L, 150_000L)
+            return aheadUs <= maxHoldAheadUs
+        }
     }
 
     var slot: Int = -1
@@ -1883,10 +1904,16 @@ class FrameSource(
                 lastScrubDirection = 0
 
                 val inTargetWindow = shouldReusePreviousFrame(lastRenderedPtsUs, localUs, frameDurationUs, mode)
+                val holdSlightlyAhead = shouldHoldSlightlyAheadFrameDuringPlay(
+                    lastRenderedPtsUs = lastRenderedPtsUs,
+                    localUs = localUs,
+                    lastRenderedLocalUs = lastRenderedLocalUs,
+                    frameDurationUs = frameDurationUs
+                )
                 val atClipEnd = isNearClipEnd && lastRenderedPtsUs != -1L &&
                     (outputEos || lastRenderedPtsUs >= clipDurationUs - 85_000L) &&
                     localUs >= clipDurationUs - 500_000L
-                if (!isScrubbing && !isCatchingUpFromSeek && (inTargetWindow || atClipEnd)) {
+                if (!isScrubbing && !isCatchingUpFromSeek && (inTargetWindow || holdSlightlyAhead || atClipEnd)) {
                     prewarmStage = 3
                     lastRenderedLocalUs = localUs
                     PreviewEventLog.log(PreviewEventType.SEEK_RESULT, slot = slot, clipId = clip.id, arg0 = localUs, arg1 = lastRenderedPtsUs, reason = "frameAt_coalesced_skip")
@@ -1903,23 +1930,27 @@ class FrameSource(
                     return true
                 }
 
-                if (!outputEos && isCatchingUpFromSeek && currentPtsUs != -1L && localUs >= currentPtsUs) {
-                    val keyframes = getKeyframes()
-                    val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
-                        com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, localUs / 1000L) * 1000L
-                    } else null
-                    val stillInSameGop = if (syncFramePtsUs != null) {
-                        syncFramePtsUs <= currentPtsUs + 50_000L
-                    } else {
-                        localUs - currentPtsUs <= 6_000_000L
-                    }
-                    if (stillInSameGop || localUs <= lastSeekTargetUs + 400_000L) {
-                        return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                if (!outputEos && isCatchingUpFromSeek) {
+                    val catchUpBaseUs = if (currentPtsUs != -1L) currentPtsUs else lastSeekTargetUs
+                    if (catchUpBaseUs != -1L && localUs >= catchUpBaseUs - 50_000L) {
+                        val keyframes = getKeyframes()
+                        val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
+                            com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, localUs / 1000L) * 1000L
+                        } else null
+                        val stillInSameGop = if (syncFramePtsUs != null) {
+                            syncFramePtsUs <= catchUpBaseUs + 50_000L
+                        } else {
+                            localUs - catchUpBaseUs <= 6_000_000L
+                        }
+                        if (stillInSameGop || localUs <= lastSeekTargetUs + 400_000L) {
+                            return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                        }
                     }
                 }
 
                 val isInitial = lastRenderedPtsUs == -1L
-                val isBackwardJump = currentPtsUs != -1L && localUs < currentPtsUs - 25_000L
+                val backwardJumpTolUs = maxOf(frameDurationUs, 40_000L)
+                val isBackwardJump = currentPtsUs != -1L && localUs < currentPtsUs - backwardJumpTolUs
                 val forwardJumpThresholdUs = maxOf(400_000L, (350_000L * effSpeed).toLong())
                 val isForwardJump = currentPtsUs != -1L && (localUs > currentPtsUs + forwardJumpThresholdUs)
                 val lastKnownUs = if (lastRenderedPtsUs != -1L) lastRenderedPtsUs else currentPtsUs

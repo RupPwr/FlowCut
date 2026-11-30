@@ -575,7 +575,7 @@ class PreviewRenderer(
             return
         }
         // Only prewarm upcoming clips off the GL thread during active playback
-        if (isScrubbing || playhead.mode != PlayMode.PLAYING || isReleased) return
+        if (isScrubbing || resolveEffectivePlayMode() != PlayMode.PLAYING || isReleased) return
 
         val nextClip = s.project.clips[m]
         val isContinuousSameFileSplit = (nextClip.path == clipA.path) &&
@@ -696,6 +696,16 @@ class PreviewRenderer(
 
     // Pre-allocated arrays and structures (Rule R10: Zero heap allocations on hot path)
     @Volatile var trimPreviewTimeUs: Long = -1L
+    @Volatile var trimPreviewMode: PlayMode = PlayMode.PAUSED
+
+    fun clearTrimPreview() {
+        trimPreviewMode = PlayMode.PAUSED
+        trimPreviewTimeUs = -1L
+    }
+
+    internal fun resolveEffectivePlayMode(): PlayMode =
+        if (trimPreviewTimeUs >= 0L) trimPreviewMode else playhead.mode
+
     private var activeSet: ActiveSet = ActiveSet(holder.current.lanes.size)
     override val activeLayerSet: ActiveLayerSet = ActiveLayerSet()
     private var lastResolvedLayerPlan: CompiledLayerPlan? = null
@@ -1100,10 +1110,11 @@ class PreviewRenderer(
                     frameLockA.notifyAll()
                 }
                 isWaitingForFrame = false
-                if (playhead.mode != PlayMode.PLAYING) {
+                val modeNow = resolveEffectivePlayMode()
+                if (modeNow != PlayMode.PLAYING) {
                     safeRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE)
                 } else if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
-                    PacePerfTracker.onRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE, playhead.mode)
+                    PacePerfTracker.onRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE, modeNow)
                 }
             }, stCallbackHandler)
         }
@@ -1132,10 +1143,11 @@ class PreviewRenderer(
                     frameLockB.notifyAll()
                 }
                 isWaitingForFrame = false
-                if (playhead.mode != PlayMode.PLAYING) {
+                val modeNow = resolveEffectivePlayMode()
+                if (modeNow != PlayMode.PLAYING) {
                     safeRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE)
                 } else if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
-                    PacePerfTracker.onRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE, playhead.mode)
+                    PacePerfTracker.onRequestRender(RenderRequestCaller.ON_FRAME_AVAILABLE, modeNow)
                 }
             }, stCallbackHandler)
         }
@@ -1180,16 +1192,16 @@ class PreviewRenderer(
     private fun checkIsCatchingUp(frame: ResolvedFrame, isTransition: Boolean): Boolean {
         // During active scrubbing/flinging: fast keyframe preview is shown, no loader needed.
         // Only signal catching-up (loader) when truly paused and waiting for accurate frame.
-        val isScrubOrFling = (trimPreviewTimeUs >= 0L) ||
-                playhead.mode == PlayMode.SCRUBBING ||
-                playhead.mode == PlayMode.FLINGING
+        val effectiveMode = resolveEffectivePlayMode()
+        val isScrubOrFling = effectiveMode == PlayMode.SCRUBBING ||
+                effectiveMode == PlayMode.FLINGING
         if (isScrubOrFling) {
             lastPausedTargetUs = -1L
             pausedCatchUpAttempts = 0
             return false
         }
 
-        return if (playhead.mode == PlayMode.PAUSED) {
+        return if (effectiveMode == PlayMode.PAUSED) {
             if (frame.tUs != lastPausedTargetUs) {
                 lastPausedTargetUs = frame.tUs
                 pausedCatchUpAttempts = 0
@@ -1317,16 +1329,15 @@ class PreviewRenderer(
                 tm.speedNum.toFloat() / tm.speedDen.coerceAtLeast(1).toFloat()
             } ?: 1.0f
 
-            val isTrimPreview = trimPreviewTimeUs >= 0L
-            val isAccurateSeek = forceAccurateSeekPending && playhead.mode == PlayMode.PAUSED && !isTrimPreview
+            val effectiveMode = resolveEffectivePlayMode()
+            val isPlayingMode = effectiveMode == PlayMode.PLAYING
+            val isAccurateSeek = forceAccurateSeekPending && effectiveMode == PlayMode.PAUSED
             if (isAccurateSeek) {
                 forceAccurateSeekPending = false
             }
-            val isPaused = playhead.mode == PlayMode.PAUSED && !isTrimPreview
-            val isScrubbing = !isAccurateSeek && (isTrimPreview ||
-                    playhead.mode == PlayMode.SCRUBBING ||
-                    playhead.mode == PlayMode.FLINGING)
-            val effectiveMode = if (isTrimPreview) PlayMode.SCRUBBING else playhead.mode
+            val isPaused = effectiveMode == PlayMode.PAUSED
+            val isScrubbing = !isAccurateSeek && (effectiveMode == PlayMode.SCRUBBING ||
+                    effectiveMode == PlayMode.FLINGING)
 
             if (isScrubbing) {
                 cancelStandbyPrepOnGlThread(recreateSurfaceIfInFlight = true)
@@ -1387,7 +1398,7 @@ class PreviewRenderer(
                             PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.case1_fsOutgoing_B", e)
                             false
                         }
-                        if (!renderedA && fsOutgoing?.isCatchingUpFromSeek == true) {
+                        if (!renderedA && !isPlayingMode && fsOutgoing?.isCatchingUpFromSeek == true) {
                             safeRequestRender()
                         }
                         val pendingB = pendingSurfaceFramesB.getAndSet(0)
@@ -1454,7 +1465,7 @@ class PreviewRenderer(
                             PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.case1_fsIncoming_A", e)
                             false
                         }
-                        if (!renderedB && fsIncoming?.isCatchingUpFromSeek == true) {
+                        if (!renderedB && !isPlayingMode && fsIncoming?.isCatchingUpFromSeek == true) {
                             safeRequestRender()
                         }
                         val pendingA = pendingSurfaceFramesA.getAndSet(0)
@@ -1544,7 +1555,7 @@ class PreviewRenderer(
                             PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.case1_fsOutgoing_A", e)
                             false
                         }
-                        if (!renderedA && fsOutgoing?.isCatchingUpFromSeek == true) {
+                        if (!renderedA && !isPlayingMode && fsOutgoing?.isCatchingUpFromSeek == true) {
                             safeRequestRender()
                         }
                         val pendingA = pendingSurfaceFramesA.getAndSet(0)
@@ -1611,7 +1622,7 @@ class PreviewRenderer(
                             PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.case1_fsIncoming_B", e)
                             false
                         }
-                        if (!renderedB && fsIncoming?.isCatchingUpFromSeek == true) {
+                        if (!renderedB && !isPlayingMode && fsIncoming?.isCatchingUpFromSeek == true) {
                             safeRequestRender()
                         }
                         val pendingB = pendingSurfaceFramesB.getAndSet(0)
@@ -1703,7 +1714,7 @@ class PreviewRenderer(
 
                     val targetLinearP = frame.linearP.coerceIn(0.0f, 1.0f)
                     val effectiveLinearP: Float
-                    if (playhead.mode == PlayMode.PLAYING && !isScrubbing) {
+                    if (isPlayingMode && !isScrubbing) {
                         if (lastRenderedTransitionJunction != frame.clipAIndex) {
                             lastRenderedTransitionJunction = frame.clipAIndex
                             smoothedTransitionP = 0f
@@ -1825,13 +1836,13 @@ class PreviewRenderer(
 
             if (isCatchingUp) {
                 // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (playhead.mode == PlayMode.PAUSED) {
+                if (isPaused) {
                     isWaitingForFrame = true
                     val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
                     if (activelyCatchingUp) {
                         safeRequestRender()
                     }
-                } else if (playhead.mode != PlayMode.PLAYING) {
+                } else if (!isPlayingMode) {
                     safeRequestRender()
                 }
             } else if (isWaitingForFrame && isFirstFrameLatched) {
@@ -2001,11 +2012,11 @@ class PreviewRenderer(
                 fsA.playbackSpeed = speedA
                 if (fsA.prewarmStage < 2) {
                     fsA.startCodecAndSeek(frame.clipASourceUs)
-                    safeRequestRender()
+                    if (!isPlayingMode) safeRequestRender()
                 }
                 if (fsA.prewarmStage == 2) {
                     fsA.stepPrewarmTo(frame.clipASourceUs)
-                    safeRequestRender()
+                    if (!isPlayingMode) safeRequestRender()
                 } else if (fsA.prewarmStage >= 3) {
                     val rendered = try {
                         fsA.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
@@ -2013,7 +2024,7 @@ class PreviewRenderer(
                         PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsA", e)
                         false
                     }
-                    if ((!rendered || isTrimPreview) && fsA.isCatchingUpFromSeek) {
+                    if ((!rendered || isScrubbing) && !isPlayingMode && fsA.isCatchingUpFromSeek) {
                         safeRequestRender()
                     }
                 }
@@ -2029,7 +2040,7 @@ class PreviewRenderer(
                 }
             }
 
-            val waitMsA = if (playhead.mode == PlayMode.PLAYING) 2L else 6L
+            val waitMsA = if (isPlayingMode) 2L else 6L
             if ((fsA?.didReleaseOutputBuffer == true) && pendingSurfaceFramesA.get() == 0) {
                 synchronized(frameLockA) {
                     if (pendingSurfaceFramesA.get() == 0) {
@@ -2069,7 +2080,7 @@ class PreviewRenderer(
                     if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                     framePerfUpdateTexCount++
                 }
-            } else if (fsA?.didReleaseOutputBuffer == true && playhead.mode != PlayMode.PLAYING) {
+            } else if (fsA?.didReleaseOutputBuffer == true && !isPlayingMode) {
                 safeRequestRender()
             }
             val transformA = getClipTransform(clipA.id)
@@ -2170,13 +2181,13 @@ class PreviewRenderer(
 
             if (isCatchingUp) {
                 // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (playhead.mode == PlayMode.PAUSED) {
+                if (isPaused) {
                     isWaitingForFrame = true
                     val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
                     if (activelyCatchingUp) {
                         safeRequestRender()
                     }
-                } else if (playhead.mode != PlayMode.PLAYING) {
+                } else if (!isPlayingMode) {
                     safeRequestRender()
                 }
             } else if (isWaitingForFrame && isFirstFrameLatched) {
@@ -2259,11 +2270,11 @@ class PreviewRenderer(
                 fsB.playbackSpeed = speedA
                 if (fsB.prewarmStage < 2) {
                     fsB.startCodecAndSeek(frame.clipASourceUs)
-                    safeRequestRender()
+                    if (!isPlayingMode) safeRequestRender()
                 }
                 if (fsB.prewarmStage == 2) {
                     fsB.stepPrewarmTo(frame.clipASourceUs)
-                    safeRequestRender()
+                    if (!isPlayingMode) safeRequestRender()
                 } else if (fsB.prewarmStage >= 3) {
                     val rendered = try {
                         fsB.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
@@ -2271,7 +2282,7 @@ class PreviewRenderer(
                         PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsB", e)
                         false
                     }
-                    if ((!rendered || isTrimPreview) && fsB.isCatchingUpFromSeek) {
+                    if ((!rendered || isScrubbing) && !isPlayingMode && fsB.isCatchingUpFromSeek) {
                         safeRequestRender()
                     }
                 }
@@ -2287,7 +2298,7 @@ class PreviewRenderer(
                 }
             }
 
-            val waitMsB = if (playhead.mode == PlayMode.PLAYING) 2L else 6L
+            val waitMsB = if (isPlayingMode) 2L else 6L
             if ((fsB?.didReleaseOutputBuffer == true) && pendingSurfaceFramesB.get() == 0) {
                 synchronized(frameLockB) {
                     if (pendingSurfaceFramesB.get() == 0) {
@@ -2327,7 +2338,7 @@ class PreviewRenderer(
                     if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                     framePerfUpdateTexCount++
                 }
-            } else if (fsB?.didReleaseOutputBuffer == true && playhead.mode != PlayMode.PLAYING) {
+            } else if (fsB?.didReleaseOutputBuffer == true && !isPlayingMode) {
                 safeRequestRender()
             }
             val transformB = getClipTransform(clipA.id)
@@ -2428,13 +2439,13 @@ class PreviewRenderer(
 
             if (isCatchingUp) {
                 // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (playhead.mode == PlayMode.PAUSED) {
+                if (isPaused) {
                     isWaitingForFrame = true
                     val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
                     if (activelyCatchingUp) {
                         safeRequestRender()
                     }
-                } else if (playhead.mode != PlayMode.PLAYING) {
+                } else if (!isPlayingMode) {
                     safeRequestRender()
                 }
             } else if (isWaitingForFrame && isFirstFrameLatched) {
@@ -2451,10 +2462,11 @@ class PreviewRenderer(
             PreviewWatchdog.onDrawFrameEnd()
             val finalWaiting = isWaitingForFrame
             val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
-            if (playhead.mode != PlayMode.PLAYING) {
+            val finalEffectiveMode = resolveEffectivePlayMode()
+            if (finalEffectiveMode != PlayMode.PLAYING) {
                 if (wasWaitingInitial && !finalWaiting) {
                     safeRequestRender()
-                } else if (finalWaiting && (playhead.mode != PlayMode.PAUSED || trimPreviewTimeUs >= 0L || activelyCatchingUp)) {
+                } else if (finalWaiting && (finalEffectiveMode != PlayMode.PAUSED || activelyCatchingUp)) {
                     safeRequestRender()
                 }
             }
@@ -2644,7 +2656,7 @@ class PreviewRenderer(
     }
 
     fun invalidateDecoders() {
-        trimPreviewTimeUs = -1L
+        clearTrimPreview()
         forceAccurateSeekPending = false
         isWaitingForFrame = true
         val gl = glSurfaceView
@@ -2689,7 +2701,7 @@ class PreviewRenderer(
             activeInstance = null
         }
         onRenderRequested = null
-        trimPreviewTimeUs = -1L
+        clearTrimPreview()
         stopPrefetch()
         releaseDecoders(synchronous = true)
         try {

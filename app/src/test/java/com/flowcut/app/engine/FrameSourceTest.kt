@@ -103,4 +103,36 @@ class FrameSourceTest {
         assertTrue("PLAYING deadline must stay <= 8ms to preserve 60fps headroom", playingDeadlineNs in 1_000_000L..8_000_000L)
         assertTrue("Non-playing deadline must stay bounded <= 16ms", pausedDeadlineNs in playingDeadlineNs..16_000_000L)
     }
+
+    @Test
+    fun `shouldHoldSlightlyAheadFrameDuringPlay holds slightly ahead 24fps and 30fps frames during monotonic playback`() {
+        val duration24fpsUs = 41_666L
+        // Decoded frame PTS landed at 125ms while playhead is at 100ms advancing from 84ms
+        assertTrue(
+            FrameSource.shouldHoldSlightlyAheadFrameDuringPlay(
+                lastRenderedPtsUs = 125_000L,
+                localUs = 100_000L,
+                lastRenderedLocalUs = 84_000L,
+                frameDurationUs = duration24fpsUs
+            )
+        )
+        // Must NOT hold if target jumped backwards significantly (real seek backward)
+        assertFalse(
+            FrameSource.shouldHoldSlightlyAheadFrameDuringPlay(
+                lastRenderedPtsUs = 125_000L,
+                localUs = 100_000L,
+                lastRenderedLocalUs = 200_000L,
+                frameDurationUs = duration24fpsUs
+            )
+        )
+        // Must NOT hold if decoded PTS is far ahead beyond the 2-frame/80ms window
+        assertFalse(
+            FrameSource.shouldHoldSlightlyAheadFrameDuringPlay(
+                lastRenderedPtsUs = 500_000L,
+                localUs = 100_000L,
+                lastRenderedLocalUs = 84_000L,
+                frameDurationUs = duration24fpsUs
+            )
+        )
+    }
 }

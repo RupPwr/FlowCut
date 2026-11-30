@@ -406,4 +406,102 @@ class TrimLogicTest {
         assertEquals("/tmp/c2.mp4", slots[1].path)
         assertEquals(2_000_000L, slots[1].sourceTimeUs)
     }
+
+    @Test
+    fun `stepTrimPreviewPlayback advances monotonically clamps spikes and stops cleanly at end without looping`() {
+        val segStartUs = 2_000_000L
+        val segEndUs = 3_000_000L
+        val trackStartUs = 1_000_000L
+        val trackEndUs = 3_000_000L // e.g. 2x speed source range
+
+        // Frame 1: normal 16.667ms vsync delta
+        val step1 = TrimLogic.stepTrimPreviewPlayback(
+            prevElapsedUs = 0L,
+            frameDeltaNs = 16_667_000L,
+            segmentStartUs = segStartUs,
+            segmentEndUs = segEndUs,
+            trackStartUs = trackStartUs,
+            trackEndUs = trackEndUs
+        )
+        assertEquals(16_667L, step1.elapsedUs)
+        assertEquals(segStartUs + 16_667L, step1.timelineUs)
+        assertEquals(false, step1.reachedEnd)
+        assertTrue(step1.trackUs > trackStartUs && step1.trackUs < trackEndUs)
+
+        // Frame 2: huge 250ms stall spike must be clamped to MAX_TRIM_PREVIEW_FRAME_DT_US (50ms)
+        val step2 = TrimLogic.stepTrimPreviewPlayback(
+            prevElapsedUs = step1.elapsedUs,
+            frameDeltaNs = 250_000_000L,
+            segmentStartUs = segStartUs,
+            segmentEndUs = segEndUs,
+            trackStartUs = trackStartUs,
+            trackEndUs = trackEndUs
+        )
+        assertEquals(step1.elapsedUs + TrimLogic.MAX_TRIM_PREVIEW_FRAME_DT_US, step2.elapsedUs)
+        assertTrue(step2.timelineUs > step1.timelineUs)
+        assertEquals(false, step2.reachedEnd)
+
+        // Frame 3: negative/zero frameDeltaNs must never step backward
+        val step3 = TrimLogic.stepTrimPreviewPlayback(
+            prevElapsedUs = step2.elapsedUs,
+            frameDeltaNs = -5_000_000L,
+            segmentStartUs = segStartUs,
+            segmentEndUs = segEndUs,
+            trackStartUs = trackStartUs,
+            trackEndUs = trackEndUs
+        )
+        assertEquals(step2.elapsedUs, step3.elapsedUs)
+        assertEquals(step2.timelineUs, step3.timelineUs)
+        assertEquals(false, step3.reachedEnd)
+
+        // Final frame reaching Out boundary stops cleanly instead of wrapping back to In
+        val endStep = TrimLogic.stepTrimPreviewPlayback(
+            prevElapsedUs = 980_000L,
+            frameDeltaNs = 33_333_000L,
+            segmentStartUs = segStartUs,
+            segmentEndUs = segEndUs,
+            trackStartUs = trackStartUs,
+            trackEndUs = trackEndUs
+        )
+        assertEquals(true, endStep.reachedEnd)
+        assertEquals(1_000_000L, endStep.elapsedUs)
+        assertEquals(segEndUs - 1_000L, endStep.timelineUs)
+        assertEquals(trackEndUs, endStep.trackUs)
+    }
+
+    @Test
+    fun `resolveTrimPreviewResumeElapsedUs resumes mid-segment and restarts when unset or near end`() {
+        // Unset (-1L) starts from 0
+        assertEquals(
+            0L,
+            TrimLogic.resolveTrimPreviewResumeElapsedUs(
+                pausedTrackUs = -1L,
+                trackStartUs = 1_000_000L,
+                trackEndUs = 5_000_000L,
+                segmentDurationUs = 2_000_000L
+            )
+        )
+
+        // Paused at midpoint (3s in [1s, 5s]) resumes at 50% of 2s timeline = 1s
+        assertEquals(
+            1_000_000L,
+            TrimLogic.resolveTrimPreviewResumeElapsedUs(
+                pausedTrackUs = 3_000_000L,
+                trackStartUs = 1_000_000L,
+                trackEndUs = 5_000_000L,
+                segmentDurationUs = 2_000_000L
+            )
+        )
+
+        // Paused right at Out boundary restarts cleanly from 0
+        assertEquals(
+            0L,
+            TrimLogic.resolveTrimPreviewResumeElapsedUs(
+                pausedTrackUs = 4_995_000L,
+                trackStartUs = 1_000_000L,
+                trackEndUs = 5_000_000L,
+                segmentDurationUs = 2_000_000L
+            )
+        )
+    }
 }
