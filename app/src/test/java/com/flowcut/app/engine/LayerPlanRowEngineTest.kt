@@ -16,7 +16,7 @@ class LayerPlanRowEngineTest {
 
     @Test
     fun testConstantTimelineLayoutHeights() {
-        assertEquals(224f, TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP, 0.01f)
+        assertEquals(236f, TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP, 0.01f)
         assertEquals(20f, TimelineHitTester.RULER_HEIGHT_DP, 0.01f)
         assertEquals(36f, TimelineHitTester.ROW_A_PINS_HEIGHT_DP, 0.01f)
         assertEquals(24f, TimelineHitTester.ROW_B_BAR_HEIGHT_DP, 0.01f)
@@ -32,18 +32,18 @@ class LayerPlanRowEngineTest {
         assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.COVER_BOX_HEIGHT_DP, 0.01f)
         assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.MUTE_BTN_SIZE_DP, 0.01f)
 
-        // When Row B is closed: State A Row C sits at 58..100dp, Row D at 106..218dp <= 224dp
-        assertEquals(58f, TimelineHitTester.ROW_C_TOP_STATE_A_DP, 0.01f)
-        assertEquals(100f, TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP, 0.01f)
-        assertEquals(106f, TimelineHitTester.ROW_D_TOP_STATE_A_DP, 0.01f)
+        // When Row B is closed: State A Row C sits at 70..112dp, Row D at 118..230dp <= 236dp
+        assertEquals(70f, TimelineHitTester.ROW_C_TOP_STATE_A_DP, 0.01f)
+        assertEquals(112f, TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP, 0.01f)
+        assertEquals(118f, TimelineHitTester.ROW_D_TOP_STATE_A_DP, 0.01f)
         assertTrue(TimelineHitTester.ROW_D_TOP_STATE_A_DP + TimelineHitTester.LOWER_4_ROWS_TOTAL_HEIGHT_DP <= TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP)
 
-        // When Row B is open: State B Row B sits at 60..84dp, Row C at 90..132dp, Row D at 138..164dp
+        // When Row B is open: State B Row B sits at 60..84dp, Row C at 102..144dp, Row D at 150..176dp
         assertEquals(60f, TimelineHitTester.ROW_B_TOP_DP, 0.01f)
         assertEquals(84f, TimelineHitTester.ROW_B_BOTTOM_DP, 0.01f)
-        assertEquals(90f, TimelineHitTester.ROW_C_TOP_STATE_B_DP, 0.01f)
-        assertEquals(132f, TimelineHitTester.ROW_C_BOTTOM_STATE_B_DP, 0.01f)
-        assertEquals(138f, TimelineHitTester.ROW_D_TOP_STATE_B_DP, 0.01f)
+        assertEquals(102f, TimelineHitTester.ROW_C_TOP_STATE_B_DP, 0.01f)
+        assertEquals(144f, TimelineHitTester.ROW_C_BOTTOM_STATE_B_DP, 0.01f)
+        assertEquals(150f, TimelineHitTester.ROW_D_TOP_STATE_B_DP, 0.01f)
     }
 
     @Test

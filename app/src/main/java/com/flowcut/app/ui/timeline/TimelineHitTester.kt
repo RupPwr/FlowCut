@@ -57,7 +57,7 @@ sealed interface TimelineSelection {
  */
 object TimelineHitTester {
 
-    const val TIMELINE_TOTAL_HEIGHT_DP = 224f
+    const val TIMELINE_TOTAL_HEIGHT_DP = 236f
     const val JUNCTION_BOX_SIZE_DP = 20f
     const val JUNCTION_TOUCH_TARGET_DP = 20f
     const val RULER_HEIGHT_DP = 20f
@@ -79,13 +79,13 @@ object TimelineHitTester {
     const val ROW_B_BOTTOM_DP = 84f
 
     // Row C: Main Video Track (42.dp tall)
-    // State A (No Upper Pin Selected): 58.dp .. 100.dp
-    // State B (Upper Pin Selected): 90.dp .. 132.dp
+    // State A (No Upper Pin Selected): 70.dp .. 112.dp
+    // State B (Upper Pin Selected): 102.dp .. 144.dp
     const val MAIN_TRACK_HEIGHT_DP = 42f
-    const val ROW_C_TOP_STATE_A_DP = 58f
-    const val ROW_C_BOTTOM_STATE_A_DP = 100f
-    const val ROW_C_TOP_STATE_B_DP = 90f
-    const val ROW_C_BOTTOM_STATE_B_DP = 132f
+    const val ROW_C_TOP_STATE_A_DP = 70f
+    const val ROW_C_BOTTOM_STATE_A_DP = 112f
+    const val ROW_C_TOP_STATE_B_DP = 102f
+    const val ROW_C_BOTTOM_STATE_B_DP = 144f
 
     // Backwards-compatible constants
     const val ROW_C_TOP_DP = ROW_C_TOP_STATE_A_DP
@@ -105,10 +105,10 @@ object TimelineHitTester {
         if (isUpperPinLayerSelected) ROW_C_BOTTOM_STATE_B_DP else ROW_C_BOTTOM_STATE_A_DP
 
     // Lower Zone / Row D (PIP & Audio Zone)
-    // State A: 106.dp .. 218.dp
-    // State B: 138.dp .. 164.dp
-    const val ROW_D_TOP_STATE_A_DP = 106f
-    const val ROW_D_TOP_STATE_B_DP = 138f
+    // State A: 118.dp .. 230.dp
+    // State B: 150.dp .. 176.dp
+    const val ROW_D_TOP_STATE_A_DP = 118f
+    const val ROW_D_TOP_STATE_B_DP = 150f
     const val ROW_D_TOP_DP = ROW_D_TOP_STATE_A_DP
     const val ROW_D_TOP_MARGIN_DP = 4f
 
@@ -119,7 +119,7 @@ object TimelineHitTester {
     const val LOWER_ROW_GAP_DP = 4f
     const val LOWER_ROW_STEP_DP = 28f // 24f + 4f
     const val LOWER_4_ROWS_TOTAL_HEIGHT_DP = 112f
-    const val LOWER_ZONE_BOTTOM_DP = 218f // 106f + 112f = 218f
+    const val LOWER_ZONE_BOTTOM_DP = 230f // 118f + 112f = 230f
     const val ROW_D_PIP_EXPANDED_LANE_HEIGHT_DP = LOWER_ROW_HEIGHT_DP
     const val ROW_D_PIP_EXPANDED_LANE_STEP_DP = LOWER_ROW_STEP_DP
     const val ROW_D_PIP_EXPANDED_TOTAL_HEIGHT_DP = LOWER_4_ROWS_TOTAL_HEIGHT_DP
@@ -127,9 +127,9 @@ object TimelineHitTester {
     const val ROW_D_PIP_COLLAPSED_STEP_DP = 7f
 
     // Row E: Sound collection bar
-    // State B: 170.dp .. 196.dp (26.dp tall)
-    const val ROW_E_TOP_STATE_B_DP = 170f
-    const val ROW_E_BOTTOM_STATE_B_DP = 196f
+    // State B: 182.dp .. 208.dp (26.dp tall)
+    const val ROW_E_TOP_STATE_B_DP = 182f
+    const val ROW_E_BOTTOM_STATE_B_DP = 208f
     const val ROW_E_SOUND_BAR_HEIGHT_DP = 24f
     // Row C unified heights: Main Video Clip, Mute Clip button, and Cover card all match MAIN_TRACK_HEIGHT_DP (42.dp)
     const val MAIN_CLIP_VERTICAL_INSET_DP = 0f

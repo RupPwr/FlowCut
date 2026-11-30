@@ -633,10 +633,8 @@ fun TimelineCanvas(
     val coverLandscapePath = remember { Path() }
     val addBtnPath = remember { Path() }
     val addPlusPath = remember { Path() }
-    val addBtnBorderStroke = remember(density) { Stroke(width = 0.8f * density) }
     val addBtnRadiusPx = remember(density) { 6f * density }
     val addPlusStroke = remember(density) { Stroke(width = 2.2f * density, cap = StrokeCap.Round) }
-    val addHaloCorner = remember(density) { CornerRadius(8f * density, 8f * density) }
 
     val pipThinLinePath = remember { Path() }
     val pipLaneCardPath = remember { Path() }
@@ -3335,15 +3333,6 @@ fun TimelineCanvas(
         val addBtnTop = rowCTop + (mainTrackHeightPx - addBtnH) / 2f
         val addBtnBottom = addBtnTop + addBtnH
 
-        // Subtle dark backing halo/scrim
-        val haloPad = 3f * density
-        drawRoundRect(
-            color = Color(0xE6101014),
-            topLeft = Offset(addBtnLeft - haloPad, addBtnTop - haloPad),
-            size = Size(addBtnW + 2f * haloPad, addBtnH + 2f * haloPad),
-            cornerRadius = addHaloCorner
-        )
-
         buildClipCornerPath(
             path = addBtnPath,
             left = addBtnLeft,
@@ -3355,8 +3344,6 @@ fun TimelineCanvas(
             radius = addBtnRadiusPx
         )
         drawPath(path = addBtnPath, color = colorPinkAddBtn)
-        // Thin crisp white border (0.8.dp) around pink button
-        drawPath(path = addBtnPath, color = whiteColor, style = addBtnBorderStroke)
 
         val plusCenterX = (addBtnLeft + addBtnRight) / 2f
         val plusCenterY = (addBtnTop + addBtnBottom) / 2f
