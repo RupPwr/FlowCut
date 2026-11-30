@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -22,6 +23,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,22 +31,28 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Two-tier Editor Screen bottom sheet classification:
+ * Three-tier Editor Screen bottom sheet classification:
  * - [SMALL]: Uniform, compact fixed height for single-slider / single-row tools.
- * - [LARGE]: Full timeline coverage whose top edge attaches directly to the Control Bar.
+ * - [LARGE]: Full timeline coverage whose top edge attaches directly below the Control Bar.
+ * - [CONTROL_BAR]: Extended coverage whose top edge aligns flush with the top of the Control Bar,
+ *   keeping the Video Preview completely visible while maximizing workspace for tool controls.
  */
 enum class EditorSheetSize {
     SMALL,
-    LARGE
+    LARGE,
+    CONTROL_BAR
 }
 
 /**
  * Single source of truth for the Editor Screen bottom sheet design system.
  * Enforces subtle, structured corners (not overly rounded), consistent surface/border,
- * and deterministic Small/Large heights.
+ * and deterministic Small/Large/Control-Bar heights.
  */
 object EditorBottomSheetTokens {
     val CornerRadius = 10.dp
@@ -54,7 +62,9 @@ object EditorBottomSheetTokens {
 
     const val SmallHeightDp = 232f
     const val DefaultLargeHeightDp = 304f
+    const val DefaultControlBarHeightDp = 338f
     const val MinLargeHeightDp = 264f
+    const val MinControlBarHeightDp = 298f
     const val MaxLargeHeightDp = 620f
     const val MinSmallLargeGapDp = 40f
     const val MinSmallHeightDp = 180f
@@ -92,19 +102,51 @@ object EditorBottomSheetMath {
     }
 
     /**
+     * Computes the exact content height (in dp, excluding system navigation bar inset)
+     * required for a Control-Bar-extended Bottom Sheet so its top edge aligns flush with
+     * the top edge of the Editor Control Bar, right beneath the Video Preview.
+     */
+    fun computeControlBarSheetHeightDp(
+        editorRootBottomPx: Float,
+        controlBarTopPx: Float,
+        navBarBottomPx: Float,
+        density: Float
+    ): Float {
+        if (editorRootBottomPx <= 0f || controlBarTopPx <= 0f || density <= 0f) {
+            return EditorBottomSheetTokens.DefaultControlBarHeightDp
+        }
+        val availablePx = (editorRootBottomPx - controlBarTopPx - navBarBottomPx.coerceAtLeast(0f))
+            .coerceAtLeast(0f)
+        if (availablePx <= 0f) {
+            return EditorBottomSheetTokens.DefaultControlBarHeightDp
+        }
+        val dp = availablePx / density
+        return dp.coerceIn(
+            EditorBottomSheetTokens.MinControlBarHeightDp,
+            EditorBottomSheetTokens.MaxLargeHeightDp
+        )
+    }
+
+    /**
      * Resolves the fixed sheet height (in dp, above navigation bar insets) for the requested tier.
+     * - [EditorSheetSize.CONTROL_BAR] extends cleanly up to the top edge of the Control Bar.
      * - [EditorSheetSize.LARGE] fills the exact space below the Control Bar.
      * - [EditorSheetSize.SMALL] remains a uniform, stable compact height across all Small tools.
      */
     fun resolveSheetHeightDp(
         size: EditorSheetSize,
-        measuredLargeHeightDp: Float
+        measuredLargeHeightDp: Float,
+        measuredControlBarHeightDp: Float = (measuredLargeHeightDp + 34f)
     ): Float {
         val safeLarge = measuredLargeHeightDp.coerceIn(
             EditorBottomSheetTokens.MinLargeHeightDp,
             EditorBottomSheetTokens.MaxLargeHeightDp
         )
         return when (size) {
+            EditorSheetSize.CONTROL_BAR -> measuredControlBarHeightDp.coerceIn(
+                EditorBottomSheetTokens.MinControlBarHeightDp,
+                EditorBottomSheetTokens.MaxLargeHeightDp
+            )
             EditorSheetSize.LARGE -> safeLarge
             EditorSheetSize.SMALL -> {
                 val maxAllowedSmall = (safeLarge - EditorBottomSheetTokens.MinSmallLargeGapDp)
@@ -113,11 +155,34 @@ object EditorBottomSheetMath {
             }
         }
     }
+
+    /**
+     * Adjusts a sheet's content height while the soft keyboard (IME) is open so the sheet
+     * keeps its top edge near the Control Bar without covering the Video Preview, while
+     * guaranteeing at least [minImeContentHeightDp] for comfortable typing.
+     */
+    fun computeImeAdjustedHeightDp(
+        baseContentHeightDp: Float,
+        navBarBottomDp: Float,
+        imeBottomDp: Float,
+        minImeContentHeightDp: Float
+    ): Float {
+        if (imeBottomDp <= 0f) return baseContentHeightDp
+        val totalSpanFromBottomDp = baseContentHeightDp + navBarBottomDp.coerceAtLeast(0f)
+        val remainingAboveImeDp = totalSpanFromBottomDp - imeBottomDp
+        val safeMin = minImeContentHeightDp.coerceIn(120f, baseContentHeightDp)
+        return remainingAboveImeDp.coerceIn(safeMin, baseContentHeightDp)
+    }
 }
 
 @Immutable
 data class EditorSheetMetrics(
-    val largeSheetHeightDp: Float = EditorBottomSheetTokens.DefaultLargeHeightDp
+    val largeSheetHeightDp: Float = EditorBottomSheetTokens.DefaultLargeHeightDp,
+    val controlBarSheetHeightDp: Float = EditorBottomSheetTokens.DefaultControlBarHeightDp,
+    val editorRootBottomPx: Float = 0f,
+    val controlBarTopPx: Float = 0f,
+    val controlBarBottomPx: Float = 0f,
+    val editorNavBarBottomPx: Float = 0f
 )
 
 val LocalEditorSheetMetrics = staticCompositionLocalOf<EditorSheetMetrics?> { null }
@@ -130,6 +195,7 @@ val LocalEditorSheetMetrics = staticCompositionLocalOf<EditorSheetMetrics?> { nu
  */
 internal object EditorSheetMetricsHost {
     private var rootBottomPx: Float = 0f
+    private var controlBarTopPx: Float = 0f
     private var controlBarBottomPx: Float = 0f
     private var navBarBottomPx: Float = 0f
     private var screenDensity: Float = 0f
@@ -144,13 +210,24 @@ internal object EditorSheetMetricsHost {
         recompute()
     }
 
-    fun updateControlBar(bottomPx: Float) {
+    fun updateInsets(navBottomPx: Float, density: Float) {
+        if (navBarBottomPx == navBottomPx && screenDensity == density) return
+        navBarBottomPx = navBottomPx
+        screenDensity = density
+        recompute()
+    }
+
+    fun updateControlBar(bottomPx: Float, topPx: Float = controlBarTopPx) {
         controlBarBottomPx = bottomPx
+        if (topPx > 0f) {
+            controlBarTopPx = topPx
+        }
         recompute()
     }
 
     fun reset() {
         rootBottomPx = 0f
+        controlBarTopPx = 0f
         controlBarBottomPx = 0f
         navBarBottomPx = 0f
         screenDensity = 0f
@@ -158,14 +235,28 @@ internal object EditorSheetMetricsHost {
     }
 
     private fun recompute() {
-        val computed = EditorBottomSheetMath.computeLargeSheetHeightDp(
+        val computedLarge = EditorBottomSheetMath.computeLargeSheetHeightDp(
             editorRootBottomPx = rootBottomPx,
             controlBarBottomPx = controlBarBottomPx,
             navBarBottomPx = navBarBottomPx,
             density = screenDensity
         )
-        if (current.largeSheetHeightDp != computed) {
-            current = EditorSheetMetrics(largeSheetHeightDp = computed)
+        val computedControlBar = EditorBottomSheetMath.computeControlBarSheetHeightDp(
+            editorRootBottomPx = rootBottomPx,
+            controlBarTopPx = controlBarTopPx,
+            navBarBottomPx = navBarBottomPx,
+            density = screenDensity
+        )
+        val next = EditorSheetMetrics(
+            largeSheetHeightDp = computedLarge,
+            controlBarSheetHeightDp = computedControlBar,
+            editorRootBottomPx = rootBottomPx,
+            controlBarTopPx = controlBarTopPx,
+            controlBarBottomPx = controlBarBottomPx,
+            editorNavBarBottomPx = navBarBottomPx
+        )
+        if (current != next) {
+            current = next
         }
     }
 }
@@ -176,7 +267,8 @@ internal object EditorSheetMetricsHost {
  * Strictly scoped to the Editor Screen layout:
  * - Subtle 10.dp top corners with consistent surface and crisp hairline border.
  * - Fixed, uniform height for [EditorSheetSize.SMALL] sheets.
- * - Control-Bar-anchored height for [EditorSheetSize.LARGE] sheets covering the full Timeline.
+ * - Control-Bar-bottom-anchored height for [EditorSheetSize.LARGE] sheets covering the full Timeline.
+ * - Control-Bar-top-anchored height for [EditorSheetSize.CONTROL_BAR] sheets extending right up to the Preview.
  */
 @Composable
 fun EditorBottomSheet(
@@ -185,21 +277,85 @@ fun EditorBottomSheet(
     modifier: Modifier = Modifier,
     scrimColor: Color = Color.Transparent,
     applyImePadding: Boolean = false,
+    imeCompactMinHeight: Dp? = null,
     scrollContent: Boolean = false,
     fitContent: Boolean = false,
     wrapContentHeight: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
+    val localDensity = LocalDensity.current
+    val densityValue = localDensity.density
     val metrics = LocalEditorSheetMetrics.current ?: EditorSheetMetricsHost.current
-    val resolvedHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(
+
+    var localContainerHeightPx by remember { mutableFloatStateOf(0f) }
+    val localNavBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
+    val localImeBottomPx = WindowInsets.ime.getBottom(localDensity).toFloat()
+
+    // Account for Dialog windows whose local navigationBars inset may differ from EditorScreen's root.
+    val effectiveLargeHeightDp = if (
+        localContainerHeightPx > 0f &&
+        metrics.controlBarBottomPx > 0f &&
+        densityValue > 0f
+    ) {
+        EditorBottomSheetMath.computeLargeSheetHeightDp(
+            editorRootBottomPx = localContainerHeightPx,
+            controlBarBottomPx = metrics.controlBarBottomPx,
+            navBarBottomPx = localNavBarBottomPx,
+            density = densityValue
+        )
+    } else {
+        metrics.largeSheetHeightDp
+    }
+
+    val effectiveControlBarHeightDp = if (
+        localContainerHeightPx > 0f &&
+        metrics.controlBarTopPx > 0f &&
+        densityValue > 0f
+    ) {
+        EditorBottomSheetMath.computeControlBarSheetHeightDp(
+            editorRootBottomPx = localContainerHeightPx,
+            controlBarTopPx = metrics.controlBarTopPx,
+            navBarBottomPx = localNavBarBottomPx,
+            density = densityValue
+        )
+    } else {
+        metrics.controlBarSheetHeightDp
+    }
+
+    val baseResolvedHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(
         size = size,
-        measuredLargeHeightDp = metrics.largeSheetHeightDp
-    ).dp
+        measuredLargeHeightDp = effectiveLargeHeightDp,
+        measuredControlBarHeightDp = effectiveControlBarHeightDp
+    )
+
+    val resolvedHeightDp = if (
+        applyImePadding &&
+        imeCompactMinHeight != null &&
+        localImeBottomPx > 0f &&
+        densityValue > 0f
+    ) {
+        EditorBottomSheetMath.computeImeAdjustedHeightDp(
+            baseContentHeightDp = baseResolvedHeightDp,
+            navBarBottomDp = localNavBarBottomPx / densityValue,
+            imeBottomDp = localImeBottomPx / densityValue,
+            minImeContentHeightDp = imeCompactMinHeight.value
+        ).dp
+    } else {
+        baseResolvedHeightDp.dp
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                if (localImeBottomPx <= 0f) {
+                    val h = coords.size.height.toFloat()
+                    if (h > 0f && localContainerHeightPx != h) {
+                        localContainerHeightPx = h
+                    }
+                }
+            }
             .then(if (applyImePadding) Modifier.imePadding() else Modifier),
         contentAlignment = Alignment.BottomCenter
     ) {

@@ -1,0 +1,365 @@
+package com.flowcut.app.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.net.Uri
+import java.io.File
+import java.util.Locale
+
+/**
+ * Standard Sticker & Keyboard Emoji categories for StickerPickerSheet.
+ */
+enum class StickerCategory(val label: String, val iconGlyph: String) {
+    CUSTOM("Custom", "⭐"),
+    RECENT("Recent", "🕒"),
+    SMILEYS("Smileys", "😀"),
+    PEOPLE("People", "👋"),
+    NATURE("Nature", "🐶"),
+    FOOD("Food", "🍕"),
+    ACTIVITY("Activity", "🎉"),
+    OBJECTS("Objects", "💡"),
+    SYMBOLS("Symbols", "❤️"),
+    FLAGS("Flags", "🏁")
+}
+
+/**
+ * Represents a user-selected sticker ready to be applied to the video timeline.
+ */
+sealed interface SelectedSticker {
+    data class Emoji(val glyph: String) : SelectedSticker
+    data class ImageFile(val path: String) : SelectedSticker
+}
+
+/**
+ * Authentic standard Unicode keyboard emojis organized across all 8 standard keyboard categories.
+ * Rendered natively by Android's system color emoji font (zero fake/custom-drawn placeholders).
+ */
+object StandardEmojiCatalog {
+
+    val SMILEYS: List<String> = listOf(
+        "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
+        "🙂", "🙃", "🫠", "😉", "😊", "😇", "🥰", "😍",
+        "🤩", "😘", "😗", "😚", "😙", "🥲", "😋", "😛",
+        "😜", "🤪", "😝", "🤑", "🤗", "🤭", "🫢", "🫣",
+        "🤫", "🤔", "🫡", "🤐", "🤨", "😐", "😑", "😶",
+        "😏", "😒", "🙄", "😬", "😮‍💨", "🤥", "😌", "😔",
+        "😪", "🤤", "😴", "😷", "🤒", "🤕", "🤢", "🤮",
+        "🤧", "🥵", "🥶", "🥴", "😵", "😵‍💫", "🤯", "🤠",
+        "🥳", "🥸", "😎", "🤓", "🧐", "😕", "🫤", "😟",
+        "🙁", "😮", "😯", "😲", "😳", "🥺", "🥹", "😦",
+        "😧", "😨", "😰", "😥", "😢", "😭", "😱", "😖",
+        "😣", "😞", "😓", "😩", "😫", "🥱", "😤", "😡",
+        "😠", "🤬", "😈", "👿", "💀", "💩", "🤡", "👻",
+        "👽", "🤖", "😺", "😸", "😹", "😻", "😼", "😽"
+    )
+
+    val PEOPLE: List<String> = listOf(
+        "👋", "🤚", "🖐️", "✋", "🖖", "🫱", "🫲", "👌",
+        "🤌", "🤏", "✌️", "🤞", "🫰", "🤟", "🤘", "🤙",
+        "👈", "👉", "👆", "🖕", "👇", "☝️", "🫵", "👍",
+        "👎", "✊", "👊", "🤛", "🤜", "👏", "🙌", "🫶",
+        "👐", "🤲", "🤝", "🙏", "✍️", "💅", "🤳", "💪",
+        "👀", "👁️", "👅", "👄", "🫦", "🧠", "🫀", "👑",
+        "💃", "🕺", "🙋", "🙆", "🙅", "🤷", "🤦", "🙇"
+    )
+
+    val NATURE: List<String> = listOf(
+        "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+        "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🙈",
+        "🙉", "🙊", "🐔", "🐧", "🐦", "🦅", "🦆", "🦉",
+        "🦇", "🐺", "🐴", "🦄", "🐝", "🦋", "🐞", "🐢",
+        "🐍", "🦖", "🐙", "🐬", "🐳", "🦈", "🦚", "🦜",
+        "🌸", "💐", "🌷", "🌹", "🌺", "🌻", "🌼", "🍀",
+        "🌿", "☘️", "🍁", "🍂", "🌴", "🌵", "🌲", "🌳",
+        "☀️", "🌤️", "⛅", "🌧️", "⛈️", "🌩️", "❄️", "🌈",
+        "🔥", "💧", "🌊", "⚡", "🌟", "⭐", "🌙", "🌍"
+    )
+
+    val FOOD: List<String> = listOf(
+        "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓",
+        "🫐", "🍒", "🍑", "🥭", "🍍", "🥥", "🥝", "🍅",
+        "🥑", "🌽", "🌶️", "🥔", "🥐", "🥯", "🍞", "🧀",
+        "🥚", "🍳", "🥞", "🧇", "🥓", "🍗", "🍖", "🌭",
+        "🍔", "🍟", "🍕", "🥪", "🌮", "🌯", "🥗", "🍝",
+        "🍜", "🍲", "🍛", "🍣", "🍱", "🥟", "🍤", "🍦",
+        "🍧", "🍨", "🍩", "🍪", "🎂", "🍰", "🧁", "🍫",
+        "🍬", "🍭", "🍿", "☕", "🍵", "🧋", "🥤", "🍻",
+        "🥂", "🍷", "🍸", "🍹", "🍾", "🧃"
+    )
+
+    val ACTIVITY: List<String> = listOf(
+        "🎉", "🎊", "🎈", "🎁", "🎀", "🎂", "🧨", "🎆",
+        "🎇", "✨", "🏆", "🥇", "🥈", "🥉", "🏅", "🎖️",
+        "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🏏", "🏓",
+        "🏸", "🥊", "🥋", "⛳", "🎯", "🎱", "🎮", "🕹️",
+        "🎲", "🧩", "🎭", "🎨", "🎬", "🎤", "🎧", "🎼",
+        "🎹", "🎸", "🥁", "🎺", "🎻", "📸", "📹", "🎥",
+        "🚗", "🏎️", "🚕", "🚌", "🚑", "🚓", "🏍️", "🚲",
+        "✈️", "🛫", "🚀", "🛸", "🚁", "⛵", "🚢", "🏖️",
+        "🏔️", "🏕️", "🎡", "🎢", "🗽", "🗼"
+    )
+
+    val OBJECTS: List<String> = listOf(
+        "💡", "🔦", "🕯️", "💎", "💰", "💵", "💳", "🪙",
+        "📱", "💻", "🖥️", "⌨️", "🖱️", "📷", "📺", "📻",
+        "⏰", "⏱️", "⏳", "🔋", "🔌", "📡", "🧲", "🔮",
+        "🔔", "🔕", "📣", "📢", "💬", "💭", "🗯️", "💌",
+        "📧", "📦", "📫", "📝", "✏️", "🖊️", "📌", "📍",
+        "📎", "✂️", "🗂️", "📅", "📊", "📈", "📉", "📚",
+        "📖", "🔖", "🔑", "🗝️", "🔒", "🔓", "🛡️", "⚔️",
+        "🔧", "🔨", "⚙️", "🧪", "🩺", "💊", "🕶️", "👓",
+        "🎩", "🧢", "👟", "👜", "🎒", "☂️"
+    )
+
+    val SYMBOLS: List<String> = listOf(
+        "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍",
+        "🤎", "💔", "❤️‍🔥", "❣️", "💕", "💞", "💓", "💗",
+        "💖", "💘", "💝", "💯", "💢", "💥", "💫", "💦",
+        "💨", "🕳️", "💬", "👁️‍🗨️", "💤", "🎵", "🎶", "➕",
+        "➖", "✖️", "➗", "♾️", "‼️", "⁉️", "❓", "❔",
+        "❕", "❗", "✅", "❌", "❎", "⭕", "🚫", "⛔",
+        "⚠️", "🚸", "🔱", "⚜️", "🔰", "♻️", "✳️", "❇️",
+        "⬆️", "↗️", "➡️", "↘️", "⬇️", "↙️", "⬅️", "↖️",
+        "↕️", "↔️", "🔄", "▶️", "⏸️", "⏹️", "⏩", "⏪",
+        "🆕", "🆓", "🆙", "🆒", "🆗", "🆘", "🔝", "🔥"
+    )
+
+    val FLAGS: List<String> = listOf(
+        "🇮🇳", "🇺🇸", "🇬🇧", "🇨🇦", "🇦🇺", "🇩🇪", "🇫🇷", "🇮🇹",
+        "🇪🇸", "🇵🇹", "🇳🇱", "🇨🇭", "🇸🇪", "🇳🇴", "🇯🇵", "🇰🇷",
+        "🇨🇳", "🇸🇬", "🇦🇪", "🇸🇦", "🇧🇷", "🇲🇽", "🇦🇷", "🇿🇦",
+        "🇳🇿", "🇮🇪", "🇹🇷", "🇮🇩", "🇹🇭", "🇻🇳", "🇵🇭", "🇵🇰",
+        "🇧🇩", "🇱🇰", "🇳🇵", "🇷🇺", "🇺🇦", "🇵🇱", "🏁", "🚩",
+        "🏳️", "🏴", "🏳️‍🌈", "🏴‍☠️"
+    )
+
+    val byCategory: Map<StickerCategory, List<String>> = mapOf(
+        StickerCategory.SMILEYS to SMILEYS,
+        StickerCategory.PEOPLE to PEOPLE,
+        StickerCategory.NATURE to NATURE,
+        StickerCategory.FOOD to FOOD,
+        StickerCategory.ACTIVITY to ACTIVITY,
+        StickerCategory.OBJECTS to OBJECTS,
+        StickerCategory.SYMBOLS to SYMBOLS,
+        StickerCategory.FLAGS to FLAGS
+    )
+}
+
+/**
+ * Pure, deterministic sticker catalog & history operations (fully JVM unit-testable).
+ */
+object StickerCatalogLogic {
+    const val DEFAULT_MAX_RECENTS = 28
+    const val DEFAULT_MAX_CUSTOM_EMOJIS = 48
+    const val MAX_CUSTOM_EMOJI_CHARS = 16
+
+    fun resolveEmojisForCategory(
+        category: StickerCategory,
+        recentEmojis: List<String>
+    ): List<String> {
+        return when (category) {
+            StickerCategory.CUSTOM -> emptyList()
+            StickerCategory.RECENT -> recentEmojis
+            else -> StandardEmojiCatalog.byCategory[category].orEmpty()
+        }
+    }
+
+    fun addRecentEmoji(
+        current: List<String>,
+        glyph: String,
+        maxSize: Int = DEFAULT_MAX_RECENTS
+    ): List<String> {
+        val cleaned = glyph.trim()
+        if (cleaned.isEmpty()) return current
+        val limit = maxSize.coerceAtLeast(1)
+        return (listOf(cleaned) + current.filterNot { it == cleaned }).take(limit)
+    }
+
+    fun sanitizeKeyboardEmojiInput(rawInput: String): String {
+        val trimmed = rawInput.trim().replace("\n", "").replace("\r", "")
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.length > MAX_CUSTOM_EMOJI_CHARS) {
+            trimmed.substring(0, MAX_CUSTOM_EMOJI_CHARS)
+        } else {
+            trimmed
+        }
+    }
+
+    fun addCustomEmoji(
+        current: List<String>,
+        rawInput: String,
+        maxSize: Int = DEFAULT_MAX_CUSTOM_EMOJIS
+    ): List<String> {
+        val cleaned = sanitizeKeyboardEmojiInput(rawInput)
+        if (cleaned.isEmpty()) return current
+        val limit = maxSize.coerceAtLeast(1)
+        return (listOf(cleaned) + current.filterNot { it == cleaned }).take(limit)
+    }
+
+    fun removeCustomEmoji(current: List<String>, glyph: String): List<String> {
+        return current.filterNot { it == glyph }
+    }
+
+    fun detectImageExtension(mimeType: String?, uriPath: String?): String {
+        val normalizedMime = mimeType?.lowercase(Locale.US).orEmpty()
+        return when {
+            normalizedMime.contains("png") -> ".png"
+            normalizedMime.contains("webp") -> ".webp"
+            normalizedMime.contains("gif") -> ".gif"
+            normalizedMime.contains("jpeg") || normalizedMime.contains("jpg") -> ".jpg"
+            else -> {
+                val ext = uriPath?.substringAfterLast('.', "")?.lowercase(Locale.US).orEmpty()
+                when (ext) {
+                    "png" -> ".png"
+                    "webp" -> ".webp"
+                    "gif" -> ".gif"
+                    "jpeg", "jpg" -> ".jpg"
+                    else -> ".png"
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Persistent storage for user Custom Stickers (imported Gallery images & custom keyboard emojis)
+ * and Recent Emojis inside app-private storage so stickers survive cache clears and restarts.
+ */
+object CustomStickerStorage {
+    private const val PREFS_NAME = "flowcut_stickers_prefs"
+    private const val KEY_RECENT_EMOJIS = "recent_emojis_v1"
+    private const val KEY_CUSTOM_EMOJIS = "custom_emojis_v1"
+    private const val DELIMITER = "\u001F"
+    private const val CUSTOM_STICKERS_DIR = "custom_stickers"
+    private val IMAGE_EXTENSIONS = setOf("png", "webp", "jpg", "jpeg", "gif")
+
+    fun stickersDir(context: Context): File {
+        return File(context.filesDir, CUSTOM_STICKERS_DIR).apply { mkdirs() }
+    }
+
+    fun loadCustomImageStickers(context: Context): List<String> {
+        val dir = File(context.filesDir, CUSTOM_STICKERS_DIR)
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles { file ->
+            file.isFile && file.length() > 0L && file.extension.lowercase(Locale.US) in IMAGE_EXTENSIONS
+        }?.sortedByDescending { it.lastModified() }
+            ?.map { it.absolutePath }
+            .orEmpty()
+    }
+
+    fun importImageSticker(context: Context, uri: Uri): String? {
+        return try {
+            val mime = context.contentResolver.getType(uri)
+            val ext = StickerCatalogLogic.detectImageExtension(mime, uri.path)
+            val dir = stickersDir(context)
+            val outFile = File(dir, "sticker_${System.currentTimeMillis()}$ext")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun deleteCustomImageSticker(context: Context, filePath: String): Boolean {
+        return try {
+            val dirCanonical = stickersDir(context).canonicalPath
+            val target = File(filePath)
+            val targetCanonical = target.canonicalPath
+            if (targetCanonical.startsWith(dirCanonical + File.separator) && target.exists()) {
+                target.delete()
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun loadRecentEmojis(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_RECENT_EMOJIS, null)
+            .orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return raw.split(DELIMITER).filter { it.isNotBlank() }
+    }
+
+    fun saveRecentEmojis(context: Context, emojis: List<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECENT_EMOJIS, emojis.joinToString(DELIMITER))
+            .apply()
+    }
+
+    fun loadCustomEmojis(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_CUSTOM_EMOJIS, null)
+            .orEmpty()
+        if (raw.isEmpty()) return emptyList()
+        return raw.split(DELIMITER).filter { it.isNotBlank() }
+    }
+
+    fun saveCustomEmojis(context: Context, emojis: List<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_EMOJIS, emojis.joinToString(DELIMITER))
+            .apply()
+    }
+
+    /**
+     * Decodes a lightweight, EXIF-oriented thumbnail bitmap for custom image sticker grid tiles.
+     * Safe to run on Dispatchers.IO without blocking the UI thread.
+     */
+    fun decodeStickerThumbnailBitmap(filePath: String, maxDimPx: Int = 192): Bitmap? {
+        val file = File(filePath)
+        if (!file.exists() || !file.canRead()) return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(filePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sampleSize = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / (sampleSize * 2) >= maxDimPx) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = BitmapFactory.decodeFile(filePath, opts) ?: return null
+
+            val orientation = try {
+                ExifInterface(filePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } catch (_: Throwable) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            }
+            if (!matrix.isIdentity) {
+                val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                if (oriented != raw) raw.recycle()
+                oriented
+            } else {
+                raw
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}

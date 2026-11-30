@@ -171,6 +171,12 @@ data class FreezeResult(
     val freezeStartMs: Long
 )
 
+data class ReorderResult(
+    val newSnapshot: TimelineSnapshot,
+    val syncedPlayheadMs: Long,
+    val newSelectedClipIndex: Int?
+)
+
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
     val deviceProfile: DeviceProfile = DeviceProfileProbe(application).probe()
@@ -876,6 +882,71 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         syncLayerPlan(audioChanged = false, scheduleSave = true)
     }
 
+    fun addMosaicLayer(
+        style: Int,
+        intensity: Float,
+        feather: Float,
+        startUs: Long,
+        durationUs: Long = 3_000_000L,
+        recordUndo: Boolean = true
+    ): OverlayItem? {
+        if (!canAddLayerItem(_layerItems, LayerType.MOSAIC)) {
+            showToast(getLayerCapLimitMessage(LayerType.MOSAIC))
+            return null
+        }
+        val totalUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
+        val clampedStart = startUs.coerceIn(0L, maxOf(0L, totalUs - OverlayItem.MIN_DURATION_US))
+        val endUs = minOf(clampedStart + durationUs, totalUs)
+            .coerceAtLeast(clampedStart + OverlayItem.MIN_DURATION_US)
+        val newItem = OverlayItem(
+            id = UUID.randomUUID().toString(),
+            type = LayerType.MOSAIC,
+            laneIndex = -1,
+            zIndex = (_layerItems.maxOfOrNull { it.zIndex } ?: 0) + 1,
+            startUs = clampedStart,
+            endUs = endUs,
+            mosaicStyle = style.coerceIn(0, 7),
+            mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
+            mosaicFeather = feather.coerceIn(0.0f, 0.3f)
+        )
+        return if (addLayerItem(newItem, recordUndo = recordUndo)) {
+            selectOverlay(newItem.id)
+            newItem
+        } else null
+    }
+
+    fun updateSelectedMosaicLayer(style: Int, intensity: Float, feather: Float): OverlayItem? {
+        val selectedId = _uiState.value.selectedOverlayId ?: return null
+        val idx = _layerItems.indexOfFirst { it.id == selectedId }
+        if (idx < 0) return null
+        val item = _layerItems[idx]
+        if (item.type != LayerType.MOSAIC) return null
+        captureOverlayUndoIfNeeded()
+        val updated = item.copy(
+            mosaicStyle = style.coerceIn(0, 7),
+            mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
+            mosaicFeather = feather.coerceIn(0.0f, 0.3f)
+        )
+        _layerItems[idx] = updated
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
+        return updated
+    }
+
+    fun commitSelectedMosaicLayer(style: Int, intensity: Float, feather: Float) {
+        val selectedId = _uiState.value.selectedOverlayId ?: return
+        val idx = _layerItems.indexOfFirst { it.id == selectedId }
+        if (idx < 0) return
+        val item = _layerItems[idx]
+        if (item.type != LayerType.MOSAIC) return
+        pushOverlayUndoFromPendingOrNow()
+        _layerItems[idx] = item.copy(
+            mosaicStyle = style.coerceIn(0, 7),
+            mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
+            mosaicFeather = feather.coerceIn(0.0f, 0.3f)
+        )
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
+    }
+
     fun getClipTransform(clipId: String): ClipTransform =
         clipTransforms[clipId] ?: ClipTransform.DEFAULT
 
@@ -1289,6 +1360,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         val endUs = startUs + durationUs
+        var intrinsicWidth = 0
+        var intrinsicHeight = 0
+        try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(mediaPath, boundsOpts)
+            var w = boundsOpts.outWidth
+            var h = boundsOpts.outHeight
+            if (w > 0 && h > 0) {
+                val exif = ExifInterface(mediaPath)
+                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270
+                ) {
+                    val tmp = w
+                    w = h
+                    h = tmp
+                }
+                intrinsicWidth = w
+                intrinsicHeight = h
+            }
+        } catch (_: Throwable) {}
+
         val item = OverlayItem(
             id = UUID.randomUUID().toString(),
             type = LayerType.STICKER,
@@ -1296,7 +1389,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             zIndex = 0,
             startUs = startUs,
             endUs = endUs,
-            mediaPath = mediaPath
+            mediaPath = mediaPath,
+            intrinsicWidth = intrinsicWidth,
+            intrinsicHeight = intrinsicHeight
         )
         return if (addLayerItem(item)) _layerItems.lastOrNull() else null
     }
@@ -1870,9 +1965,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(newMediaPath, opts)
-                if (opts.outWidth > 0 && opts.outHeight > 0) {
-                    intrinsicW = opts.outWidth
-                    intrinsicH = opts.outHeight
+                var w = opts.outWidth
+                var h = opts.outHeight
+                if (w > 0 && h > 0) {
+                    val exif = ExifInterface(newMediaPath)
+                    val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                    if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                        orientation == ExifInterface.ORIENTATION_ROTATE_270
+                    ) {
+                        val tmp = w
+                        w = h
+                        h = tmp
+                    }
+                    intrinsicW = w
+                    intrinsicH = h
                 }
             } catch (_: Throwable) {}
         } else if (newTextOrEmoji.isNotEmpty()) {
@@ -3752,6 +3858,80 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val snapshot = getSnapshot()
         return DuplicateResult(snapshot, insertIndex, newStartMs)
+    }
+
+    /**
+     * Reorders Main Clip Layer clips according to [orderedClipIds] while keeping all per-clip
+     * metadata (trim/speed TimeMap, volume, transforms, color adjust, background), transitions,
+     * Undo history, Timeline snapshot, and Preview playhead strictly synchronized.
+     */
+    fun reorderClips(
+        orderedClipIds: List<String>,
+        focusClipId: String? = null
+    ): ReorderResult? {
+        val currentProject = _uiState.value.project
+        val currentClips = currentProject.clips
+        if (currentClips.size <= 1) return null
+
+        val originalIds = currentClips.map { it.id }
+        if (!com.flowcut.app.ui.ClipReorderLogic.isValidPermutation(originalIds, orderedClipIds)) {
+            return null
+        }
+        if (!com.flowcut.app.ui.ClipReorderLogic.hasOrderChanged(originalIds, orderedClipIds)) {
+            return null
+        }
+
+        val clipById = currentClips.associateBy { it.id }
+        val newClips = orderedClipIds.mapNotNull { clipById[it] }
+        if (newClips.size != currentClips.size) return null
+
+        val newTransitions = com.flowcut.app.ui.ClipReorderLogic.remapTransitionsForReorder(
+            originalClips = currentClips,
+            reorderedClips = newClips,
+            originalTransitions = currentProject.transitions
+        )
+
+        // Capture Undo snapshot BEFORE mutating junction modes or project order
+        pushUndoState(projectSnapshot = currentProject)
+
+        val remappedModes = com.flowcut.app.ui.ClipReorderLogic.remapJunctionModesForReorder(
+            originalClips = currentClips,
+            reorderedClips = newClips,
+            existingModes = junctionTransitionModes
+        )
+        junctionTransitionModes.clear()
+        junctionTransitionModes.putAll(remappedModes)
+        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+
+        val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
+        reconcileLayerItemsToProject(newProject)
+        updateProject(newProject, recordUndo = false)
+
+        val syncedPlayheadMs = com.flowcut.app.ui.ClipReorderLogic.resolveSyncedPlayheadMsAfterReorder(
+            reorderedClips = newClips,
+            reorderedTransitions = newTransitions,
+            focusClipId = focusClipId,
+            previousPlayheadMs = _uiState.value.currentMs
+        )
+        val focusIdx = focusClipId?.let { id -> newClips.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+
+        previewEngine?.seekTo(syncedPlayheadMs)
+        _uiState.update {
+            it.copy(
+                currentMs = syncedPlayheadMs,
+                selectedClipIndex = focusIdx,
+                selectedJunctionIndex = null,
+                selectedOverlayId = null,
+                focusMode = TimelineFocusState.S0_NONE
+            )
+        }
+
+        val snapshot = getSnapshot()
+        return ReorderResult(
+            newSnapshot = snapshot,
+            syncedPlayheadMs = syncedPlayheadMs,
+            newSelectedClipIndex = focusIdx
+        )
     }
 
     fun replaceSelectedClip(clipIndex: Int, newImportedClip: Clip): TimelineSnapshot? {

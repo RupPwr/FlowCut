@@ -7,6 +7,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +48,9 @@ import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.TransitionRenderer
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.ui.EditorExitConfirmationOverlay
+import com.flowcut.app.ui.EditorExitDecision
+import com.flowcut.app.ui.EditorExitGuardState
 import com.flowcut.app.ui.EditorScreen
 import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.engine.perf.PreviewEventLog
@@ -99,9 +104,32 @@ class MainActivity : ComponentActivity() {
             FlowCutTheme {
                 val uiState by viewModel.uiState.collectAsState()
 
-                // Handle back button on EditorScreen to return to HomeScreen
+                val editorExitGuard = remember { EditorExitGuardState() }
+
+                LaunchedEffect(
+                    uiState.currentScreen,
+                    uiState.exportSheetVisible,
+                    uiState.durationSheetVisible,
+                    uiState.isImporting
+                ) {
+                    if (uiState.currentScreen != AppScreen.EDITOR ||
+                        uiState.exportSheetVisible ||
+                        uiState.durationSheetVisible ||
+                        uiState.isImporting
+                    ) {
+                        editorExitGuard.reset()
+                    }
+                }
+
+                val handleEditorBackPress = {
+                    if (editorExitGuard.onBackPressed(SystemClock.elapsedRealtime()) == EditorExitDecision.EXIT_EDITOR) {
+                        viewModel.navigateTo(AppScreen.HOME)
+                    }
+                }
+
+                // Require consecutive double Back press with confirmation dialog before exiting EditorScreen
                 BackHandler(enabled = uiState.currentScreen == AppScreen.EDITOR) {
-                    viewModel.navigateTo(AppScreen.HOME)
+                    handleEditorBackPress()
                 }
 
                 // Safe photo picker max limit (must be <= MediaStore.getPickImagesMaxLimit())
@@ -255,50 +283,57 @@ class MainActivity : ComponentActivity() {
                     }
 
                     AppScreen.EDITOR -> {
-                        EditorScreen(
-                            timeline = viewModel.timeline,
-                            currentMs = uiState.currentMs,
-                            isPlaying = uiState.isPlaying,
-                            canUndo = uiState.canUndo,
-                            canRedo = uiState.canRedo,
-                            selectedClipIndex = uiState.selectedClipIndex,
-                            selectedJunctionIndex = uiState.selectedJunctionIndex,
-                            glSurfaceView = null,
-                            exportSheetVisible = uiState.exportSheetVisible,
-                            durationSheetVisible = uiState.durationSheetVisible,
-                            exportState = uiState.exportState,
-                            onBackClick = { viewModel.navigateTo(AppScreen.HOME) },
-                            onExportButtonClick = { viewModel.openExportSheet() },
-                            onAddClipsClick = openEditorAddClipsPicker,
-                            onUndoClick = { viewModel.undo() },
-                            onRedoClick = { viewModel.redo() },
-                            onPlayPauseClick = { viewModel.playPause() },
-                            onSeekScrub = { ms -> viewModel.scrubTo(ms) },
-                            onSelectClip = { index -> viewModel.selectClip(index) },
-                            onDeleteClip = { index -> viewModel.deleteClip(index) },
-                            onSelectJunction = { index -> viewModel.selectJunction(index) },
-                            onDeselectAll = { viewModel.deselectAll() },
-                            onApplyTransition = { type -> viewModel.applyTransition(type) },
-                            onUpdateTransitionDuration = { dur -> viewModel.updateTransitionDurationLive(dur) },
-                            onCommitTransitionDuration = { dur -> viewModel.commitTransitionDuration(dur) },
-                            onRemoveTransition = { viewModel.removeTransition() },
-                            onCloseDurationSheet = { viewModel.closeDurationSheet() },
-                            onStartExport = { viewModel.startExport() },
-                            onCancelExport = { viewModel.cancelExport() },
-                            onShareExport = {
-                                uiState.exportedUri?.let { uri ->
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "video/mp4"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            EditorScreen(
+                                timeline = viewModel.timeline,
+                                currentMs = uiState.currentMs,
+                                isPlaying = uiState.isPlaying,
+                                canUndo = uiState.canUndo,
+                                canRedo = uiState.canRedo,
+                                selectedClipIndex = uiState.selectedClipIndex,
+                                selectedJunctionIndex = uiState.selectedJunctionIndex,
+                                glSurfaceView = null,
+                                exportSheetVisible = uiState.exportSheetVisible,
+                                durationSheetVisible = uiState.durationSheetVisible,
+                                exportState = uiState.exportState,
+                                onBackClick = handleEditorBackPress,
+                                onExportButtonClick = { viewModel.openExportSheet() },
+                                onAddClipsClick = openEditorAddClipsPicker,
+                                onUndoClick = { viewModel.undo() },
+                                onRedoClick = { viewModel.redo() },
+                                onPlayPauseClick = { viewModel.playPause() },
+                                onSeekScrub = { ms -> viewModel.scrubTo(ms) },
+                                onSelectClip = { index -> viewModel.selectClip(index) },
+                                onDeleteClip = { index -> viewModel.deleteClip(index) },
+                                onSelectJunction = { index -> viewModel.selectJunction(index) },
+                                onDeselectAll = { viewModel.deselectAll() },
+                                onApplyTransition = { type -> viewModel.applyTransition(type) },
+                                onUpdateTransitionDuration = { dur -> viewModel.updateTransitionDurationLive(dur) },
+                                onCommitTransitionDuration = { dur -> viewModel.commitTransitionDuration(dur) },
+                                onRemoveTransition = { viewModel.removeTransition() },
+                                onCloseDurationSheet = { viewModel.closeDurationSheet() },
+                                onStartExport = { viewModel.startExport() },
+                                onCancelExport = { viewModel.cancelExport() },
+                                onShareExport = {
+                                    uiState.exportedUri?.let { uri ->
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "video/mp4"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        startActivity(Intent.createChooser(shareIntent, "Share video"))
                                     }
-                                    startActivity(Intent.createChooser(shareIntent, "Share video"))
-                                }
-                            },
-                            onCloseExportSheet = { viewModel.closeExportSheet() },
-                            onPlaybackStateChange = { playing -> viewModel.onPlaybackStateChange(playing) },
-                            onPlayheadUpdate = { ms -> viewModel.onPlayheadUpdate(ms) }
-                        )
+                                },
+                                onCloseExportSheet = { viewModel.closeExportSheet() },
+                                onPlaybackStateChange = { playing -> viewModel.onPlaybackStateChange(playing) },
+                                onPlayheadUpdate = { ms -> viewModel.onPlayheadUpdate(ms) }
+                            )
+
+                            EditorExitConfirmationOverlay(
+                                state = editorExitGuard,
+                                onStayClick = { editorExitGuard.reset() }
+                            )
+                        }
                     }
 
                     AppScreen.EXPORT -> {

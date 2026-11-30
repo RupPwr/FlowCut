@@ -70,4 +70,94 @@ class EditorBottomSheetMathTest {
         val smallCompact = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.SMALL, 264f)
         assertTrue(largeCompact - smallCompact >= EditorBottomSheetTokens.MinSmallLargeGapDp - 0.01f)
     }
+
+    @Test
+    fun computeControlBarSheetHeightDp_alignsExactlyToControlBarTop() {
+        // Control Bar is 34dp (102px @ 3x) tall: top at 1338px, bottom at 1440px, root bottom 2400px, nav bar 48px
+        // Expected content height = (2400 - 1338 - 48) / 3 = 338dp (304dp + 34dp)
+        val heightDp = EditorBottomSheetMath.computeControlBarSheetHeightDp(
+            editorRootBottomPx = 2400f,
+            controlBarTopPx = 1338f,
+            navBarBottomPx = 48f,
+            density = 3f
+        )
+        assertEquals(338f, heightDp, 0.01f)
+    }
+
+    @Test
+    fun computeControlBarSheetHeightDp_fallsBackAndClampsSafely() {
+        assertEquals(
+            EditorBottomSheetTokens.DefaultControlBarHeightDp,
+            EditorBottomSheetMath.computeControlBarSheetHeightDp(0f, 0f, 0f, 3f),
+            0.01f
+        )
+        val tooSmall = EditorBottomSheetMath.computeControlBarSheetHeightDp(
+            editorRootBottomPx = 1000f,
+            controlBarTopPx = 900f,
+            navBarBottomPx = 0f,
+            density = 2f
+        )
+        assertEquals(EditorBottomSheetTokens.MinControlBarHeightDp, tooSmall, 0.01f)
+
+        val tooLarge = EditorBottomSheetMath.computeControlBarSheetHeightDp(
+            editorRootBottomPx = 4000f,
+            controlBarTopPx = 200f,
+            navBarBottomPx = 0f,
+            density = 2f
+        )
+        assertEquals(EditorBottomSheetTokens.MaxLargeHeightDp, tooLarge, 0.01f)
+    }
+
+    @Test
+    fun resolveSheetHeightDp_controlBarStrictlyTallerThanLarge() {
+        val large = EditorBottomSheetMath.resolveSheetHeightDp(
+            size = EditorSheetSize.LARGE,
+            measuredLargeHeightDp = 323.5f,
+            measuredControlBarHeightDp = 357.5f
+        )
+        val controlBar = EditorBottomSheetMath.resolveSheetHeightDp(
+            size = EditorSheetSize.CONTROL_BAR,
+            measuredLargeHeightDp = 323.5f,
+            measuredControlBarHeightDp = 357.5f
+        )
+        assertEquals(323.5f, large, 0.01f)
+        assertEquals(357.5f, controlBar, 0.01f)
+        assertTrue(controlBar > large)
+    }
+
+    @Test
+    fun computeImeAdjustedHeightDp_preservesFullHeightWithoutImeAndClampsWithIme() {
+        assertEquals(
+            357.5f,
+            EditorBottomSheetMath.computeImeAdjustedHeightDp(
+                baseContentHeightDp = 357.5f,
+                navBarBottomDp = 48f,
+                imeBottomDp = 0f,
+                minImeContentHeightDp = 176f
+            ),
+            0.01f
+        )
+        // With 280dp keyboard: total span 405.5 - 280 = 125.5dp -> clamped up to safe min 176dp
+        assertEquals(
+            176f,
+            EditorBottomSheetMath.computeImeAdjustedHeightDp(
+                baseContentHeightDp = 357.5f,
+                navBarBottomDp = 48f,
+                imeBottomDp = 280f,
+                minImeContentHeightDp = 176f
+            ),
+            0.01f
+        )
+        // With compact 150dp keyboard: total span 405.5 - 150 = 255.5dp -> aligns right to Control Bar top
+        assertEquals(
+            255.5f,
+            EditorBottomSheetMath.computeImeAdjustedHeightDp(
+                baseContentHeightDp = 357.5f,
+                navBarBottomDp = 48f,
+                imeBottomDp = 150f,
+                minImeContentHeightDp = 176f
+            ),
+            0.01f
+        )
+    }
 }

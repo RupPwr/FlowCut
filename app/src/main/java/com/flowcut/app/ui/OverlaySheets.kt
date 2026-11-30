@@ -235,22 +235,22 @@ fun TextEditorSheet(
         )
     ) {
         EditorBottomSheet(
-            size = EditorSheetSize.SMALL,
+            size = EditorSheetSize.CONTROL_BAR,
             onDismiss = onCancel,
             modifier = modifier,
             applyImePadding = true,
-            wrapContentHeight = true
+            imeCompactMinHeight = 176.dp
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .fillMaxSize()
                     .padding(top = 6.dp, bottom = 12.dp, start = 16.dp, end = 16.dp)
             ) {
                 // 1. Header Row (Cancel ✕, Title, Done ✓)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .height(44.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -285,168 +285,51 @@ fun TextEditorSheet(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // 2. Text Input Field with autofocus
-                OutlinedTextField(
-                    value = textFieldValue,
-                    onValueChange = { newValue ->
-                        textFieldValue = newValue
-                        notifyChange(newValue.text, selectedColorArgb, selectedBgStyle)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester),
-                    placeholder = {
-                        Text("Your Text", color = colors.textSecondary)
-                    },
-                    textStyle = TextStyle(
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    maxLines = 4,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = colors.surface1,
-                        unfocusedContainerColor = colors.surface1,
-                        focusedIndicatorColor = colors.accent,
-                        unfocusedIndicatorColor = colors.border,
-                        cursorColor = colors.accent
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
-        }
-    }
-}
-
-/**
- * Clean Sticker Picker BottomSheet featuring a grid of 32 expressive high-res stickers
- * and an "Add Image / Logo" import button at the top.
- */
-@Composable
-fun StickerPickerSheet(
-    onSelectSticker: (stickerGlyph: String) -> Unit,
-    onAddImageClick: () -> Unit,
-    onDismiss: () -> Unit,
-    isReplaceMode: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    val colors = FlowCutTheme.colors
-
-    BackHandler {
-        onDismiss()
-    }
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
-        onDismiss = onDismiss,
-        modifier = modifier
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
-        ) {
-            // Header (Close ✕, Title)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-
-                Text(
-                    text = if (isReplaceMode) "Replace Sticker" else "Stickers & Overlays",
-                    color = colors.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Spacer(modifier = Modifier.size(48.dp))
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-            ) {
-
-                // "Add Image / Logo" top import action
-                OutlinedButton(
-                    onClick = onAddImageClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, colors.accent),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = colors.accent.copy(alpha = 0.12f)
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AddPhotoAlternate,
-                        contentDescription = "Add Image",
-                        tint = colors.accent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isReplaceMode) "Replace with Image / Logo (PNG, JPG)" else "Add Image / Logo (PNG, JPG)",
-                        color = colors.accent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 32 Expressive Stickers Grid: 4 rows x 8 columns
-                val rows = EXPRESSIVE_STICKERS.chunked(8)
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
                 ) {
-                    rows.forEach { rowStickers ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            rowStickers.forEach { glyph ->
-                                Box(
-                                    modifier = Modifier
-                                        .size(38.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(colors.surface1)
-                                        .clickable { onSelectSticker(glyph) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = glyph,
-                                        fontSize = 22.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    OutlinedTextField(
+                        value = textFieldValue,
+                        onValueChange = { newValue ->
+                            textFieldValue = newValue
+                            notifyChange(newValue.text, selectedColorArgb, selectedBgStyle)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
+                        placeholder = {
+                            Text("Your Text", color = colors.textSecondary)
+                        },
+                        textStyle = TextStyle(
+                            color = colors.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        minLines = 3,
+                        maxLines = 8,
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = colors.surface1,
+                            unfocusedContainerColor = colors.surface1,
+                            focusedIndicatorColor = colors.accent,
+                            unfocusedIndicatorColor = colors.border,
+                            cursorColor = colors.accent
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
                 }
             }
         }
     }
 }
+
+// StickerPickerSheet moved to StickerPickerSheet.kt with Control-Bar height, full standard keyboard emojis,
+// persistent custom stickers, gallery import, and management controls.
 
 // ---------------------------------------------------------------------------
 // Design Constants for Text Tool Suite Sheets (Matches CapCut / Reference UI)
@@ -613,7 +496,7 @@ fun TextColorSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
         applyImePadding = true,
         modifier = modifier
@@ -621,13 +504,13 @@ fun TextColorSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
+                .padding(top = 6.dp, bottom = 10.dp, start = 12.dp, end = 12.dp)
         ) {
             // Compact Header Row (Close ✕ | Color Title | Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(38.dp)
             ) {
                 IconButton(
                     onClick = onCancel,
@@ -669,7 +552,7 @@ fun TextColorSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Compact 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
             Row(
@@ -687,7 +570,7 @@ fun TextColorSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(30.dp)
+                            .height(32.dp)
                             .clickable {
                                 focusManager.clearFocus()
                                 activeTab = index
@@ -729,7 +612,7 @@ fun TextColorSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // RGB Mixer Body (fills available height cleanly with scroll fallback on small viewports)
             Column(
@@ -737,13 +620,13 @@ fun TextColorSheet(
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Live Mixed Color Preview Card
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(34.dp),
+                        .height(38.dp),
                     shape = RoundedCornerShape(8.dp),
                     color = DARK_CARD_BG,
                     border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
@@ -814,7 +697,7 @@ fun TextColorSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(34.dp),
+                        .height(38.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -870,7 +753,7 @@ private fun RgbChannelSliderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(36.dp),
+            .height(38.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1049,20 +932,20 @@ fun TextFontSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
+                .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
         ) {
             // Compact Header Row (Close ✕ | Font Title | + Import & Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(38.dp)
             ) {
                 IconButton(
                     onClick = onCancel,
@@ -1133,7 +1016,7 @@ fun TextFontSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // 4-Column Vertical Grid filling the full available bottom sheet height
             LazyVerticalGrid(
@@ -1143,7 +1026,7 @@ fun TextFontSheet(
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(
                     items = validCustomFonts,
@@ -1197,7 +1080,7 @@ private fun FontGridBox(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(58.dp)
+            .height(62.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(8.dp),
         color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
@@ -1338,20 +1221,20 @@ fun TextAnimationSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
+                .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
         ) {
             // Compact Header Row (Close ✕ | Animation Title | Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(38.dp)
             ) {
                 IconButton(
                     onClick = onCancel,
@@ -1392,7 +1275,7 @@ fun TextAnimationSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Compact 3 Mode Tabs (IN | OUT | LOOP)
             Row(
@@ -1409,7 +1292,7 @@ fun TextAnimationSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(30.dp)
+                            .height(32.dp)
                             .clickable { activeTab = idx },
                         shape = RoundedCornerShape(7.dp),
                         color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
@@ -1445,7 +1328,7 @@ fun TextAnimationSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             // 4-Column Vertical Grid of Animation Boxes (Zero Horizontal Scrolling)
             LazyVerticalGrid(
@@ -1647,20 +1530,20 @@ fun TextAdjustSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 4.dp, bottom = 6.dp, start = 10.dp, end = 10.dp)
+                .padding(top = 6.dp, bottom = 10.dp, start = 12.dp, end = 12.dp)
         ) {
             // Compact Header Row (Close ✕ | Adjust Title | Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp)
+                    .height(38.dp)
             ) {
                 IconButton(
                     onClick = onCancel,
@@ -1701,7 +1584,7 @@ fun TextAdjustSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             // Top Section: Text Alignment (Left, Center, Right) + 3 Sliders (Line, Character, Opacity)
             Column(
@@ -1709,7 +1592,7 @@ fun TextAdjustSheet(
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Alignment Options Row (Left | Center | Right)
                 Row(
@@ -1726,7 +1609,7 @@ fun TextAdjustSheet(
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(34.dp)
+                                .height(36.dp)
                                 .clickable {
                                     textAlign = alignVal
                                     notifyChange()
@@ -1800,7 +1683,7 @@ fun TextAdjustSheet(
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Bottom Section: 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
             Row(
@@ -1817,7 +1700,7 @@ fun TextAdjustSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .height(50.dp)
                             .clickable {
                                 when (idx) {
                                     0 -> isBold = !isBold
@@ -1878,7 +1761,7 @@ private fun AdjustInlineSliderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(36.dp),
+            .height(38.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2041,40 +1924,63 @@ fun FilterSheet(
         }
     }
 
+    val activePresetName = FilterSheetUiSpec.resolveFilterPresetName(selectedPresetId)
+
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = handleClose,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 12.dp)
+                .padding(top = 6.dp, bottom = 8.dp)
         ) {
-            // Top Actions Row
+            // Compact Top Actions Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
-                    .padding(horizontal = 12.dp),
+                    .height(38.dp)
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IconButton(
                     onClick = handleClose,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Filters",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "• $activePresetName",
+                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
                         onClick = {
@@ -2087,137 +1993,59 @@ fun FilterSheet(
                             0.5.dp,
                             if (isApplyToAll) PINK_RED_ACCENT else DARK_SURFACE_BORDER
                         ),
-                        modifier = Modifier.height(28.dp)
+                        modifier = Modifier.height(26.dp)
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 10.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = "Apply to All",
                                 color = Color.White,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
 
                     IconButton(
                         onClick = handleDone,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,
                             contentDescription = "Done",
                             tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
             }
 
-            Column(
+            // 4-Column Grid of Uniform Square Filter Boxes
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center
+                    .weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
-                    // Intensity Slider Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "Intensity",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        FlowCutSlider(
-                            value = currentIntensity,
-                            onValueChange = { newIntensity ->
-                                currentIntensity = newIntensity
-                                applyLive(selectedPresetId, newIntensity, isApplyToAll)
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(currentIntensity * 100).roundToInt()}%",
-                            color = Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Scrollable row of 12 Filter Cards (68.dp x 84.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        for (preset in FILTER_PRESETS) {
-                            val isSelected = preset.id == selectedPresetId
-                            Column(
-                                modifier = Modifier
-                                    .size(width = 68.dp, height = 84.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 2.dp else 0.5.dp,
-                                            if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                                        ),
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .background(DARK_CARD_BG)
-                                    .clickable {
-                                        selectedPresetId = preset.id
-                                        applyLive(preset.id, currentIntensity, isApplyToAll)
-                                    }
-                                    .padding(4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(50.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(preset.gradient),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (preset.id == 0) {
-                                        Icon(
-                                            imageVector = Icons.Default.Block,
-                                            contentDescription = "None",
-                                            tint = Color(0xFF8E8E93),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = preset.name,
-                                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                items(
+                    items = FILTER_PRESETS,
+                    key = { it.id }
+                ) { preset ->
+                    FilterSquareGridCard(
+                        preset = preset,
+                        isSelected = preset.id == selectedPresetId,
+                        onClick = {
+                            selectedPresetId = preset.id
+                            applyLive(preset.id, currentIntensity, isApplyToAll)
                         }
-                    }
+                    )
+                }
             }
         }
     }
@@ -2286,157 +2114,96 @@ fun EffectSheet(
         }
     }
 
+    val activePresetName = FilterSheetUiSpec.resolveEffectPresetName(selectedPresetId)
+
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = handleClose,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp, bottom = 12.dp)
+                .padding(top = 6.dp, bottom = 8.dp)
         ) {
-            // Top Actions Row
+            // Compact Top Actions Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
-                    .padding(horizontal = 12.dp),
+                    .height(38.dp)
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IconButton(
                     onClick = handleClose,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
 
-                Text(
-                    text = "Visual Effects",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Effects",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "• $activePresetName",
+                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 IconButton(
                     onClick = handleDone,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Done",
                         tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            Column(
+            // 4-Column Grid of Uniform Square Effect Boxes
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center
+                    .weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
-                    // Intensity Slider Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text(
-                            text = "Intensity",
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        FlowCutSlider(
-                            value = currentIntensity,
-                            onValueChange = { newIntensity ->
-                                currentIntensity = newIntensity
-                                applyLive(selectedPresetId, newIntensity)
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "${(currentIntensity * 100).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(currentIntensity * 100).roundToInt()}%",
-                            color = Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(36.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Scrollable row of 8 Visual Effect Cards (68.dp x 84.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        for (preset in EFFECT_PRESETS) {
-                            val isSelected = preset.id == selectedPresetId
-                            Column(
-                                modifier = Modifier
-                                    .size(width = 68.dp, height = 84.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 2.dp else 0.5.dp,
-                                            if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                                        ),
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .background(DARK_CARD_BG)
-                                    .clickable {
-                                        selectedPresetId = preset.id
-                                        applyLive(preset.id, currentIntensity)
-                                    }
-                                    .padding(4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(50.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(preset.gradient),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = preset.icon,
-                                        contentDescription = preset.name,
-                                        tint = preset.iconTint,
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-                                Text(
-                                    text = preset.name,
-                                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                items(
+                    items = EFFECT_PRESETS,
+                    key = { it.id }
+                ) { preset ->
+                    EffectSquareGridCard(
+                        preset = preset,
+                        isSelected = preset.id == selectedPresetId,
+                        onClick = {
+                            selectedPresetId = preset.id
+                            applyLive(preset.id, currentIntensity)
                         }
-                    }
+                    )
+                }
             }
         }
     }
@@ -3084,6 +2851,7 @@ fun OverlayAdjustSheet(
     onLiveChange: (opacity: Float, brightness: Float, contrast: Float, saturation: Float) -> Unit,
     onDone: (opacity: Float, brightness: Float, contrast: Float, saturation: Float) -> Unit,
     onCancel: () -> Unit,
+    sheetSize: EditorSheetSize = EditorSheetSize.LARGE,
     modifier: Modifier = Modifier
 ) {
     var opacity by remember { mutableFloatStateOf(initialOpacity.coerceIn(0.0f, 1.0f)) }
@@ -3106,7 +2874,7 @@ fun OverlayAdjustSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = sheetSize,
         onDismiss = onCancel,
         modifier = modifier
     ) {
@@ -3339,7 +3107,7 @@ fun AutoCaptionsSheet(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EditorBottomSheet(
-            size = EditorSheetSize.LARGE,
+            size = EditorSheetSize.CONTROL_BAR,
             onDismiss = onDismiss,
             modifier = modifier,
             applyImePadding = true
@@ -3396,7 +3164,7 @@ fun AutoCaptionsSheet(
                         onValueChange = { scriptText = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(132.dp),
+                            .height(152.dp),
                         placeholder = {
                             Text(
                                 text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
@@ -3535,10 +3303,9 @@ fun AutoCaptionsSheet(
 }
 
 /**
- * Dedicated Interactive GPU Mosaic / Privacy Blur BottomSheet (Phase 9).
- * Features 4 style cards (Pixelate, Blur, Dot Matrix, Blackout) with #FF2D55 active border,
- * Strength slider (10%..100% -> mosaicIntensity), and Feather slider (0%..100% -> mosaicFeather)
- * with live 60fps preview updates and Cancel (✕) / Done (✓) controls.
+ * Dedicated Interactive GPU Mosaic / Privacy Blur BottomSheet.
+ * Extends to the top of the Control Bar with a 4-column grid of equal-sized 1:1 square Mosaic cards
+ * (intensity/feather sliders live in the dedicated Mosaic Adjust interface).
  */
 @Composable
 fun MosaicSheet(
@@ -3549,200 +3316,113 @@ fun MosaicSheet(
     onCommit: (style: Int, intensity: Float, feather: Float) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var style by androidx.compose.runtime.remember { androidx.compose.runtime.mutableIntStateOf(initialStyle) }
-    var intensity by androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(initialIntensity) }
-    var feather by androidx.compose.runtime.remember { androidx.compose.runtime.mutableFloatStateOf(initialFeather) }
-
-    fun notifyChange(newStyle: Int, newIntensity: Float, newFeather: Float) {
-        style = newStyle
-        intensity = newIntensity
-        feather = newFeather
-        onLiveUpdate(newStyle, newIntensity, newFeather)
+    var style by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableIntStateOf(if (initialStyle in 0..7) initialStyle else 0)
     }
-
-    val styleCards = listOf(
-        Triple(0, "Pixelate", Icons.Default.GridOn),
-        Triple(1, "Blur", Icons.Default.BlurOn),
-        Triple(2, "Dot Matrix", Icons.Default.Grain),
-        Triple(3, "Blackout", Icons.Default.Shield)
-    )
+    val preservedIntensity = FilterSheetUiSpec.sanitizeMosaicIntensity(initialIntensity)
+    val preservedFeather = FilterSheetUiSpec.sanitizeMosaicFeather(initialFeather)
 
     BackHandler {
-        onLiveUpdate(initialStyle, initialIntensity, initialFeather)
+        onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
         onDismiss()
     }
 
+    val activeStyleName = FilterSheetUiSpec.resolveMosaicStyleName(style)
+
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = {
-            onLiveUpdate(initialStyle, initialIntensity, initialFeather)
+            onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
             onDismiss()
         }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = 10.dp)
+                .padding(top = 6.dp, bottom = 8.dp)
         ) {
-            // Header: [✕]  MOSAIC / PRIVACY BLUR  [✓]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(horizontal = 16.dp),
+                    .height(38.dp)
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 IconButton(
                     onClick = {
-                        onLiveUpdate(initialStyle, initialIntensity, initialFeather)
+                        onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
                         onDismiss()
                     },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel",
-                        tint = Color.White
+                        tint = Color.White,
+                        modifier = Modifier.size(21.dp)
                     )
                 }
 
-                Text(
-                    text = "MOSAIC / PRIVACY BLUR",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Mosaic",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "• $activeStyleName",
+                        color = PINK_RED_ACCENT,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
                 IconButton(
                     onClick = {
-                        onCommit(style, intensity, feather)
+                        onCommit(style, preservedIntensity, preservedFeather)
                         onDismiss()
                     },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Done",
-                        tint = PINK_RED_ACCENT
+                        tint = PINK_RED_ACCENT,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(DARK_SURFACE_BORDER))
-
-            Column(
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // 4 Style Cards
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    styleCards.forEach { (sId, sName, sIcon) ->
-                        val isSelected = style == sId
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(72.dp)
-                                .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .clickable {
-                                    notifyChange(sId, intensity, feather)
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = sIcon,
-                                    contentDescription = sName,
-                                    tint = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = sName,
-                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.7f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                )
-                            }
+                items(
+                    items = MOSAIC_PRESETS,
+                    key = { it.id }
+                ) { preset ->
+                    MosaicSquareGridCard(
+                        preset = preset,
+                        isSelected = preset.id == style,
+                        onClick = {
+                            style = preset.id
+                            onLiveUpdate(preset.id, preservedIntensity, preservedFeather)
                         }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // Strength Slider (10%..100% -> mosaicIntensity)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Strength",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "${(intensity * 100).roundToInt()}%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
                     )
                 }
-
-                FlowCutSlider(
-                    value = intensity,
-                    onValueChange = { notifyChange(style, it, feather) },
-                    valueRange = 0.10f..1.0f,
-                    valueLabel = "${(intensity * 100).roundToInt()}",
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Feather Slider (0%..100% -> mosaicFeather in 0.0f..0.3f)
-                val featherDisplay = ((feather / 0.3f) * 100f).coerceIn(0f, 100f).roundToInt()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Feather",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$featherDisplay%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                FlowCutSlider(
-                    value = feather,
-                    onValueChange = { notifyChange(style, intensity, it) },
-                    valueRange = 0.0f..0.3f,
-                    valueLabel = "$featherDisplay",
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         }
     }

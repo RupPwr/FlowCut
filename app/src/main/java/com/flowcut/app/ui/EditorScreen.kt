@@ -688,41 +688,6 @@ fun EditorScreen(
 
     var isStickerReplaceMode by remember { mutableStateOf(false) }
 
-    val stickerImagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val vm = resolvedViewModel ?: return@rememberLauncherForActivityResult
-            val replaceMode = isStickerReplaceMode
-            if (!replaceMode && !com.flowcut.app.engine.canAddLayerItem(vm.layerItems, com.flowcut.app.engine.LayerType.STICKER)) {
-                Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.STICKER), Toast.LENGTH_SHORT).show()
-                return@rememberLauncherForActivityResult
-            }
-            val playheadUs = playbackController.playhead.timeUs
-            coroutineScope.launch {
-                vm.setProcessingEdit(true)
-                try {
-                    val cachePath = withContext(Dispatchers.IO) {
-                        copyUriToCacheFile(context, uri, "sticker_img_")
-                    }
-                    if (cachePath != null) {
-                        if (replaceMode) {
-                            vm.replaceSelectedSticker(newTextOrEmoji = "", newMediaPath = cachePath)
-                        } else {
-                            vm.addImageStickerOverlay(cachePath, playheadUs, 3_000_000L)
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        Toast.makeText(context, "Failed to import sticker image", Toast.LENGTH_SHORT).show()
-                    }
-                } finally {
-                    vm.setProcessingEdit(false)
-                }
-            }
-        }
-    }
-
     val openImagePicker: () -> Unit = openOverlayPicker
 
     LaunchedEffect(isPlaying) {
@@ -789,28 +754,24 @@ fun EditorScreen(
     var isPipMaskSheetVisible by remember { mutableStateOf(false) }
     var isPipCropSheetVisible by remember { mutableStateOf(false) }
     var isPipCutoutSheetVisible by remember { mutableStateOf(false) }
-    var isFilterSheetVisible by remember { mutableStateOf(false) }
-    var isEffectSheetVisible by remember { mutableStateOf(false) }
-    var filterTargetOverlayId by remember { mutableStateOf<String?>(null) }
-    var effectTargetOverlayId by remember { mutableStateOf<String?>(null) }
-    var filterInitialPresetId by remember { mutableIntStateOf(1) }
-    var filterInitialIntensity by remember { mutableFloatStateOf(0.8f) }
-    var effectInitialPresetId by remember { mutableIntStateOf(1) }
-    var effectInitialIntensity by remember { mutableFloatStateOf(0.7f) }
-    var filterIsNewItem by remember { mutableStateOf(false) }
-    var effectIsNewItem by remember { mutableStateOf(false) }
+    val filterEffectSheets = remember { FilterEffectSheetState() }
+    val clipReorderSheet = remember { ClipReorderSheetState() }
     var isOverlayAdjustSheetVisible by remember { mutableStateOf(false) }
     var isAutoCaptionsSheetVisible by remember { mutableStateOf(false) }
     var isAspectRatioSheetVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val fontsDir = File(context.filesDir, "fonts")
-        if (fontsDir.exists() && fontsDir.isDirectory) {
-            val files = fontsDir.listFiles { f -> f.extension.equals("ttf", true) || f.extension.equals("otf", true) }
-            if (files != null) {
-                customFontPaths = files.map { it.absolutePath }
+        val fonts = withContext(Dispatchers.IO) {
+            val fontsDir = File(context.filesDir, "fonts")
+            if (fontsDir.exists() && fontsDir.isDirectory) {
+                fontsDir.listFiles { f -> f.extension.equals("ttf", true) || f.extension.equals("otf", true) }
+                    ?.map { it.absolutePath }
+                    .orEmpty()
+            } else {
+                emptyList()
             }
         }
+        customFontPaths = fonts
     }
 
     val fontPickerLauncher = rememberLauncherForActivityResult(
@@ -1091,8 +1052,7 @@ fun EditorScreen(
             isPipMaskSheetVisible = false
             isPipCropSheetVisible = false
             isPipCutoutSheetVisible = false
-            isFilterSheetVisible = false
-            isEffectSheetVisible = false
+            filterEffectSheets.dismissAll()
             isOverlayAdjustSheetVisible = false
             isAutoCaptionsSheetVisible = false
             isAspectRatioSheetVisible = false
@@ -1329,6 +1289,12 @@ fun EditorScreen(
     }
 
     val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(androidx.compose.ui.platform.LocalDensity.current).toFloat()
+    androidx.compose.runtime.SideEffect {
+        EditorSheetMetricsHost.updateInsets(
+            navBottomPx = sheetNavBarBottomPx,
+            density = density
+        )
+    }
     DisposableEffect(Unit) {
         onDispose { EditorSheetMetricsHost.reset() }
     }
@@ -1438,8 +1404,7 @@ fun EditorScreen(
                     isPipMaskSheetVisible = false
                     isPipCropSheetVisible = false
                     isPipCutoutSheetVisible = false
-                    isFilterSheetVisible = false
-                    isEffectSheetVisible = false
+                    filterEffectSheets.dismissAll()
                     isOverlayAdjustSheetVisible = false
                     isAutoCaptionsSheetVisible = false
 
@@ -1715,7 +1680,11 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onGloballyPositioned { coords ->
-                            EditorSheetMetricsHost.updateControlBar(coords.boundsInRoot().bottom)
+                            val bounds = coords.boundsInRoot()
+                            EditorSheetMetricsHost.updateControlBar(
+                                bottomPx = bounds.bottom,
+                                topPx = bounds.top
+                            )
                         }
                 ) {
                     TransportControlsRow(
@@ -1779,7 +1748,23 @@ fun EditorScreen(
                         onAddClipsClick = onAddClipsClick,
                         onCommitTrim = onCommitTrim,
                         onOpenCoverDialog = { showCoverDialog = true },
-                        onSetOverlappingConflictItemIds = { overlappingConflictItemIds = it }
+                        onSetOverlappingConflictItemIds = { overlappingConflictItemIds = it },
+                        onLongPressClip = { clipIdx ->
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                                playbackController.pause()
+                                frameDriver.wake()
+                                onPlaybackStateChange(false)
+                            }
+                            filterEffectSheets.dismissAll()
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            clipReorderSheet.open(timeline.project.clips.getOrNull(clipIdx)?.id)
+                        }
                     )
                 } else {
                     TimelineBlock(
@@ -1825,10 +1810,12 @@ fun EditorScreen(
 
             val isFilterOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.FILTER
             val isEffectOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.EFFECT
+            val isMosaicOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.MOSAIC
 
-            val isStickerItem = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S3_STICKER_ITEM ||
-                (activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.STICKER ||
-                 activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.MOSAIC)
+            val isStickerItem = !isMosaicOverlay && (
+                vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S3_STICKER_ITEM ||
+                    activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.STICKER
+            )
             val selectedStickerItem = if (isStickerItem) activeOverlayForToolbar else null
             val canSplitSticker = selectedStickerItem != null &&
                 currentPlayheadUs >= (selectedStickerItem.startUs + 200_000L) &&
@@ -1846,7 +1833,7 @@ fun EditorScreen(
                 currentPlayheadUs >= (selectedAudioItem.startUs + 200_000L) &&
                 currentPlayheadUs <= (selectedAudioItem.endUs - 200_000L)
 
-            val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem
+            val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem || isMosaicOverlay
             val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
 
             Box(modifier = Modifier.fillMaxWidth()) {
@@ -1866,8 +1853,61 @@ fun EditorScreen(
                 hasTextOverlay = resolvedViewModel?.hasTextOverlay() == true,
                 isFilterOverlaySelected = isFilterOverlay,
                 isEffectOverlaySelected = isEffectOverlay,
+                isMosaicSelected = isMosaicOverlay,
                 isStickerSelected = isStickerItem,
                 canSplitSticker = canSplitSticker,
+                onMosaicClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    isVolumeSheetVisible = false
+                    isSpeedSheetVisible = false
+                    isAdjustSheetVisible = false
+                    isBackgroundSheetVisible = false
+                    isTrimSheetVisible = false
+                    isOpacitySheetVisible = false
+                    openMosaicFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNew = false,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                },
+                onAddMosaicClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    openMosaicFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNew = true,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                },
+                onEditMosaicClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicEdit(it) }
+                },
+                onAdjustMosaicClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicAdjust(it) }
+                },
                 onAddStickerClick = {
                     isStickerReplaceMode = false
                     handleOpenSticker()
@@ -1918,22 +1958,26 @@ fun EditorScreen(
                     isAutoCaptionsSheetVisible = true
                 },
                 onEditFilterOverlayClick = {
-                    activeOverlayForToolbar?.let { itm ->
-                        filterTargetOverlayId = itm.id
-                        filterInitialPresetId = itm.filterPresetId
-                        filterInitialIntensity = itm.filterIntensity
-                        filterIsNewItem = false
-                        isFilterSheetVisible = true
+                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterEdit(it) }
+                },
+                onAdjustFilterOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
                     }
+                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterAdjust(it) }
                 },
                 onEditEffectOverlayClick = {
-                    activeOverlayForToolbar?.let { itm ->
-                        effectTargetOverlayId = itm.id
-                        effectInitialPresetId = itm.effectPresetId
-                        effectInitialIntensity = itm.effectIntensity
-                        effectIsNewItem = false
-                        isEffectSheetVisible = true
+                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectEdit(it) }
+                },
+                onAdjustEffectOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
                     }
+                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectAdjust(it) }
                 },
                 onPipCutoutClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2334,19 +2378,9 @@ fun EditorScreen(
                     }
                     if (targetItem != null) {
                         resolvedViewModel?.selectOverlay(targetItem.id)
-                        filterTargetOverlayId = targetItem.id
-                        filterInitialPresetId = targetItem.filterPresetId
-                        filterInitialIntensity = targetItem.filterIntensity
-                        filterIsNewItem = false
-                    } else {
-                        if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.FILTER)) {
-                            Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.FILTER), Toast.LENGTH_SHORT).show()
-                            return@BottomToolbar
-                        }
-                        filterTargetOverlayId = null
-                        filterInitialPresetId = 1
-                        filterInitialIntensity = 0.8f
-                        filterIsNewItem = true
+                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.FILTER)) {
+                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.FILTER), Toast.LENGTH_SHORT).show()
+                        return@BottomToolbar
                     }
                     isVolumeSheetVisible = false
                     isSpeedSheetVisible = false
@@ -2354,8 +2388,7 @@ fun EditorScreen(
                     isBackgroundSheetVisible = false
                     isTrimSheetVisible = false
                     isOpacitySheetVisible = false
-                    isEffectSheetVisible = false
-                    isFilterSheetVisible = true
+                    filterEffectSheets.openFilterForTarget(targetItem)
                 },
                 onEffectClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2374,19 +2407,9 @@ fun EditorScreen(
                     }
                     if (targetItem != null) {
                         resolvedViewModel?.selectOverlay(targetItem.id)
-                        effectTargetOverlayId = targetItem.id
-                        effectInitialPresetId = targetItem.effectPresetId
-                        effectInitialIntensity = targetItem.effectIntensity
-                        effectIsNewItem = false
-                    } else {
-                        if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.EFFECT)) {
-                            Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.EFFECT), Toast.LENGTH_SHORT).show()
-                            return@BottomToolbar
-                        }
-                        effectTargetOverlayId = null
-                        effectInitialPresetId = 1
-                        effectInitialIntensity = 0.7f
-                        effectIsNewItem = true
+                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.EFFECT)) {
+                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.EFFECT), Toast.LENGTH_SHORT).show()
+                        return@BottomToolbar
                     }
                     isVolumeSheetVisible = false
                     isSpeedSheetVisible = false
@@ -2394,8 +2417,7 @@ fun EditorScreen(
                     isBackgroundSheetVisible = false
                     isTrimSheetVisible = false
                     isOpacitySheetVisible = false
-                    isFilterSheetVisible = false
-                    isEffectSheetVisible = true
+                    filterEffectSheets.openEffectForTarget(targetItem)
                 }
             )
             TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
@@ -2600,35 +2622,27 @@ fun EditorScreen(
             )
         }
 
-        // Filter Pin Layer BottomSheet
-        if (isFilterSheetVisible) {
-            FilterPinLayerSheet(
-                targetOverlayId = filterTargetOverlayId,
-                initialPresetId = filterInitialPresetId,
-                initialIntensity = filterInitialIntensity,
-                isNewItem = filterIsNewItem,
-                playheadUs = playbackController.playhead.timeUs,
-                resolvedViewModel = resolvedViewModel,
-                previewRenderer = previewRenderer,
-                onWakeFrameDriver = { frameDriver.wake() },
-                onDismiss = { isFilterSheetVisible = false }
-            )
-        }
+        // Filter Picker, Filter Adjustment, Effect Picker & Effect Adjustment BottomSheets
+        FilterAndEffectSheetsHost(
+            state = filterEffectSheets,
+            playheadUs = playbackController.playhead.timeUs,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() }
+        )
 
-        // Effect Pin Layer BottomSheet
-        if (isEffectSheetVisible) {
-            EffectPinLayerSheet(
-                targetOverlayId = effectTargetOverlayId,
-                initialPresetId = effectInitialPresetId,
-                initialIntensity = effectInitialIntensity,
-                isNewItem = effectIsNewItem,
-                playheadUs = playbackController.playhead.timeUs,
-                resolvedViewModel = resolvedViewModel,
-                previewRenderer = previewRenderer,
-                onWakeFrameDriver = { frameDriver.wake() },
-                onDismiss = { isEffectSheetVisible = false }
-            )
-        }
+        // Main Clip Layer Long-Press Reorder BottomSheet
+        ClipReorderSheetHost(
+            state = clipReorderSheet,
+            clips = timeline.project.clips,
+            resolvedViewModel = resolvedViewModel,
+            snapshotHolder = snapshotHolder,
+            playbackController = playbackController,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onSeek = onPlayheadUpdate,
+            onSelectClip = onSelectClip
+        )
 
         // PIP Advanced GPU Tools BottomSheets (Phase 7: Mask, Crop, Cutout)
         PipAdvancedSheetsHost(
@@ -2743,19 +2757,6 @@ fun EditorScreen(
                 isNewTextOverlay = false
             },
             onCloseStickerPicker = { isStickerSheetVisible = false },
-            onPickStickerImage = {
-                try {
-                    stickerImagePickerLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                } catch (_: Exception) {
-                    try {
-                        overlayFallbackLauncher.launch("image/*")
-                    } catch (_: Exception) {
-                        Toast.makeText(context, "Cannot open image picker", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            },
             onCloseTextColor = {
                 isTextColorSheetVisible = false
                 activeTextOverlayId = null
@@ -2930,6 +2931,7 @@ private fun EditorTimelineCanvasHost(
     onCommitTrim: (Int, Long, Long, Long) -> Unit,
     onOpenCoverDialog: () -> Unit,
     onSetOverlappingConflictItemIds: (List<String>?) -> Unit,
+    onLongPressClip: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = FlowCutTheme.colors
@@ -3016,6 +3018,9 @@ private fun EditorTimelineCanvasHost(
             },
             onLongPress = { sel ->
                 when (sel) {
+                    is TimelineSelection.ClipSelected -> {
+                        onLongPressClip(sel.index)
+                    }
                     is TimelineSelection.JunctionSelected -> {
                         val j = sel.index
                         val currentT = timelineTransitions.getOrNull(j)
@@ -3870,7 +3875,11 @@ private fun OverlayOpacitySheetHost(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = if (activeOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
+            EditorSheetSize.CONTROL_BAR
+        } else {
+            EditorSheetSize.SMALL
+        },
         onDismiss = {
             if (!isCommitted) {
                 resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
@@ -4024,13 +4033,68 @@ private fun TextAndStickerSheetsHost(
     onWakeFrameDriver: () -> Unit,
     onCloseTextEditor: () -> Unit,
     onCloseStickerPicker: () -> Unit,
-    onPickStickerImage: () -> Unit,
     onCloseTextColor: () -> Unit,
     onCloseTextFont: () -> Unit,
     onPickCustomFont: () -> Unit,
     onCloseTextAnimation: () -> Unit,
     onCloseTextAdjust: () -> Unit
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var customImageStickerPaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var customEmojiStickers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var recentEmojiStickers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var newlyImportedStickerPath by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            val images = CustomStickerStorage.loadCustomImageStickers(context)
+            val customEmojis = CustomStickerStorage.loadCustomEmojis(context)
+            val recentEmojis = CustomStickerStorage.loadRecentEmojis(context)
+            Triple(images, customEmojis, recentEmojis)
+        }
+        customImageStickerPaths = loaded.first
+        customEmojiStickers = loaded.second
+        recentEmojiStickers = loaded.third
+    }
+
+    val handleImportedStickerUri: (android.net.Uri) -> Unit = { uri ->
+        val vm = resolvedViewModel
+        coroutineScope.launch {
+            vm?.setProcessingEdit(true)
+            try {
+                val savedPath = withContext(Dispatchers.IO) {
+                    CustomStickerStorage.importImageSticker(context, uri)
+                }
+                if (savedPath != null) {
+                    customImageStickerPaths = listOf(savedPath) + customImageStickerPaths.filterNot { it == savedPath }
+                    newlyImportedStickerPath = savedPath
+                    Toast.makeText(context, "Sticker imported to Custom", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Failed to import sticker image", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                vm?.setProcessingEdit(false)
+            }
+        }
+    }
+
+    val stickerImagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            handleImportedStickerUri(uri)
+        }
+    }
+
+    val stickerImageFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            handleImportedStickerUri(uri)
+        }
+    }
+
     // Text Editor BottomSheet (Phase 3 Overlays)
     if (isTextSheetVisible && editingTextOverlayId != null) {
         val targetId = editingTextOverlayId
@@ -4073,10 +4137,13 @@ private fun TextAndStickerSheetsHost(
         }
     }
 
-    // Sticker Picker BottomSheet (Phase 3 Overlays)
+    // Sticker Picker BottomSheet (Control-Bar extended, full standard emojis & custom stickers)
     if (isStickerSheetVisible) {
         StickerPickerSheet(
             onSelectSticker = { glyph ->
+                val updated = StickerCatalogLogic.addRecentEmoji(recentEmojiStickers, glyph)
+                recentEmojiStickers = updated
+                CustomStickerStorage.saveRecentEmojis(context, updated)
                 if (isStickerReplaceMode) {
                     resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = glyph, newMediaPath = "")
                 } else {
@@ -4087,11 +4154,51 @@ private fun TextAndStickerSheetsHost(
                 onCloseStickerPicker()
             },
             onAddImageClick = {
-                onCloseStickerPicker()
-                onPickStickerImage()
+                try {
+                    stickerImagePickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                } catch (_: Exception) {
+                    try {
+                        stickerImageFallbackLauncher.launch("image/*")
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "Cannot open image picker", Toast.LENGTH_SHORT).show()
+                    }
+                }
             },
             onDismiss = onCloseStickerPicker,
-            isReplaceMode = isStickerReplaceMode
+            isReplaceMode = isStickerReplaceMode,
+            customImageStickers = customImageStickerPaths,
+            customEmojiStickers = customEmojiStickers,
+            recentEmojiStickers = recentEmojiStickers,
+            newlyImportedStickerPath = newlyImportedStickerPath,
+            onConsumeNewlyImportedSticker = { newlyImportedStickerPath = null },
+            onSelectImageSticker = { filePath ->
+                if (isStickerReplaceMode) {
+                    resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = "", newMediaPath = filePath)
+                } else {
+                    resolvedViewModel?.addImageStickerOverlay(filePath, playheadUs, 3_000_000L)
+                }
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+                onCloseStickerPicker()
+            },
+            onAddCustomEmoji = { raw ->
+                val updated = StickerCatalogLogic.addCustomEmoji(customEmojiStickers, raw)
+                customEmojiStickers = updated
+                CustomStickerStorage.saveCustomEmojis(context, updated)
+            },
+            onDeleteCustomImageSticker = { path ->
+                customImageStickerPaths = customImageStickerPaths.filterNot { it == path }
+                coroutineScope.launch(Dispatchers.IO) {
+                    CustomStickerStorage.deleteCustomImageSticker(context, path)
+                }
+            },
+            onDeleteCustomEmoji = { glyph ->
+                val updated = StickerCatalogLogic.removeCustomEmoji(customEmojiStickers, glyph)
+                customEmojiStickers = updated
+                CustomStickerStorage.saveCustomEmojis(context, updated)
+            }
         )
     }
 
@@ -4318,6 +4425,11 @@ private fun Phase8SheetsHost(
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onDismissOverlayAdjust()
+                },
+                sheetSize = if (overlayItem.type == com.flowcut.app.engine.LayerType.STICKER) {
+                    EditorSheetSize.CONTROL_BAR
+                } else {
+                    EditorSheetSize.LARGE
                 }
             )
         } else {

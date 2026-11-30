@@ -1047,6 +1047,31 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 finalColor = vec4(dotColor, 1.0);
             } else if (uMosaicStyle == 3) {
                 finalColor = vec4(0.04, 0.04, 0.05, 1.0);
+            } else if (uMosaicStyle == 4) {
+                float span = max(0.008, uMosaicIntensity * 0.065);
+                vec2 p = vScreenUV / span;
+                vec2 id = floor(p);
+                vec2 f = fract(p) - 0.5;
+                float diamond = step(abs(f.x) + abs(f.y), 0.5);
+                vec2 cellCenter = (id + 0.5 + (1.0 - diamond) * sign(f) * 0.5) * span;
+                finalColor = sampleVid(cellCenter);
+            } else if (uMosaicStyle == 5) {
+                vec2 grainCell = floor(vScreenUV * 260.0);
+                float h1 = fract(sin(dot(grainCell, vec2(12.9898, 78.233))) * 43758.5453);
+                float h2 = fract(sin(dot(grainCell, vec2(93.9898, 67.345))) * 24634.6345);
+                vec2 jitter = (vec2(h1, h2) - 0.5) * max(0.008, uMosaicIntensity * 0.045);
+                finalColor = sampleVid(vScreenUV + jitter);
+            } else if (uMosaicStyle == 6) {
+                float band = max(0.006, uMosaicIntensity * 0.035);
+                float bandY = floor(vScreenUV.y / band) * band + band * 0.5;
+                float localY = fract(vScreenUV.y / band);
+                float bandX = band * 0.6;
+                float sampleX = floor(vScreenUV.x / bandX) * bandX + bandX * 0.5;
+                vec4 col = sampleVid(vec2(sampleX, bandY));
+                float scan = mix(0.62, 1.0, smoothstep(0.0, 0.25, localY) * smoothstep(1.0, 0.75, localY));
+                finalColor = vec4(col.rgb * scan, 1.0);
+            } else if (uMosaicStyle == 7) {
+                finalColor = vec4(0.94, 0.95, 0.97, 1.0);
             }
 
             outColor = vec4(finalColor.rgb, finalColor.a * edgeAlpha * uOpacity);

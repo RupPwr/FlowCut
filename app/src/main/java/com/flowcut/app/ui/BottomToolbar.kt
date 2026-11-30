@@ -117,6 +117,7 @@ fun BottomToolbar(
     onMosaicClick: () -> Unit = {},
     onAddMosaicClick: () -> Unit = {},
     onEditMosaicClick: () -> Unit = {},
+    onAdjustMosaicClick: () -> Unit = {},
     onAddStickerClick: () -> Unit = {},
     onStickerAnimationClick: () -> Unit = {},
     onStickerAdjustClick: () -> Unit = {},
@@ -124,7 +125,9 @@ fun BottomToolbar(
     onCaptionsClick: () -> Unit = {},
     onPipAdjustClick: () -> Unit = {},
     onEditFilterOverlayClick: () -> Unit = {},
+    onAdjustFilterOverlayClick: () -> Unit = {},
     onEditEffectOverlayClick: () -> Unit = {},
+    onAdjustEffectOverlayClick: () -> Unit = {},
     onAddOverlayClick: () -> Unit = {},
     onSplitClick: () -> Unit = {},
     onTrimClick: () -> Unit = {},
@@ -266,6 +269,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onAddClick = onAddMosaicClick,
                             onEditClick = onEditMosaicClick,
+                            onAdjustClick = onAdjustMosaicClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
                             onDeleteOverlayClick = { onDeleteClipClick?.invoke() }
@@ -277,6 +281,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onAddClick = if (isFilterOverlaySelected) onFilterClick else onEffectClick,
                             onEditClick = if (isFilterOverlaySelected) onEditFilterOverlayClick else onEditEffectOverlayClick,
+                            onAdjustClick = if (isFilterOverlaySelected) onAdjustFilterOverlayClick else onAdjustEffectOverlayClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
                             onDeleteOverlayClick = { onDeleteClipClick?.invoke() }
@@ -1412,6 +1417,7 @@ private fun FilterEffectToolbarContent(
     onClearSelection: () -> Unit,
     onAddClick: () -> Unit,
     onEditClick: () -> Unit,
+    onAdjustClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
     onDeleteOverlayClick: () -> Unit
@@ -1486,7 +1492,7 @@ private fun FilterEffectToolbarContent(
                 )
             }
 
-            // 2. Edit / Adjust (Re-opens FilterSheet or EffectSheet)
+            // 2. Edit (Re-opens Filter grid sheet or Effect grid sheet)
             Column(
                 modifier = Modifier
                     .widthIn(min = 52.dp)
@@ -1497,7 +1503,7 @@ private fun FilterEffectToolbarContent(
                 verticalArrangement = Arrangement.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.Tune,
+                    imageVector = if (isFilter) Icons.Default.Palette else Icons.Default.AutoAwesome,
                     contentDescription = "EDIT",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(20.dp)
@@ -1505,6 +1511,34 @@ private fun FilterEffectToolbarContent(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "EDIT",
+                    color = colors.textPrimary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // 3. Adjustment (Opens dedicated Filter Intensity or Effect Intensity Adjustment interface)
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 52.dp)
+                    .fillMaxHeight()
+                    .clickable { onAdjustClick() }
+                    .padding(horizontal = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = "ADJUST",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "ADJUST",
                     color = colors.textPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1606,6 +1640,7 @@ private fun MosaicToolbarContent(
     onClearSelection: () -> Unit,
     onAddClick: () -> Unit,
     onEditClick: () -> Unit,
+    onAdjustClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
     onDeleteOverlayClick: () -> Unit
@@ -1680,7 +1715,7 @@ private fun MosaicToolbarContent(
                 )
             }
 
-            // 2. STYLE / EDIT
+            // 2. STYLE (Re-opens 4-column Mosaic style grid sheet)
             Column(
                 modifier = Modifier
                     .widthIn(min = 52.dp)
@@ -1691,14 +1726,42 @@ private fun MosaicToolbarContent(
                 verticalArrangement = Arrangement.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.Tune,
-                    contentDescription = "STYLE / EDIT",
+                    imageVector = Icons.Filled.GridOn,
+                    contentDescription = "STYLE",
                     tint = colors.textPrimary,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "STYLE / EDIT",
+                    text = "STYLE",
+                    color = colors.textPrimary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // 3. ADJUST (Opens dedicated Mosaic Intensity Adjustment interface)
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 52.dp)
+                    .fillMaxHeight()
+                    .clickable { onAdjustClick() }
+                    .padding(horizontal = 2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = "ADJUST",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "ADJUST",
                     color = colors.textPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -3168,33 +3231,7 @@ private fun MainToolbarContent(
                     )
                 }
 
-                // 5. Transit. (Active)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.SwapHoriz,
-                        contentDescription = "Transit.",
-                        tint = colors.accent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Transit.",
-                        color = colors.accent,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 6. Audio
+                // 5. Audio
                 Column(
                     modifier = Modifier
                         .widthIn(min = 52.dp)
@@ -3221,7 +3258,7 @@ private fun MainToolbarContent(
                     )
                 }
 
-                // 7. Filter
+                // 6. Filter
                 Column(
                     modifier = Modifier
                         .widthIn(min = 52.dp)
@@ -3248,7 +3285,7 @@ private fun MainToolbarContent(
                     )
                 }
 
-                // 8. Effect
+                // 7. Effect
                 Column(
                     modifier = Modifier
                         .widthIn(min = 52.dp)
@@ -3275,7 +3312,7 @@ private fun MainToolbarContent(
                     )
                 }
 
-                // 9. Mosaic (Phase 9)
+                // 8. Mosaic (Phase 9)
                 Column(
                     modifier = Modifier
                         .widthIn(min = 52.dp)

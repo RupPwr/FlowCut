@@ -65,10 +65,11 @@ fun TextEditorUi(
     BackHandler { onDismiss() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onDismiss,
         modifier = modifier,
-        applyImePadding = true
+        applyImePadding = true,
+        imeCompactMinHeight = 196.dp
     ) {
         Column(
             modifier = Modifier
@@ -103,12 +104,14 @@ fun TextEditorUi(
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
             ) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 OutlinedTextField(
                     value = currentText,
                     onValueChange = { currentText = it },
                     label = { Text("Text content", color = colors.textSecondary) },
+                    minLines = 3,
+                    maxLines = 6,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = colors.textPrimary,
                         unfocusedTextColor = colors.textPrimary,
@@ -118,10 +121,10 @@ fun TextEditorUi(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Text(text = "Color", color = colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

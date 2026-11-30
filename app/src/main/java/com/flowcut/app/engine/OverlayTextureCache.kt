@@ -643,6 +643,9 @@ class OverlayTextureCache(
     }
 
     private fun bakeSticker(item: OverlayItem): Bitmap? {
+        if (item.mediaPath.isNotBlank()) {
+            return bakeImage(item)
+        }
         val glyph = item.text
         if (glyph.isEmpty()) return null
 
@@ -655,6 +658,12 @@ class OverlayTextureCache(
             textSize = 170f * effScale
             textAlign = Paint.Align.CENTER
             setShadowLayer(14f * effScale, 0f, 6f * effScale, 0x55000000.toInt())
+        }
+
+        val maxGlyphWidth = size * 0.84f
+        val measuredWidth = paint.measureText(glyph)
+        if (measuredWidth > maxGlyphWidth && measuredWidth > 0f) {
+            paint.textSize = (paint.textSize * (maxGlyphWidth / measuredWidth)).coerceAtLeast(24f)
         }
 
         val fontMetrics = paint.fontMetrics
