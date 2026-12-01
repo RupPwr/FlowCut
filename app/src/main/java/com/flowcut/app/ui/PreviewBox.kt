@@ -97,8 +97,9 @@ fun PreviewBox(
                             },
                             update = { view ->
                                 com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "update")
-                                (view as? android.view.SurfaceView)?.holder?.setSizeFromLayout()
-                                view.requestLayout()
+                                if (view.width == 0 || view.height == 0) {
+                                    view.requestLayout()
+                                }
                             },
                             onRelease = {
                                 com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "release")

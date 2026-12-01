@@ -10,6 +10,8 @@ import android.util.Log
 import android.view.Surface
 import com.flowcut.app.BuildConfig
 import com.flowcut.app.core.playback.PlayMode
+import com.flowcut.app.core.time.msToUs
+import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
 import com.flowcut.app.engine.perf.ResourceTracker
@@ -77,6 +79,119 @@ class FrameSource(
         }
 
         /**
+         * Dynamic forward-decode budget: preserves the strict 7ms 60fps slice during
+         * steady-state playback, while granting a bounded 20ms burst slice only while
+         * actively catching up from a seek/fast-scrub so the decoder outruns the live
+         * playback clock and locks onto the target frame immediately.
+         */
+        internal fun decodeForwardBudgetNs(mode: PlayMode, isCatchingUp: Boolean): Long {
+            return if (isCatchingUp) 20_000_000L else decodeForwardDeadlineNs(mode)
+        }
+
+        /**
+         * True when a newly initialized/recovered decoder in prewarmStage == 2 is stale
+         * relative to [targetUs] (for example after fast scrubbing or playback advancing
+         * across a GOP boundary) and must flush & re-seek instead of linearly decoding
+         * hundreds/thousands of frames while showing a black screen.
+         */
+        internal fun shouldReseekDuringPrewarm(
+            targetUs: Long,
+            currentPtsUs: Long,
+            lastSeekTargetUs: Long,
+            prewarmSyncUs: Long,
+            syncFramePtsUs: Long?,
+            frameDurationUs: Long,
+            keyframeIntervalUs: Long
+        ): Boolean {
+            val backwardTolUs = maxOf(frameDurationUs, 40_000L)
+            if (currentPtsUs != -1L && targetUs < currentPtsUs - backwardTolUs) {
+                return true
+            }
+            if (prewarmSyncUs != -1L && targetUs < prewarmSyncUs - backwardTolUs) {
+                return true
+            }
+            val basePtsUs = maxOf(currentPtsUs, prewarmSyncUs)
+            if (basePtsUs == -1L) return false
+
+            if (syncFramePtsUs != null) {
+                return syncFramePtsUs > basePtsUs + 50_000L
+            }
+            if (lastSeekTargetUs != -1L && targetUs > lastSeekTargetUs + 1_000_000L) {
+                val forwardGapUs = if (keyframeIntervalUs > 0L) {
+                    keyframeIntervalUs.coerceIn(1_500_000L, 4_000_000L)
+                } else {
+                    2_000_000L
+                }
+                if (targetUs - basePtsUs > forwardGapUs) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * True when PLAY mode can continue decoding forward from its current GOP position
+         * without calling dec.flush(). Prevents redundant flush-and-rewind when transitioning
+         * immediately from fast-scrub keyframe preview into playback within the same GOP,
+         * while allowing a fast jump whenever [localUs] has crossed into a newer GOP.
+         */
+        internal fun shouldContinueSameGopDuringPlay(
+            localUs: Long,
+            currentPtsUs: Long,
+            lastSeekTargetUs: Long,
+            lastFastSeekKeyframeUs: Long,
+            isCatchingUpFromSeek: Boolean,
+            outputEos: Boolean,
+            inputEos: Boolean,
+            syncFramePtsUs: Long?,
+            keyframeIntervalUs: Long
+        ): Boolean {
+            if (outputEos || inputEos) return false
+            val baseUs = when {
+                currentPtsUs != -1L -> currentPtsUs
+                isCatchingUpFromSeek -> lastSeekTargetUs
+                else -> -1L
+            }
+            if (baseUs == -1L || localUs < baseUs - 50_000L) return false
+
+            if (syncFramePtsUs != null) {
+                // If a closer keyframe exists ahead of our current decoder PTS, jump to it
+                // instead of decoding through the remainder of the previous GOP.
+                return syncFramePtsUs <= baseUs + 50_000L
+            }
+
+            if (isCatchingUpFromSeek) {
+                val maxNoIdxGapUs = if (keyframeIntervalUs > 0L) {
+                    maxOf(keyframeIntervalUs, 2_000_000L).coerceAtMost(6_000_000L)
+                } else {
+                    3_000_000L
+                }
+                return (localUs - baseUs <= maxNoIdxGapUs) ||
+                    (lastSeekTargetUs != -1L && localUs <= lastSeekTargetUs + 400_000L)
+            }
+
+            if (lastFastSeekKeyframeUs != -1L && keyframeIntervalUs > 0L &&
+                currentPtsUs >= lastFastSeekKeyframeUs - 50_000L &&
+                localUs - lastFastSeekKeyframeUs < keyframeIntervalUs - 50_000L
+            ) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * True when no frame has been latched to the SurfaceTexture yet ([lastRenderedPtsUs] == -1L)
+         * and a decoded intermediate frame is available at slice deadline. Rendering it immediately
+         * prevents a black screen while catch-up continues to the exact target frame.
+         */
+        internal fun shouldRenderFallbackFrameToPreventBlackScreen(
+            lastRenderedPtsUs: Long,
+            hasPendingFrame: Boolean
+        ): Boolean {
+            return hasPendingFrame && lastRenderedPtsUs == -1L
+        }
+
+        /**
          * True when playback is advancing monotonically and the decoder already rendered
          * a frame slightly ahead of [localUs] (common on 24fps, 30fps, or VFR videos on
          * 60Hz displays). Holding that frame prevents spurious backward flush/seek loops
@@ -124,6 +239,7 @@ class FrameSource(
                 lastRenderedLocalUs = -1L
                 lastKeyframePtsUs = -1L
                 lastSeekTargetUs = -1L
+                prewarmSeekSyncUs = -1L
                 isAccuratePausedFrameLatched = false
                 outputEos = false
                 inputEos = false
@@ -214,6 +330,7 @@ class FrameSource(
     private val effSpeed: Float get() = playbackSpeed.coerceAtLeast(1.0f)
     private var currentMime: String = ""
     private var lastSeekTargetUs: Long = -1L
+    private var prewarmSeekSyncUs: Long = -1L
     private var lastKeyframePtsUs: Long = -1L
     private var lastRenderedLocalUs: Long = -1L
     var isAccuratePausedFrameLatched: Boolean = false
@@ -637,6 +754,7 @@ class FrameSource(
             outputEos = false
             currentPtsUs = -1L
             lastSeekTargetUs = targetUs
+            prewarmSeekSyncUs = syncSampleTimeUs
             lastKeyframePtsUs = -1L
             lastRenderedLocalUs = -1L
             isAccuratePausedFrameLatched = false
@@ -661,12 +779,49 @@ class FrameSource(
     fun stepPrewarmTo(targetUs: Long, budgetNs: Long = 18_000_000L): Boolean {
         if (prewarmStage >= 3) return true
         if (prewarmStage < 2) return false
+        checkCatchUpTimeout()
 
         val ext = extractor ?: return false
         val dec = codec ?: return false
 
+        val keyframes = getKeyframes()
+        val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
+            msToUs(com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, usToMs(targetUs)))
+        } else null
+
+        if (shouldReseekDuringPrewarm(
+                targetUs = targetUs,
+                currentPtsUs = currentPtsUs,
+                lastSeekTargetUs = lastSeekTargetUs,
+                prewarmSyncUs = prewarmSeekSyncUs,
+                syncFramePtsUs = syncFramePtsUs,
+                frameDurationUs = frameDurationUs,
+                keyframeIntervalUs = keyframeIntervalUs
+            )
+        ) {
+            try {
+                ext.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val newSyncUs = ext.sampleTime
+                dec.flush()
+                PreviewEventLog.log(PreviewEventType.FRAMESOURCE_FLUSH, slot = slot, clipId = clip.id, arg0 = newSyncUs, arg1 = targetUs, reason = "stepPrewarmTo_reseek")
+                PreviewEventLog.flushCounter.recordFlush("stepPrewarmTo_reseek")
+                inputEos = false
+                outputEos = false
+                currentPtsUs = -1L
+                lastSeekTargetUs = targetUs
+                prewarmSeekSyncUs = newSyncUs
+                consecutiveZeroOutputCalls = 0
+                isCatchingUpFromSeek = true
+            } catch (e: Exception) {
+                PreviewEventLog.logSwallowedException("FrameSource.stepPrewarmTo_reseek", e)
+                recoverCodec(targetUs)
+                return false
+            }
+        }
+
         var pendingIdx = -1
         var pendingPts = -1L
+        var decodedCount = 0L
         try {
             val bufferInfo = reusableBufferInfo
             val clipDurationUs = effectiveMediaDurationUs
@@ -715,6 +870,7 @@ class FrameSource(
                     if (outIndex >= 0) {
                         eosTryAgain = 0
                         drainedThisPass++
+                        decodedCount++
                         val pts = bufferInfo.presentationTimeUs
                         markDecodeProgress(pts)
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -785,6 +941,26 @@ class FrameSource(
                 notifyFirstFrame()
                 return true
             }
+            if (shouldRenderFallbackFrameToPreventBlackScreen(lastRenderedPtsUs, pendingIdx >= 0)) {
+                // Latch the first decoded frame immediately so a freshly created/recovered
+                // SurfaceTexture never displays a black screen while catching up to targetUs.
+                didReleaseOutputBuffer = true
+                dec.releaseOutputBuffer(pendingIdx, true)
+                currentPtsUs = pendingPts
+                lastRenderedPtsUs = pendingPts
+                isAccuratePausedFrameLatched = false
+                isCatchingUpFromSeek = true
+                pendingIdx = -1
+                notifyFirstFrame()
+            }
+            if (decodedCount == 0L && !outputEos) {
+                consecutiveZeroOutputCalls++
+                if (consecutiveZeroOutputCalls >= 15) {
+                    consecutiveZeroOutputCalls = 0
+                    recoverCodec(targetUs)
+                    return false
+                }
+            }
             if (outputEos && prewarmStage < 3) {
                 // Never wedge permanently at prewarmStage == 2 when EOS is reached without a frame.
                 // Promote to stage 3 so frameAt() can flush and re-seek cleanly on subsequent targets.
@@ -793,6 +969,7 @@ class FrameSource(
             }
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.stepPrewarmTo", e)
+            recoverCodec(targetUs)
             return false
         } finally {
             if (pendingIdx >= 0) {
@@ -885,6 +1062,7 @@ class FrameSource(
             lastRenderedPtsUs = -1L
             lastFastSeekKeyframeUs = -1L
             lastVideoPtsUs = -1L
+            prewarmSeekSyncUs = -1L
             inputEos = false
             outputEos = false
             seekState = SeekState()
@@ -1008,9 +1186,14 @@ class FrameSource(
                 PreviewEventLog.flushCounter.recordFlush("seekTo_fast$fastKeyframeOnly")
             } catch (e: Exception) {
                 PreviewEventLog.logSwallowedException("FrameSource.seekTo_flush", e)
-                val rec = recoverCodec(seekTimeUs)
-                if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-6 rendered=$rec target=$localUs")
-                return rec
+                val recovered = recoverCodec(localUs)
+                val renderedNow = if (recovered) {
+                    stepPrewarmTo(localUs, budgetNs = 22_000_000L) || didReleaseOutputBuffer
+                } else {
+                    false
+                }
+                if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-6 rendered=$renderedNow target=$localUs")
+                return renderedNow
             }
             inputEos = false
             outputEos = false
@@ -1169,6 +1352,23 @@ class FrameSource(
                         lastRenderedPtsUs = pendingPts
                     )
                     notifyFirstFrame()
+                } else if (shouldRenderFallbackFrameToPreventBlackScreen(lastRenderedPtsUs, hasPendingFrame = true)) {
+                    // SurfaceTexture has no latched frame yet: render the latest decoded frame
+                    // immediately to avoid a black screen, while keeping catch-up active to reach targetUs.
+                    didReleaseOutputBuffer = true
+                    dec.releaseOutputBuffer(pendingIndex, true)
+                    currentPtsUs = pendingPts
+                    lastRenderedPtsUs = pendingPts
+                    isAccuratePausedFrameLatched = false
+                    isCatchingUpFromSeek = true
+                    seekState = SeekState(
+                        lastTargetUs = localUs,
+                        lastFast = false,
+                        outcome = SeekOutcome.IN_PROGRESS,
+                        lastRenderedPtsUs = pendingPts
+                    )
+                    notifyFirstFrame()
+                    rendered = false
                 } else {
                     // Silently drop intermediate frame before target in accurate seek:
                     // Keep isCatchingUpFromSeek = true to allow resumable forward catch-up on subsequent draws without flushing!
@@ -1434,6 +1634,8 @@ class FrameSource(
         var reached = false
         var eosTryAgain = 0
         var decodedCount = 0L
+        var pendingIdx = -1
+        var pendingPts = -1L
 
         try {
             while (!reached && !outputEos && System.nanoTime() < deadlineNs) {
@@ -1498,6 +1700,10 @@ class FrameSource(
                     currentPtsUs = pts
 
                     if (pts >= targetUs - 25_000L || atEnd) {
+                        if (pendingIdx >= 0) {
+                            dec.releaseOutputBuffer(pendingIdx, false)
+                            pendingIdx = -1
+                        }
                         didReleaseOutputBuffer = true
                         dec.releaseOutputBuffer(outIdx, true)
                         lastRenderedPtsUs = pts
@@ -1515,9 +1721,40 @@ class FrameSource(
                         notifyFirstFrame()
                         reached = true
                         break
+                    } else if (lastRenderedPtsUs == -1L) {
+                        if (pendingIdx >= 0) {
+                            dec.releaseOutputBuffer(pendingIdx, false)
+                        }
+                        pendingIdx = outIdx
+                        pendingPts = pts
                     } else {
                         dec.releaseOutputBuffer(outIdx, false)
                     }
+                }
+            }
+
+            if (!reached && pendingIdx >= 0) {
+                if (outputEos || shouldRenderFallbackFrameToPreventBlackScreen(lastRenderedPtsUs, hasPendingFrame = true)) {
+                    didReleaseOutputBuffer = true
+                    dec.releaseOutputBuffer(pendingIdx, true)
+                    currentPtsUs = pendingPts
+                    lastRenderedPtsUs = pendingPts
+                    notifyFirstFrame()
+                    if (outputEos) {
+                        lastKeyframePtsUs = pendingPts
+                        lastRenderedLocalUs = targetUs
+                        isAccuratePausedFrameLatched = true
+                        isCatchingUpFromSeek = false
+                        prewarmStage = 3
+                        seekState = SeekState(
+                            lastTargetUs = targetUs,
+                            lastFast = false,
+                            outcome = SeekOutcome.REACHED,
+                            lastRenderedPtsUs = pendingPts
+                        )
+                        reached = true
+                    }
+                    pendingIdx = -1
                 }
             }
 
@@ -1541,7 +1778,8 @@ class FrameSource(
                     seekState = seekState.copy(
                         lastTargetUs = targetUs,
                         lastFast = false,
-                        outcome = SeekOutcome.IN_PROGRESS
+                        outcome = SeekOutcome.IN_PROGRESS,
+                        lastRenderedPtsUs = lastRenderedPtsUs
                     )
                 }
             }
@@ -1551,6 +1789,10 @@ class FrameSource(
             recoverCodec(targetUs)
             isCatchingUpFromSeek = false
             return false
+        } finally {
+            if (pendingIdx >= 0) {
+                try { dec.releaseOutputBuffer(pendingIdx, false) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -1705,7 +1947,7 @@ class FrameSource(
         mode: PlayMode = PlayMode.PLAYING
     ): Boolean {
         val info = reusableBufferInfo
-        val deadlineNs = System.nanoTime() + decodeForwardDeadlineNs(mode)
+        val deadlineNs = System.nanoTime() + decodeForwardBudgetNs(mode, isCatchingUp = isCatchingUpFromSeek)
         var pendingIdx = -1
         var pendingPts = -1L
         var reached = false
@@ -1796,8 +2038,10 @@ class FrameSource(
 
             if (pendingIdx >= 0) {
                 val atEnd = outputEos || (clipDurationUs > 0L && pendingPts >= clipDurationUs - 85_000L)
+                val staleOnScreenScene = lastRenderedPtsUs != -1L &&
+                    (lastRenderedPtsUs < pendingPts - 2_000_000L || lastRenderedPtsUs > localUs + 500_000L)
                 val isSilentCatchUpFrame = !isScrubbing && isCatchingUpFromSeek && !reached && !atEnd &&
-                    lastRenderedPtsUs != -1L && pendingPts < localUs - 150_000L
+                    lastRenderedPtsUs != -1L && !staleOnScreenScene && pendingPts < localUs - 150_000L
                 if (isSilentCatchUpFrame) {
                     // Still catching up from an earlier sync frame to the current playhead target:
                     // advance decoder state silently instead of rendering intermediate frames,
@@ -1840,7 +2084,7 @@ class FrameSource(
             }
             if (decodedCount == 0L && !outputEos) {
                 consecutiveZeroOutputCalls++
-                if (consecutiveZeroOutputCalls >= 8) {
+                if (consecutiveZeroOutputCalls >= 24) {
                     consecutiveZeroOutputCalls = 0
                     PreviewEventLog.log(
                         PreviewEventType.SEEK_RESULT,
@@ -1930,29 +2174,37 @@ class FrameSource(
                     return true
                 }
 
-                if (!outputEos && isCatchingUpFromSeek) {
-                    val catchUpBaseUs = if (currentPtsUs != -1L) currentPtsUs else lastSeekTargetUs
-                    if (catchUpBaseUs != -1L && localUs >= catchUpBaseUs - 50_000L) {
-                        val keyframes = getKeyframes()
-                        val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
-                            com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, localUs / 1000L) * 1000L
-                        } else null
-                        val stillInSameGop = if (syncFramePtsUs != null) {
-                            syncFramePtsUs <= catchUpBaseUs + 50_000L
-                        } else {
-                            localUs - catchUpBaseUs <= 6_000_000L
-                        }
-                        if (stillInSameGop || localUs <= lastSeekTargetUs + 400_000L) {
-                            return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
-                        }
-                    }
-                }
-
                 val isInitial = lastRenderedPtsUs == -1L
                 val backwardJumpTolUs = maxOf(frameDurationUs, 40_000L)
                 val isBackwardJump = currentPtsUs != -1L && localUs < currentPtsUs - backwardJumpTolUs
                 val forwardJumpThresholdUs = maxOf(400_000L, (350_000L * effSpeed).toLong())
                 val isForwardJump = currentPtsUs != -1L && (localUs > currentPtsUs + forwardJumpThresholdUs)
+
+                if ((isCatchingUpFromSeek || isForwardJump) && !isInitial && !isBackwardJump) {
+                    val keyframes = getKeyframes()
+                    val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
+                        msToUs(com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, usToMs(localUs)))
+                    } else null
+                    if (shouldContinueSameGopDuringPlay(
+                            localUs = localUs,
+                            currentPtsUs = currentPtsUs,
+                            lastSeekTargetUs = lastSeekTargetUs,
+                            lastFastSeekKeyframeUs = lastFastSeekKeyframeUs,
+                            isCatchingUpFromSeek = isCatchingUpFromSeek,
+                            outputEos = outputEos,
+                            inputEos = inputEos,
+                            syncFramePtsUs = syncFramePtsUs,
+                            keyframeIntervalUs = keyframeIntervalUs
+                        )
+                    ) {
+                        if (!isCatchingUpFromSeek) {
+                            isCatchingUpFromSeek = true
+                            lastSeekTargetUs = localUs
+                        }
+                        return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                    }
+                }
+
                 val lastKnownUs = if (lastRenderedPtsUs != -1L) lastRenderedPtsUs else currentPtsUs
                 val eosDrained = !atClipEnd && lastKnownUs != -1L && (
                     (outputEos && (localUs < lastKnownUs - 100_000L || localUs > lastKnownUs + 250_000L)) ||
@@ -2247,6 +2499,7 @@ class FrameSource(
         lastFastSeekKeyframeUs = -1L
         lastVideoPtsUs = -1L
         lastSeekTargetUs = -1L
+        prewarmSeekSyncUs = -1L
         lastKeyframePtsUs = -1L
         lastRenderedLocalUs = -1L
         isAccuratePausedFrameLatched = false

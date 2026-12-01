@@ -568,7 +568,27 @@ fun TimelineCanvas(
         ReusablePainterCtx(zoomState, textMeasurer, textLayoutCache)
     }
 
+    val fontScale = LocalDensity.current.fontScale
     val timeTextStyle = remember { TextStyle(fontSize = 9.sp, color = Color(0xFF8E8E93)) }
+    val rulerLabelWidth5Px = remember(density, fontScale, textMeasurer, timeTextStyle) {
+        textMeasurer.measure(
+            text = "88:88",
+            style = timeTextStyle,
+            constraints = Constraints(maxWidth = 1000),
+            maxLines = 1
+        ).size.width.toFloat()
+    }
+    val rulerLabelWidth6Px = remember(density, fontScale, textMeasurer, timeTextStyle) {
+        textMeasurer.measure(
+            text = "888:88",
+            style = timeTextStyle,
+            constraints = Constraints(maxWidth = 1000),
+            maxLines = 1
+        ).size.width.toFloat()
+    }
+    val rulerMinMinorTickSpacingPx = remember(density) {
+        TimeRulerMath.MIN_MINOR_TICK_SPACING_DP * density
+    }
     val clipLabelStyle = remember { TextStyle(fontSize = 9.sp, color = Color(0x99FFFFFF)) }
     val durationBadgeStyle = remember { TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
     val rowBTextStyle = remember { TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold) }
@@ -1811,65 +1831,60 @@ fun TimelineCanvas(
         drawRect(color = bgColor, topLeft = Offset.Zero, size = size)
 
         // 2. Draw Time Ruler (Section 8)
-        val labelStepSec = when {
-            pxPerSec >= 100.0 -> 1L
-            pxPerSec >= 30.0 -> 2L
-            pxPerSec >= 15.0 -> 5L
-            else -> 10L
-        }
-
-        val subDivisions = when {
-            pxPerSec >= 100.0 -> 10
-            pxPerSec >= 30.0 -> 5
-            else -> 1
-        }
-        val subStepUs = 1_000_000L / subDivisions
-
         val leftSec = java.util.concurrent.TimeUnit.MILLISECONDS.toSeconds(leftMs)
         val rightSec = java.util.concurrent.TimeUnit.MILLISECONDS.toSeconds(rightMs) + 1L
+
+        val sampleLabelWidthPx = if (rightSec >= 6000L) rulerLabelWidth6Px else rulerLabelWidth5Px
+        val minLabelSpacingPx = TimeRulerMath.minLabelSpacingPx(density, sampleLabelWidthPx)
+        val labelStepSec = TimeRulerMath.computeMajorStepSec(pxPerSec, minLabelSpacingPx)
+        val subDivisions = TimeRulerMath.computeSubDivisions(
+            majorStepSec = labelStepSec,
+            pxPerSec = pxPerSec,
+            minTickSpacingPx = rulerMinMinorTickSpacingPx
+        )
+        val majorStepUs = java.util.concurrent.TimeUnit.SECONDS.toMicros(labelStepSec)
+        val subStepUs = if (subDivisions > 1) majorStepUs / subDivisions else majorStepUs
 
         val dotY = rulerHeightPx - 2.5f * density
         val dotRadius = 1.5f * density
         val subDotRadius = 1.0f * density
+        val labelCullLeftPx = -(sampleLabelWidthPx + 16f * density)
+        val labelCullRightPx = size.width + 16f * density
+        val textOffsetXPx = 3f * density
+        val textY = 2f * density
 
-        for (sec in leftSec..rightSec) {
-            val secUs = java.util.concurrent.TimeUnit.SECONDS.toMicros(sec)
-            val secX = zoomState.timeUsToX(secUs, offsetPx, halfWidthInt, pxPerUs)
+        var majorSec = TimeRulerMath.firstMajorSec(leftSec, labelStepSec)
+        while (majorSec <= rightSec) {
+            val majorUs = java.util.concurrent.TimeUnit.SECONDS.toMicros(majorSec)
+            val majorX = zoomState.timeUsToX(majorUs, offsetPx, halfWidthInt, pxPerUs)
 
-            if (secX in -50f..size.width + 50f) {
-                val isLabeled = (sec >= 0L && sec % labelStepSec == 0L)
-                if (isLabeled) {
-                    val label = timeStringCache.get(sec)
-                    val textX = secX + 3f * density
-                    val textY = 2f * density
-                    drawTextSafe(
-                        textMeasurer = textMeasurer,
-                        text = label,
-                        x = textX,
-                        y = textY,
-                        style = timeTextStyle
-                    )
-                    drawCircle(
-                        color = rulerMajorTickColor,
-                        radius = dotRadius,
-                        center = Offset(secX, dotY)
-                    )
-                } else if (sec >= 0L) {
-                    drawCircle(
-                        color = rulerMinorTickColor,
-                        radius = subDotRadius,
-                        center = Offset(secX, dotY)
-                    )
-                }
+            if (majorX >= labelCullLeftPx && majorX <= labelCullRightPx) {
+                val label = timeStringCache.get(majorSec)
+                drawTextSafe(
+                    textMeasurer = textMeasurer,
+                    text = label,
+                    x = majorX + textOffsetXPx,
+                    y = textY,
+                    style = timeTextStyle
+                )
+            }
+            if (majorX >= -dotRadius && majorX <= size.width + dotRadius) {
+                drawCircle(
+                    color = rulerMajorTickColor,
+                    radius = dotRadius,
+                    center = Offset(majorX, dotY)
+                )
             }
 
-            if (subDivisions > 1 && sec >= 0L) {
+            if (subDivisions > 1) {
+                val hasMidTick = (subDivisions % 2 == 0)
+                val midSubIndex = subDivisions / 2
                 for (sub in 1 until subDivisions) {
-                    val subUs = secUs + sub * subStepUs
+                    val subUs = majorUs + sub * subStepUs
                     val subX = zoomState.timeUsToX(subUs, offsetPx, halfWidthInt, pxPerUs)
-                    if (subX in 0f..size.width) {
-                        val isMid = (subDivisions == 10 && sub == 5)
-                        val r = if (isMid) dotRadius * 0.8f else subDotRadius * 0.75f
+                    if (subX >= 0f && subX <= size.width) {
+                        val isMid = hasMidTick && (sub == midSubIndex)
+                        val r = if (isMid) dotRadius * 0.85f else subDotRadius * 0.75f
                         val color = if (isMid) rulerMidTickColor else rulerMinorTickColor
                         drawCircle(
                             color = color,
@@ -1879,6 +1894,9 @@ fun TimelineCanvas(
                     }
                 }
             }
+
+            if (majorSec > Long.MAX_VALUE - labelStepSec) break
+            majorSec += labelStepSec
         }
 
         // =========================================================================================

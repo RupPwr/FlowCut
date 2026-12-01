@@ -3451,6 +3451,13 @@ private fun TransportControlsRow(
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     onSetPlayPauseBounds: (androidx.compose.ui.geometry.Rect) -> Unit
 ) {
+    val sliderScrubState = remember {
+        object {
+            var isDragging: Boolean = false
+            var lastTargetUs: Long = -1L
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3512,6 +3519,8 @@ private fun TransportControlsRow(
             isPlaying = isPlaying,
             onPlayPauseClick = {
                 if (USE_NEW_CORE) {
+                    sliderScrubState.isDragging = false
+                    sliderScrubState.lastTargetUs = -1L
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
                         playbackController.pause()
                         frameDriver.wake()
@@ -3522,6 +3531,8 @@ private fun TransportControlsRow(
                             playbackController.seekTo(0L)
                         }
                         playbackController.play()
+                        previewRenderer.isWaitingForFrame = false
+                        previewRenderer.requestRender()
                         frameDriver.wake()
                         onPlaybackStateChange(true)
                     }
@@ -3531,20 +3542,44 @@ private fun TransportControlsRow(
             },
             onScrubStart = {
                 if (USE_NEW_CORE) {
+                    sliderScrubState.isDragging = true
+                    sliderScrubState.lastTargetUs = playbackController.playhead.timeUs
                     playbackController.beginScrub()
                     frameDriver.wake()
                 }
             },
             onSeekScrub = { targetMs ->
-                onSeekScrub(targetMs)
                 if (USE_NEW_CORE) {
-                    playbackController.seekTo(targetMs * 1_000L)
+                    val maxUs = msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L)
+                    val targetUs = msToUs(targetMs).coerceIn(0L, maxUs)
+                    if (sliderScrubState.isDragging) {
+                        val baseUs = if (sliderScrubState.lastTargetUs >= 0L) {
+                            sliderScrubState.lastTargetUs
+                        } else {
+                            playbackController.playhead.timeUs
+                        }
+                        val deltaUs = targetUs - baseUs
+                        sliderScrubState.lastTargetUs = targetUs
+                        if (deltaUs != 0L) {
+                            playbackController.scrubBy(deltaUs)
+                        }
+                    } else {
+                        playbackController.seekTo(targetUs)
+                    }
                     frameDriver.wake()
+                } else {
+                    onSeekScrub(targetMs)
                 }
             },
             onScrubEnd = {
                 if (USE_NEW_CORE) {
+                    val finalTargetUs = sliderScrubState.lastTargetUs
+                    sliderScrubState.isDragging = false
+                    sliderScrubState.lastTargetUs = -1L
                     playbackController.endScrub(0.0)
+                    if (finalTargetUs >= 0L) {
+                        playbackController.seekTo(finalTargetUs)
+                    }
                     previewRenderer.isWaitingForFrame = true
                     previewRenderer.requestAccurateSeek()
                     frameDriver.wake()

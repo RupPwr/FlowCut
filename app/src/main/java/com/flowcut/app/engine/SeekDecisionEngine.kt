@@ -133,13 +133,14 @@ object SeekDecisionEngine {
         // 5. Resumable catch-up: forward progress within same GOP or within catch-up window (Step B.2 & B.3)
         // If decoder already reached EOS, RESUME_CATCHUP cannot advance and must flush & re-seek.
         val isForward = currentPtsUs != -1L && targetUs >= currentPtsUs - halfFrameUs
+        val knownSameGop = syncFramePtsUs != null && syncFramePtsUs <= currentPtsUs + halfFrameUs
         val inSameGop = if (syncFramePtsUs != null) {
-            syncFramePtsUs <= currentPtsUs
+            knownSameGop
         } else {
             targetUs - currentPtsUs <= maxCatchUpDistanceUs
         }
 
-        if (!isEos && isForward && inSameGop && (isCatchingUpFromSeek || targetUs - currentPtsUs <= maxCatchUpDistanceUs)) {
+        if (!isEos && isForward && inSameGop && (knownSameGop || isCatchingUpFromSeek || targetUs - currentPtsUs <= maxCatchUpDistanceUs)) {
             return SeekDecision(
                 SeekAction.RESUME_CATCHUP,
                 targetUs,
