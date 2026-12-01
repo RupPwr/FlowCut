@@ -29,7 +29,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
@@ -63,7 +62,6 @@ import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
-import com.flowcut.app.engine.export.ExportBenchmark
 import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportEstimator
@@ -175,49 +173,30 @@ fun ExportConfigSheet(
         String.format(Locale.US, "%02d:%02d", totalDurationMs / 60000L, (totalDurationMs % 60000L) / 1000L)
     }
 
-    val measuredFps = remember(candidateSpec, choice) {
-        ExportBenchmark.getCachedFps(candidateSpec)
-            ?: ExportBenchmark.fallbackFps(candidateSpec, choice?.hardware ?: true)
-    }
-    val totalFrames = remember(totalDurationMs, currentFps) {
-        ExportEstimator.totalFrames(totalDurationMs, currentFps)
-    }
-    val etaMs = remember(totalFrames, measuredFps) {
-        ExportEstimator.etaMs(totalFrames, measuredFps)
-    }
-    val formattedEta = remember(etaMs) {
-        if (etaMs > 0L) {
-            val etaSec = (etaMs + 999L) / 1000L
-            if (etaSec >= 60L) "${etaSec / 60L}m ${etaSec % 60L}s" else "${etaSec}s"
-        } else {
-            "--"
-        }
-    }
-
     BackHandler { onDismiss() }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
         scrimColor = Color.Black.copy(alpha = 0.45f),
-        fitContent = true
+        wrapContentHeight = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 10.dp)
+                .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 10.dp)
         ) {
             // Top Header: Cancel (✕), Title ("Export Settings"), and Export button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(38.dp),
+                    .height(36.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
@@ -241,8 +220,8 @@ fun ExportConfigSheet(
                         }
                     },
                     enabled = isSupported,
-                    modifier = Modifier.height(34.dp),
-                    shape = RoundedCornerShape(17.dp),
+                    modifier = Modifier.height(32.dp),
+                    shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                 ) {
                     Icon(
@@ -261,15 +240,15 @@ fun ExportConfigSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // All 3 sliders + summary banner rendered directly with zero scrolling required
+            // All 3 sliders + compact plain-text export summary
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 // Slider 1 — Resolution (Quality)
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -278,13 +257,13 @@ fun ExportConfigSheet(
                         Text(
                             text = "Resolution",
                             color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = currentResolutionLabel,
                             color = PINK_RED_ACCENT,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -316,7 +295,7 @@ fun ExportConfigSheet(
                                     !isOptSupported -> Color.White.copy(alpha = 0.38f)
                                     else -> Color.White.copy(alpha = 0.6f)
                                 },
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         }
@@ -324,7 +303,7 @@ fun ExportConfigSheet(
                 }
 
                 // Slider 2 — Frame Rate (FPS)
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -333,13 +312,13 @@ fun ExportConfigSheet(
                         Text(
                             text = "Frame Rate",
                             color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = "${currentFps} FPS",
                             color = PINK_RED_ACCENT,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -371,7 +350,7 @@ fun ExportConfigSheet(
                                     !isOptSupported -> Color.White.copy(alpha = 0.38f)
                                     else -> Color.White.copy(alpha = 0.6f)
                                 },
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         }
@@ -379,7 +358,7 @@ fun ExportConfigSheet(
                 }
 
                 // Slider 3 — Quality / Bitrate
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -388,13 +367,13 @@ fun ExportConfigSheet(
                         Text(
                             text = "Quality",
                             color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = "$currentQualityLabel • ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
                             color = PINK_RED_ACCENT,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -426,75 +405,51 @@ fun ExportConfigSheet(
                                     !isOptSupported -> Color.White.copy(alpha = 0.38f)
                                     else -> Color.White.copy(alpha = 0.6f)
                                 },
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         }
                     }
                 }
 
-                // Unsupported or Crash-Excluded Warning Banner
+                // Compact inline warning when selected configuration is unsupported or crash-excluded
                 if (!isSupported && unsupportedReason != null) {
-                    Box(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0x33FF453A), RoundedCornerShape(10.dp))
-                            .border(BorderStroke(1.dp, Color(0x66FF453A)), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "Warning",
-                                tint = Color(0xFFFF453A),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "$unsupportedReason for ${currentResolution}p @ ${currentFps}fps",
-                                color = Color(0xFFFF8B8B),
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-
-                // Live Approximate File Size and ETA Banner below sliders
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF1A1D27), RoundedCornerShape(10.dp))
-                        .border(BorderStroke(1.dp, Color(0xFF2B2E3D)), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Row(
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .background(PINK_RED_ACCENT.copy(alpha = 0.15f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Info,
-                                contentDescription = "File Size Info",
-                                tint = PINK_RED_ACCENT,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Warning",
+                            tint = Color(0xFFFF453A),
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Estimated Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB  •  Duration: $formattedDuration  •  Est. Time: $formattedEta",
-                            color = Color.White.copy(alpha = 0.95f),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium
+                            text = "$unsupportedReason for ${currentResolution}p @ ${currentFps}fps",
+                            color = Color(0xFFFF8B8B),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
                 }
+
+                // Compact plain-text export details (Duration & Estimated Size) with no box or background
+                Text(
+                    text = "Duration: $formattedDuration  •  Est. Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB",
+                    color = Color.White.copy(alpha = 0.62f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                )
             }
         }
     }
