@@ -42,7 +42,8 @@ object SeekDecisionEngine {
         maxCatchUpDistanceUs: Long = 600_000L,
         isEos: Boolean = false,
         isForwardScrub: Boolean = false,
-        maxForwardScrubAdvanceUs: Long = 4_000_000L
+        maxForwardScrubAdvanceUs: Long = 4_000_000L,
+        isAtClipTail: Boolean = false
     ): SeekDecision {
         val halfFrameUs = (frameDurationUs / 2L).coerceAtLeast(16_000L)
 
@@ -56,12 +57,44 @@ object SeekDecisionEngine {
             )
         }
 
+        // 1b. Confirmed clip tail latch: when decoder has reached true EOS on the final video frame
+        // and targetUs is at or beyond that last playable frame, hold the frame rock-solid instead
+        // of flushing back to an earlier keyframe (prevents trim-handle hold jitter/ping-pong loop).
+        if (isAtClipTail && lastRenderedPtsUs != -1L && targetUs >= lastRenderedPtsUs - halfFrameUs) {
+            return SeekDecision(
+                SeekAction.ACCEPT_CURRENT,
+                targetUs,
+                "eos_tail_latched"
+            )
+        }
+
         // 2. Active Scrub / Trim Preview:
+        //    - When already displaying the exact target frame (or clamped at an already-reached target),
+        //      accept immediately to prevent jitter when holding a trim handle against media bounds.
         //    - When moving forward within the same GOP (or within bounded advance without .idx),
         //      decode forward incrementally with zero dec.flush() calls so long GOPs never freeze
         //      on a single keyframe.
         //    - Otherwise jump to the nearest sync frame (deduplicating when already rendered and not at EOS).
         if (isScrubbing) {
+            if (!isEos && lastRenderedPtsUs != -1L) {
+                if (kotlin.math.abs(targetUs - lastRenderedPtsUs) <= halfFrameUs) {
+                    return SeekDecision(
+                        SeekAction.ACCEPT_CURRENT,
+                        targetUs,
+                        "already_at_target"
+                    )
+                }
+                if (state.lastTargetUs != -1L &&
+                    (state.outcome == SeekOutcome.REACHED || state.outcome == SeekOutcome.BEST_EFFORT) &&
+                    kotlin.math.abs(targetUs - state.lastTargetUs) <= halfFrameUs
+                ) {
+                    return SeekDecision(
+                        SeekAction.ACCEPT_CURRENT,
+                        targetUs,
+                        "scrub_idempotent_duplicate"
+                    )
+                }
+            }
             if (!isEos && isForwardScrub) {
                 val forwardHoldWindowUs = maxOf(frameDurationUs * 2L, 80_000L)
                 if (lastRenderedPtsUs != -1L &&

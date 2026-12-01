@@ -1721,14 +1721,12 @@ class FrameSource(
                         notifyFirstFrame()
                         reached = true
                         break
-                    } else if (lastRenderedPtsUs == -1L) {
+                    } else {
                         if (pendingIdx >= 0) {
                             dec.releaseOutputBuffer(pendingIdx, false)
                         }
                         pendingIdx = outIdx
                         pendingPts = pts
-                    } else {
-                        dec.releaseOutputBuffer(outIdx, false)
                     }
                 }
             }
@@ -1741,6 +1739,7 @@ class FrameSource(
                     lastRenderedPtsUs = pendingPts
                     notifyFirstFrame()
                     if (outputEos) {
+                        if (pendingPts > lastVideoPtsUs) lastVideoPtsUs = pendingPts
                         lastKeyframePtsUs = pendingPts
                         lastRenderedLocalUs = targetUs
                         isAccuratePausedFrameLatched = true
@@ -1894,6 +1893,9 @@ class FrameSource(
                 dec.releaseOutputBuffer(pendingIdx, true)
                 currentPtsUs = pendingPts
                 lastRenderedPtsUs = pendingPts
+                if (outputEos && pendingPts > lastVideoPtsUs) {
+                    lastVideoPtsUs = pendingPts
+                }
                 lastRenderedLocalUs = targetUs
                 isAccuratePausedFrameLatched = false
                 isCatchingUpFromSeek = !reached && !atEnd
@@ -2285,6 +2287,19 @@ class FrameSource(
             val decoderAtEosForTarget = outputEos ||
                 (inputEos && (currentPtsUs == -1L || localUs < currentPtsUs - frameDurationUs))
 
+            val tailToleranceUs = maxOf(frameDurationUs * 3L, 120_000L)
+            val isAtClipTail = lastRenderedPtsUs != -1L && (
+                (outputEos && lastVideoPtsUs > 0L &&
+                    lastRenderedPtsUs >= lastVideoPtsUs - frameDurationUs &&
+                    localUs >= lastVideoPtsUs - frameDurationUs) ||
+                (outputEos && clipDurationUs > 0L &&
+                    lastRenderedPtsUs >= clipDurationUs - tailToleranceUs &&
+                    localUs >= lastRenderedPtsUs - frameDurationUs) ||
+                (lastVideoPtsUs > 0L &&
+                    lastRenderedPtsUs >= lastVideoPtsUs - frameDurationUs &&
+                    localUs >= lastVideoPtsUs - frameDurationUs)
+            )
+
             val decision = SeekDecisionEngine.evaluate(
                 targetUs = localUs,
                 currentPtsUs = currentPtsUs,
@@ -2296,7 +2311,8 @@ class FrameSource(
                 isCatchingUpFromSeek = isCatchingUpFromSeek,
                 syncFramePtsUs = syncFramePtsUs,
                 isEos = decoderAtEosForTarget,
-                isForwardScrub = isForwardScrub
+                isForwardScrub = isForwardScrub,
+                isAtClipTail = isAtClipTail
             )
 
             when (decision.action) {
