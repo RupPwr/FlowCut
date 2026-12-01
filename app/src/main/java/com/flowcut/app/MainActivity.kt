@@ -278,7 +278,8 @@ class MainActivity : ComponentActivity() {
                             onOpenDraft = { draftId -> viewModel.openDraft(draftId) },
                             onRenameDraft = { draftId, title -> viewModel.renameDraft(draftId, title) },
                             onDuplicateDraft = { draftId -> viewModel.duplicateDraft(draftId) },
-                            onDeleteDraft = { draftId -> viewModel.deleteDraft(draftId) }
+                            onDeleteDraft = { draftId -> viewModel.deleteDraft(draftId) },
+                            onDeleteDrafts = { draftIds -> viewModel.deleteDrafts(draftIds) }
                         )
                     }
 

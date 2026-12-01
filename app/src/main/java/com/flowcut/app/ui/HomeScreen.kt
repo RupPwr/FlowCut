@@ -3,6 +3,7 @@ package com.flowcut.app.ui
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -34,8 +35,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
@@ -97,6 +101,26 @@ object HomeScreenUtils {
         val minutes = totalSeconds / 60L
         return String.format(Locale.US, "%d:%02d.%d", minutes, seconds, tenths)
     }
+
+    fun toggleDraftSelection(selectedIds: Set<String>, draftId: String): Set<String> {
+        return if (draftId in selectedIds) {
+            selectedIds - draftId
+        } else {
+            selectedIds + draftId
+        }
+    }
+
+    fun toggleSelectAllDrafts(selectedIds: Set<String>, allDraftIds: List<String>): Set<String> {
+        if (allDraftIds.isEmpty()) return emptySet()
+        val allSelected = allDraftIds.all { it in selectedIds }
+        return if (allSelected) emptySet() else allDraftIds.toSet()
+    }
+
+    fun pruneSelection(selectedIds: Set<String>, availableDraftIds: Collection<String>): Set<String> {
+        if (selectedIds.isEmpty() || availableDraftIds.isEmpty()) return emptySet()
+        val available = availableDraftIds.toSet()
+        return selectedIds.filterTo(LinkedHashSet()) { it in available }
+    }
 }
 
 private enum class DraftsLayoutMode {
@@ -122,7 +146,8 @@ fun HomeScreen(
     onOpenDraft: ((String) -> Unit)? = null,
     onRenameDraft: ((String, String) -> Unit)? = null,
     onDuplicateDraft: ((String) -> Unit)? = null,
-    onDeleteDraft: ((String) -> Unit)? = null
+    onDeleteDraft: ((String) -> Unit)? = null,
+    onDeleteDrafts: ((Set<String>) -> Unit)? = null
 ) {
     val colors = FlowCutTheme.colors
 
@@ -149,11 +174,32 @@ fun HomeScreen(
     }
 
     var layoutMode by remember { mutableStateOf(DraftsLayoutMode.GRID) }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedDraftIds by remember { mutableStateOf(emptySet<String>()) }
+    var showBatchDeleteDialog by remember { mutableStateOf(false) }
     var showDraftsInfoDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var renamingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
+
+    LaunchedEffect(effectiveDrafts) {
+        val pruned = HomeScreenUtils.pruneSelection(selectedDraftIds, effectiveDrafts.map { it.id })
+        if (pruned != selectedDraftIds) {
+            selectedDraftIds = pruned
+        }
+        if (effectiveDrafts.isEmpty() && isSelectionMode) {
+            isSelectionMode = false
+            selectedDraftIds = emptySet()
+            showBatchDeleteDialog = false
+        }
+    }
+
+    BackHandler(enabled = isSelectionMode) {
+        isSelectionMode = false
+        selectedDraftIds = emptySet()
+        showBatchDeleteDialog = false
+    }
 
     Box(
         modifier = modifier
@@ -165,7 +211,12 @@ fun HomeScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 8.dp,
+                bottom = if (isSelectionMode) 92.dp else 24.dp
+            ),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -242,7 +293,7 @@ fun HomeScreen(
                 }
             }
 
-            // 3. "Drafts" Section Header (Drafts + info icon on left, list/grid toggle on right)
+            // 3. "Drafts" Section Header (Drafts + info icon on left, menu / selection-close on right)
             item(span = { GridItemSpan(3) }) {
                 Row(
                     modifier = Modifier
@@ -251,50 +302,72 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { showDraftsInfoDialog = true }
-                            .padding(vertical = 4.dp, horizontal = 2.dp)
-                    ) {
+                    if (isSelectionMode) {
                         Text(
-                            text = "Drafts",
+                            text = if (selectedDraftIds.isEmpty()) {
+                                "Select drafts"
+                            } else {
+                                "${selectedDraftIds.size} selected"
+                            },
                             fontSize = 16.5.sp,
                             fontWeight = FontWeight.Medium,
-                            color = colors.textPrimary
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(vertical = 4.dp, horizontal = 2.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(
-                            imageVector = Icons.Default.Info,
-                            contentDescription = "About drafts",
-                            tint = colors.textMuted,
-                            modifier = Modifier.size(15.dp)
-                        )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { showDraftsInfoDialog = true }
+                                .padding(vertical = 4.dp, horizontal = 2.dp)
+                        ) {
+                            Text(
+                                text = "Drafts",
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "About drafts",
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
 
                     IconButton(
                         onClick = {
-                            layoutMode = if (layoutMode == DraftsLayoutMode.GRID) {
-                                DraftsLayoutMode.LIST
-                            } else {
-                                DraftsLayoutMode.GRID
+                            if (isSelectionMode) {
+                                isSelectionMode = false
+                                selectedDraftIds = emptySet()
+                                showBatchDeleteDialog = false
+                            } else if (effectiveDrafts.isNotEmpty()) {
+                                selectedDraftIds = emptySet()
+                                isSelectionMode = true
                             }
                         },
+                        enabled = isSelectionMode || effectiveDrafts.isNotEmpty(),
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
-                            imageVector = if (layoutMode == DraftsLayoutMode.GRID) {
+                            imageVector = if (isSelectionMode) {
+                                Icons.Default.Close
+                            } else {
                                 Icons.AutoMirrored.Filled.FormatListBulleted
-                            } else {
-                                Icons.Default.GridView
                             },
-                            contentDescription = if (layoutMode == DraftsLayoutMode.GRID) {
-                                "Switch to list view"
+                            contentDescription = if (isSelectionMode) {
+                                "Exit selection mode"
                             } else {
-                                "Switch to grid view"
+                                "Select drafts"
                             },
-                            tint = colors.textSecondary,
+                            tint = when {
+                                isSelectionMode -> colors.textPrimary
+                                effectiveDrafts.isNotEmpty() -> colors.textSecondary
+                                else -> colors.textMuted.copy(alpha = 0.45f)
+                            },
                             modifier = Modifier.size(21.dp)
                         )
                     }
@@ -352,9 +425,15 @@ fun HomeScreen(
                 }
             } else if (layoutMode == DraftsLayoutMode.GRID) {
                 items(effectiveDrafts, key = { it.id }) { draft ->
+                    val isSelected = draft.id in selectedDraftIds
                     DraftGridTile(
                         draft = draft,
                         colors = colors,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onToggleSelect = {
+                            selectedDraftIds = HomeScreenUtils.toggleDraftSelection(selectedDraftIds, draft.id)
+                        },
                         onOpen = {
                             if (draft.id == "__current__" || onOpenDraft == null) {
                                 onResumeProjectClick()
@@ -378,9 +457,15 @@ fun HomeScreen(
                 }
             } else {
                 items(effectiveDrafts, key = { it.id }, span = { GridItemSpan(3) }) { draft ->
+                    val isSelected = draft.id in selectedDraftIds
                     DraftListRow(
                         draft = draft,
                         colors = colors,
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onToggleSelect = {
+                            selectedDraftIds = HomeScreenUtils.toggleDraftSelection(selectedDraftIds, draft.id)
+                        },
                         onOpen = {
                             if (draft.id == "__current__" || onOpenDraft == null) {
                                 onResumeProjectClick()
@@ -401,6 +486,104 @@ fun HomeScreen(
                             deletingDraft = draft
                         }
                     )
+                }
+            }
+        }
+
+        // Bottom Selection Action Bar: Select All & Delete
+        if (isSelectionMode) {
+            val allDraftIds = effectiveDrafts.map { it.id }
+            val allSelected = allDraftIds.isNotEmpty() && allDraftIds.all { it in selectedDraftIds }
+            val hasSelection = selectedDraftIds.isNotEmpty()
+
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+                color = colors.surface1,
+                shadowElevation = 12.dp
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = colors.borderStrong, thickness = 0.75.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Select All / Deselect All Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surface2)
+                                .border(0.75.dp, colors.borderStrong, RoundedCornerShape(10.dp))
+                                .clickable(enabled = allDraftIds.isNotEmpty()) {
+                                    selectedDraftIds = HomeScreenUtils.toggleSelectAllDrafts(
+                                        selectedDraftIds,
+                                        allDraftIds
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DoneAll,
+                                    contentDescription = null,
+                                    tint = if (allSelected) colors.accent else colors.textPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (allSelected) "Deselect All" else "Select All",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (allSelected) colors.accent else colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        // Delete Selected Drafts Button
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (hasSelection) colors.danger else colors.surface2.copy(alpha = 0.6f)
+                                )
+                                .clickable(enabled = hasSelection) {
+                                    showBatchDeleteDialog = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = null,
+                                    tint = if (hasSelection) Color.White else colors.textMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (hasSelection) "Delete (${selectedDraftIds.size})" else "Delete",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (hasSelection) Color.White else colors.textMuted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -549,6 +732,69 @@ fun HomeScreen(
         )
     }
 
+    // Batch Delete Selected Drafts Confirmation Dialog
+    if (showBatchDeleteDialog && selectedDraftIds.isNotEmpty()) {
+        val count = selectedDraftIds.size
+        val singleTarget = if (count == 1) {
+            effectiveDrafts.firstOrNull { it.id in selectedDraftIds }
+        } else {
+            null
+        }
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteDialog = false },
+            containerColor = colors.surface1,
+            title = {
+                Text(
+                    text = if (singleTarget != null) {
+                        "Delete \"${singleTarget.title}\"?"
+                    } else {
+                        "Delete $count drafts?"
+                    },
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes the selected saved drafts from FlowCut. Original videos in your gallery stay safe.",
+                    color = colors.textSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val idsToDelete = selectedDraftIds
+                        showBatchDeleteDialog = false
+                        isSelectionMode = false
+                        selectedDraftIds = emptySet()
+                        if (onDeleteDrafts != null) {
+                            onDeleteDrafts(idsToDelete)
+                        } else if (onDeleteDraft != null) {
+                            idsToDelete.forEach { id ->
+                                if (id == "__current__") {
+                                    onResetAndNewProjectClick()
+                                } else {
+                                    onDeleteDraft(id)
+                                }
+                            }
+                        } else if ("__current__" in idsToDelete) {
+                            onResetAndNewProjectClick()
+                        }
+                    }
+                ) {
+                    Text("Delete", color = colors.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteDialog = false }) {
+                    Text("Cancel", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
     // Delete Draft Confirmation Dialog
     deletingDraft?.let { target ->
         AlertDialog(
@@ -594,12 +840,15 @@ fun HomeScreen(
 
 /**
  * Full-bleed 3-column draft thumbnail tile matching the reference layout:
- * subtle rounded corners, clean bottom scrim, duration bottom-left, `•••` menu bottom-right.
+ * subtle rounded corners, clean bottom scrim, duration bottom-left, `•••` menu (or circular selection button) bottom-right.
  */
 @Composable
 private fun DraftGridTile(
     draft: ProjectDraftSummary,
     colors: FlowCutColors,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onToggleSelect: () -> Unit,
     onOpen: () -> Unit,
     onRenameClick: (() -> Unit)?,
     onDuplicateClick: (() -> Unit)?,
@@ -608,6 +857,10 @@ private fun DraftGridTile(
     var menuExpanded by remember { mutableStateOf(false) }
     var thumbBitmap by remember(draft.id, draft.coverPath, draft.coverTimeUs) {
         mutableStateOf<Bitmap?>(null)
+    }
+
+    LaunchedEffect(isSelectionMode) {
+        if (isSelectionMode) menuExpanded = false
     }
 
     LaunchedEffect(draft.id, draft.coverPath, draft.coverTimeUs) {
@@ -627,7 +880,20 @@ private fun DraftGridTile(
             .aspectRatio(0.76f)
             .clip(RoundedCornerShape(6.dp))
             .background(colors.surface2)
-            .clickable { onOpen() }
+            .then(
+                if (isSelectionMode && isSelected) {
+                    Modifier.border(2.dp, colors.accent, RoundedCornerShape(6.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect()
+                } else {
+                    onOpen()
+                }
+            }
     ) {
         if (thumbBitmap != null) {
             Image(
@@ -660,12 +926,12 @@ private fun DraftGridTile(
                 )
         )
 
-        // Bottom overlay row: duration on left, horizontal three-dot overflow on right
+        // Bottom overlay row: duration on left, horizontal three-dot overflow or circular selection button on right
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-                .padding(start = 7.dp, end = 2.dp, bottom = 3.dp),
+                .padding(start = 7.dp, end = 4.dp, bottom = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -677,28 +943,36 @@ private fun DraftGridTile(
                 maxLines = 1
             )
 
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(26.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreHoriz,
-                        contentDescription = "Draft options",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
+            if (isSelectionMode) {
+                DraftSelectionCircleButton(
+                    selected = isSelected,
+                    colors = colors,
+                    onClick = onToggleSelect
+                )
+            } else {
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(26.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreHoriz,
+                            contentDescription = "Draft options",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    DraftOptionsMenu(
+                        expanded = menuExpanded,
+                        draftTitle = draft.title,
+                        colors = colors,
+                        onDismiss = { menuExpanded = false },
+                        onRenameClick = onRenameClick,
+                        onDuplicateClick = onDuplicateClick,
+                        onDeleteClick = onDeleteClick
                     )
                 }
-
-                DraftOptionsMenu(
-                    expanded = menuExpanded,
-                    draftTitle = draft.title,
-                    colors = colors,
-                    onDismiss = { menuExpanded = false },
-                    onRenameClick = onRenameClick,
-                    onDuplicateClick = onDuplicateClick,
-                    onDeleteClick = onDeleteClick
-                )
             }
         }
     }
@@ -711,6 +985,9 @@ private fun DraftGridTile(
 private fun DraftListRow(
     draft: ProjectDraftSummary,
     colors: FlowCutColors,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onToggleSelect: () -> Unit,
     onOpen: () -> Unit,
     onRenameClick: (() -> Unit)?,
     onDuplicateClick: (() -> Unit)?,
@@ -719,6 +996,10 @@ private fun DraftListRow(
     var menuExpanded by remember { mutableStateOf(false) }
     var thumbBitmap by remember(draft.id, draft.coverPath, draft.coverTimeUs) {
         mutableStateOf<Bitmap?>(null)
+    }
+
+    LaunchedEffect(isSelectionMode) {
+        if (isSelectionMode) menuExpanded = false
     }
 
     LaunchedEffect(draft.id, draft.coverPath, draft.coverTimeUs) {
@@ -741,8 +1022,18 @@ private fun DraftListRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(colors.surface1)
-            .border(0.5.dp, colors.border, RoundedCornerShape(10.dp))
-            .clickable { onOpen() }
+            .border(
+                if (isSelectionMode && isSelected) 1.5.dp else 0.5.dp,
+                if (isSelectionMode && isSelected) colors.accent else colors.border,
+                RoundedCornerShape(10.dp)
+            )
+            .clickable {
+                if (isSelectionMode) {
+                    onToggleSelect()
+                } else {
+                    onOpen()
+                }
+            }
             .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -798,28 +1089,75 @@ private fun DraftListRow(
             )
         }
 
-        Box {
-            IconButton(
-                onClick = { menuExpanded = true },
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.MoreHoriz,
-                    contentDescription = "Draft options",
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(20.dp)
+        if (isSelectionMode) {
+            DraftSelectionCircleButton(
+                selected = isSelected,
+                colors = colors,
+                onClick = onToggleSelect
+            )
+        } else {
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreHoriz,
+                        contentDescription = "Draft options",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                DraftOptionsMenu(
+                    expanded = menuExpanded,
+                    draftTitle = draft.title,
+                    colors = colors,
+                    onDismiss = { menuExpanded = false },
+                    onRenameClick = onRenameClick,
+                    onDuplicateClick = onDuplicateClick,
+                    onDeleteClick = onDeleteClick
                 )
             }
+        }
+    }
+}
 
-            DraftOptionsMenu(
-                expanded = menuExpanded,
-                draftTitle = draft.title,
-                colors = colors,
-                onDismiss = { menuExpanded = false },
-                onRenameClick = onRenameClick,
-                onDuplicateClick = onDuplicateClick,
-                onDeleteClick = onDeleteClick
-            )
+@Composable
+private fun DraftSelectionCircleButton(
+    selected: Boolean,
+    colors: FlowCutColors,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(
+                    if (selected) colors.accent else Color.Black.copy(alpha = 0.45f)
+                )
+                .border(
+                    width = 1.5.dp,
+                    color = if (selected) Color.White else Color.White.copy(alpha = 0.9f),
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
         }
     }
 }

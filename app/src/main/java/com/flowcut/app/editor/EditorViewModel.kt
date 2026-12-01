@@ -4798,10 +4798,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteDraft(draftId: String) {
+        deleteDrafts(listOf(draftId))
+    }
+
+    fun deleteDrafts(draftIds: Collection<String>) {
+        val ids = draftIds.filter { it.isNotBlank() }.toSet()
+        if (ids.isEmpty()) return
         viewModelScope.launch {
-            val wasActive = _uiState.value.activeDraftId == draftId
-            val remaining = projectStore.deleteDraft(draftId)
-            if (wasActive) {
+            val includesFallbackCurrent = "__current__" in ids
+            val persistedIds = ids.filterNot { it == "__current__" }.toSet()
+            val activeId = _uiState.value.activeDraftId
+            val wasActiveDeleted = includesFallbackCurrent || (activeId != null && activeId in persistedIds)
+            val remaining = if (persistedIds.isNotEmpty()) {
+                projectStore.deleteDrafts(persistedIds)
+            } else {
+                projectStore.listDrafts()
+            }
+            if (wasActiveDeleted) {
                 val nextId = remaining.firstOrNull()?.id
                 val nextDraft = if (nextId != null) projectStore.loadDraft(nextId) else null
                 if (nextDraft != null) {
@@ -4829,7 +4842,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 _uiState.update { it.copy(savedDrafts = remaining) }
             }
-            showToast("Draft deleted")
+            val toastText = if (ids.size == 1) "Draft deleted" else "${ids.size} drafts deleted"
+            showToast(toastText)
         }
     }
 

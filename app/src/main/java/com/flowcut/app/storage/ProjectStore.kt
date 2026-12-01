@@ -842,13 +842,26 @@ class ProjectStore(private val context: Context) {
         }
     }
 
-    suspend fun deleteDraft(draftId: String): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
+    suspend fun deleteDraft(draftId: String): List<ProjectDraftSummary> =
+        deleteDrafts(listOf(draftId))
+
+    suspend fun deleteDrafts(draftIds: Collection<String>): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
+        val idsToDelete = draftIds.filter { it.isNotBlank() }.toSet()
+        if (idsToDelete.isEmpty()) return@withContext ioMutex.withLock { listDraftsLocked() }
         ioMutex.withLock {
             val index = ensureMigratedSync()
-            val file = draftFileFor(draftId)
-            if (file.exists()) file.delete()
-            val remaining = index.drafts.filterNot { it.id == draftId }.sortedByDescending { it.updatedAtMs }
-            val nextActive = if (index.activeDraftId == draftId) remaining.firstOrNull()?.id else index.activeDraftId
+            for (draftId in idsToDelete) {
+                val file = draftFileFor(draftId)
+                if (file.exists()) file.delete()
+            }
+            val remaining = index.drafts
+                .filterNot { it.id in idsToDelete }
+                .sortedByDescending { it.updatedAtMs }
+            val nextActive = if (index.activeDraftId in idsToDelete) {
+                remaining.firstOrNull()?.id
+            } else {
+                index.activeDraftId
+            }
             writeIndexSync(ProjectDraftIndex(activeDraftId = nextActive, drafts = remaining))
             if (remaining.isEmpty() && projectFile.exists()) {
                 projectFile.delete()
