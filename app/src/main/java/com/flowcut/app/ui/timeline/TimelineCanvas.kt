@@ -477,17 +477,18 @@ fun TimelineCanvas(
     val lowerRowStepPx = remember(density) { TimelineHitTester.LOWER_ROW_STEP_DP * density }
     val lower4RowsBottomPx = remember(density) { TimelineHitTester.LOWER_ZONE_BOTTOM_DP * density }
     val pipCollapsedLineHeightPx = remember(density) { TimelineHitTester.ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density }
+    val pipCollapsedStepPx = remember(density) { TimelineHitTester.ROW_D_PIP_COLLAPSED_STEP_DP * density }
     val pipExpandedLaneHeightPx = lowerRowHeightPx
     val pipExpandedLaneStepPx = lowerRowStepPx
     val pipExpandedTotalHeightPx = remember(density) { TimelineHitTester.ROW_D_PIP_EXPANDED_TOTAL_HEIGHT_DP * density }
     val soundBarHeightPx = remember(density) { TimelineHitTester.ROW_E_SOUND_BAR_HEIGHT_DP * density }
 
     val pinWidthPx = remember(density) { TimelineHitTester.PIN_WIDTH_DP * density }
-    val pinBodyHeightPx = remember(density) { 26f * density }
-    val pinTipHeightPx = remember(density) { 5f * density }
+    val pinBodyHeightPx = remember(density) { 28.5f * density }
+    val pinTipHeightPx = remember(density) { 5.5f * density }
     val pinHeightPx = remember(density) { TimelineHitTester.PIN_HEIGHT_DP * density }
-    val pinCornerRadiusPx = remember(density) { 4f * density }
-    val pinUnderlineStrokePx = remember(density) { 2f * density }
+    val pinCornerRadiusPx = remember(density) { 4.5f * density }
+    val pinUnderlineStrokePx = remember(density) { 2.5f * density }
     val whitePinSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val connectorTickStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val stackedCapStroke = remember(density) { Stroke(width = 1f * density) }
@@ -499,14 +500,14 @@ fun TimelineCanvas(
     val unselectedStroke = remember(density) { Stroke(width = 1f * density) }
     val playheadStrokeWidth = remember(density) { 2.5f * density }
 
-    val junctionBadgeSizePx = remember(density) { 18f * density }
+    val junctionBadgeSizePx = remember(density) { TimelineHitTester.JUNCTION_BOX_SIZE_DP * density }
     val junctionHalfBoxPx = remember(density) { junctionBadgeSizePx / 2f }
-    val junctionCornerRadius = remember(density) { CornerRadius(4f * density, 4f * density) }
+    val junctionCornerRadius = remember(density) { CornerRadius(4.5f * density, 4.5f * density) }
     val junctionBoxSize = remember(density) { Size(junctionBadgeSizePx, junctionBadgeSizePx) }
     val junctionBoxBorderStroke = remember(density) { Stroke(width = 1f * density) }
     val junctionSelectedBorderStroke = remember(density) { Stroke(width = 2f * density) }
-    val slashStrokeWidthPx = remember(density) { 1.5f * density }
-    val slashInsetPx = remember(density) { 4.5f * density }
+    val slashStrokeWidthPx = remember(density) { 1.6f * density }
+    val slashInsetPx = remember(density) { 5f * density }
     val junctionBowtiePath = remember { androidx.compose.ui.graphics.Path() }
 
     val whiteSelectionStroke = remember(density) { Stroke(width = 2f * density) }
@@ -515,7 +516,7 @@ fun TimelineCanvas(
     val handleWidthPx = remember(density) { 15f * density }
     val handleHeightPx = remember(density) { TimelineHitTester.TRIM_HANDLE_HEIGHT_DP * density }
     val chevronHalfWPx = remember(density) { 2.5f * density }
-    val chevronHalfHPx = remember(density) { 5.5f * density }
+    val chevronHalfHPx = remember(density) { 6f * density }
 
     // Pre-allocated colors
     val bgColor = remember { Color(0xFF141414) }
@@ -591,12 +592,12 @@ fun TimelineCanvas(
     }
     val clipLabelStyle = remember { TextStyle(fontSize = 9.sp, color = Color(0x99FFFFFF)) }
     val durationBadgeStyle = remember { TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
-    val rowBTextStyle = remember { TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold) }
+    val rowBTextStyle = remember { TextStyle(fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.SemiBold) }
     val rowBBadgeColor = remember { Color(0xCC3E2723) }
-    val rowBChevronStroke = remember(density) { Stroke(width = 1.4f * density, cap = StrokeCap.Round) }
-    val coverLabelStyle = remember { TextStyle(fontSize = 8.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium) }
-    val soundLabelStyle = remember { TextStyle(fontSize = 11.sp, color = Color(0xAAFFFFFF), fontWeight = FontWeight.Medium) }
-    val pipVolStyle = remember { TextStyle(fontSize = 9.sp, color = Color.White, fontWeight = FontWeight.Bold) }
+    val rowBChevronStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
+    val coverLabelStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium) }
+    val soundLabelStyle = remember { TextStyle(fontSize = 12.sp, color = Color(0xAAFFFFFF), fontWeight = FontWeight.Medium) }
+    val pipVolStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color.White, fontWeight = FontWeight.Bold) }
 
     val timeStringCache = remember { TimeStringCache(maxEntries = 200) }
     val secondOffsetCache = remember { SecondOffsetCache(maxSec = 600) }
@@ -609,14 +610,14 @@ fun TimelineCanvas(
     val editPencilPainter = rememberVectorPainter(Icons.Default.Edit)
     val whiteColorFilter = remember { ColorFilter.tint(Color.White) }
     val mutedColorFilter = remember { ColorFilter.tint(Color(0xFF8E8E93)) }
-    val muteIconSize = remember(density) { Size(15f * density, 15f * density) }
-    val editPencilIconSize = remember(density) { Size(9f * density, 9f * density) }
+    val muteIconSize = remember(density) { Size(18f * density, 18f * density) }
+    val editPencilIconSize = remember(density) { Size(10f * density, 10f * density) }
     val muteLabelStyle = remember {
         TextStyle(
-            fontSize = 6.8.sp,
+            fontSize = 7.8.sp,
             color = Color(0xCCFFFFFF),
             fontWeight = FontWeight.Normal,
-            lineHeight = 7.8.sp,
+            lineHeight = 9.2.sp,
             textAlign = TextAlign.Center
         )
     }
@@ -670,7 +671,7 @@ fun TimelineCanvas(
     val colorAudioTrackBg = remember { Color(0x14FFFFFF) }
     val colorSoundWaveformTick = remember { Color(0x66FFFFFF) }
     val audioWhiteSelectionStroke = remember { Stroke(width = 2f * density) }
-    val audioLabelStyle = remember { TextStyle(fontSize = 10.sp, color = Color(0xFF0F172A), fontWeight = FontWeight.Bold) }
+    val audioLabelStyle = remember { TextStyle(fontSize = 11.sp, color = Color(0xFF0F172A), fontWeight = FontWeight.Bold) }
     val audioCardPath = remember { Path() }
     val audioFadePath = remember { Path() }
     val audioLeftHandlePath = remember { Path() }
@@ -1031,7 +1032,8 @@ fun TimelineCanvas(
                             density = density,
                             zoomState = zoomState,
                             rowATopPx = rowATopPxOnDown,
-                            rowABottomPx = rowABottomPxOnDown
+                            rowABottomPx = rowABottomPxOnDown,
+                            selectedOverlayId = selectedOverlayId
                         )
                     } else null
 
@@ -1918,20 +1920,20 @@ fun TimelineCanvas(
         val isRowBOpen = currentPush > 0.001f
 
         val rowBTop = rowBTopPx
-        val currentBarH = 24f * density * currentPush
-        val currentBarTop = rowBTop + (rowBBarHeightPx - currentBarH) / 2f
+        val currentBarH = rowBBarHeightPx * currentPush
+        val currentBarTop = rowBTop
         val currentBarBottom = currentBarTop + currentBarH
         val rowBBottom = currentBarBottom
 
-        val rowCTop = (TimelineHitTester.ROW_C_TOP_STATE_A_DP + 32f * currentPush) * density
+        val rowCTop = (TimelineHitTester.ROW_C_TOP_STATE_A_DP + TimelineHitTester.ROW_C_PUSH_DELTA_DP * currentPush) * density
         val rowCBottom = rowCTop + (TimelineHitTester.MAIN_TRACK_HEIGHT_DP * density)
 
-        val rowDTop = (TimelineHitTester.ROW_D_TOP_STATE_A_DP + 32f * currentPush) * density
+        val rowDTop = (TimelineHitTester.ROW_D_TOP_STATE_A_DP + TimelineHitTester.ROW_C_PUSH_DELTA_DP * currentPush) * density
         val lowerRowHeightPx = lowerRowHeightPx
         val lowerRowStepPx = lowerRowStepPx
 
         val thinLinesBottomPx = if (activePipLaneCount > 0) {
-            rowDTop + (((activePipLaneCount - 1) * 7f + 3.5f) * density)
+            rowDTop + ((activePipLaneCount - 1) * pipCollapsedStepPx + pipCollapsedLineHeightPx)
         } else {
             rowDTop
         }
@@ -2262,8 +2264,8 @@ fun TimelineCanvas(
 
                 if (barW > 0f && (endX + handleWidthPx) >= -50f && (startX - handleWidthPx) <= size.width + 50f) {
                     val alpha = currentPush.coerceIn(0f, 1f)
-                    val barH = 24f * density * currentPush
-                    val barTop = rowBTop + (rowBBarHeightPx - barH) / 2f
+                    val barH = rowBBarHeightPx * currentPush
+                    val barTop = rowBTop
                     val barBottom = barTop + barH
                     val barR = 5f * density
 
@@ -2337,8 +2339,8 @@ fun TimelineCanvas(
                     // Crisp white < chevron centered inside left handle tab
                     val leftCenterX = startX - (handleWidthPx / 2f)
                     val barCenterY = barTop + barH / 2f
-                    val chevHalfW = 2.2f * density
-                    val chevHalfH = 4.2f * density
+                    val chevHalfW = 2.4f * density
+                    val chevHalfH = minOf(5f * density, barH * 0.25f)
                     rowBLeftChevronPath.reset()
                     rowBLeftChevronPath.moveTo(leftCenterX + chevHalfW, barCenterY - chevHalfH)
                     rowBLeftChevronPath.lineTo(leftCenterX - chevHalfW, barCenterY)
@@ -2355,11 +2357,11 @@ fun TimelineCanvas(
 
                     // 4. Compact dark-brown/charcoal rounded pill (Color(0xCC3E2723), 3.dp radius) at top-right (endX - badgeWidth - 4.dp)
                     val durStr = durationBadgeCache.get(selItem.durationUs)
-                    val badgeW = 38f * density
-                    val badgeH = 13f * density
-                    val badgeLeft = endX - badgeW - (4f * density)
-                    val badgeTop = barTop + (2f * density)
-                    if (badgeLeft > startX + (12f * density)) {
+                    val badgeW = 40f * density
+                    val badgeH = 15f * density
+                    val badgeLeft = endX - badgeW - (5f * density)
+                    val badgeTop = barTop + (barH - badgeH) / 2f
+                    if (barH >= 16f * density && badgeLeft > startX + (12f * density)) {
                         drawRoundRect(
                             color = rowBBadgeColor,
                             topLeft = Offset(badgeLeft, badgeTop),
@@ -2370,12 +2372,12 @@ fun TimelineCanvas(
                             textMeasurer = textMeasurer,
                             text = durStr,
                             x = badgeLeft + (4f * density),
-                            y = badgeTop + (1f * density),
+                            y = badgeTop + (1.5f * density),
                             style = durationBadgeStyle
                         )
                     }
 
-                    // 5. Text snippet at bottom-left (startX + 6.dp) in clean 10.sp white text
+                    // 5. Text snippet centered vertically on left (startX + 7.dp) in clean 11.sp white text
                     val previewSnippet = when (selItem.type) {
                         LayerType.FILTER -> filterPresetName(selItem.filterPresetId)
                         LayerType.EFFECT -> effectPresetName(selItem.effectPresetId)
@@ -2384,14 +2386,16 @@ fun TimelineCanvas(
                         LayerType.STICKER -> if (selItem.text.isNotBlank()) selItem.text else "Sticker"
                         else -> ""
                     }
-                    val snippetX = startX + (6f * density)
-                    drawTextSafe(
-                        textMeasurer = textMeasurer,
-                        text = previewSnippet,
-                        x = snippetX,
-                        y = barBottom - (13f * density),
-                        style = rowBTextStyle
-                    )
+                    if (barH >= 16f * density) {
+                        val snippetX = startX + (7f * density)
+                        drawTextSafe(
+                            textMeasurer = textMeasurer,
+                            text = previewSnippet,
+                            x = snippetX,
+                            y = barTop + (barH - (14f * density)) / 2f,
+                            style = rowBTextStyle
+                        )
+                    }
 
                     // 5. Keyframe Diamonds (◆) centered vertically inside Row B bar
                     if (selItem.keyframes.isNotEmpty()) {
@@ -2472,33 +2476,33 @@ fun TimelineCanvas(
                 drawPath(path = coverCardPath, color = colorCoverCardBg)
                 drawPath(path = coverCardPath, color = Color(0x33FFFFFF), style = unselectedStroke)
 
-                // Vector landscape icon: Sun + Mountains (centered in 42.dp x 42.dp card)
+                // Vector landscape icon: Sun + Mountains (scaled proportionally to coverW x coverH)
                 drawCircle(
                     color = Color(0xCCFFFFFF),
-                    radius = 2.2f * density,
-                    center = Offset(coverLeft + (13f * density), coverTop + (11.5f * density))
+                    radius = coverW * 0.055f,
+                    center = Offset(coverLeft + coverW * 0.31f, coverTop + coverH * 0.27f)
                 )
 
                 coverLandscapePath.reset()
-                coverLandscapePath.moveTo(coverLeft + (8f * density), coverTop + (23.5f * density))
-                coverLandscapePath.lineTo(coverLeft + (16.5f * density), coverTop + (14.5f * density))
-                coverLandscapePath.lineTo(coverLeft + (23f * density), coverTop + (20.5f * density))
-                coverLandscapePath.lineTo(coverLeft + (28.5f * density), coverTop + (15.5f * density))
-                coverLandscapePath.lineTo(coverLeft + (34f * density), coverTop + (23.5f * density))
+                coverLandscapePath.moveTo(coverLeft + coverW * 0.19f, coverTop + coverH * 0.56f)
+                coverLandscapePath.lineTo(coverLeft + coverW * 0.39f, coverTop + coverH * 0.35f)
+                coverLandscapePath.lineTo(coverLeft + coverW * 0.55f, coverTop + coverH * 0.49f)
+                coverLandscapePath.lineTo(coverLeft + coverW * 0.68f, coverTop + coverH * 0.37f)
+                coverLandscapePath.lineTo(coverLeft + coverW * 0.81f, coverTop + coverH * 0.56f)
                 coverLandscapePath.close()
                 drawPath(path = coverLandscapePath, color = Color(0x99FFFFFF))
             }
 
             // Cover Edit Pencil Badge: rememberVectorPainter(Icons.Default.Edit) inside dark bottom-right corner badge of Cover box
-            val pencilBadgeW = 14f * density
-            val pencilBadgeH = 14f * density
-            val pencilBadgeLeft = coverRight - pencilBadgeW - (2f * density)
-            val pencilBadgeTop = coverBottom - pencilBadgeH - (2f * density)
+            val pencilBadgeW = 15f * density
+            val pencilBadgeH = 15f * density
+            val pencilBadgeLeft = coverRight - pencilBadgeW - (2.5f * density)
+            val pencilBadgeTop = coverBottom - pencilBadgeH - (2.5f * density)
             drawRoundRect(
                 color = Color(0xCC121216),
                 topLeft = Offset(pencilBadgeLeft, pencilBadgeTop),
                 size = Size(pencilBadgeW, pencilBadgeH),
-                cornerRadius = CornerRadius(3f * density, 3f * density)
+                cornerRadius = CornerRadius(3.5f * density, 3.5f * density)
             )
 
             val pIconX = pencilBadgeLeft + (pencilBadgeW - editPencilIconSize.width) / 2f
@@ -2513,12 +2517,12 @@ fun TimelineCanvas(
             drawTextSafe(
                 textMeasurer = textMeasurer,
                 text = "Cover",
-                x = coverLeft + (4f * density),
-                y = coverBottom - (12.5f * density),
+                x = coverLeft + (4.5f * density),
+                y = coverBottom - (14f * density),
                 style = coverLabelStyle
             )
 
-            // Track Audio Mute Button (placed to the left of Cover card with 10.dp gap, same 42.dp height)
+            // Track Audio Mute Button (placed to the left of Cover card with 10.dp gap, unified Row C height)
             val muteBtnW = TimelineHitTester.MUTE_BTN_SIZE_DP * density
             val muteBtnH = TimelineHitTester.MUTE_BTN_SIZE_DP * density
             val muteBtnRight = coverLeft - (TimelineHitTester.MUTE_TO_COVER_GAP_DP * density)
@@ -2544,9 +2548,9 @@ fun TimelineCanvas(
                 style = muteBtnBorderStroke
             )
 
-            // Official Google Material Icons for Mute/Unmute centered cleanly inside 42.dp x 42.dp card
+            // Official Google Material Icons for Mute/Unmute centered cleanly inside Mute card
             val iconX = muteBtnLeft + (muteBtnW - muteIconSize.width) / 2f
-            val iconY = muteBtnTop + (5f * density)
+            val iconY = muteBtnTop + (7f * density)
             val activePainter = if (isMuted) volumeOffPainter else volumeUpPainter
             val activeFilter = if (isMuted) mutedColorFilter else whiteColorFilter
 
@@ -2563,7 +2567,7 @@ fun TimelineCanvas(
                 textMeasurer = textMeasurer,
                 text = muteLabelText,
                 x = muteLabelX,
-                y = iconY + muteIconSize.height + (2.5f * density),
+                y = iconY + muteIconSize.height + (3f * density),
                 style = muteLabelStyle,
                 maxLines = 2
             )
@@ -2717,8 +2721,8 @@ fun TimelineCanvas(
                     if (clipMediaPath.isNotEmpty()) {
                         val clipWave = waveformService.peek(clipMediaPath)
                         if (clipWave != null && clipWave.peaks.isNotEmpty()) {
-                            val waveBaseY = mainClipBottom - (2f * density)
-                            val maxWaveH = 14f * density
+                            val waveBaseY = mainClipBottom - (2.5f * density)
+                            val maxWaveH = 18f * density
                             val waveStepPx = 3f * density
                             val waveOriginX = leftX + (2f * density)
                             val waveEndX = minOf(rightX - (2f * density), size.width + waveStepPx)
@@ -3220,7 +3224,7 @@ fun TimelineCanvas(
                         textMeasurer = textMeasurer,
                         text = label,
                         x = sX + (8f * density),
-                        y = laneTop + (5f * density),
+                        y = laneTop + (lowerRowHeightPx - (14f * density)) / 2f,
                         style = audioLabelStyle
                     )
                 }
@@ -3310,10 +3314,11 @@ fun TimelineCanvas(
                 }
             }
         } else {
-            // Collapsed states (S0, S3, S4):
-            // 1. Thin yellow/gold PIP indicator lines (3.5.dp thick, 7.dp step)
+            // Collapsed states (S0, S3, S4, S7):
+            // 1. Yellow/gold PIP indicator bars (ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP tall, ROW_D_PIP_COLLAPSED_STEP_DP step)
+            val pipLineRadiusPx = pipCollapsedLineHeightPx / 2f
             for (lane in 0 until activePipLaneCount) {
-                val lineY = rowDTop + (lane * 7f * density)
+                val lineY = rowDTop + (lane * pipCollapsedStepPx)
                 for (itemIdx in overlayItems.indices) {
                     val item = overlayItems[itemIdx]
                     if (item.type != LayerType.VIDEO && item.type != LayerType.IMAGE) continue
@@ -3326,10 +3331,10 @@ fun TimelineCanvas(
                             left = sX,
                             top = lineY,
                             right = eX,
-                            bottom = lineY + (3.5f * density),
+                            bottom = lineY + pipCollapsedLineHeightPx,
                             roundLeft = true,
                             roundRight = true,
-                            radius = 1.75f * density
+                            radius = pipLineRadiusPx
                         )
                         drawPath(path = pipThinLinePath, color = colorPipAmberGold)
                     }
@@ -3361,15 +3366,16 @@ fun TimelineCanvas(
                     drawPath(path = soundBarPath, color = colorSoundBarBg)
                     drawPath(path = soundBarPath, color = Color(0x26FFFFFF), style = unselectedStroke)
 
-                    // When NO audio items exist: show "♪ Sound collection" placeholder label
+                    // When NO audio items exist: show "♪ Sound collection" placeholder label centered vertically
                     if (!hasAudioItems) {
                         val visibleTextX = maxOf(soundBarLeft + (10f * density), 16f * density)
                         if (visibleTextX < soundBarRight - (40f * density)) {
+                            val soundBarH = soundBarBottom - soundBarTop
                             drawTextSafe(
                                 textMeasurer = textMeasurer,
                                 text = "♪ Sound collection",
                                 x = visibleTextX,
-                                y = soundBarTop + (4.5f * density),
+                                y = soundBarTop + (soundBarH - (16f * density)) / 2f,
                                 style = soundLabelStyle
                             )
                         }
@@ -3409,11 +3415,11 @@ fun TimelineCanvas(
                                         tickH = maxOf(minBarH, peakVal * maxBarH)
                                     } else {
                                         tickH = when (tickIdx % 5) {
-                                            0 -> 10f * density
-                                            1 -> 6f * density
-                                            2 -> 13f * density
-                                            3 -> 7f * density
-                                            else -> 11f * density
+                                            0 -> maxBarH * 0.62f
+                                            1 -> maxBarH * 0.36f
+                                            2 -> maxBarH * 0.85f
+                                            3 -> maxBarH * 0.44f
+                                            else -> maxBarH * 0.70f
                                         }
                                     }
                                     drawLine(
@@ -3482,7 +3488,7 @@ fun TimelineCanvas(
 
         val plusCenterX = (addBtnLeft + addBtnRight) / 2f
         val plusCenterY = (addBtnTop + addBtnBottom) / 2f
-        val plusHalfSize = 5f * density
+        val plusHalfSize = 6f * density
         addPlusPath.reset()
         addPlusPath.moveTo(plusCenterX - plusHalfSize, plusCenterY)
         addPlusPath.lineTo(plusCenterX + plusHalfSize, plusCenterY)

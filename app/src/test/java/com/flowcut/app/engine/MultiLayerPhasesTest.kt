@@ -123,9 +123,10 @@ class MultiLayerPhasesTest {
         )
         assertEquals(TimelineSelection.OverlaySelected("p1"), separateHit)
 
-        // Two genuinely stacked pins 5dp apart (<= 8dp): tapping must open OverlappingPinsClicked
+        // Two genuinely stacked pins 5dp apart (<= 8dp):
+        // 1st tap (none selected) must select ONLY the front-most pin (p3, highest zIndex)
         val p3 = OverlayItem(id = "p3", type = LayerType.STICKER, laneIndex = 0, startUs = 1_100_000L, endUs = 2_100_000L, zIndex = 3)
-        val stackedHit = TimelineHitTester.hitTestRowAPins(
+        val firstTapHit = TimelineHitTester.hitTestRowAPins(
             tapX = x1,
             tapY = tapY,
             overlayItems = listOf(p1, p3),
@@ -134,10 +135,89 @@ class MultiLayerPhasesTest {
             density = density,
             zoomState = zoom,
             rowATopPx = rowATopPx,
-            rowABottomPx = rowABottomPx
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = null
         )
-        assertTrue(stackedHit is TimelineSelection.OverlappingPinsClicked)
-        assertEquals(listOf("p1", "p3"), (stackedHit as TimelineSelection.OverlappingPinsClicked).itemIds)
+        assertEquals(TimelineSelection.OverlaySelected("p3"), firstTapHit)
+
+        // Tapping while an unrelated pin outside the cluster is selected must still select front-most pin first
+        val unrelatedSelectedHit = TimelineHitTester.hitTestRowAPins(
+            tapX = x1,
+            tapY = tapY,
+            overlayItems = listOf(p1, p3, p2),
+            playheadUs = playheadUs,
+            halfWidthPx = halfWidthPx,
+            density = density,
+            zoomState = zoom,
+            rowATopPx = rowATopPx,
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = "p2"
+        )
+        assertEquals(TimelineSelection.OverlaySelected("p3"), unrelatedSelectedHit)
+
+        // 2nd tap on the already-selected front pin box must open OverlappingPinsClicked
+        val secondTapHit = TimelineHitTester.hitTestRowAPins(
+            tapX = x1,
+            tapY = tapY,
+            overlayItems = listOf(p1, p3),
+            playheadUs = playheadUs,
+            halfWidthPx = halfWidthPx,
+            density = density,
+            zoomState = zoom,
+            rowATopPx = rowATopPx,
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = "p3"
+        )
+        assertTrue(secondTapHit is TimelineSelection.OverlappingPinsClicked)
+        assertEquals(listOf("p1", "p3"), (secondTapHit as TimelineSelection.OverlappingPinsClicked).itemIds)
+
+        // Tapping again after selecting the underlying pin (p1) via the selection box must also reopen OverlappingPinsClicked
+        val underlyingSelectedTapHit = TimelineHitTester.hitTestRowAPins(
+            tapX = x1,
+            tapY = tapY,
+            overlayItems = listOf(p1, p3),
+            playheadUs = playheadUs,
+            halfWidthPx = halfWidthPx,
+            density = density,
+            zoomState = zoom,
+            rowATopPx = rowATopPx,
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = "p1"
+        )
+        assertTrue(underlyingSelectedTapHit is TimelineSelection.OverlappingPinsClicked)
+        assertEquals(listOf("p1", "p3"), (underlyingSelectedTapHit as TimelineSelection.OverlappingPinsClicked).itemIds)
+
+        // Equal zIndex tie-break must pick the later overlay item (matching TimelineCanvas visual front)
+        val sameZ1 = OverlayItem(id = "sz1", type = LayerType.TEXT, laneIndex = 0, startUs = 1_000_000L, endUs = 2_000_000L, zIndex = 5)
+        val sameZ2 = OverlayItem(id = "sz2", type = LayerType.FILTER, laneIndex = 0, startUs = 1_050_000L, endUs = 2_050_000L, zIndex = 5)
+        val tieBreakFirstTap = TimelineHitTester.hitTestRowAPins(
+            tapX = x1,
+            tapY = tapY,
+            overlayItems = listOf(sameZ1, sameZ2),
+            playheadUs = playheadUs,
+            halfWidthPx = halfWidthPx,
+            density = density,
+            zoomState = zoom,
+            rowATopPx = rowATopPx,
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = null
+        )
+        assertEquals(TimelineSelection.OverlaySelected("sz2"), tieBreakFirstTap)
+
+        // Single non-overlapping pin tapped a 2nd time while selected must remain OverlaySelected (never open selection box)
+        val singleSelectedSecondTap = TimelineHitTester.hitTestRowAPins(
+            tapX = x1,
+            tapY = tapY,
+            overlayItems = listOf(p1),
+            playheadUs = playheadUs,
+            halfWidthPx = halfWidthPx,
+            density = density,
+            zoomState = zoom,
+            rowATopPx = rowATopPx,
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = "p1"
+        )
+        assertEquals(TimelineSelection.OverlaySelected("p1"), singleSelectedSecondTap)
     }
 
     @Test

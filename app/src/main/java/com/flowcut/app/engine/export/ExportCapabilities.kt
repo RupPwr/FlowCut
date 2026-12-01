@@ -24,11 +24,27 @@ class ExportCapabilities(
         val supportedLevel: Int = 0
     )
 
+    data class EncoderCandidateInfo(
+        val choice: Choice,
+        val sizeSupported: Boolean,
+        val sizeAndRateSupported: Boolean
+    )
+
     companion object {
+        private const val SOFTWARE_MAX_AVC_BPS = 45_000_000
+        private const val SOFTWARE_MAX_HEVC_BPS = 35_000_000
+
         /**
-         * Pure-Kotlin rule: >1080p area (2,073,600 px) or >30 FPS requires hardware acceleration.
+         * Software encoding fallback is always permitted when hardware encoding is unavailable,
+         * so no resolution/FPS preset (including 4K 60 FPS) is ever hard-blocked.
          */
-        fun isHardwareRequired(spec: OutputSpec): Boolean {
+        fun isHardwareRequired(spec: OutputSpec): Boolean = false
+
+        /**
+         * Advisory heuristic: >1080p area (2,073,600 px) or >30 FPS strongly prefers
+         * hardware acceleration for speed, while still allowing software encoding fallback.
+         */
+        fun isHardwarePreferred(spec: OutputSpec): Boolean {
             val base = spec.size()
             val pixelArea = base.w.toLong() * base.h
             return pixelArea > 2_073_600L || spec.fps > 30
@@ -43,20 +59,71 @@ class ExportCapabilities(
             return bps.coerceIn(lower, upper)
         }
 
+        /**
+         * Computes a safe, memory-efficient target bitrate for the chosen encoder.
+         * Software encoders use a conservative upper cap so 4K60 encodes stay crisp
+         * without exhausting RAM or triggering codec configure failures.
+         */
+        fun effectiveBitrateBps(spec: OutputSpec, c: Choice, requestedBps: Int): Int {
+            val target = if (c.hardware) {
+                requestedBps
+            } else {
+                val swCap = if (spec.codec == OutCodec.HEVC) SOFTWARE_MAX_HEVC_BPS else SOFTWARE_MAX_AVC_BPS
+                minOf(requestedBps, swCap)
+            }
+            return clampBitrate(target, c.minBps, c.maxBps)
+        }
+
+        /**
+         * Pure-Kotlin tiered encoder ranking:
+         * 0. Hardware + size & rate supported (ideal real-time HW)
+         * 1. Hardware + size supported (offline frame-by-frame HW)
+         * 2. Software + size & rate supported (when allowSoftware = true)
+         * 3. Software + size supported (offline SW)
+         * 4. Software best-effort (when allowSoftware = true, even if conservative
+         *    VideoCapabilities under-reports 4K60 offline encoding)
+         */
+        fun rankCandidates(
+            candidates: List<EncoderCandidateInfo>,
+            allowSoftware: Boolean
+        ): List<Choice> {
+            val tiered = mutableListOf<Pair<Int, Choice>>()
+            for (item in candidates) {
+                val hw = item.choice.hardware
+                if (!hw && !allowSoftware) continue
+                val tier = when {
+                    hw && item.sizeSupported && item.sizeAndRateSupported -> 0
+                    hw && item.sizeSupported -> 1
+                    !hw && item.sizeSupported && item.sizeAndRateSupported -> 2
+                    !hw && item.sizeSupported -> 3
+                    !hw -> 4
+                    else -> continue // Never violate hardware silicon max-dimension limits
+                }
+                tiered.add(tier to item.choice)
+            }
+            return tiered.sortedBy { it.first }.map { it.second }
+        }
+
         fun buildVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
             val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val safeBps = effectiveBitrateBps(spec, c, bps)
             return MediaFormat.createVideoFormat(mime, c.width, c.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, clampBitrate(bps, c.minBps, c.maxBps))
+                setInteger(MediaFormat.KEY_BIT_RATE, safeBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 if (c.supportsVbr) {
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
-                if (c.supportedProfile > 0 && c.supportedLevel > 0) {
+                // Only pin profile/level on hardware encoders; let software encoders auto-select
+                // a compatible profile/level for high resolutions like 4K 60 FPS.
+                if (c.hardware && c.supportedProfile > 0 && c.supportedLevel > 0) {
                     setInteger(MediaFormat.KEY_PROFILE, c.supportedProfile)
                     setInteger(MediaFormat.KEY_LEVEL, c.supportedLevel)
                 }
@@ -65,25 +132,43 @@ class ExportCapabilities(
 
         fun buildMinimalVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
             val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val safeBps = effectiveBitrateBps(spec, c, bps)
             return MediaFormat.createVideoFormat(mime, c.width, c.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, clampBitrate(bps, c.minBps, c.maxBps))
+                setInteger(MediaFormat.KEY_BIT_RATE, safeBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
         }
     }
 
-    fun find(spec: OutputSpec, allowSoftware: Boolean = true): Choice? {
+    fun find(spec: OutputSpec, allowSoftware: Boolean = true): Choice? =
+        findAll(spec, allowSoftware).firstOrNull()
+
+    /**
+     * Returns true if at least one hardware encoder can handle [spec] (in either AVC or HEVC).
+     * Used purely for informational hints in UI without ever blocking export.
+     */
+    fun hasHardwareEncoder(spec: OutputSpec): Boolean {
+        val primary = find(spec, allowSoftware = false)
+        if (primary != null && primary.hardware) return true
+        val altCodec = if (spec.codec == OutCodec.AVC) OutCodec.HEVC else OutCodec.AVC
+        val alternate = find(spec.copy(codec = altCodec), allowSoftware = false)
+        return alternate != null && alternate.hardware
+    }
+
+    /**
+     * Returns all viable encoders for [spec] in priority order (Hardware first, then Software).
+     */
+    fun findAll(spec: OutputSpec, allowSoftware: Boolean = true): List<Choice> {
         val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
-        val needHardware = isHardwareRequired(spec)
         val desiredProfile = if (spec.codec == OutCodec.AVC) {
             MediaCodecInfo.CodecProfileLevel.AVCProfileMain
         } else {
             MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
         }
 
-        var softwareFallback: Choice? = null
+        val candidates = mutableListOf<EncoderCandidateInfo>()
 
         for (info in encoders) {
             if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
@@ -93,7 +178,7 @@ class ExportCapabilities(
                 !info.name.startsWith("omx.google.", ignoreCase = true) &&
                         !info.name.startsWith("c2.android.", ignoreCase = true)
             }
-            if (!hw && (!allowSoftware || needHardware)) continue
+            if (!hw && !allowSoftware) continue
 
             val caps = try {
                 info.getCapabilitiesForType(mime)
@@ -113,8 +198,20 @@ class ExportCapabilities(
             val alignH = vc.heightAlignment.coerceAtLeast(2)
             val size = spec.size(alignW, alignH)
 
-            if (!vc.isSizeSupported(size.w, size.h)) continue
-            if (!vc.areSizeAndRateSupported(size.w, size.h, spec.fps.toDouble())) continue
+            val sizeSupported = try {
+                vc.isSizeSupported(size.w, size.h)
+            } catch (_: Throwable) {
+                false
+            }
+            val sizeAndRateSupported = if (sizeSupported) {
+                try {
+                    vc.areSizeAndRateSupported(size.w, size.h, spec.fps.toDouble())
+                } catch (_: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
 
             val range = vc.bitrateRange
             val minBps = range?.lower ?: 200_000
@@ -137,7 +234,7 @@ class ExportCapabilities(
                 }
             } catch (_: Throwable) {}
 
-            val candidate = Choice(
+            val choice = Choice(
                 codecName = info.name,
                 hardware = hw,
                 width = size.w,
@@ -148,13 +245,15 @@ class ExportCapabilities(
                 supportedProfile = matchedProfile,
                 supportedLevel = maxLevelForProfile
             )
-            if (hw) {
-                return candidate
-            } else if (softwareFallback == null) {
-                softwareFallback = candidate
-            }
+            candidates.add(
+                EncoderCandidateInfo(
+                    choice = choice,
+                    sizeSupported = sizeSupported,
+                    sizeAndRateSupported = sizeAndRateSupported
+                )
+            )
         }
-        return softwareFallback
+        return rankCandidates(candidates, allowSoftware)
     }
 
     fun dumpSupportedSummary(): String {

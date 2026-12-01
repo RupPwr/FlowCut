@@ -1964,21 +1964,14 @@ fun FilterSheet(
     var currentIntensity by remember(clip.id) {
         mutableFloatStateOf(if (originalClipFilter.filterIntensity in 0.01f..1.0f) originalClipFilter.filterIntensity else 0.80f)
     }
-    var isApplyToAll by remember { mutableStateOf(false) }
     var isCommitted by remember { mutableStateOf(false) }
 
-    fun applyLive(presetId: Int, intensity: Float, toAll: Boolean) {
-        if (toAll) {
-            for (c in snapshotHolder.current.project.clips) {
-                PreviewRenderer.setClipFilter(c.id, presetId, intensity)
-            }
-        } else {
-            for ((id, orig) in originalAllStates) {
-                if (id == clip.id) {
-                    PreviewRenderer.setClipFilter(id, presetId, intensity)
-                } else {
-                    PreviewRenderer.setClipFilter(id, orig.filterPresetId, orig.filterIntensity)
-                }
+    fun applyLive(presetId: Int, intensity: Float) {
+        for ((id, orig) in originalAllStates) {
+            if (id == clip.id) {
+                PreviewRenderer.setClipFilter(id, presetId, intensity)
+            } else {
+                PreviewRenderer.setClipFilter(id, orig.filterPresetId, orig.filterIntensity)
             }
         }
         previewRenderer.requestRender()
@@ -1997,11 +1990,7 @@ fun FilterSheet(
     val handleDone = {
         isCommitted = true
         PreviewRenderer.clearLiveFilterOverride()
-        if (isApplyToAll) {
-            onCommitApplyAllFilter(selectedPresetId, currentIntensity)
-        } else {
-            onCommitSingleFilter(targetClipIndex, selectedPresetId, currentIntensity)
-        }
+        onCommitSingleFilter(targetClipIndex, selectedPresetId, currentIntensity)
         onDismiss()
     }
 
@@ -2071,48 +2060,16 @@ fun FilterSheet(
                     )
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                IconButton(
+                    onClick = handleDone,
+                    modifier = Modifier.size(34.dp)
                 ) {
-                    Surface(
-                        onClick = {
-                            isApplyToAll = !isApplyToAll
-                            applyLive(selectedPresetId, currentIntensity, isApplyToAll)
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (isApplyToAll) PINK_RED_ACCENT else DARK_CARD_BG,
-                        border = BorderStroke(
-                            0.5.dp,
-                            if (isApplyToAll) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                        ),
-                        modifier = Modifier.height(26.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 9.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Apply to All",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = PINK_RED_ACCENT,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 
@@ -2135,7 +2092,7 @@ fun FilterSheet(
                         isSelected = preset.id == selectedPresetId,
                         onClick = {
                             selectedPresetId = preset.id
-                            applyLive(preset.id, currentIntensity, isApplyToAll)
+                            applyLive(preset.id, currentIntensity)
                         }
                     )
                 }

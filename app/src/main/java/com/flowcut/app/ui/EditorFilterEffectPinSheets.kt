@@ -382,7 +382,7 @@ internal fun FilterPinLayerSheet(
                 .fillMaxSize()
                 .padding(top = 6.dp, bottom = 8.dp)
         ) {
-            // Compact Top Header Row (Cancel, Title, Apply to All, Done)
+            // Compact Top Header Row (Cancel, Title, Done)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -424,49 +424,16 @@ internal fun FilterPinLayerSheet(
                     )
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                IconButton(
+                    onClick = handleDone,
+                    modifier = Modifier.size(34.dp)
                 ) {
-                    Surface(
-                        onClick = {
-                            val curId = activeId ?: resolvedViewModel?.uiState?.value?.selectedOverlayId
-                            if (curId != null) {
-                                resolvedViewModel?.applyFilterLayerToAll(curId)
-                                previewRenderer.requestRender()
-                                onWakeFrameDriver()
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        color = DARK_CARD_BG,
-                        border = BorderStroke(0.5.dp, DARK_SURFACE_BORDER),
-                        modifier = Modifier.height(26.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(horizontal = 9.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Apply to All",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = PINK_RED_ACCENT,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 

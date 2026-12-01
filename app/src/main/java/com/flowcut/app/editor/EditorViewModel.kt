@@ -4760,6 +4760,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(currentScreen = screen) }
     }
 
+    fun saveDraftAndExitToHome() {
+        autoSaveJob?.cancel()
+        pause()
+        viewModelScope.launch {
+            try {
+                persistActiveDraftNow()
+            } finally {
+                _uiState.update { it.copy(currentScreen = AppScreen.HOME) }
+            }
+        }
+    }
+
     fun openDraft(draftId: String) {
         if (isNewerProjectBlocked) {
             showToast("Project was created with a newer version of FlowCut")

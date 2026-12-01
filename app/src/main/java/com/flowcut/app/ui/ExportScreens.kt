@@ -68,7 +68,6 @@ import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
 import com.flowcut.app.engine.export.Quality
-import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.shared.ExportState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -86,9 +85,7 @@ fun ExportConfigSheet(
     onStartExport: (resolution: Int, fps: Int, bitrateBps: Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
     val capabilities = remember { ExportCapabilities() }
-    val sessionGuard = remember(context) { SessionGuard(context) }
 
     val resolutionOptions = remember {
         listOf(
@@ -152,17 +149,8 @@ fun ExportConfigSheet(
     }
     val bitrateMbps = targetBitrateBps / 1_000_000f
 
-    val isCrashExcluded = remember(candidateSpec) {
-        sessionGuard.isExcluded(candidateSpec.key())
-    }
-    val choice = remember(candidateSpec) {
-        capabilities.find(candidateSpec, allowSoftware = true)
-    }
-    val isSupported = choice != null && !isCrashExcluded
-    val unsupportedReason = when {
-        isCrashExcluded -> "Excluded due to crash"
-        choice == null -> if (ExportCapabilities.isHardwareRequired(candidateSpec)) "Hardware unsupported" else "Encoder unsupported"
-        else -> null
+    val usesSoftwareFallback = remember(candidateSpec) {
+        !capabilities.hasHardwareEncoder(candidateSpec)
     }
 
     val estimatedSizeBytes = remember(targetBitrateBps, totalDurationMs) {
@@ -215,11 +203,9 @@ fun ExportConfigSheet(
 
                 FlowCutGradientButton(
                     onClick = {
-                        if (isSupported) {
-                            onStartExport(currentResolution, currentFps, targetBitrateBps)
-                        }
+                        onStartExport(currentResolution, currentFps, targetBitrateBps)
                     },
-                    enabled = isSupported,
+                    enabled = true,
                     modifier = Modifier.height(32.dp),
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
@@ -227,13 +213,13 @@ fun ExportConfigSheet(
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Export",
-                        tint = if (isSupported) Color.White else Color.White.copy(alpha = 0.38f),
+                        tint = Color.White,
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = "Export",
-                        color = if (isSupported) Color.White else Color.White.copy(alpha = 0.38f),
+                        color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -283,18 +269,10 @@ fun ExportConfigSheet(
                     ) {
                         resolutionOptions.forEachIndexed { idx, pair ->
                             val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 4)
-                            val testSpec = OutputSpec(exportAspect, pair.first, currentFps, currentQuality, OutCodec.AVC)
-                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                            val isOptSupported = optChoice != null && !isOptExcluded
 
                             Text(
                                 text = pair.second,
-                                color = when {
-                                    isSelected -> Color.White
-                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                    else -> Color.White.copy(alpha = 0.6f)
-                                },
+                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
                                 fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
@@ -338,18 +316,10 @@ fun ExportConfigSheet(
                     ) {
                         fpsOptions.forEachIndexed { idx, fpsVal ->
                             val isSelected = idx == fpsIndex.roundToInt().coerceIn(0, 4)
-                            val testSpec = OutputSpec(exportAspect, currentResolution, fpsVal, currentQuality, OutCodec.AVC)
-                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                            val isOptSupported = optChoice != null && !isOptExcluded
 
                             Text(
                                 text = "$fpsVal",
-                                color = when {
-                                    isSelected -> Color.White
-                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                    else -> Color.White.copy(alpha = 0.6f)
-                                },
+                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
                                 fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
@@ -393,18 +363,10 @@ fun ExportConfigSheet(
                     ) {
                         qualityOptions.forEachIndexed { idx, qPair ->
                             val isSelected = idx == qualityIndex.roundToInt().coerceIn(0, 4)
-                            val testSpec = OutputSpec(exportAspect, currentResolution, currentFps, qPair.first, OutCodec.AVC)
-                            val isOptExcluded = sessionGuard.isExcluded(testSpec.key())
-                            val optChoice = capabilities.find(testSpec, allowSoftware = true)
-                            val isOptSupported = optChoice != null && !isOptExcluded
 
                             Text(
                                 text = qPair.second,
-                                color = when {
-                                    isSelected -> Color.White
-                                    !isOptSupported -> Color.White.copy(alpha = 0.38f)
-                                    else -> Color.White.copy(alpha = 0.6f)
-                                },
+                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
                                 fontSize = 10.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                             )
@@ -412,30 +374,19 @@ fun ExportConfigSheet(
                     }
                 }
 
-                // Compact inline warning when selected configuration is unsupported or crash-excluded
-                if (!isSupported && unsupportedReason != null) {
-                    Row(
+                // Calm informational note when device hardware encoder isn't available for this preset
+                if (usesSoftwareFallback) {
+                    Text(
+                        text = "Software encoding will be used (may take longer)",
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Normal,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Warning,
-                            contentDescription = "Warning",
-                            tint = Color(0xFFFF453A),
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "$unsupportedReason for ${currentResolution}p @ ${currentFps}fps",
-                            color = Color(0xFFFF8B8B),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1
-                        )
-                    }
+                            .padding(top = 2.dp)
+                    )
                 }
 
                 // Compact plain-text export details (Duration & Estimated Size) with no box or background

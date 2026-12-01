@@ -57,35 +57,38 @@ sealed interface TimelineSelection {
  */
 object TimelineHitTester {
 
-    const val TIMELINE_TOTAL_HEIGHT_DP = 236f
+    const val TIMELINE_TOTAL_HEIGHT_DP = 260f
     const val JUNCTION_BOX_SIZE_DP = 20f
-    const val JUNCTION_TOUCH_TARGET_DP = 20f
+    const val JUNCTION_TOUCH_TARGET_DP = 22f
     const val RULER_HEIGHT_DP = 20f
-    const val RULER_TOP_HEIGHT_DP = 16f
+    const val RULER_TOP_HEIGHT_DP = 18f
 
-    // Row A: Pins Band + duration underlines: 18.dp .. 54.dp (Pins occupy 18..49dp, duration lines at 52..54dp)
-    const val ROW_A_TOP_DP = 18f
-    const val ROW_A_BOTTOM_DP = 54f
-    const val ROW_A_PINS_HEIGHT_DP = 36f
-    const val ROW_A_BOTTOM_CLOSED_DP = 54f
-    const val ROW_A_BOTTOM_OPEN_DP = 54f
-    const val ROW_A_PIN_BOTTOM_DP = 49f
-    const val ROW_A_UNDERLINE_TOP_DP = 52f
-    const val ROW_A_UNDERLINE_BOTTOM_DP = 54f
+    // Row A: Pins Band + duration underlines: 20.dp .. 60.dp (Pins occupy 20..56dp, duration lines at 57.5..60dp)
+    const val ROW_A_TOP_DP = 20f
+    const val ROW_A_BOTTOM_DP = 60f
+    const val ROW_A_PINS_HEIGHT_DP = 40f
+    const val ROW_A_BOTTOM_CLOSED_DP = 60f
+    const val ROW_A_BOTTOM_OPEN_DP = 60f
+    const val ROW_A_PIN_BOTTOM_DP = 56f
+    const val ROW_A_UNDERLINE_TOP_DP = 57.5f
+    const val ROW_A_UNDERLINE_BOTTOM_DP = 60f
 
-    // Row B: Selected Active Pin Bar with < > handles: 60.dp .. 84.dp (24.dp tall)
-    const val ROW_B_TOP_DP = 60f
-    const val ROW_B_BAR_HEIGHT_DP = 24f
-    const val ROW_B_BOTTOM_DP = 84f
+    // Row B: Selected Active Pin Bar with < > handles: 66.dp .. 96.dp (30.dp tall)
+    const val ROW_B_TOP_DP = 66f
+    const val ROW_B_BAR_HEIGHT_DP = 30f
+    const val ROW_B_BOTTOM_DP = 96f
 
-    // Row C: Main Video Track (42.dp tall)
-    // State A (No Upper Pin Selected): 70.dp .. 112.dp
-    // State B (Upper Pin Selected): 102.dp .. 144.dp
-    const val MAIN_TRACK_HEIGHT_DP = 42f
-    const val ROW_C_TOP_STATE_A_DP = 70f
-    const val ROW_C_BOTTOM_STATE_A_DP = 112f
-    const val ROW_C_TOP_STATE_B_DP = 102f
-    const val ROW_C_BOTTOM_STATE_B_DP = 144f
+    // Row C: Main Video Track (52.dp tall)
+    // Symmetrical 6.dp vertical rhythm above and below Row C:
+    // State A (No Upper Pin Selected): Row A (20..60) -> 6.dp gap -> Row C (66..118) -> 6.dp gap -> Row D (124..260)
+    // State B (Upper Pin Selected):    Row A (20..60) -> 6.dp gap -> Row B (66..96) -> 6.dp gap -> Row C (102..154) -> 6.dp gap -> Row D (160..)
+    const val MAIN_TRACK_HEIGHT_DP = 52f
+    const val ROW_INTER_TRACK_GAP_DP = 6f
+    const val ROW_C_TOP_STATE_A_DP = ROW_A_BOTTOM_DP + ROW_INTER_TRACK_GAP_DP // 66f
+    const val ROW_C_BOTTOM_STATE_A_DP = ROW_C_TOP_STATE_A_DP + MAIN_TRACK_HEIGHT_DP // 118f
+    const val ROW_C_TOP_STATE_B_DP = ROW_B_BOTTOM_DP + ROW_INTER_TRACK_GAP_DP // 102f
+    const val ROW_C_BOTTOM_STATE_B_DP = ROW_C_TOP_STATE_B_DP + MAIN_TRACK_HEIGHT_DP // 154f
+    const val ROW_C_PUSH_DELTA_DP = ROW_C_TOP_STATE_B_DP - ROW_C_TOP_STATE_A_DP // 36f
 
     // Backwards-compatible constants
     const val ROW_C_TOP_DP = ROW_C_TOP_STATE_A_DP
@@ -104,34 +107,34 @@ object TimelineHitTester {
     fun rowCBottomDp(isUpperPinLayerSelected: Boolean): Float =
         if (isUpperPinLayerSelected) ROW_C_BOTTOM_STATE_B_DP else ROW_C_BOTTOM_STATE_A_DP
 
-    // Lower Zone / Row D (PIP & Audio Zone)
-    // State A: 118.dp .. 230.dp
-    // State B: 150.dp .. 176.dp
-    const val ROW_D_TOP_STATE_A_DP = 118f
-    const val ROW_D_TOP_STATE_B_DP = 150f
+    // Lower Zone / Row D (PIP & Audio Zone — 4 rows filling 124..255.dp inside 260.dp timeline)
+    // State A: 124.dp .. 260.dp (4 rows of 29.dp + 5.dp gaps -> last row bottom at 255.dp, 5.dp bottom margin)
+    // State B: 160.dp .. 203.dp (4 collapsed PIP bars: 7.dp tall, 12.dp step)
+    const val ROW_D_TOP_STATE_A_DP = ROW_C_BOTTOM_STATE_A_DP + ROW_INTER_TRACK_GAP_DP // 124f
+    const val ROW_D_TOP_STATE_B_DP = ROW_C_BOTTOM_STATE_B_DP + ROW_INTER_TRACK_GAP_DP // 160f
     const val ROW_D_TOP_DP = ROW_D_TOP_STATE_A_DP
     const val ROW_D_TOP_MARGIN_DP = 4f
 
     fun rowDTopDp(isUpperPinLayerSelected: Boolean): Float =
         if (isUpperPinLayerSelected) ROW_D_TOP_STATE_B_DP else ROW_D_TOP_STATE_A_DP
 
-    const val LOWER_ROW_HEIGHT_DP = 24f
-    const val LOWER_ROW_GAP_DP = 4f
-    const val LOWER_ROW_STEP_DP = 28f // 24f + 4f
-    const val LOWER_4_ROWS_TOTAL_HEIGHT_DP = 112f
-    const val LOWER_ZONE_BOTTOM_DP = 230f // 118f + 112f = 230f
+    const val LOWER_ROW_HEIGHT_DP = 29f
+    const val LOWER_ROW_GAP_DP = 5f
+    const val LOWER_ROW_STEP_DP = 34f // 29f + 5f
+    const val LOWER_4_ROWS_TOTAL_HEIGHT_DP = 136f // 4 * 34f (131.dp rows + 5.dp bottom margin)
+    const val LOWER_ZONE_BOTTOM_DP = ROW_D_TOP_STATE_A_DP + LOWER_4_ROWS_TOTAL_HEIGHT_DP // 260f
     const val ROW_D_PIP_EXPANDED_LANE_HEIGHT_DP = LOWER_ROW_HEIGHT_DP
     const val ROW_D_PIP_EXPANDED_LANE_STEP_DP = LOWER_ROW_STEP_DP
     const val ROW_D_PIP_EXPANDED_TOTAL_HEIGHT_DP = LOWER_4_ROWS_TOTAL_HEIGHT_DP
-    const val ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP = 3.5f
-    const val ROW_D_PIP_COLLAPSED_STEP_DP = 7f
+    const val ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP = 7f
+    const val ROW_D_PIP_COLLAPSED_STEP_DP = 12f
 
     // Row E: Sound collection bar
-    // State B: 182.dp .. 208.dp (26.dp tall)
-    const val ROW_E_TOP_STATE_B_DP = 182f
-    const val ROW_E_BOTTOM_STATE_B_DP = 208f
-    const val ROW_E_SOUND_BAR_HEIGHT_DP = 24f
-    // Row C unified heights: Main Video Clip, Mute Clip button, and Cover card all match MAIN_TRACK_HEIGHT_DP (42.dp)
+    // State B: 211.dp .. 251.dp (40.dp tall, preserving 51.dp clearance below Row D: 43.dp for 4 collapsed PIP bars + 8.dp gap)
+    const val ROW_E_SOUND_BAR_HEIGHT_DP = 40f
+    const val ROW_E_TOP_STATE_B_DP = ROW_D_TOP_STATE_B_DP + 51f // 211f
+    const val ROW_E_BOTTOM_STATE_B_DP = ROW_E_TOP_STATE_B_DP + ROW_E_SOUND_BAR_HEIGHT_DP // 251f
+    // Row C unified heights: Main Video Clip, Mute Clip button, and Cover card all match MAIN_TRACK_HEIGHT_DP (52.dp)
     const val MAIN_CLIP_VERTICAL_INSET_DP = 0f
     const val MAIN_CLIP_HEIGHT_DP = MAIN_TRACK_HEIGHT_DP - (MAIN_CLIP_VERTICAL_INSET_DP * 2f)
     const val COVER_BOX_WIDTH_DP = MAIN_TRACK_HEIGHT_DP
@@ -139,16 +142,16 @@ object TimelineHitTester {
     const val MUTE_BTN_SIZE_DP = MAIN_TRACK_HEIGHT_DP
     const val MUTE_TO_COVER_GAP_DP = 10f
     const val COVER_GAP_TO_CLIP0_DP = 22f
-    const val ADD_BTN_WIDTH_DP = 26f
-    const val ADD_BTN_HEIGHT_DP = 26f
-    const val PIN_WIDTH_DP = 22f
-    const val PIN_HEIGHT_CLOSED_DP = 31f
-    const val PIN_HEIGHT_OPEN_DP = 31f
-    const val PIN_HEIGHT_DP = 31f
+    const val ADD_BTN_WIDTH_DP = 30f
+    const val ADD_BTN_HEIGHT_DP = 30f
+    const val PIN_WIDTH_DP = 24f
+    const val PIN_HEIGHT_CLOSED_DP = 34f
+    const val PIN_HEIGHT_OPEN_DP = 34f
+    const val PIN_HEIGHT_DP = 34f
     const val PIN_STICKY_HALF_W_DP = 16f
     const val PIN_STACK_CLUSTER_DP = 8f
     const val TRIM_HANDLE_WIDTH_DP = 15f
-    const val TRIM_HANDLE_HEIGHT_DP = 32f
+    const val TRIM_HANDLE_HEIGHT_DP = 42f
     const val TRIM_HANDLE_TOUCH_TARGET_DP = 28f
     const val LANE_HEIGHT_DP = 40f
     const val LANES_PADDING_TOP_DP = 8f
@@ -188,7 +191,7 @@ object TimelineHitTester {
         val mainTrackHeightPx = mainTrackHeightDp * density
         val rowCBottomPx = rowCTopPx + mainTrackHeightPx
 
-        val vertMarginPx = 8f * density
+        val vertMarginPx = 4f * density
         if (tapY < rowCTopPx - vertMarginPx || tapY > rowCBottomPx + vertMarginPx) {
             return TrimHandleType.NONE
         }
@@ -273,7 +276,7 @@ object TimelineHitTester {
             itemBottomPx = itemTopPx + (LOWER_ROW_HEIGHT_DP * density)
         }
 
-        val vertMarginPx = 8f * density
+        val vertMarginPx = 4f * density
         if (tapY < itemTopPx - vertMarginPx || tapY > itemBottomPx + vertMarginPx) {
             return OverlayTrimEdge.NONE
         }
@@ -414,9 +417,28 @@ object TimelineHitTester {
     }
 
     /**
-     * Hit-tests Row A (Pins Row): Pin markers (24.dp x 26.dp) and duration underlines.
-     * When 2 or more pins overlap each other by >= 70% (abs(xi - xj) <= 0.30f * pinWidthPx),
-     * returns TimelineSelection.OverlappingPinsClicked with the cluster items so the conflict picker opens!
+     * Resolves the visually front-most pin in an overlapping Row A pin cluster.
+     * Matches TimelineCanvas rendering order: highest zIndex wins, tie-broken by
+     * highest original index in overlayItems (later entry in [clusterInOverlayOrder]).
+     */
+    fun resolveFrontPinInCluster(clusterInOverlayOrder: List<OverlayItem>): OverlayItem {
+        var front = clusterInOverlayOrder[0]
+        for (i in 1 until clusterInOverlayOrder.size) {
+            val cand = clusterInOverlayOrder[i]
+            if (cand.zIndex >= front.zIndex) {
+                front = cand
+            }
+        }
+        return front
+    }
+
+    /**
+     * Hit-tests Row A (Pins Row): Pin markers (22.dp x 31.dp) and duration underlines.
+     * For stacked/overlapping pin clusters (size >= 2 within PIN_STACK_CLUSTER_DP):
+     * 1. First tap (no pin in the cluster is currently selected): selects ONLY the visually
+     *    front-most pin ([TimelineSelection.OverlaySelected]).
+     * 2. Second tap (a pin in this cluster is already selected): opens the overlapping pins
+     *    selection box ([TimelineSelection.OverlappingPinsClicked]).
      */
     fun hitTestRowAPins(
         tapX: Float,
@@ -427,7 +449,8 @@ object TimelineHitTester {
         density: Float,
         zoomState: TimelineZoomState,
         rowATopPx: Float,
-        rowABottomPx: Float
+        rowABottomPx: Float,
+        selectedOverlayId: String? = null
     ): TimelineSelection? {
         val margin = 4f * density
         if (tapY < rowATopPx - margin || tapY > rowABottomPx + margin) return null
@@ -500,12 +523,16 @@ object TimelineHitTester {
             for (i in 0 until visibleCount) {
                 if (inCluster[i]) cluster.add(visiblePins[i])
             }
-            val sortedCluster = cluster.sortedWith(compareBy({ it.startUs }, { it.zIndex }))
-            return if (sortedCluster.size >= 2) {
-                TimelineSelection.OverlappingPinsClicked(sortedCluster.map { it.id })
-            } else {
-                TimelineSelection.OverlaySelected(sortedCluster[0].id)
+            if (cluster.size >= 2) {
+                val isClusterPinAlreadySelected = selectedOverlayId != null && cluster.any { it.id == selectedOverlayId }
+                if (isClusterPinAlreadySelected) {
+                    val sortedCluster = cluster.sortedWith(compareBy({ it.startUs }, { it.zIndex }))
+                    return TimelineSelection.OverlappingPinsClicked(sortedCluster.map { it.id })
+                }
+                val frontPin = resolveFrontPinInCluster(cluster)
+                return TimelineSelection.OverlaySelected(frontPin.id)
             }
+            return TimelineSelection.OverlaySelected(cluster[0].id)
         }
 
         // 3. Fallback: Check duration underline hit (startX .. endX), picking frontmost (highest zIndex) match
@@ -671,8 +698,11 @@ object TimelineHitTester {
         }
 
         // -----------------------------------------------------------------------------------------
-        // PRIORITY 1: Row A — Top Pins Row for Text & Stickers
+        // PRIORITY 1: Row A — Top Pins Row for Text, Stickers, Filters, Effects & Mosaic
         // -----------------------------------------------------------------------------------------
+        val effectiveSelectedOverlayId = selectedOverlayId
+            ?: (selection as? TimelineSelection.OverlaySelected)?.itemId
+            ?: focusMode.currentSelectedItemId
         val pinHitResult = hitTestRowAPins(
             tapX = tapX,
             tapY = tapY,
@@ -682,7 +712,8 @@ object TimelineHitTester {
             density = density,
             zoomState = zoomState,
             rowATopPx = rowATopPx,
-            rowABottomPx = rowABottomPx
+            rowABottomPx = rowABottomPx,
+            selectedOverlayId = effectiveSelectedOverlayId
         )
         if (pinHitResult != null) {
             return pinHitResult
@@ -785,9 +816,10 @@ object TimelineHitTester {
             // Collapsed states (S0, S3, S4):
             // Check thin PIP lines first
             if (activePipLaneCount > 0 && tapY >= rowDTopPx - (4f * density) && tapY <= thinLinesBottomPx + (4f * density)) {
+                val laneHalfBandPx = (ROW_D_PIP_COLLAPSED_STEP_DP / 2f) * density
                 for (lane in 0 until activePipLaneCount) {
                     val lineY = rowDTopPx + (lane * ROW_D_PIP_COLLAPSED_STEP_DP * density)
-                    if (abs(tapY - (lineY + (ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density / 2f))) <= 8f * density) {
+                    if (abs(tapY - (lineY + (ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density / 2f))) <= laneHalfBandPx) {
                         val hitItem = pipItems.firstOrNull {
                             it.laneIndex.coerceIn(0, 3) == lane &&
                                     tapTimeUs in it.startUs..it.endUs

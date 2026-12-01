@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -137,6 +136,7 @@ fun StickerPickerSheet(
             add(StickerCategory.PEOPLE)
             add(StickerCategory.NATURE)
             add(StickerCategory.FOOD)
+            add(StickerCategory.TRAVEL)
             add(StickerCategory.ACTIVITY)
             add(StickerCategory.OBJECTS)
             add(StickerCategory.SYMBOLS)
@@ -482,7 +482,7 @@ fun StickerPickerSheet(
                     }
                 }
             } else {
-                // Real Standard Keyboard Emojis Grid (7 columns, zero custom-drawn icons)
+                // Real Standard Keyboard Emojis Grid (7 columns, clean borderless Gboard-style layout with zero background cards)
                 val emojis = remember(activeCategory, recentEmojiStickers) {
                     StickerCatalogLogic.resolveEmojisForCategory(activeCategory, recentEmojiStickers)
                 }
@@ -493,9 +493,9 @@ fun StickerPickerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(
                         items = emojis,
@@ -507,15 +507,7 @@ fun StickerPickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    if (isItemSelected) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG
-                                )
-                                .border(
-                                    width = if (isItemSelected) 1.5.dp else 0.5.dp,
-                                    color = if (isItemSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = RoundedCornerShape(8.dp)
-                                )
+                                .clip(CircleShape)
                                 .clickable {
                                     if (isItemSelected) {
                                         applySelected(itemSelection)
@@ -527,11 +519,22 @@ fun StickerPickerSheet(
                         ) {
                             Text(
                                 text = glyph,
-                                fontSize = 24.sp,
+                                fontSize = if (isItemSelected) 30.sp else 27.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                            if (isItemSelected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 2.dp)
+                                        .width(16.dp)
+                                        .height(2.5.dp)
+                                        .clip(CircleShape)
+                                        .background(PINK_RED_ACCENT)
+                                )
+                            }
                         }
                     }
                 }
@@ -621,76 +624,63 @@ private fun CustomImageStickerTile(
         }
     }
 
-    Surface(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
-        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-        )
+            .clickable(onClick = onClick)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val bmp = thumbnail
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp,
-                    contentDescription = "Custom Sticker",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(6.dp))
-                )
-            } else {
+        val bmp = thumbnail
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = "Custom Sticker",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Default.AddPhotoAlternate,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.35f),
+                modifier = Modifier.size(24.dp)
+            )
+        }
+
+        if (isManageMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFE53935))
+                    .clickable(onClick = onDeleteClick),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
-                    imageVector = Icons.Default.AddPhotoAlternate,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.35f),
-                    modifier = Modifier.size(22.dp)
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Remove Custom Sticker",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
                 )
             }
-
-            if (isManageMode) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFE53935))
-                        .clickable(onClick = onDeleteClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Remove Custom Sticker",
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            } else if (isSelected) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .background(PINK_RED_ACCENT),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Selected",
-                        tint = Color.White,
-                        modifier = Modifier.size(11.dp)
-                    )
-                }
+        } else if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(PINK_RED_ACCENT),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(11.dp)
+                )
             }
         }
     }
@@ -704,66 +694,56 @@ private fun CustomEmojiStickerTile(
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
-    Surface(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
-        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-        )
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = glyph,
-                fontSize = if (glyph.length > 4) 20.sp else 28.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Clip
-            )
+        Text(
+            text = glyph,
+            fontSize = if (glyph.length > 4) 22.sp else 32.sp,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip
+        )
 
-            if (isManageMode) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFFE53935))
-                        .clickable(onClick = onDeleteClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Remove Custom Emoji",
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            } else if (isSelected) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .background(PINK_RED_ACCENT),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Selected",
-                        tint = Color.White,
-                        modifier = Modifier.size(11.dp)
-                    )
-                }
+        if (isManageMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFE53935))
+                    .clickable(onClick = onDeleteClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Remove Custom Emoji",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        } else if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(PINK_RED_ACCENT),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(11.dp)
+                )
             }
         }
     }

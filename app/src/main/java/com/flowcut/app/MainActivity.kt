@@ -7,7 +7,6 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -49,7 +48,6 @@ import com.flowcut.app.engine.TransitionRenderer
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.ui.EditorExitConfirmationOverlay
-import com.flowcut.app.ui.EditorExitDecision
 import com.flowcut.app.ui.EditorExitGuardState
 import com.flowcut.app.ui.EditorScreen
 import com.flowcut.app.engine.perf.SessionGuard
@@ -122,12 +120,11 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val handleEditorBackPress = {
-                    if (editorExitGuard.onBackPressed(SystemClock.elapsedRealtime()) == EditorExitDecision.EXIT_EDITOR) {
-                        viewModel.navigateTo(AppScreen.HOME)
-                    }
+                    editorExitGuard.onBackPressed()
+                    Unit
                 }
 
-                // Require consecutive double Back press with confirmation dialog before exiting EditorScreen
+                // Show exit & save-to-drafts confirmation dialog before leaving EditorScreen
                 BackHandler(enabled = uiState.currentScreen == AppScreen.EDITOR) {
                     handleEditorBackPress()
                 }
@@ -332,7 +329,12 @@ class MainActivity : ComponentActivity() {
 
                             EditorExitConfirmationOverlay(
                                 state = editorExitGuard,
-                                onStayClick = { editorExitGuard.reset() }
+                                onCancelClick = { editorExitGuard.onCancel() },
+                                onSaveClick = {
+                                    if (editorExitGuard.onConfirmSaveAndExit()) {
+                                        viewModel.saveDraftAndExitToHome()
+                                    }
+                                }
                             )
                         }
                     }

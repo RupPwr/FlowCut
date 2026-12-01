@@ -233,6 +233,8 @@ class ExportEngine(private val context: Context) {
         snapshot: TimelineSnapshot,
         spec: OutputSpec,
         explicitBitrateBps: Int?,
+        allowSoftware: Boolean = true,
+        onEncoderSelected: (ExportCapabilities.Choice) -> Unit = {},
         onProgress: (Float) -> Unit
     ): Uri = withContext(Dispatchers.IO) {
         isCancelled.set(false)
@@ -242,15 +244,12 @@ class ExportEngine(private val context: Context) {
         }
 
         val capabilities = ExportCapabilities()
-        val choice = capabilities.find(spec, allowSoftware = true)
-            ?: throw UnsupportedOperationException("No supported encoder for ${spec.key()}")
+        val candidateChoices = capabilities.findAll(spec, allowSoftware = allowSoftware)
+        if (candidateChoices.isEmpty()) {
+            throw UnsupportedOperationException("No supported encoder for ${spec.key()}")
+        }
 
-        val width = choice.width
-        val height = choice.height
         val fps = spec.fps
-        val calculatedBps = explicitBitrateBps ?: BitrateTable.videoBps(width, height, fps, spec.quality, spec.codec)
-        val bitrateBps = ExportCapabilities.clampBitrate(calculatedBps, choice.minBps, choice.maxBps)
-
         val totalDurationMs = snapshot.totalMs
         val totalFrames = ExportEstimator.totalFrames(totalDurationMs, fps).toInt().coerceAtLeast(1)
 
@@ -285,7 +284,6 @@ class ExportEngine(private val context: Context) {
         val previousAudioOverlays = ClipAudioContributor.activeAudioOverlays
         val audioOverlays = exportPlan.items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
         ClipAudioContributor.syncAudioOverlays(audioOverlays)
-        val exportPipMaxDim = minOf(maxOf(width, height), OverlayTextureCache.defaultExportPipMaxDim).coerceIn(640, 1920)
 
         var muxerStarted = false
         var muxerReleased = false
@@ -293,25 +291,69 @@ class ExportEngine(private val context: Context) {
         val prevCanvasAspect = PreviewRenderer.canvasAspectRatio
         try {
             val mux = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            mux.setOrientationHint(0)
             muxer = mux
 
-            // Step 2: Configure video encoder using probed capability (with minimal-format fallback for strict OEM codecs)
-            val videoFormat = ExportCapabilities.buildVideoFormat(spec, choice, bitrateBps)
-            var vEnc = MediaCodec.createByCodecName(choice.codecName)
-            videoEncoder = vEnc
-            try {
-                vEnc.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            } catch (_: Throwable) {
-                try { vEnc.release() } catch (_: Throwable) {}
-                videoEncoder = null
-                val minimalFormat = ExportCapabilities.buildMinimalVideoFormat(spec, choice, bitrateBps)
-                vEnc = MediaCodec.createByCodecName(choice.codecName)
-                videoEncoder = vEnc
-                vEnc.configure(minimalFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            // Step 2: Try every viable video encoder candidate in priority order (HW -> SW)
+            // with full-format + minimal-format fallback per encoder so 4K 60 FPS seamlessly
+            // falls back to software encoding whenever hardware encoding rejects it.
+            var startedChoice: ExportCapabilities.Choice? = null
+            var startedEncoder: MediaCodec? = null
+            var startedSurface: Surface? = null
+            var startedBitrateBps = 0
+            var lastEncoderError: Throwable? = null
+
+            for (candidate in candidateChoices) {
+                if (isCancelled.get()) {
+                    throw CancellationException("Export cancelled by user")
+                }
+                val requestedBps = explicitBitrateBps
+                    ?: BitrateTable.videoBps(candidate.width, candidate.height, fps, spec.quality, spec.codec)
+                val safeBps = ExportCapabilities.effectiveBitrateBps(spec, candidate, requestedBps)
+
+                val formatsToTry = listOf(
+                    ExportCapabilities.buildVideoFormat(spec, candidate, safeBps),
+                    ExportCapabilities.buildMinimalVideoFormat(spec, candidate, safeBps)
+                )
+
+                for (format in formatsToTry) {
+                    var codec: MediaCodec? = null
+                    var surface: Surface? = null
+                    try {
+                        codec = MediaCodec.createByCodecName(candidate.codecName)
+                        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        surface = codec.createInputSurface()
+                        codec.start()
+                        startedChoice = candidate
+                        startedEncoder = codec
+                        startedSurface = surface
+                        startedBitrateBps = safeBps
+                        break
+                    } catch (e: Throwable) {
+                        lastEncoderError = e
+                        try { surface?.release() } catch (_: Throwable) {}
+                        try { codec?.release() } catch (_: Throwable) {}
+                    }
+                }
+                if (startedEncoder != null) break
             }
-            val inputSurface = vEnc.createInputSurface()
+
+            val choice = startedChoice
+                ?: throw IllegalStateException(
+                    "Unable to initialize video encoder for ${spec.key()}: ${lastEncoderError?.message ?: "unknown error"}",
+                    lastEncoderError
+                )
+            val vEnc = startedEncoder!!
+            val inputSurface = startedSurface!!
+            videoEncoder = vEnc
             encoderInputSurface = inputSurface
-            vEnc.start()
+            val width = choice.width
+            val height = choice.height
+            val bitrateBps = startedBitrateBps
+            onEncoderSelected(choice)
+
+            val pipDimCap = if (choice.hardware) OverlayTextureCache.defaultExportPipMaxDim else 1080
+            val exportPipMaxDim = minOf(maxOf(width, height), pipDimCap).coerceIn(640, pipDimCap)
 
             if (BuildConfig.DEBUG) {
                 try {
@@ -565,15 +607,24 @@ class ExportEngine(private val context: Context) {
                 }
             }
 
+            val videoDrainInfo = MediaCodec.BufferInfo()
+            val audioDrainInfo = MediaCodec.BufferInfo()
+            val maxAudioFramesPerVideoFrame = (48000 / fps.coerceAtLeast(1)) + 8
+            var reusablePcmFloats = FloatArray(maxAudioFramesPerVideoFrame * 2)
+            var reusablePcmBytes = ByteArray(maxAudioFramesPerVideoFrame * 4)
+
             fun drainVideo(endOfStream: Boolean) {
-                val info = MediaCodec.BufferInfo()
+                val timeoutUs = if (endOfStream) 10_000L else 0L
                 var triesWithoutOutput = 0
                 while (true) {
-                    val status = vEnc.dequeueOutputBuffer(info, 10_000L)
+                    if (endOfStream && isCancelled.get()) {
+                        throw CancellationException("Export cancelled by user")
+                    }
+                    val status = vEnc.dequeueOutputBuffer(videoDrainInfo, timeoutUs)
                     if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
                         triesWithoutOutput++
-                        if (triesWithoutOutput > 50) break
+                        if (triesWithoutOutput > 500) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         videoTrackIndex = mux.addTrack(vEnc.outputFormat)
                         checkStartMuxer()
@@ -581,10 +632,10 @@ class ExportEngine(private val context: Context) {
                         triesWithoutOutput = 0
                         val outBuf = vEnc.getOutputBuffer(status)
                         if (outBuf != null) {
-                            writeOutputSample(isVideo = true, buffer = outBuf, info = info)
+                            writeOutputSample(isVideo = true, buffer = outBuf, info = videoDrainInfo)
                         }
                         vEnc.releaseOutputBuffer(status, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        if ((videoDrainInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             break
                         }
                     }
@@ -592,14 +643,17 @@ class ExportEngine(private val context: Context) {
             }
 
             fun drainAudio(endOfStream: Boolean) {
-                val info = MediaCodec.BufferInfo()
+                val timeoutUs = if (endOfStream) 10_000L else 0L
                 var triesWithoutOutput = 0
                 while (true) {
-                    val status = aEnc.dequeueOutputBuffer(info, 10_000L)
+                    if (endOfStream && isCancelled.get()) {
+                        throw CancellationException("Export cancelled by user")
+                    }
+                    val status = aEnc.dequeueOutputBuffer(audioDrainInfo, timeoutUs)
                     if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
                         triesWithoutOutput++
-                        if (triesWithoutOutput > 50) break
+                        if (triesWithoutOutput > 500) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         audioTrackIndex = mux.addTrack(aEnc.outputFormat)
                         checkStartMuxer()
@@ -607,19 +661,19 @@ class ExportEngine(private val context: Context) {
                         triesWithoutOutput = 0
                         val outBuf = aEnc.getOutputBuffer(status)
                         if (outBuf != null) {
-                            writeOutputSample(isVideo = false, buffer = outBuf, info = info)
+                            writeOutputSample(isVideo = false, buffer = outBuf, info = audioDrainInfo)
                         }
                         aEnc.releaseOutputBuffer(status, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        if ((audioDrainInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             break
                         }
                     }
                 }
             }
 
-            fun feedAudioInput(data: ByteArray, isEos: Boolean, ptsUs: Long) {
+            fun feedAudioInput(data: ByteArray, length: Int, isEos: Boolean, ptsUs: Long) {
                 var offset = 0
-                var remaining = data.size
+                var remaining = length
                 var eosQueued = !isEos
                 var stalledRetries = 0
                 while (remaining > 0 || !eosQueued) {
@@ -668,25 +722,31 @@ class ExportEngine(private val context: Context) {
                     throw CancellationException("Export cancelled by user")
                 }
 
-                // 6a. Render corresponding synchronous audio block
+                // 6a. Render corresponding synchronous audio block (reusing buffers to avoid GC churn)
                 val startAudioFrame = (i * 48000L) / fps
                 val endAudioFrame = ((i + 1) * 48000L) / fps
                 val audioFramesCount = (endAudioFrame - startAudioFrame).toInt()
                 val audioPtsUs = (startAudioFrame * 1_000_000L) / 48000L
 
                 if (audioFramesCount > 0) {
-                    val pcmFloats = FloatArray(audioFramesCount * 2)
-                    audioContributor.renderSynchronous(startAudioFrame, audioFramesCount, pcmFloats)
+                    val neededFloats = audioFramesCount * 2
+                    val neededBytes = audioFramesCount * 4
+                    if (reusablePcmFloats.size < neededFloats) {
+                        reusablePcmFloats = FloatArray(neededFloats)
+                    }
+                    if (reusablePcmBytes.size < neededBytes) {
+                        reusablePcmBytes = ByteArray(neededBytes)
+                    }
+                    audioContributor.renderSynchronous(startAudioFrame, audioFramesCount, reusablePcmFloats)
 
-                    val pcmBytes = ByteArray(audioFramesCount * 4)
                     var bIdx = 0
-                    for (f in 0 until audioFramesCount * 2) {
-                        val sampleInt = (pcmFloats[f].coerceIn(-1.0f, 1.0f) * 32767.0f).toInt()
-                        pcmBytes[bIdx++] = (sampleInt and 0xFF).toByte()
-                        pcmBytes[bIdx++] = ((sampleInt shr 8) and 0xFF).toByte()
+                    for (f in 0 until neededFloats) {
+                        val sampleInt = (reusablePcmFloats[f].coerceIn(-1.0f, 1.0f) * 32767.0f).toInt()
+                        reusablePcmBytes[bIdx++] = (sampleInt and 0xFF).toByte()
+                        reusablePcmBytes[bIdx++] = ((sampleInt shr 8) and 0xFF).toByte()
                     }
 
-                    feedAudioInput(pcmBytes, isEos = false, ptsUs = audioPtsUs)
+                    feedAudioInput(reusablePcmBytes, neededBytes, isEos = false, ptsUs = audioPtsUs)
                     drainAudio(false)
                 }
 
@@ -709,10 +769,13 @@ class ExportEngine(private val context: Context) {
                 }
 
                 if (renderedA) {
-                    var ok = gateA.await(1500L)
-                    if (!ok) {
+                    var ok = gateA.await(2500L)
+                    if (!ok && !isCancelled.get()) {
                         timeoutsA++
-                        ok = gateA.await(1500L)
+                        ok = gateA.await(2500L)
+                    }
+                    if (isCancelled.get()) {
+                        throw CancellationException("Export cancelled by user")
                     }
                     if (!ok) {
                         throw ExportFrameTimeoutException(i)
@@ -773,10 +836,13 @@ class ExportEngine(private val context: Context) {
                     }
 
                     if (renderedB) {
-                        var ok = gateB.await(1500L)
-                        if (!ok) {
+                        var ok = gateB.await(2500L)
+                        if (!ok && !isCancelled.get()) {
                             timeoutsB++
-                            ok = gateB.await(1500L)
+                            ok = gateB.await(2500L)
+                        }
+                        if (isCancelled.get()) {
+                            throw CancellationException("Export cancelled by user")
                         }
                         if (!ok) {
                             throw ExportFrameTimeoutException(i)
@@ -978,6 +1044,10 @@ class ExportEngine(private val context: Context) {
                     }
                 }
 
+                // Drain queued output buffers before swapping to prevent Surface BufferQueue
+                // backpressure and memory spikes on slower 4K software encoders.
+                drainVideo(false)
+
                 // Non-zero monotonic EGL timestamp: offset by +1ms (1,000,000 ns) to avoid driver 0L pitfalls
                 val presentationTimeNs = (i * 1_000_000_000L / fps) + 1_000_000L
                 EGLExt.eglPresentationTimeANDROID(display, surf, presentationTimeNs)
@@ -989,16 +1059,17 @@ class ExportEngine(private val context: Context) {
 
             // Step 7: Signal EOS on both video and audio encoders and drain
             val finalAudioPtsUs = (totalFrames * 48000L / fps * 1_000_000L) / 48000L
-            feedAudioInput(ByteArray(0), isEos = true, ptsUs = finalAudioPtsUs)
+            feedAudioInput(ByteArray(0), 0, isEos = true, ptsUs = finalAudioPtsUs)
             drainAudio(true)
 
             vEnc.signalEndOfInputStream()
             drainVideo(true)
 
             // Step 8: Finalize MediaMuxer BEFORE copying to MediaStore
-            if (muxerStarted) {
-                mux.stop()
+            if (!muxerStarted || videoTrackIndex < 0) {
+                error("Export failed: encoder produced no valid video frames")
             }
+            mux.stop()
             mux.release()
             muxerReleased = true
 
@@ -1028,8 +1099,9 @@ class ExportEngine(private val context: Context) {
                 error("Export failed: output file is missing or corrupted (${tempFile.length()} bytes)")
             }
 
-            // Step 9: Insert into MediaStore and copy finalized bytes
+            // Step 9: Insert into MediaStore and copy finalized MP4 bytes
             val contentResolver = context.contentResolver
+            val outputSizeBytes = tempFile.length()
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -1038,6 +1110,7 @@ class ExportEngine(private val context: Context) {
                 put(MediaStore.Video.Media.DURATION, totalDurationMs)
                 put(MediaStore.Video.Media.WIDTH, width)
                 put(MediaStore.Video.Media.HEIGHT, height)
+                put(MediaStore.Video.Media.SIZE, outputSizeBytes)
             }
 
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
@@ -1046,15 +1119,16 @@ class ExportEngine(private val context: Context) {
             try {
                 contentResolver.openOutputStream(uri, "w")?.use { out ->
                     tempFile.inputStream().use { input ->
-                        input.copyTo(out)
+                        input.copyTo(out, bufferSize = 65536)
                     }
                     out.flush()
                 } ?: error("Failed to open output stream to MediaStore URI")
 
-                // Step 10: Mark IS_PENDING = 0 with DURATION populated
+                // Step 10: Mark IS_PENDING = 0 with DURATION and SIZE populated
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 values.put(MediaStore.Video.Media.DURATION, totalDurationMs)
+                values.put(MediaStore.Video.Media.SIZE, outputSizeBytes)
                 contentResolver.update(uri, values, null, null)
 
                 // Step 11: Trigger system MediaScanner
@@ -1071,8 +1145,10 @@ class ExportEngine(private val context: Context) {
 
                 return@withContext uri
 
-            } catch (e: Exception) {
-                contentResolver.delete(uri, null, null)
+            } catch (e: Throwable) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Throwable) {}
                 throw e
             }
 

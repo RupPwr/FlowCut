@@ -1,8 +1,6 @@
 package com.flowcut.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,13 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,9 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,136 +44,76 @@ import androidx.compose.ui.unit.sp
 
 enum class EditorExitDecision {
     SHOW_CONFIRMATION,
-    IGNORED_TOO_SOON,
-    EXIT_EDITOR
+    DISMISS_DIALOG
 }
 
 /**
- * Pure, deterministic double-back-press exit policy for EditorScreen.
- * Requires two consecutive Back presses separated by at least [MIN_CONFIRM_INTERVAL_MS]
- * (prevents accidental double-tap bounce) and within [MAX_CONFIRM_WINDOW_MS]
- * (prevents stale back presses from exiting unexpectedly).
+ * Copy and decision policy for the Editor Screen exit confirmation dialog.
  */
 object EditorExitBackPolicy {
-    const val MIN_CONFIRM_INTERVAL_MS: Long = 250L
-    const val MAX_CONFIRM_WINDOW_MS: Long = 2500L
+    const val DIALOG_MESSAGE: String = "Do you want to exit and save to drafts?"
+    const val CANCEL_BUTTON_LABEL: String = "Cancel"
+    const val SAVE_BUTTON_LABEL: String = "Save"
 
-    fun evaluateBackPress(
-        firstPressAtMs: Long?,
-        nowMs: Long,
-        minIntervalMs: Long = MIN_CONFIRM_INTERVAL_MS,
-        maxWindowMs: Long = MAX_CONFIRM_WINDOW_MS
-    ): EditorExitDecision {
-        if (firstPressAtMs == null) return EditorExitDecision.SHOW_CONFIRMATION
-        val elapsedMs = nowMs - firstPressAtMs
-        return when {
-            elapsedMs < 0L -> EditorExitDecision.SHOW_CONFIRMATION
-            elapsedMs < minIntervalMs -> EditorExitDecision.IGNORED_TOO_SOON
-            elapsedMs <= maxWindowMs -> EditorExitDecision.EXIT_EDITOR
-            else -> EditorExitDecision.SHOW_CONFIRMATION
+    fun evaluateBackPress(isDialogCurrentlyVisible: Boolean): EditorExitDecision {
+        return if (isDialogCurrentlyVisible) {
+            EditorExitDecision.DISMISS_DIALOG
+        } else {
+            EditorExitDecision.SHOW_CONFIRMATION
         }
-    }
-
-    fun remainingWindowMs(
-        firstPressAtMs: Long?,
-        nowMs: Long,
-        maxWindowMs: Long = MAX_CONFIRM_WINDOW_MS
-    ): Long {
-        if (firstPressAtMs == null) return 0L
-        val elapsedMs = nowMs - firstPressAtMs
-        if (elapsedMs < 0L) return maxWindowMs
-        return (maxWindowMs - elapsedMs).coerceAtLeast(0L)
     }
 }
 
 /**
- * Observable state holder coordinating the mandatory double-back-press exit confirmation
- * across both hardware/gesture Back and Top Bar Back clicks on EditorScreen.
+ * Observable state holder coordinating the Editor exit confirmation dialog across both
+ * system/gesture Back and Top Bar Back presses on EditorScreen.
  */
-class EditorExitGuardState(
-    private val minIntervalMs: Long = EditorExitBackPolicy.MIN_CONFIRM_INTERVAL_MS,
-    private val maxWindowMs: Long = EditorExitBackPolicy.MAX_CONFIRM_WINDOW_MS
-) {
+class EditorExitGuardState {
     var isDialogVisible by mutableStateOf(false)
         private set
 
-    var confirmationToken by mutableIntStateOf(0)
-        private set
-
-    var firstPressAtMs: Long? = null
-        private set
-
-    val confirmWindowMs: Long
-        get() = maxWindowMs
-
-    fun onBackPressed(nowMs: Long): EditorExitDecision {
-        val decision = EditorExitBackPolicy.evaluateBackPress(
-            firstPressAtMs = firstPressAtMs,
-            nowMs = nowMs,
-            minIntervalMs = minIntervalMs,
-            maxWindowMs = maxWindowMs
-        )
-        when (decision) {
-            EditorExitDecision.SHOW_CONFIRMATION -> {
-                firstPressAtMs = nowMs
-                isDialogVisible = true
-                confirmationToken += 1
-            }
-            EditorExitDecision.IGNORED_TOO_SOON -> {
-                // Keep confirmation dialog open and original timestamp intact to prevent accidental exit.
-                isDialogVisible = true
-            }
-            EditorExitDecision.EXIT_EDITOR -> {
-                reset()
-            }
-        }
+    fun onBackPressed(): EditorExitDecision {
+        val decision = EditorExitBackPolicy.evaluateBackPress(isDialogVisible)
+        isDialogVisible = (decision == EditorExitDecision.SHOW_CONFIRMATION)
         return decision
     }
 
+    fun onCancel() {
+        isDialogVisible = false
+    }
+
+    /**
+     * Marks the dialog confirmed and dismisses it. Returns true only when transitioning from
+     * visible -> dismissed so rapid double taps on Save cannot trigger duplicate exit actions.
+     */
+    fun onConfirmSaveAndExit(): Boolean {
+        if (!isDialogVisible) return false
+        isDialogVisible = false
+        return true
+    }
+
     fun reset() {
-        firstPressAtMs = null
         isDialogVisible = false
     }
 }
 
 /**
- * In-window Confirmation Dialog overlay for EditorScreen exit.
- * Kept inside the activity window (rather than a separate Android Dialog window) so the
- * mandatory 2nd System Back press routes directly to the Editor exit BackHandler, while
- * starting the scrim below the 44dp Top Bar keeps the Top Bar Back button directly tappable too.
+ * Confirmation Dialog overlay shown when exiting EditorScreen via Back.
+ * Displays "Do you want to exit and save to drafts?" with Cancel (stay in editor)
+ * and Save (persist project to drafts and exit to Home) actions.
  */
 @Composable
 fun EditorExitConfirmationOverlay(
     state: EditorExitGuardState,
-    onStayClick: () -> Unit,
+    onCancelClick: () -> Unit,
+    onSaveClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val progress = remember { Animatable(1f) }
-
-    LaunchedEffect(state.isDialogVisible, state.confirmationToken) {
-        if (state.isDialogVisible) {
-            progress.snapTo(1f)
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(
-                    durationMillis = state.confirmWindowMs.toInt(),
-                    easing = LinearEasing
-                )
-            )
-            state.reset()
-        } else {
-            progress.snapTo(1f)
-        }
-    }
-
     AnimatedVisibility(
         visible = state.isDialogVisible,
         enter = fadeIn(animationSpec = tween(140)),
         exit = fadeOut(animationSpec = tween(140)),
-        modifier = modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .padding(top = 44.dp)
+        modifier = modifier.fillMaxSize()
     ) {
         Box(
             modifier = Modifier
@@ -188,7 +122,7 @@ fun EditorExitConfirmationOverlay(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = onStayClick
+                    onClick = onCancelClick
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -214,7 +148,7 @@ fun EditorExitConfirmationOverlay(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Box(
@@ -226,72 +160,62 @@ fun EditorExitConfirmationOverlay(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                            contentDescription = "Exit Editor",
+                            contentDescription = null,
                             tint = PINK_RED_ACCENT,
                             modifier = Modifier.size(22.dp)
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
 
                     Text(
-                        text = "Exit Editor?",
+                        text = EditorExitBackPolicy.DIALOG_MESSAGE,
                         color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = "Press Back again to exit the editor. Your draft is saved automatically.",
-                        color = Color(0xFFB8BBC6),
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        textAlign = TextAlign.Center
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Smooth countdown indicator showing the active double-back confirmation window
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(DARK_CARD_BG)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(PINK_RED_ACCENT)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(20.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Surface(
-                            onClick = onStayClick,
+                            onClick = onCancelClick,
                             shape = RoundedCornerShape(10.dp),
                             color = DARK_CARD_BG,
                             border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(38.dp)
+                                .weight(1f)
+                                .height(42.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
-                                    text = "Stay in Editor",
+                                    text = EditorExitBackPolicy.CANCEL_BUTTON_LABEL,
                                     color = Color.White,
-                                    fontSize = 13.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onSaveClick,
+                            shape = RoundedCornerShape(10.dp),
+                            color = PINK_RED_ACCENT,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = EditorExitBackPolicy.SAVE_BUTTON_LABEL,
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }

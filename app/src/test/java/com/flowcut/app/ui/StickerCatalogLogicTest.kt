@@ -7,22 +7,27 @@ import org.junit.Test
 class StickerCatalogLogicTest {
 
     @Test
-    fun standardEmojiCatalog_populatesAllEightStandardCategories() {
+    fun standardEmojiCatalog_populatesAllNineGboardCategoriesWithHighVarietyAndNoDuplicates() {
         val standardCategories = listOf(
             StickerCategory.SMILEYS,
             StickerCategory.PEOPLE,
             StickerCategory.NATURE,
             StickerCategory.FOOD,
+            StickerCategory.TRAVEL,
             StickerCategory.ACTIVITY,
             StickerCategory.OBJECTS,
             StickerCategory.SYMBOLS,
             StickerCategory.FLAGS
         )
+        var totalStickers = 0
         standardCategories.forEach { category ->
             val items = StickerCatalogLogic.resolveEmojisForCategory(category, emptyList())
-            assertTrue("Category $category should contain standard emojis", items.size >= 30)
+            assertTrue("Category $category should contain rich variety (>= 90), was ${items.size}", items.size >= 90)
             assertTrue("All entries in $category should be non-blank", items.all { it.isNotBlank() })
+            assertEquals("Category $category must not contain duplicate glyphs", items.distinct().size, items.size)
+            totalStickers += items.size
         }
+        assertTrue("Total sticker collection should exceed 1100 items, was $totalStickers", totalStickers >= 1100)
     }
 
     @Test

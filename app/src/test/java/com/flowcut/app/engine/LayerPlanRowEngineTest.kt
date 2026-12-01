@@ -16,34 +16,85 @@ class LayerPlanRowEngineTest {
 
     @Test
     fun testConstantTimelineLayoutHeights() {
-        assertEquals(236f, TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP, 0.01f)
+        assertEquals(260f, TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP, 0.01f)
         assertEquals(20f, TimelineHitTester.RULER_HEIGHT_DP, 0.01f)
-        assertEquals(36f, TimelineHitTester.ROW_A_PINS_HEIGHT_DP, 0.01f)
-        assertEquals(24f, TimelineHitTester.ROW_B_BAR_HEIGHT_DP, 0.01f)
+        assertEquals(18f, TimelineHitTester.RULER_TOP_HEIGHT_DP, 0.01f)
+        assertEquals(40f, TimelineHitTester.ROW_A_PINS_HEIGHT_DP, 0.01f)
+        assertEquals(30f, TimelineHitTester.ROW_B_BAR_HEIGHT_DP, 0.01f)
         assertEquals(2f, TimelineHitTester.ROW_GAP_DP, 0.01f)
-        assertEquals(42f, TimelineHitTester.MAIN_TRACK_HEIGHT_DP, 0.01f)
-        assertEquals(24f, TimelineHitTester.LOWER_ROW_HEIGHT_DP, 0.01f)
-        assertEquals(4f, TimelineHitTester.LOWER_ROW_GAP_DP, 0.01f)
-        assertEquals(28f, TimelineHitTester.LOWER_ROW_STEP_DP, 0.01f)
-        assertEquals(112f, TimelineHitTester.LOWER_4_ROWS_TOTAL_HEIGHT_DP, 0.01f)
+        assertEquals(52f, TimelineHitTester.MAIN_TRACK_HEIGHT_DP, 0.01f)
+        assertEquals(29f, TimelineHitTester.LOWER_ROW_HEIGHT_DP, 0.01f)
+        assertEquals(5f, TimelineHitTester.LOWER_ROW_GAP_DP, 0.01f)
+        assertEquals(34f, TimelineHitTester.LOWER_ROW_STEP_DP, 0.01f)
+        assertEquals(136f, TimelineHitTester.LOWER_4_ROWS_TOTAL_HEIGHT_DP, 0.01f)
+        assertEquals(7f, TimelineHitTester.ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP, 0.01f)
+        assertEquals(12f, TimelineHitTester.ROW_D_PIP_COLLAPSED_STEP_DP, 0.01f)
+        assertEquals(40f, TimelineHitTester.ROW_E_SOUND_BAR_HEIGHT_DP, 0.01f)
 
         // Row C unified heights: Main Video Clip, Mute Clip button, and Cover box must be strictly equal
         assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.MAIN_CLIP_HEIGHT_DP, 0.01f)
         assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.COVER_BOX_HEIGHT_DP, 0.01f)
         assertEquals(TimelineHitTester.MAIN_TRACK_HEIGHT_DP, TimelineHitTester.MUTE_BTN_SIZE_DP, 0.01f)
 
-        // When Row B is closed: State A Row C sits at 70..112dp, Row D at 118..230dp <= 236dp
-        assertEquals(70f, TimelineHitTester.ROW_C_TOP_STATE_A_DP, 0.01f)
-        assertEquals(112f, TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP, 0.01f)
-        assertEquals(118f, TimelineHitTester.ROW_D_TOP_STATE_A_DP, 0.01f)
+        // State A (Row B closed): Row A (20..60), Row C (66..118), Row D 4 tracks (124..255) filling 260dp cleanly
+        assertEquals(6f, TimelineHitTester.ROW_INTER_TRACK_GAP_DP, 0.01f)
+        assertEquals(66f, TimelineHitTester.ROW_C_TOP_STATE_A_DP, 0.01f)
+        assertEquals(118f, TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP, 0.01f)
+        assertEquals(124f, TimelineHitTester.ROW_D_TOP_STATE_A_DP, 0.01f)
+        assertEquals(
+            TimelineHitTester.ROW_INTER_TRACK_GAP_DP,
+            TimelineHitTester.ROW_C_TOP_STATE_A_DP - TimelineHitTester.ROW_A_BOTTOM_DP,
+            0.01f
+        )
+        assertEquals(
+            TimelineHitTester.ROW_INTER_TRACK_GAP_DP,
+            TimelineHitTester.ROW_D_TOP_STATE_A_DP - TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP,
+            0.01f
+        )
+        // 4 expanded Audio/PIP lanes must fit strictly inside 260dp and utilize >= 95% of timeline height
+        val fourthLaneBottomDp = TimelineHitTester.ROW_D_TOP_STATE_A_DP +
+                (3 * TimelineHitTester.LOWER_ROW_STEP_DP) + TimelineHitTester.LOWER_ROW_HEIGHT_DP
+        assertEquals(255f, fourthLaneBottomDp, 0.01f)
+        assertTrue(fourthLaneBottomDp <= TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP)
         assertTrue(TimelineHitTester.ROW_D_TOP_STATE_A_DP + TimelineHitTester.LOWER_4_ROWS_TOTAL_HEIGHT_DP <= TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP)
 
-        // When Row B is open: State B Row B sits at 60..84dp, Row C at 102..144dp, Row D at 150..176dp
-        assertEquals(60f, TimelineHitTester.ROW_B_TOP_DP, 0.01f)
-        assertEquals(84f, TimelineHitTester.ROW_B_BOTTOM_DP, 0.01f)
+        // State B (Row B open): Row B (66..96), Row C (102..154), Row D 4 collapsed PIP bars (160..203), Row E Sound bar (211..251)
+        assertEquals(66f, TimelineHitTester.ROW_B_TOP_DP, 0.01f)
+        assertEquals(96f, TimelineHitTester.ROW_B_BOTTOM_DP, 0.01f)
         assertEquals(102f, TimelineHitTester.ROW_C_TOP_STATE_B_DP, 0.01f)
-        assertEquals(144f, TimelineHitTester.ROW_C_BOTTOM_STATE_B_DP, 0.01f)
-        assertEquals(150f, TimelineHitTester.ROW_D_TOP_STATE_B_DP, 0.01f)
+        assertEquals(154f, TimelineHitTester.ROW_C_BOTTOM_STATE_B_DP, 0.01f)
+        assertEquals(160f, TimelineHitTester.ROW_D_TOP_STATE_B_DP, 0.01f)
+        assertEquals(36f, TimelineHitTester.ROW_C_PUSH_DELTA_DP, 0.01f)
+        assertEquals(211f, TimelineHitTester.ROW_E_TOP_STATE_B_DP, 0.01f)
+        assertEquals(251f, TimelineHitTester.ROW_E_BOTTOM_STATE_B_DP, 0.01f)
+        val fourCollapsedPipBottomB = TimelineHitTester.ROW_D_TOP_STATE_B_DP +
+                (3 * TimelineHitTester.ROW_D_PIP_COLLAPSED_STEP_DP) + TimelineHitTester.ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP
+        assertEquals(203f, fourCollapsedPipBottomB, 0.01f)
+        assertTrue(
+            "4 collapsed PIP bars ($fourCollapsedPipBottomB) must clear Sound bar top (${TimelineHitTester.ROW_E_TOP_STATE_B_DP})",
+            fourCollapsedPipBottomB + 8f <= TimelineHitTester.ROW_E_TOP_STATE_B_DP + 0.01f
+        )
+        assertTrue(
+            "State B Sound bar bottom (${TimelineHitTester.ROW_E_BOTTOM_STATE_B_DP}) must stay within ${TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP}",
+            TimelineHitTester.ROW_E_BOTTOM_STATE_B_DP <= TimelineHitTester.TIMELINE_TOTAL_HEIGHT_DP
+        )
+        assertEquals(
+            TimelineHitTester.ROW_INTER_TRACK_GAP_DP,
+            TimelineHitTester.ROW_C_TOP_STATE_B_DP - TimelineHitTester.ROW_B_BOTTOM_DP,
+            0.01f
+        )
+        assertEquals(
+            TimelineHitTester.ROW_INTER_TRACK_GAP_DP,
+            TimelineHitTester.ROW_D_TOP_STATE_B_DP - TimelineHitTester.ROW_C_BOTTOM_STATE_B_DP,
+            0.01f
+        )
+        // Mid-animation push invariant: Row B bottom never overlaps Row C top at any push progress in [0, 1]
+        for (step in 0..10) {
+            val p = step / 10f
+            val rowBBottomAtP = TimelineHitTester.ROW_B_TOP_DP + TimelineHitTester.ROW_B_BAR_HEIGHT_DP * p
+            val rowCTopAtP = TimelineHitTester.ROW_C_TOP_STATE_A_DP + TimelineHitTester.ROW_C_PUSH_DELTA_DP * p
+            assertTrue("Row B bottom ($rowBBottomAtP) must stay <= Row C top ($rowCTopAtP) at p=$p", rowBBottomAtP <= rowCTopAtP + 0.001f)
+        }
     }
 
     @Test
