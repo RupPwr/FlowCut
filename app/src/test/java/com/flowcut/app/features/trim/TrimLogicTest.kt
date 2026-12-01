@@ -169,6 +169,17 @@ class TrimLogicTest {
     }
 
     @Test
+    fun `resolveClipMaxSourceUs does not inflate very short clip beyond natural duration`() {
+        val shortMap = TimeMap(inUs = 0L, outUs = 120_000L, speedNum = 100, speedDen = 100)
+        val resolved = TrimLogic.resolveClipMaxSourceUs(
+            initialMap = shortMap,
+            reportedNaturalUs = 120_000L,
+            clipDurationMs = 120L
+        )
+        assertEquals(120_000L, resolved)
+    }
+
+    @Test
     fun `planGlobalTimelineTrim returns null without crashing when timeline is shorter than min duration`() {
         val clips = listOf(
             GlobalTrimClipInput(

@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -131,7 +133,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -213,10 +218,39 @@ fun TextEditorSheet(
     var selectedColorArgb by remember { mutableIntStateOf(initialColorArgb) }
     var selectedBgStyle by remember { mutableIntStateOf(initialBgStyle) }
 
+    var isTextFieldFocused by remember { mutableStateOf(false) }
+    var lastEditedFromText by remember { mutableStateOf(startText) }
+    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val textScrollState = rememberScrollState()
+    val containerInteractionSource = remember { MutableInteractionSource() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
+    }
+
+    LaunchedEffect(textFieldValue.text, textLayoutResult) {
+        val freshLayout = textLayoutResult?.takeIf { it.layoutInput.text.text == textFieldValue.text }
+        val cursorLine = freshLayout?.getLineForOffset(
+            textFieldValue.selection.end.coerceIn(0, textFieldValue.text.length)
+        )
+        val totalLines = freshLayout?.lineCount
+        if (textScrollState.value != 0 && TextBoxUpwardShiftMath.shouldSnapScrollToBottom(
+                previousText = lastEditedFromText,
+                currentText = textFieldValue.text,
+                selectionEnd = textFieldValue.selection.end,
+                cursorVisualLine = cursorLine,
+                totalVisualLines = totalLines
+            )
+        ) {
+            textScrollState.scrollTo(0)
+        }
+        if (freshLayout != null) {
+            lastEditedFromText = textFieldValue.text
+        }
     }
 
     fun notifyChange(newText: String, newColor: Int, newStyle: Int) {
@@ -287,41 +321,100 @@ fun TextEditorSheet(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 2. Text Input Field with autofocus
-                Column(
+                // 2. Fixed-dimension Text Input Box whose text shifts upward as new lines are added
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
                 ) {
-                    OutlinedTextField(
-                        value = textFieldValue,
-                        onValueChange = { newValue ->
-                            textFieldValue = newValue
-                            notifyChange(newValue.text, selectedColorArgb, selectedBgStyle)
-                        },
+                    val textLineHeight = TextBoxUpwardShiftMath.TEXT_LINE_HEIGHT_SP.sp
+                    val lineHeightDp = with(density) { textLineHeight.toDp().value }
+                    val fixedBoxHeight = TextBoxUpwardShiftMath.computeFixedBoxHeightDp(
+                        lineHeightDp = lineHeightDp,
+                        maxAvailableHeightDp = maxHeight.value
+                    ).dp
+                    val boxShape = RoundedCornerShape(TextBoxUpwardShiftMath.CORNER_RADIUS_DP.dp)
+
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .focusRequester(focusRequester),
-                        placeholder = {
-                            Text("Your Text", color = colors.textSecondary)
-                        },
-                        textStyle = TextStyle(
-                            color = colors.textPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        minLines = 3,
-                        maxLines = 8,
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = colors.surface1,
-                            unfocusedContainerColor = colors.surface1,
-                            focusedIndicatorColor = colors.accent,
-                            unfocusedIndicatorColor = colors.border,
-                            cursorColor = colors.accent
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    )
+                            .height(fixedBoxHeight)
+                            .clip(boxShape)
+                            .background(colors.surface1)
+                            .border(
+                                width = (
+                                    if (isTextFieldFocused) TextBoxUpwardShiftMath.FOCUSED_BORDER_WIDTH_DP
+                                    else TextBoxUpwardShiftMath.UNFOCUSED_BORDER_WIDTH_DP
+                                ).dp,
+                                color = if (isTextFieldFocused) colors.accent else colors.border,
+                                shape = boxShape
+                            )
+                            .clickable(
+                                interactionSource = containerInteractionSource,
+                                indication = null
+                            ) {
+                                focusRequester.requestFocus()
+                                keyboardController?.show()
+                            }
+                            .padding(
+                                horizontal = TextBoxUpwardShiftMath.CONTENT_PADDING_HORIZONTAL_DP.dp,
+                                vertical = TextBoxUpwardShiftMath.CONTENT_PADDING_VERTICAL_DP.dp
+                            )
+                    ) {
+                        BoxWithConstraints(
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            val viewportHeight = maxHeight
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(textScrollState, reverseScrolling = true)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = viewportHeight),
+                                    contentAlignment = Alignment.BottomStart
+                                ) {
+                                    BasicTextField(
+                                        value = textFieldValue,
+                                        onValueChange = { newValue ->
+                                            if (newValue.text != textFieldValue.text) {
+                                                lastEditedFromText = textFieldValue.text
+                                            }
+                                            textFieldValue = newValue
+                                            notifyChange(newValue.text, selectedColorArgb, selectedBgStyle)
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(focusRequester)
+                                            .onFocusChanged { isTextFieldFocused = it.isFocused },
+                                        textStyle = TextStyle(
+                                            color = colors.textPrimary,
+                                            fontSize = TextBoxUpwardShiftMath.TEXT_FONT_SIZE_SP.sp,
+                                            lineHeight = textLineHeight,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        cursorBrush = SolidColor(colors.accent),
+                                        onTextLayout = { textLayoutResult = it },
+                                        decorationBox = { innerTextField ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (textFieldValue.text.isEmpty()) {
+                                                    Text(
+                                                        text = "Your Text",
+                                                        color = colors.textSecondary,
+                                                        fontSize = TextBoxUpwardShiftMath.TEXT_FONT_SIZE_SP.sp,
+                                                        lineHeight = textLineHeight
+                                                    )
+                                                }
+                                                innerTextField()
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

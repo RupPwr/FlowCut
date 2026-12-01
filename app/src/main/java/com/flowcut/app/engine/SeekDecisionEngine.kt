@@ -60,7 +60,8 @@ object SeekDecisionEngine {
         // 1b. Confirmed clip tail latch: when decoder has reached true EOS on the final video frame
         // and targetUs is at or beyond that last playable frame, hold the frame rock-solid instead
         // of flushing back to an earlier keyframe (prevents trim-handle hold jitter/ping-pong loop).
-        if (isAtClipTail && lastRenderedPtsUs != -1L && targetUs >= lastRenderedPtsUs - halfFrameUs) {
+        val tailSnapTolUs = maxOf(frameDurationUs, halfFrameUs)
+        if (isAtClipTail && lastRenderedPtsUs != -1L && targetUs >= lastRenderedPtsUs - tailSnapTolUs) {
             return SeekDecision(
                 SeekAction.ACCEPT_CURRENT,
                 targetUs,
@@ -76,8 +77,8 @@ object SeekDecisionEngine {
         //      on a single keyframe.
         //    - Otherwise jump to the nearest sync frame (deduplicating when already rendered and not at EOS).
         if (isScrubbing) {
-            if (!isEos && lastRenderedPtsUs != -1L) {
-                if (kotlin.math.abs(targetUs - lastRenderedPtsUs) <= halfFrameUs) {
+            if (lastRenderedPtsUs != -1L) {
+                if (!isEos && kotlin.math.abs(targetUs - lastRenderedPtsUs) <= halfFrameUs) {
                     return SeekDecision(
                         SeekAction.ACCEPT_CURRENT,
                         targetUs,

@@ -452,7 +452,12 @@ class PreviewRenderer(
 
     private fun syncLegacyClipDurationIfNeeded(fs: FrameSource?, clip: Clip) {
         if (fs == null) return
-        val effDurMs = maxOf(clip.durationMs, usToMs(clip.timeMap?.outUs ?: 0L))
+        val tm = clip.timeMap
+        val effDurMs = if (tm != null && tm.speedNum > 0 && tm.outUs > 0L) {
+            usToMs(tm.outUs)
+        } else {
+            maxOf(clip.durationMs, usToMs(tm?.outUs ?: 0L))
+        }
         if (fs.clip.durationMs != effDurMs) {
             fs.clip = toLegacyClip(clip)
         }
@@ -3260,7 +3265,12 @@ class PreviewRenderer(
         }
 
         fun toLegacyClip(clip: Clip): com.flowcut.app.model.Clip {
-            val effDurMs = maxOf(clip.durationMs, usToMs(clip.timeMap?.outUs ?: 0L))
+            val tm = clip.timeMap
+            val effDurMs = if (tm != null && tm.speedNum > 0 && tm.outUs > 0L) {
+                usToMs(tm.outUs)
+            } else {
+                maxOf(clip.durationMs, usToMs(tm?.outUs ?: 0L))
+            }
             return com.flowcut.app.model.Clip(
                 id = clip.id,
                 path = clip.path,

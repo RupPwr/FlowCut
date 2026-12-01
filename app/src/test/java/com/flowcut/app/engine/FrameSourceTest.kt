@@ -343,4 +343,44 @@ class FrameSourceTest {
             )
         )
     }
+
+    @Test
+    fun `isAtConfirmedClipTail latches single-frame 0us clip and container-longer-than-video tail`() {
+        val frame30Us = 33_333L
+        // Very short / single-frame clip where final video frame PTS is 0L
+        assertTrue(
+            FrameSource.isAtConfirmedClipTail(
+                localUs = 250_000L,
+                lastRenderedPtsUs = 0L,
+                lastVideoPtsUs = 0L,
+                clipDurationUs = 250_000L,
+                frameDurationUs = frame30Us,
+                outputEos = true
+            )
+        )
+
+        // Container duration (1.8s) exceeds last decoded video frame PTS (1.4s) by 400ms (> 120ms tolerance)
+        assertTrue(
+            FrameSource.isAtConfirmedClipTail(
+                localUs = 1_799_000L,
+                lastRenderedPtsUs = 1_400_000L,
+                lastVideoPtsUs = 1_400_000L,
+                clipDurationUs = 1_800_000L,
+                frameDurationUs = frame30Us,
+                outputEos = true
+            )
+        )
+
+        // Dragging backward inside clip (< lastVideoPtsUs - frameDurationUs) must release tail latch
+        assertFalse(
+            FrameSource.isAtConfirmedClipTail(
+                localUs = 900_000L,
+                lastRenderedPtsUs = 1_400_000L,
+                lastVideoPtsUs = 1_400_000L,
+                clipDurationUs = 1_800_000L,
+                frameDurationUs = frame30Us,
+                outputEos = true
+            )
+        )
+    }
 }

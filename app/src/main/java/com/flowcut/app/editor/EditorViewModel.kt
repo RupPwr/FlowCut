@@ -3312,11 +3312,41 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val file = java.io.File(clip.path)
             if (file.exists()) {
+                var containerDurUs = 0L
                 val retriever = android.media.MediaMetadataRetriever()
-                retriever.setDataSource(file.absolutePath)
-                val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                retriever.release()
-                val dur = durStr?.toLongOrNull()?.let { msToUs(it) } ?: msToUs(clip.durationMs)
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    containerDurUs = durStr?.toLongOrNull()?.let { msToUs(it) } ?: 0L
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
+                }
+
+                var videoTrackDurUs = 0L
+                val extractor = android.media.MediaExtractor()
+                try {
+                    extractor.setDataSource(file.absolutePath)
+                    for (i in 0 until extractor.trackCount) {
+                        val fmt = extractor.getTrackFormat(i)
+                        val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: ""
+                        if (mime.startsWith("video/")) {
+                            if (fmt.containsKey(android.media.MediaFormat.KEY_DURATION)) {
+                                videoTrackDurUs = fmt.getLong(android.media.MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+                            }
+                            break
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { extractor.release() } catch (_: Exception) {}
+                }
+
+                val dur = when {
+                    videoTrackDurUs > 0L && containerDurUs > 0L -> minOf(containerDurUs, videoTrackDurUs)
+                    videoTrackDurUs > 0L -> videoTrackDurUs
+                    containerDurUs > 0L -> containerDurUs
+                    else -> msToUs(clip.durationMs)
+                }
                 pathNaturalDurationsCache[clip.path] = dur
                 dur
             } else {

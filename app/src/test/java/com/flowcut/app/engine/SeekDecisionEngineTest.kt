@@ -178,4 +178,83 @@ class SeekDecisionEngineTest {
         assertEquals(SeekAction.FLUSH_AND_SEEK, decision.action)
         assertEquals("initial_seek", decision.reason)
     }
+
+    @Test
+    fun testHoldingRightTrimHandleAtShortClipTailNeverLoopsBackToKeyframe() {
+        // Very short 300ms clip: single keyframe at 0L, final decoded frame at 266ms, outputEos=true.
+        // Holding right handle past duration for 60 consecutive ticks (even with slight pointer jitter)
+        // must stay latched on ACCEPT_CURRENT and never emit RENDER_NEAREST_SYNC / FLUSH_AND_SEEK.
+        val lastVideoPtsUs = 266_666L
+        val state = SeekState(
+            lastTargetUs = 299_000L,
+            lastFast = true,
+            outcome = SeekOutcome.REACHED,
+            lastRenderedPtsUs = lastVideoPtsUs
+        )
+        val jitterTargets = listOf(299_000L, 295_000L, 299_000L, 280_000L, 299_000L, 250_000L)
+        repeat(10) {
+            for (targetUs in jitterTargets) {
+                val decision = SeekDecisionEngine.evaluate(
+                    targetUs = targetUs,
+                    currentPtsUs = lastVideoPtsUs,
+                    lastRenderedPtsUs = lastVideoPtsUs,
+                    state = state,
+                    frameDurationUs = frameDurationUs,
+                    isScrubbing = true,
+                    isPaused = false,
+                    isCatchingUpFromSeek = false,
+                    syncFramePtsUs = 0L,
+                    isEos = true,
+                    isForwardScrub = targetUs >= 295_000L,
+                    isAtClipTail = true
+                )
+                assertEquals(SeekAction.ACCEPT_CURRENT, decision.action)
+                assertEquals("eos_tail_latched", decision.reason)
+            }
+        }
+
+        // Dragging backward from the clip tail must immediately exit the latch and sync preview
+        val backwardDecision = SeekDecisionEngine.evaluate(
+            targetUs = 100_000L,
+            currentPtsUs = lastVideoPtsUs,
+            lastRenderedPtsUs = lastVideoPtsUs,
+            state = state,
+            frameDurationUs = frameDurationUs,
+            isScrubbing = true,
+            isPaused = false,
+            isCatchingUpFromSeek = false,
+            syncFramePtsUs = 0L,
+            isEos = true,
+            isForwardScrub = false,
+            isAtClipTail = false
+        )
+        assertEquals(SeekAction.RENDER_NEAREST_SYNC, backwardDecision.action)
+    }
+
+    @Test
+    fun testSingleFrameClipAtEosAcceptsDuplicateLeftBoundaryHoldWithoutLooping() {
+        // Single-frame clip whose frame PTS is 66ms (edit-list offset) and EOS was reached on frame 0
+        val state = SeekState(
+            lastTargetUs = 0L,
+            lastFast = true,
+            outcome = SeekOutcome.REACHED,
+            lastRenderedPtsUs = 66_666L
+        )
+        val decision = SeekDecisionEngine.evaluate(
+            targetUs = 0L,
+            currentPtsUs = 66_666L,
+            lastRenderedPtsUs = 66_666L,
+            state = state,
+            frameDurationUs = frameDurationUs,
+            isScrubbing = true,
+            isPaused = false,
+            isCatchingUpFromSeek = false,
+            syncFramePtsUs = 66_666L,
+            isEos = true,
+            isForwardScrub = false,
+            isAtClipTail = false
+        )
+        assertEquals(SeekAction.ACCEPT_CURRENT, decision.action)
+        assertEquals("scrub_idempotent_duplicate", decision.reason)
+    }
 }

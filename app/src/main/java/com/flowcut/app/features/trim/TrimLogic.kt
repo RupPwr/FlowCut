@@ -132,12 +132,12 @@ object TrimLogic {
             return maxOf(FREEZE_MAX_DURATION_US, msToUs(clipDurationMs))
         }
         val fallbackSourceUs = initialMap?.outUs ?: msToUs(clipDurationMs)
-        return maxOf(
+        val resolved = maxOf(
             reportedNaturalUs,
             initialMap?.outUs ?: 0L,
-            fallbackSourceUs,
-            SharedConstants.MIN_TRIM_DURATION_US
+            fallbackSourceUs
         )
+        return if (resolved > 0L) resolved else SharedConstants.MIN_TRIM_DURATION_US
     }
 
     /**

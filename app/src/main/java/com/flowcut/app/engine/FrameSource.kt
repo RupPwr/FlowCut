@@ -211,6 +211,46 @@ class FrameSource(
             val maxHoldAheadUs = maxOf(safeDurationUs * 3L, 150_000L)
             return aheadUs <= maxHoldAheadUs
         }
+
+        /**
+         * True when the decoder is already displaying the final playable video frame of the clip
+         * and [localUs] is at or beyond that final frame. Latching this state prevents trim-handle
+         * hold ping-pong loops (flush -> rewind to keyframe -> forward decode -> EOS -> repeat),
+         * including very short / single-frame clips (where [lastVideoPtsUs] == 0L) and containers
+         * whose audio/container duration exceeds the final video frame PTS.
+         */
+        internal fun isAtConfirmedClipTail(
+            localUs: Long,
+            lastRenderedPtsUs: Long,
+            lastVideoPtsUs: Long,
+            clipDurationUs: Long,
+            frameDurationUs: Long,
+            outputEos: Boolean
+        ): Boolean {
+            if (lastRenderedPtsUs < 0L) return false
+            val safeFrameUs = if (frameDurationUs > 0L) frameDurationUs else 33_333L
+            val tailToleranceUs = maxOf(safeFrameUs * 3L, 120_000L)
+            if (outputEos && localUs >= lastRenderedPtsUs - safeFrameUs) {
+                if (lastVideoPtsUs >= 0L) {
+                    return lastRenderedPtsUs >= lastVideoPtsUs - safeFrameUs &&
+                        localUs >= lastVideoPtsUs - safeFrameUs
+                }
+                return true
+            }
+            if (lastVideoPtsUs >= 0L &&
+                lastRenderedPtsUs >= lastVideoPtsUs - safeFrameUs &&
+                localUs >= lastVideoPtsUs - safeFrameUs
+            ) {
+                return true
+            }
+            if (outputEos && clipDurationUs > 0L &&
+                lastRenderedPtsUs >= clipDurationUs - tailToleranceUs &&
+                localUs >= lastRenderedPtsUs - safeFrameUs
+            ) {
+                return true
+            }
+            return false
+        }
     }
 
     var slot: Int = -1
@@ -254,9 +294,6 @@ class FrameSource(
                 didAttemptNoProgressRecovery = false
             } else {
                 // Same file — duration may have changed (handle drag / trim extend)
-                if (clipDurUs > mediaDurationUs) {
-                    mediaDurationUs = clipDurUs
-                }
                 if (value.durationMs != oldDurationMs) {
                     // Allow new targets beyond the old clip boundary without wiping active
                     // decoder/EOS state: clearing inputEos/outputEos without dec.flush()
@@ -293,7 +330,7 @@ class FrameSource(
     val lastDecodedPtsUs: Long get() = if (lastRenderedPtsUs != -1L) lastRenderedPtsUs else currentPtsUs
     val currentDecoderPtsUs: Long get() = currentPtsUs
     val isAtEndOfMedia: Boolean
-        get() = outputEos && lastRenderedPtsUs > 0L
+        get() = outputEos && lastRenderedPtsUs >= 0L
     val lastAvailablePtsUs: Long
         get() = lastRenderedPtsUs
     val codecName: String? get() = try { codec?.name } catch (_: Throwable) { null }
@@ -361,6 +398,18 @@ class FrameSource(
         }
     }
 
+    private fun recordOutputEos(framePtsUs: Long, hasPayload: Boolean, pendingPtsUs: Long = -1L) {
+        outputEos = true
+        var bestPts = lastVideoPtsUs
+        if (lastRenderedPtsUs >= 0L && lastRenderedPtsUs > bestPts) bestPts = lastRenderedPtsUs
+        if (currentPtsUs >= 0L && currentPtsUs > bestPts) bestPts = currentPtsUs
+        if (pendingPtsUs >= 0L && pendingPtsUs > bestPts) bestPts = pendingPtsUs
+        if (hasPayload && framePtsUs >= 0L && framePtsUs > bestPts) bestPts = framePtsUs
+        if (bestPts >= 0L) {
+            lastVideoPtsUs = bestPts
+        }
+    }
+
     private val effectiveMediaDurationUs: Long
         get() {
             var dur = mediaDurationUs
@@ -373,10 +422,8 @@ class FrameSource(
                     }
                 } catch (_: Exception) {}
             }
-            if (dur <= 0L) {
-                dur = clip.durationMs * 1000L
-            }
-            return maxOf(dur, clip.durationMs * 1000L)
+            if (dur > 0L) return dur
+            return clip.durationMs * 1000L
         }
 
     var isCatchingUpFromSeek: Boolean
@@ -875,9 +922,7 @@ class FrameSource(
                         markDecodeProgress(pts)
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         if (isEos) {
-                            outputEos = true
-                            if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
-                            if (pts > lastVideoPtsUs) lastVideoPtsUs = pts
+                            recordOutputEos(pts, hasPayload = bufferInfo.size > 0, pendingPtsUs = pendingPts)
                         }
                         if (isEos && bufferInfo.size == 0) {
                             dec.releaseOutputBuffer(outIndex, false)
@@ -915,8 +960,7 @@ class FrameSource(
                     } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                         eosTryAgain++
                         if (eosTryAgain >= 15) {
-                            outputEos = true
-                            if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                            recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                             break
                         }
                     } else {
@@ -1241,11 +1285,7 @@ class FrameSource(
                     markDecodeProgress(pts)
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (isEos) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
-                        if (pts > lastVideoPtsUs) {
-                            lastVideoPtsUs = pts
-                        }
+                        recordOutputEos(pts, hasPayload = bufferInfo.size > 0, pendingPtsUs = pendingPts)
                     }
                     if (isEos && bufferInfo.size == 0) {
                         dec.releaseOutputBuffer(outIndex, false)
@@ -1317,8 +1357,7 @@ class FrameSource(
                 } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                     eosTryAgain++
                     if (eosTryAgain >= 15) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                        recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                         break
                     }
                 }
@@ -1415,8 +1454,10 @@ class FrameSource(
                         val pts = bufferInfo.presentationTimeUs
                         markDecodeProgress(pts)
                         val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        if (isEos) {
+                            recordOutputEos(pts, hasPayload = bufferInfo.size > 0)
+                        }
                         if (isEos && bufferInfo.size == 0) {
-                            outputEos = true
                             dec.releaseOutputBuffer(outIndex, false)
                             break
                         }
@@ -1442,8 +1483,7 @@ class FrameSource(
                     } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                         fallbackEosTryAgain++
                         if (fallbackEosTryAgain >= 15) {
-                            outputEos = true
-                            if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                            recordOutputEos(-1L, hasPayload = false)
                             break
                         }
                     }
@@ -1452,7 +1492,7 @@ class FrameSource(
 
             if (!rendered && fastKeyframeOnly && outputEos && clipDurationUs > 0L) {
                 try {
-                    val safeTailUs = ((if (lastVideoPtsUs > 0L) lastVideoPtsUs else clipDurationUs) - 100_000L).coerceAtLeast(0L)
+                    val safeTailUs = ((if (lastVideoPtsUs >= 0L) lastVideoPtsUs else clipDurationUs) - 100_000L).coerceAtLeast(0L)
                     ext.seekTo(safeTailUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     val tailSyncUs = ext.sampleTime
                     dec.flush()
@@ -1675,8 +1715,7 @@ class FrameSource(
                         if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                             eosTryAgain++
                             if (eosTryAgain >= 15) {
-                                outputEos = true
-                                if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                                recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                             }
                         }
                         break
@@ -1688,9 +1727,7 @@ class FrameSource(
                     markDecodeProgress(pts)
                     val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (isEos) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
-                        if (pts > lastVideoPtsUs) lastVideoPtsUs = pts
+                        recordOutputEos(pts, hasPayload = info.size > 0, pendingPtsUs = pendingPts)
                     }
                     if (isEos && info.size == 0) {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -1851,8 +1888,7 @@ class FrameSource(
                         if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                             eosTryAgain++
                             if (eosTryAgain >= 15) {
-                                outputEos = true
-                                if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                                recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                             }
                         }
                         break
@@ -1864,9 +1900,7 @@ class FrameSource(
                     markDecodeProgress(pts)
                     val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (isEos) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
-                        if (pts > lastVideoPtsUs) lastVideoPtsUs = pts
+                        recordOutputEos(pts, hasPayload = info.size > 0, pendingPtsUs = pendingPts)
                     }
                     if (isEos && info.size == 0) {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -1879,8 +1913,7 @@ class FrameSource(
                     pendingIdx = outIdx
                     pendingPts = pts
                     currentPtsUs = pts
-                    val atEnd = outputEos || (clipDurationUs > 0L && pts >= clipDurationUs - 85_000L)
-                    if (pts >= targetUs - 15_000L || atEnd) {
+                    if (pts >= targetUs - 15_000L || outputEos) {
                         reached = true
                         break
                     }
@@ -1888,22 +1921,21 @@ class FrameSource(
             }
 
             if (pendingIdx >= 0) {
-                val atEnd = outputEos || (clipDurationUs > 0L && pendingPts >= clipDurationUs - 85_000L)
                 didReleaseOutputBuffer = true
                 dec.releaseOutputBuffer(pendingIdx, true)
                 currentPtsUs = pendingPts
                 lastRenderedPtsUs = pendingPts
-                if (outputEos && pendingPts > lastVideoPtsUs) {
+                if (outputEos && pendingPts >= 0L && pendingPts > lastVideoPtsUs) {
                     lastVideoPtsUs = pendingPts
                 }
                 lastRenderedLocalUs = targetUs
                 isAccuratePausedFrameLatched = false
-                isCatchingUpFromSeek = !reached && !atEnd
+                isCatchingUpFromSeek = !reached && !outputEos
                 prewarmStage = 3
                 seekState = SeekState(
                     lastTargetUs = targetUs,
                     lastFast = true,
-                    outcome = if (reached || atEnd) SeekOutcome.REACHED else SeekOutcome.IN_PROGRESS,
+                    outcome = if (reached || outputEos) SeekOutcome.REACHED else SeekOutcome.IN_PROGRESS,
                     lastRenderedPtsUs = pendingPts
                 )
                 notifyFirstFrame()
@@ -1921,9 +1953,18 @@ class FrameSource(
             }
 
             if (outputEos) {
+                recordOutputEos(-1L, hasPayload = false)
                 isCatchingUpFromSeek = false
                 prewarmStage = 3
                 lastRenderedLocalUs = targetUs
+                if (lastRenderedPtsUs >= 0L) {
+                    seekState = SeekState(
+                        lastTargetUs = targetUs,
+                        lastFast = true,
+                        outcome = SeekOutcome.REACHED,
+                        lastRenderedPtsUs = lastRenderedPtsUs
+                    )
+                }
             } else {
                 isCatchingUpFromSeek = true
             }
@@ -2000,8 +2041,7 @@ class FrameSource(
                             if (inputEos) {
                                 eosTryAgain++
                                 if (eosTryAgain >= 15) {
-                                    outputEos = true
-                                    if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                                    recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                                 }
                             }
                         }
@@ -2014,9 +2054,7 @@ class FrameSource(
                     markDecodeProgress(pts)
                     val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (isEos) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
-                        if (pts > lastVideoPtsUs) lastVideoPtsUs = pts
+                        recordOutputEos(pts, hasPayload = info.size > 0, pendingPtsUs = pendingPts)
                     }
                     if (isEos && info.size == 0) {
                         dec.releaseOutputBuffer(outIdx, false)
@@ -2248,12 +2286,13 @@ class FrameSource(
 
             // PAUSED and SCRUBBING modes: evaluate through pure SeekDecisionEngine
             val isForwardScrub = if (isScrubbing) {
+                val halfFrameDirUs = (frameDurationUs / 2L).coerceAtLeast(16_000L)
                 if (lastScrubTargetUs != -1L) {
                     when {
                         localUs > lastScrubTargetUs + 1_000L -> lastScrubDirection = 1
                         localUs < lastScrubTargetUs - 1_000L -> lastScrubDirection = -1
                     }
-                } else if (currentPtsUs != -1L && localUs > currentPtsUs + frameDurationUs) {
+                } else if (currentPtsUs != -1L && localUs > currentPtsUs + halfFrameDirUs) {
                     lastScrubDirection = 1
                 } else {
                     lastScrubDirection = 0
@@ -2287,17 +2326,13 @@ class FrameSource(
             val decoderAtEosForTarget = outputEos ||
                 (inputEos && (currentPtsUs == -1L || localUs < currentPtsUs - frameDurationUs))
 
-            val tailToleranceUs = maxOf(frameDurationUs * 3L, 120_000L)
-            val isAtClipTail = lastRenderedPtsUs != -1L && (
-                (outputEos && lastVideoPtsUs > 0L &&
-                    lastRenderedPtsUs >= lastVideoPtsUs - frameDurationUs &&
-                    localUs >= lastVideoPtsUs - frameDurationUs) ||
-                (outputEos && clipDurationUs > 0L &&
-                    lastRenderedPtsUs >= clipDurationUs - tailToleranceUs &&
-                    localUs >= lastRenderedPtsUs - frameDurationUs) ||
-                (lastVideoPtsUs > 0L &&
-                    lastRenderedPtsUs >= lastVideoPtsUs - frameDurationUs &&
-                    localUs >= lastVideoPtsUs - frameDurationUs)
+            val isAtClipTail = isAtConfirmedClipTail(
+                localUs = localUs,
+                lastRenderedPtsUs = lastRenderedPtsUs,
+                lastVideoPtsUs = lastVideoPtsUs,
+                clipDurationUs = clipDurationUs,
+                frameDurationUs = frameDurationUs,
+                outputEos = outputEos
             )
 
             val decision = SeekDecisionEngine.evaluate(
@@ -2336,7 +2371,6 @@ class FrameSource(
                                 outcome = SeekOutcome.BEST_EFFORT,
                                 lastRenderedPtsUs = lastRenderedPtsUs
                             )
-                            isCatchingUpFromSeek = false
                             isAccuratePausedFrameLatched = !isScrubbing
                             isWaitingForFrame = false
                             onSeekAcceptedLastFrame?.invoke()
@@ -2344,6 +2378,7 @@ class FrameSource(
                     } else if (isPaused && !isScrubbing) {
                         isAccuratePausedFrameLatched = true
                     }
+                    isCatchingUpFromSeek = false
                     prewarmStage = 3
                     lastRenderedLocalUs = localUs
                     PreviewEventLog.log(
