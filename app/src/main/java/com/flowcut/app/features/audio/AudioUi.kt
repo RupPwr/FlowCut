@@ -201,9 +201,9 @@ fun VolumeSheetUi(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Box(
                         modifier = Modifier
-                            .weight(1f).height(40.dp).clip(RoundedCornerShape(8.dp))
+                            .weight(1f).height(40.dp).clip(com.flowcut.app.ui.FlowCutShapes.Control)
                             .background(if (isClipMuted) colors.surface2 else colors.surface0)
-                            .border(width = 1.dp, color = if (isClipMuted) colors.danger else colors.border, shape = RoundedCornerShape(8.dp))
+                            .border(width = 1.dp, color = if (isClipMuted) colors.danger else colors.border, shape = com.flowcut.app.ui.FlowCutShapes.Control)
                             .clickable {
                                 if (isClipMuted) {
                                     val restored = if (lastNonZeroVolume > 0.0001f) lastNonZeroVolume else 1.0f
@@ -226,9 +226,9 @@ fun VolumeSheetUi(
 
                     Box(
                         modifier = Modifier
-                            .weight(1f).height(40.dp).clip(RoundedCornerShape(8.dp))
+                            .weight(1f).height(40.dp).clip(com.flowcut.app.ui.FlowCutShapes.Control)
                             .background(if (isApplyToAll) colors.accent.copy(alpha = 0.15f) else colors.surface0)
-                            .border(width = 1.dp, color = if (isApplyToAll) colors.accent else colors.border, shape = RoundedCornerShape(8.dp))
+                            .border(width = 1.dp, color = if (isApplyToAll) colors.accent else colors.border, shape = com.flowcut.app.ui.FlowCutShapes.Control)
                             .clickable {
                                 isApplyToAll = !isApplyToAll
                                 applyLive(sliderVolume, isApplyToAll)

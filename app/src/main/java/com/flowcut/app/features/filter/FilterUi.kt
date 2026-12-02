@@ -181,7 +181,7 @@ fun AdjustSheetUi(
                                 currentAdjust = newAdjust
                                 applyLive(newAdjust, isApplyToAll)
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = com.flowcut.app.ui.FlowCutShapes.Control,
                             color = colors.surface2,
                             modifier = Modifier.height(28.dp)
                         ) {
@@ -195,7 +195,7 @@ fun AdjustSheetUi(
                                 isApplyToAll = !isApplyToAll
                                 applyLive(currentAdjust, isApplyToAll)
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = com.flowcut.app.ui.FlowCutShapes.Control,
                             color = if (isApplyToAll) colors.accent.copy(alpha = 0.2f) else colors.surface2,
                             border = BorderStroke(1.dp, if (isApplyToAll) colors.accent else Color.Transparent),
                             modifier = Modifier.height(28.dp)
@@ -273,7 +273,7 @@ fun AdjustSheetUi(
                         Column(
                             modifier = Modifier
                                 .width(62.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(com.flowcut.app.ui.FlowCutShapes.Control)
                                 .clickable { selectedTool = tool }
                                 .background(if (isSelected) colors.surface2 else Color.Transparent)
                                 .padding(vertical = 6.dp),

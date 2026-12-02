@@ -211,7 +211,7 @@ fun StickerPickerSheet(
                         modifier = Modifier
                             .height(28.dp)
                             .clickable { onAddImageClick() },
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = DARK_CARD_BG,
                         border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
                     ) {
@@ -250,7 +250,7 @@ fun StickerPickerSheet(
                                     Modifier
                                 }
                             ),
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (canApply) PINK_RED_ACCENT else DARK_CARD_BG,
                         border = BorderStroke(
                             width = 0.75.dp,
@@ -302,7 +302,7 @@ fun StickerPickerSheet(
                         modifier = Modifier
                             .height(32.dp)
                             .clickable { activeCategory = category },
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isSelectedTab) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isSelectedTab) 1.5.dp else 0.75.dp,
@@ -571,7 +571,7 @@ private fun CustomStickerActionTile(
             .fillMaxWidth()
             .aspectRatio(1f)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
+        shape = FlowCutShapes.Control,
         color = PINK_RED_ACCENT.copy(alpha = 0.12f),
         border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.55f))
     ) {
@@ -761,70 +761,58 @@ private fun AddKeyboardEmojiDialog(
         focusRequester.requestFocus()
     }
 
-    AlertDialog(
+    val isValid = StickerCatalogLogic.sanitizeKeyboardEmojiInput(emojiInput).isNotEmpty()
+    FlowCutCustomDialog(
         onDismissRequest = onDismiss,
-        containerColor = DARK_SHEET_BG,
-        titleContentColor = Color.White,
-        textContentColor = Color.White.copy(alpha = 0.85f),
-        title = {
+        title = "Add Keyboard Emoji",
+        confirmAction = FlowCutDialogAction(
+            label = "Save",
+            role = FlowCutDialogActionRole.PRIMARY,
+            enabled = isValid,
+            onClick = { onConfirm(emojiInput) }
+        ),
+        dismissAction = FlowCutDialogAction(
+            label = "Cancel",
+            role = FlowCutDialogActionRole.NEUTRAL,
+            onClick = onDismiss
+        )
+    ) {
+        val colors = FlowCutTheme.colors
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "Add Keyboard Emoji",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold
+                text = "Pick any emoji from your phone's emoji keyboard to save as a Custom Sticker:",
+                color = FlowCutDialogTokens.BodyColor,
+                fontSize = FlowCutDialogTokens.BodyFontSize,
+                lineHeight = FlowCutDialogTokens.BodyLineHeight
             )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Pick any emoji from your phone's emoji keyboard to save as a Custom Sticker:",
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 12.sp
-                )
-                OutlinedTextField(
-                    value = emojiInput,
-                    onValueChange = { next ->
-                        if (next.length <= StickerCatalogLogic.MAX_CUSTOM_EMOJI_CHARS) {
-                            emojiInput = next
-                        }
-                    },
-                    singleLine = true,
-                    placeholder = {
-                        Text("😀 🔥 ✨", color = Color.White.copy(alpha = 0.35f))
-                    },
-                    textStyle = TextStyle(
-                        color = Color.White,
-                        fontSize = 22.sp,
-                        textAlign = TextAlign.Center
-                    ),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PINK_RED_ACCENT,
-                        unfocusedBorderColor = DARK_SURFACE_BORDER,
-                        cursorColor = PINK_RED_ACCENT
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester)
-                )
-            }
-        },
-        confirmButton = {
-            val valid = StickerCatalogLogic.sanitizeKeyboardEmojiInput(emojiInput).isNotEmpty()
-            TextButton(
-                onClick = { onConfirm(emojiInput) },
-                enabled = valid
-            ) {
-                Text(
-                    text = "Save",
-                    color = if (valid) PINK_RED_ACCENT else Color.White.copy(alpha = 0.35f),
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(text = "Cancel", color = Color.White.copy(alpha = 0.75f))
-            }
+            OutlinedTextField(
+                value = emojiInput,
+                onValueChange = { next ->
+                    if (next.length <= StickerCatalogLogic.MAX_CUSTOM_EMOJI_CHARS) {
+                        emojiInput = next
+                    }
+                },
+                singleLine = true,
+                placeholder = {
+                    Text("😀 🔥 ✨", color = FlowCutDialogTokens.MutedColor)
+                },
+                textStyle = TextStyle(
+                    color = FlowCutDialogTokens.TitleColor,
+                    fontSize = 22.sp,
+                    textAlign = TextAlign.Center
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = FlowCutDialogTokens.InputContainerColor,
+                    unfocusedContainerColor = FlowCutDialogTokens.InputContainerColor,
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = FlowCutDialogTokens.InputBorderColor,
+                    cursorColor = colors.accent
+                ),
+                shape = FlowCutShapes.Control,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+            )
         }
-    )
+    }
 }

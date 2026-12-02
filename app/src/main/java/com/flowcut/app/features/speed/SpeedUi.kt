@@ -187,7 +187,7 @@ fun SpeedSheetUi(
 
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(com.flowcut.app.ui.FlowCutShapes.Control)
                                 .background(if (isApplyToAll) colors.accent.copy(alpha = 0.2f) else colors.surface2)
                                 .clickable {
                                     hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -222,7 +222,7 @@ fun SpeedSheetUi(
 
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(com.flowcut.app.ui.FlowCutShapes.Control)
                                 .then(
                                     if (isSelected) {
                                         Modifier.background(colors.accentGradient)

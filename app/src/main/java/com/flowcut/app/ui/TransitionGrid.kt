@@ -55,9 +55,9 @@ fun TransitionGrid(
         items.forEach { item ->
             val isActive = activeTransitionType == item.type
             val borderModifier = if (isActive) {
-                Modifier.border(1.5.dp, colors.accent, RoundedCornerShape(8.dp))
+                Modifier.border(1.5.dp, colors.accent, FlowCutShapes.Control)
             } else {
-                Modifier.border(0.5.dp, colors.border, RoundedCornerShape(8.dp))
+                Modifier.border(0.5.dp, colors.border, FlowCutShapes.Control)
             }
             val bg = if (isActive) colors.bgAccent else colors.surface0
             val contentColor = if (isActive) colors.accent else colors.textSecondary
@@ -66,7 +66,7 @@ fun TransitionGrid(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(FlowCutShapes.Control)
                     .background(bg)
                     .then(borderModifier)
                     .clickable { onTransitionClick(item.type) },

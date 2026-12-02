@@ -420,7 +420,7 @@ fun PreEditCanvasScreen(
                     modifier = Modifier
                         .padding(vertical = 8.dp, horizontal = 14.dp)
                         .aspectRatio(aspect)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(FlowCutShapes.Control)
                         .background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
@@ -506,9 +506,9 @@ fun PreEditCanvasScreen(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(12.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(FlowCutShapes.Control)
                             .background(Color(0xCC121217))
-                            .border(1.dp, slotColor.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .border(1.dp, slotColor.copy(alpha = 0.7f), FlowCutShapes.Control)
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -657,12 +657,12 @@ fun PreEditCanvasScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(FlowCutShapes.Control)
                                 .background(colors.surface2.copy(alpha = if (canPotentiallyAddPart2) 1f else 0.55f))
                                 .border(
                                     1.dp,
                                     if (canPotentiallyAddPart2) SecondaryTrimColor.copy(alpha = 0.5f) else colors.border,
-                                    RoundedCornerShape(10.dp)
+                                    FlowCutShapes.Control
                                 )
                                 .clickable { onEnableSecondaryTrim(session.activeVideoIndex) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -671,7 +671,7 @@ fun PreEditCanvasScreen(
                             Box(
                                 modifier = Modifier
                                     .size(28.dp)
-                                    .clip(RoundedCornerShape(7.dp))
+                                    .clip(FlowCutShapes.Control)
                                     .background(SecondaryTrimColor.copy(alpha = 0.16f)),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -715,9 +715,9 @@ fun PreEditCanvasScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(FlowCutShapes.Control)
                             .background(colors.surface2)
-                            .border(1.dp, WarningAmber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .border(1.dp, WarningAmber.copy(alpha = 0.45f), FlowCutShapes.Control)
                             .padding(horizontal = 14.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -824,7 +824,7 @@ private fun PreEditTopBar(
         FlowCutGradientButton(
             onClick = onConfirmImport,
             enabled = session.canConfirm,
-            shape = RoundedCornerShape(10.dp),
+            shape = FlowCutShapes.Control,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp)
         ) {
             Text(
@@ -906,9 +906,9 @@ private fun PreEditBudgetBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(FlowCutShapes.Control)
                     .background(WarningAmber.copy(alpha = 0.14f))
-                    .border(1.dp, WarningAmber.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                    .border(1.dp, WarningAmber.copy(alpha = 0.35f), FlowCutShapes.Control)
                     .clickable { onClearNotice() }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -987,7 +987,7 @@ private fun PreEditTransportBar(
         if (showIncludeToggle) {
             Surface(
                 onClick = onToggleInclude,
-                shape = RoundedCornerShape(8.dp),
+                shape = FlowCutShapes.Control,
                 color = if (item.included) colors.bgAccent else colors.surface2,
                 border = BorderStroke(
                     1.dp,
@@ -1047,12 +1047,12 @@ private fun PreEditTrimBoxCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(FlowCutShapes.Control)
             .background(if (isFocused) colors.surface2 else colors.surface0.copy(alpha = 0.7f))
             .border(
                 width = if (isFocused) 1.25.dp else 1.dp,
                 color = if (isFocused) accentColor.copy(alpha = 0.85f) else colors.border,
-                shape = RoundedCornerShape(12.dp)
+                shape = FlowCutShapes.Control
             )
             .clickable { onFocus() }
             .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -1540,9 +1540,9 @@ private fun PreEditVideoQueueStrip(
                 Column(
                     modifier = Modifier
                         .width(96.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(FlowCutShapes.Control)
                         .background(if (isActive) colors.surface2 else colors.surface1)
-                        .border(if (isActive) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(10.dp))
+                        .border(if (isActive) 1.5.dp else 1.dp, borderColor, FlowCutShapes.Control)
                         .clickable { onSelectVideo(index) }
                         .padding(5.dp)
                 ) {

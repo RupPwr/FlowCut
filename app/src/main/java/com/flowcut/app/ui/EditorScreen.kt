@@ -2913,7 +2913,7 @@ private fun EditorTimelineCanvasHost(
         modifier = modifier
             .fillMaxWidth()
             .height(timelineHeight)
-            .background(colors.surface1, RoundedCornerShape(8.dp))
+            .background(colors.surface1, FlowCutShapes.Control)
             .onGloballyPositioned { coords ->
                 onPositionTimeline(coords.boundsInRoot())
             }
@@ -3092,9 +3092,9 @@ private fun EditorTimelineCanvasHost(
                 properties = PopupProperties(focusable = false, dismissOnClickOutside = true, dismissOnBackPress = true)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xF018181D),
-                    border = BorderStroke(1.dp, Color(0xFF383842)),
+                    shape = FlowCutDialogTokens.Shape,
+                    color = FlowCutDialogTokens.ContainerColor,
+                    border = BorderStroke(1.dp, FlowCutDialogTokens.InputBorderColor),
                     shadowElevation = 8.dp,
                     modifier = Modifier.width(menuW)
                 ) {
@@ -4487,120 +4487,106 @@ private fun OverlappingLayerConflictDialog(
     }
 
     if (conflictItems.isNotEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { onDismiss() },
-            contentAlignment = Alignment.Center
+        FlowCutCustomDialog(
+            onDismissRequest = onDismiss,
+            title = "Select Layer",
+            confirmAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = onDismiss
+            )
         ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xFF353538),
-                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .padding(horizontal = 24.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* Prevent dismissing when clicking the card itself */ }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    val rows = conflictItems.chunked(5)
-                    rows.forEach { rowItems ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            rowItems.forEach { item ->
-                                val isSelected = item.id == selectedOverlayId
-                                val isText = item.type == com.flowcut.app.engine.LayerType.TEXT
-                                val isFilter = item.type == com.flowcut.app.engine.LayerType.FILTER
-                                val isEffect = item.type == com.flowcut.app.engine.LayerType.EFFECT
-                                val badgeBg = when (item.type) {
-                                    com.flowcut.app.engine.LayerType.TEXT -> Color(0xFFF59E0B)
-                                    com.flowcut.app.engine.LayerType.FILTER -> Color(0xFF06B6D4)
-                                    com.flowcut.app.engine.LayerType.EFFECT -> Color(0xFFA855F7)
-                                    com.flowcut.app.engine.LayerType.MOSAIC -> Color(0xFFD97706)
-                                    else -> Color(0xFF68C95B)
-                                }
+                val rows = conflictItems.chunked(5)
+                rows.forEach { rowItems ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        rowItems.forEach { item ->
+                            val isSelected = item.id == selectedOverlayId
+                            val isText = item.type == com.flowcut.app.engine.LayerType.TEXT
+                            val isFilter = item.type == com.flowcut.app.engine.LayerType.FILTER
+                            val isEffect = item.type == com.flowcut.app.engine.LayerType.EFFECT
+                            val badgeBg = when (item.type) {
+                                com.flowcut.app.engine.LayerType.TEXT -> Color(0xFFF59E0B)
+                                com.flowcut.app.engine.LayerType.FILTER -> Color(0xFF06B6D4)
+                                com.flowcut.app.engine.LayerType.EFFECT -> Color(0xFFA855F7)
+                                com.flowcut.app.engine.LayerType.MOSAIC -> Color(0xFFD97706)
+                                else -> Color(0xFF68C95B)
+                            }
 
-                                Surface(
-                                    modifier = Modifier
-                                        .size(width = 48.dp, height = 34.dp)
-                                        .clickable {
-                                            onSelectOverlay(item.id)
-                                        },
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = badgeBg,
-                                    border = if (isSelected) BorderStroke(2.dp, Color.White) else null
+                            Surface(
+                                modifier = Modifier
+                                    .size(width = 48.dp, height = 34.dp)
+                                    .clickable {
+                                        onSelectOverlay(item.id)
+                                    },
+                                shape = FlowCutShapes.Control,
+                                color = badgeBg,
+                                border = if (isSelected) BorderStroke(2.dp, Color.White) else null
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isText) {
-                                            val textSnippet = if (item.text.isNotBlank()) {
-                                                item.text.take(5)
-                                            } else "Text"
+                                    if (isText) {
+                                        val textSnippet = if (item.text.isNotBlank()) {
+                                            item.text.take(5)
+                                        } else "Text"
+                                        Text(
+                                            text = textSnippet,
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    } else if (isFilter) {
+                                        Text(
+                                            text = "F",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    } else if (isEffect) {
+                                        Text(
+                                            text = "E",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    } else {
+                                        if (item.type == com.flowcut.app.engine.LayerType.STICKER && item.text.isNotBlank() && item.text.length <= 4) {
                                             Text(
-                                                text = textSnippet,
-                                                color = Color.White,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1
-                                            )
-                                        } else if (isFilter) {
-                                            Text(
-                                                text = "F",
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        } else if (isEffect) {
-                                            Text(
-                                                text = "E",
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold
+                                                text = item.text,
+                                                fontSize = 14.sp
                                             )
                                         } else {
-                                            if (item.type == com.flowcut.app.engine.LayerType.STICKER && item.text.isNotBlank() && item.text.length <= 4) {
-                                                Text(
-                                                    text = item.text,
-                                                    fontSize = 14.sp
+                                            Canvas(modifier = Modifier.size(20.dp, 16.dp)) {
+                                                val strokeW = 1.4.dp.toPx()
+                                                drawRoundRect(
+                                                    color = Color.White,
+                                                    topLeft = Offset.Zero,
+                                                    size = size,
+                                                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                                                    style = Stroke(width = strokeW)
                                                 )
-                                            } else {
-                                                Canvas(modifier = Modifier.size(20.dp, 16.dp)) {
-                                                    val strokeW = 1.4.dp.toPx()
-                                                    drawRoundRect(
-                                                        color = Color.White,
-                                                        topLeft = Offset.Zero,
-                                                        size = size,
-                                                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
-                                                        style = Stroke(width = strokeW)
-                                                    )
-                                                    drawCircle(
-                                                        color = Color.White,
-                                                        radius = 2.dp.toPx(),
-                                                        center = Offset(5.5.dp.toPx(), 5.dp.toPx())
-                                                    )
-                                                    val mountainPath = Path().apply {
-                                                        moveTo(3.dp.toPx(), size.height - 3.dp.toPx())
-                                                        lineTo(9.dp.toPx(), 8.dp.toPx())
-                                                        lineTo(13.dp.toPx(), 11.dp.toPx())
-                                                        lineTo(17.dp.toPx(), size.height - 3.dp.toPx())
-                                                    }
-                                                    drawPath(mountainPath, color = Color.White, style = Stroke(width = strokeW))
+                                                drawCircle(
+                                                    color = Color.White,
+                                                    radius = 2.dp.toPx(),
+                                                    center = Offset(5.5.dp.toPx(), 5.dp.toPx())
+                                                )
+                                                val mountainPath = Path().apply {
+                                                    moveTo(3.dp.toPx(), size.height - 3.dp.toPx())
+                                                    lineTo(9.dp.toPx(), 8.dp.toPx())
+                                                    lineTo(13.dp.toPx(), 11.dp.toPx())
+                                                    lineTo(17.dp.toPx(), size.height - 3.dp.toPx())
                                                 }
+                                                drawPath(mountainPath, color = Color.White, style = Stroke(width = strokeW))
                                             }
                                         }
                                     }
@@ -4856,52 +4842,31 @@ private fun EditorTopBar(
     var renameDraftText by remember(projectTitle) { mutableStateOf(projectTitle) }
 
     if (showRenameDialog) {
-        AlertDialog(
+        FlowCutCustomDialog(
             onDismissRequest = { showRenameDialog = false },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "Rename Project",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                OutlinedTextField(
-                    value = renameDraftText,
-                    onValueChange = { if (it.length <= 40) renameDraftText = it },
-                    singleLine = true,
-                    colors = androidx.compose.material3.TextFieldDefaults.colors(
-                        focusedContainerColor = colors.surface2,
-                        unfocusedContainerColor = colors.surface2,
-                        focusedTextColor = colors.textPrimary,
-                        unfocusedTextColor = colors.textPrimary,
-                        focusedIndicatorColor = colors.accent,
-                        unfocusedIndicatorColor = colors.border,
-                        cursorColor = colors.accent
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val trimmed = renameDraftText.trim()
-                        if (trimmed.isNotEmpty()) onRenameProject(trimmed)
-                        showRenameDialog = false
-                    }
-                ) {
-                    Text("Save", color = colors.accent, fontWeight = FontWeight.Bold)
+            title = "Rename Project",
+            confirmAction = FlowCutDialogAction(
+                label = "Save",
+                role = FlowCutDialogActionRole.PRIMARY,
+                enabled = renameDraftText.trim().isNotEmpty(),
+                onClick = {
+                    val trimmed = renameDraftText.trim()
+                    if (trimmed.isNotEmpty()) onRenameProject(trimmed)
+                    showRenameDialog = false
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text("Cancel", color = colors.textSecondary)
-                }
-            }
-        )
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { showRenameDialog = false }
+            )
+        ) {
+            FlowCutDialogTextField(
+                value = renameDraftText,
+                onValueChange = { if (it.length <= 40) renameDraftText = it },
+                placeholder = "Project name"
+            )
+        }
     }
 
     Box(
@@ -4953,7 +4918,8 @@ private fun EditorTopBar(
             Box(
                 modifier = Modifier
                     .widthIn(min = 48.dp)
-                    .background(Color(0xFF24242A), RoundedCornerShape(14.dp))
+                    .clip(FlowCutShapes.Control)
+                    .background(Color(0xFF24242A), FlowCutShapes.Control)
                     .clickable { onRatioClick() }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 contentAlignment = Alignment.Center
@@ -4977,7 +4943,7 @@ private fun EditorTopBar(
                         onExportButtonClick()
                     }
                 },
-                shape = RoundedCornerShape(8.dp),
+                shape = FlowCutShapes.Control,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier.height(32.dp)
             ) {

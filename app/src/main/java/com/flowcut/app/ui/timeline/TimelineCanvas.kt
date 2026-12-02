@@ -498,7 +498,7 @@ fun TimelineCanvas(
     val pinBodyHeightPx = remember(density) { 28.5f * density }
     val pinTipHeightPx = remember(density) { 5.5f * density }
     val pinHeightPx = remember(density) { TimelineHitTester.PIN_HEIGHT_DP * density }
-    val pinCornerRadiusPx = remember(density) { 4.5f * density }
+    val pinCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val pinUnderlineStrokePx = remember(density) { 2.5f * density }
     val whitePinSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val connectorTickStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
@@ -506,14 +506,14 @@ fun TimelineCanvas(
     val pinIconStroke = remember(density) { Stroke(width = 1.8f * density, cap = StrokeCap.Round) }
     val pinMosaicStroke = remember(density) { Stroke(width = 1.6f * density, cap = StrokeCap.Round) }
 
-    val cornerRadiusPx = remember(density) { 6.dp.value * density }
+    val cornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val selectionStroke = remember(density) { Stroke(width = 2.5f * density) }
     val unselectedStroke = remember(density) { Stroke(width = 1f * density) }
     val playheadStrokeWidth = remember(density) { 2.5f * density }
 
     val junctionBadgeSizePx = remember(density) { TimelineHitTester.JUNCTION_BOX_SIZE_DP * density }
     val junctionHalfBoxPx = remember(density) { junctionBadgeSizePx / 2f }
-    val junctionCornerRadius = remember(density) { CornerRadius(4.5f * density, 4.5f * density) }
+    val junctionCornerRadius = remember(density) { CornerRadius(com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density, com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density) }
     val junctionBoxSize = remember(density) { Size(junctionBadgeSizePx, junctionBadgeSizePx) }
     val junctionBoxBorderStroke = remember(density) { Stroke(width = 1f * density) }
     val junctionSelectedBorderStroke = remember(density) { Stroke(width = 2f * density) }
@@ -523,7 +523,7 @@ fun TimelineCanvas(
 
     val whiteSelectionStroke = remember(density) { Stroke(width = 2f * density) }
     val chevronStroke = remember(density) { Stroke(width = 2f * density, cap = StrokeCap.Round) }
-    val handleCornerRadiusPx = remember(density) { 4f * density }
+    val handleCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val handleWidthPx = remember(density) { 15f * density }
     val handleHeightPx = remember(density) { TimelineHitTester.TRIM_HANDLE_HEIGHT_DP * density }
     val chevronHalfWPx = remember(density) { 2.5f * density }
@@ -2429,7 +2429,7 @@ fun TimelineCanvas(
                     val barH = rowBBarHeightPx * currentPush
                     val barTop = rowBTop
                     val barBottom = barTop + barH
-                    val barR = 5f * density
+                    val barR = cornerRadiusPx
 
                     val rawFillColor = when (selItem.type) {
                         LayerType.TEXT -> colorTextWarmOrange
@@ -3070,7 +3070,7 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(4.5f * density, 4.5f * density),
+                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
                         style = draggedGlowStroke
                     )
                 }
@@ -3083,7 +3083,7 @@ fun TimelineCanvas(
                     bottom = laneBottom,
                     roundLeft = true,
                     roundRight = true,
-                    radius = 4f * density
+                    radius = cornerRadiusPx
                 )
 
                 clipPath(path = pipLaneCardPath) {
@@ -3152,7 +3152,7 @@ fun TimelineCanvas(
                     bottom = laneBottom,
                     roundLeft = true,
                     roundRight = true,
-                    radius = 4f * density
+                    radius = cornerRadiusPx
                 )
 
                 drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionStroke)
@@ -3204,7 +3204,7 @@ fun TimelineCanvas(
                     )
                 }
 
-                val r = minOf(4f * density, pipHandleWidthPx / 2f, lowerRowHeightPx / 2f)
+                val r = minOf(cornerRadiusPx, pipHandleWidthPx / 2f, lowerRowHeightPx / 2f)
                 val leftHandleLeft = sX - pipHandleWidthPx
                 val leftHandleRight = sX
                 pipLeftHandlePath.reset()
@@ -3294,7 +3294,7 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(4.5f * density, 4.5f * density),
+                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
                         style = draggedGlowStroke
                     )
                 }
@@ -3307,7 +3307,7 @@ fun TimelineCanvas(
                     bottom = laneBottom,
                     roundLeft = true,
                     roundRight = true,
-                    radius = 4f * density
+                    radius = cornerRadiusPx
                 )
 
                 val cardBgColor = if (isSelectedAudio) colorAudioCardSelectedBg else colorAudioCardBg
@@ -3374,7 +3374,7 @@ fun TimelineCanvas(
                     bottom = laneBottom,
                     roundLeft = true,
                     roundRight = true,
-                    radius = 4f * density
+                    radius = cornerRadiusPx
                 )
 
                 drawPath(path = audioCardPath, color = whiteColor, style = audioWhiteSelectionStroke)
@@ -3487,7 +3487,7 @@ fun TimelineCanvas(
                     bottom = soundBarBottom,
                     roundLeft = true,
                     roundRight = true,
-                    radius = 5f * density
+                    radius = cornerRadiusPx
                 )
                 clipPath(path = soundBarPath) {
                     drawPath(path = soundBarPath, color = colorSoundBarBg)

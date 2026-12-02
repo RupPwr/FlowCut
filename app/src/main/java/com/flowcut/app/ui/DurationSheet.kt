@@ -105,7 +105,7 @@ fun DurationSheet(
 
                 FlowCutGradientButton(
                     onClick = onDismiss,
-                    shape = RoundedCornerShape(20.dp)
+                    shape = FlowCutShapes.Control
                 ) {
                     Text(
                         text = "Done",

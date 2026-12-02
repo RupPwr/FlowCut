@@ -220,7 +220,7 @@ internal fun FilterSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -728,7 +728,7 @@ internal fun FilterIntensityAdjustSheet(
                     val isActive = abs(currentIntensity - step) < 0.02f
                     Surface(
                         onClick = { applyLiveIntensity(step) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isActive) 1.dp else 0.5.dp,
@@ -763,7 +763,7 @@ internal fun EffectSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1277,7 +1277,7 @@ internal fun EffectIntensityAdjustSheet(
                     val isActive = abs(currentIntensity - step) < 0.02f
                     Surface(
                         onClick = { applyLiveIntensity(step) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isActive) 1.dp else 0.5.dp,
@@ -1312,7 +1312,7 @@ internal fun MosaicSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1826,7 +1826,7 @@ internal fun MosaicIntensityAdjustSheet(
                         val isActive = abs(currentIntensity - step) < 0.02f
                         Surface(
                             onClick = { applyLive(step, currentFeather) },
-                            shape = RoundedCornerShape(8.dp),
+                            shape = FlowCutShapes.Control,
                             color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                             border = BorderStroke(
                                 width = if (isActive) 1.dp else 0.5.dp,

@@ -118,7 +118,7 @@ internal fun CoverSelectionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.surface1, RoundedCornerShape(10.dp))
+                        .background(colors.surface1, FlowCutShapes.Control)
                         .clickable { onSelectCurrentFrame() }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -151,7 +151,7 @@ internal fun CoverSelectionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.surface1, RoundedCornerShape(10.dp))
+                        .background(colors.surface1, FlowCutShapes.Control)
                         .clickable { onChooseGallery() }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -329,7 +329,7 @@ internal fun AudioSoundsSheet(
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = FlowCutShapes.Control,
                             color = colors.accent,
                             modifier = Modifier.clickable {
                                 try { previewPlayer?.release() } catch (_: Exception) {}
@@ -431,7 +431,7 @@ internal fun AudioEffectsSheet(
                                         val path = generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
                                         onAddEffect(path, fx.title, fx.durationSec)
                                     },
-                                shape = RoundedCornerShape(8.dp),
+                                shape = FlowCutShapes.Control,
                                 color = colors.surface1,
                                 border = BorderStroke(1.dp, colors.border)
                             ) {

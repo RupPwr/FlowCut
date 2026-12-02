@@ -55,6 +55,7 @@ import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
 import com.flowcut.app.engine.perf.PreviewWatchdog
 import com.flowcut.app.engine.perf.ResourceTracker
+import com.flowcut.app.ui.FlowCutProgressDialog
 import com.flowcut.app.ui.FlowCutTheme
 import com.flowcut.app.ui.HomeScreen
 import com.flowcut.app.ui.PreEditCanvasScreen
@@ -390,35 +391,9 @@ class MainActivity : ComponentActivity() {
 
                 // Non-dismissible blocking import dialog: "Importing 2/3..."
                 if (uiState.isImporting) {
-                    val colors = FlowCutTheme.colors
-                    Dialog(
-                        onDismissRequest = { /* Blocking, cannot dismiss */ },
-                        properties = DialogProperties(
-                            dismissOnBackPress = false,
-                            dismissOnClickOutside = false
-                        )
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .background(colors.surface1, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 24.dp, vertical = 20.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                CircularProgressIndicator(
-                                    color = colors.accent,
-                                    strokeWidth = 3.dp
-                                )
-                                Spacer(modifier = Modifier.width(16.dp))
-                                Text(
-                                    text = uiState.importProgressText,
-                                    color = colors.textPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
+                    FlowCutProgressDialog(
+                        title = uiState.importProgressText
+                    )
                 }
             }
         }

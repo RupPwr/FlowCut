@@ -555,7 +555,7 @@ private fun CropAspectRatioCard(
     onClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val cardShape = RoundedCornerShape(8.dp)
+    val cardShape = FlowCutShapes.Control
 
     Column(
         modifier = Modifier

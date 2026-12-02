@@ -229,11 +229,11 @@ fun TimelineBlock(
                                             .offset(x = layout.leftDp.dp, y = 2.dp)
                                             .width(layout.widthDp.dp)
                                             .height(40.dp)
-                                            .clip(RoundedCornerShape(5.dp))
+                                            .clip(FlowCutShapes.TimelineLayer)
                                             .background(clipColors.bg)
                                             .then(
                                                 if (isSelected) {
-                                                    Modifier.border(2.dp, colors.accent, RoundedCornerShape(5.dp))
+                                                    Modifier.border(2.dp, colors.accent, FlowCutShapes.TimelineLayer)
                                                 } else Modifier
                                             )
                                             .combinedClickable(
