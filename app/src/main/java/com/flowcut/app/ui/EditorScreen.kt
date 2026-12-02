@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -106,6 +107,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -119,6 +121,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1613,9 +1616,11 @@ fun EditorScreen(
                         )
                     }
 
-                    // Floating 3-Second "Apply to All" Pill in bottom-right corner of preview
+                    // Compact cardless "Apply to All" button in the exact bottom-right corner of preview
                     if (hasClips && selectedClipIndex != null && showApplyToAll) {
-                        Surface(
+                        PreviewApplyToAllButton(
+                            accentColor = colors.accent,
+                            modifier = Modifier.align(Alignment.BottomEnd),
                             onClick = {
                                 applyToAllJob?.cancel()
                                 showApplyToAll = false
@@ -1631,34 +1636,8 @@ fun EditorScreen(
                                     previewRenderer.requestRender()
                                     frameDriver.wake()
                                 }
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            color = colors.surface2.copy(alpha = 0.92f),
-                            border = BorderStroke(1.dp, colors.border),
-                            shadowElevation = 6.dp,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DoneAll,
-                                    contentDescription = "Apply to All",
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Apply to All",
-                                    color = colors.textPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
                             }
-                        }
+                        )
                     }
 
                     // Touch blocker over preview area while loader is active
@@ -6256,4 +6235,49 @@ private fun PreviewOverlayTransformBox(
         }
     }
 }
+
+@Composable
+private fun PreviewApplyToAllButton(
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        contentAlignment = Alignment.BottomEnd,
+        modifier = modifier
+            .defaultMinSize(minWidth = 88.dp, minHeight = 40.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(start = 14.dp, top = 12.dp, end = 6.dp, bottom = 4.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.DoneAll,
+                contentDescription = "Apply to All",
+                tint = accentColor,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = "Apply to All",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(
+                    shadow = Shadow(
+                        color = Color.Black.copy(alpha = 0.78f),
+                        offset = Offset(0f, 1.5f),
+                        blurRadius = 4f
+                    )
+                )
+            )
+        }
+    }
+}
+
 
