@@ -388,17 +388,14 @@ class PreviewRenderer(
     @Volatile
     var isWaitingForFrame: Boolean = false
         set(value) {
-            val wasWaiting = field
             if (field != value) {
                 field = value
                 onWaitingForFrameChanged?.invoke(value)
-                if (wasWaiting && !value) {
-                    onRenderRequested?.invoke()
-                }
             }
         }
 
     var onWaitingForFrameChanged: ((Boolean) -> Unit)? = null
+    var onSeekRequested: (() -> Unit)? = null
     @Volatile
     var lateFrames: Long = 0L
     @Volatile
@@ -411,11 +408,57 @@ class PreviewRenderer(
     private var frameSourceB: FrameSource? = null
     private val prewarmGuard = PreviewPrewarmGuard()
 
+    /**
+     * Settles the current paused frame cleanly (used when a paused seek guard times out
+     * or when the decoder is idle on the closest available frame) without triggering a
+     * redundant redraw that could re-enter the waiting loop.
+     */
+    fun markPausedFrameSettled() {
+        forceAccurateSeekPending = false
+        frameSourceA?.let { fs ->
+            if (fs.lastRenderedPtsUs != -1L) {
+                fs.isAccuratePausedFrameLatched = true
+            }
+            fs.isCatchingUpFromSeek = false
+        }
+        frameSourceB?.let { fs ->
+            if (fs.lastRenderedPtsUs != -1L) {
+                fs.isAccuratePausedFrameLatched = true
+            }
+            fs.isCatchingUpFromSeek = false
+        }
+        pausedCatchUpAttempts = 0
+        isWaitingForFrame = false
+    }
+
+    /**
+     * Called when transitioning from PLAYING -> PAUSED. The playback frame is already latched
+     * on screen, so we accept it immediately and cancel any pending accurate-seek flag.
+     */
+    fun onPausedFromPlayback() {
+        forceAccurateSeekPending = false
+        if (isFirstFrameLatched) {
+            frameSourceA?.let { fs ->
+                if (fs.prewarmStage >= 3 && !fs.isCatchingUpFromSeek && fs.lastRenderedPtsUs != -1L) {
+                    fs.isAccuratePausedFrameLatched = true
+                }
+            }
+            frameSourceB?.let { fs ->
+                if (fs.prewarmStage >= 3 && !fs.isCatchingUpFromSeek && fs.lastRenderedPtsUs != -1L) {
+                    fs.isAccuratePausedFrameLatched = true
+                }
+            }
+        }
+        pausedCatchUpAttempts = 0
+        isWaitingForFrame = false
+    }
+
     val owesFrame: Boolean
         get() {
             val activeSlot = primarySlot
             if (prewarmGuard.isExhausted(activeSlot)) return false
             return isWaitingForFrame ||
+                forceAccurateSeekPending ||
                 (frameSourceA?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(0)) ||
                 (frameSourceB?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(1))
         }
@@ -952,7 +995,7 @@ class PreviewRenderer(
 
     fun requestAccurateSeek() {
         forceAccurateSeekPending = true
-        isWaitingForFrame = true
+        onSeekRequested?.invoke()
         PreviewEventLog.log(PreviewEventType.SEEK_ENTER, reason = "requestAccurateSeek")
         safeRequestRender(RenderRequestCaller.SEEK)
     }
@@ -1266,6 +1309,61 @@ class PreviewRenderer(
         }
     }
 
+    private fun isDecoderActivelyWorking(fs: FrameSource?, slotIndex: Int): Boolean {
+        if (prewarmGuard.isExhausted(slotIndex)) return false
+        if (fs == null) return true
+        val pendingFrames = if (slotIndex == 0) pendingSurfaceFramesA.get() else pendingSurfaceFramesB.get()
+        return fs.prewarmStage < 3 ||
+            fs.isCatchingUpFromSeek ||
+            fs.didReleaseOutputBuffer ||
+            pendingFrames > 0
+    }
+
+    private fun isAnyActiveDecoderWorking(isTransition: Boolean): Boolean {
+        return if (isTransition) {
+            isDecoderActivelyWorking(frameSourceA, 0) || isDecoderActivelyWorking(frameSourceB, 1)
+        } else {
+            val activeFs = if (primarySlot == 0) frameSourceA else frameSourceB
+            isDecoderActivelyWorking(activeFs, primarySlot)
+        }
+    }
+
+    private fun updateWaitingStateAfterDraw(
+        frame: ResolvedFrame,
+        isTransition: Boolean,
+        isPaused: Boolean,
+        isPlayingMode: Boolean
+    ) {
+        val isCatchingUp = checkIsCatchingUp(frame, isTransition)
+        if (isCatchingUp) {
+            if (isPaused) {
+                val anyActivelyWorking = isAnyActiveDecoderWorking(isTransition)
+                if (PreviewLoadingCoordinator.shouldWaitForPausedFrame(
+                        isPaused = true,
+                        isCatchingUp = true,
+                        isFirstFrameLatched = isFirstFrameLatched,
+                        anyDecoderActivelyWorking = anyActivelyWorking
+                    )
+                ) {
+                    isWaitingForFrame = true
+                    if (anyActivelyWorking) {
+                        safeRequestRender()
+                    }
+                } else {
+                    // Decoder is idle and a valid closest frame is already displayed.
+                    // Settle immediately so no orphaned waiting state or loader loop can occur.
+                    markPausedFrameSettled()
+                }
+            } else if (!isPlayingMode) {
+                safeRequestRender()
+            }
+        } else if (isWaitingForFrame && isFirstFrameLatched) {
+            // Target frame is already decoded and latched on screen (e.g., ACCEPT_CURRENT);
+            // clear waiting state immediately so FrameDriver/loader do not spin or stall.
+            isWaitingForFrame = false
+        }
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         if (isReleased) return
         PreviewWatchdog.onDrawFrameStart()
@@ -1349,11 +1447,14 @@ class PreviewRenderer(
 
             val effectiveMode = resolveEffectivePlayMode()
             val isPlayingMode = effectiveMode == PlayMode.PLAYING
-            val isAccurateSeek = forceAccurateSeekPending && effectiveMode == PlayMode.PAUSED
-            if (isAccurateSeek) {
+            val isPaused = effectiveMode == PlayMode.PAUSED
+            val isAccurateSeek = forceAccurateSeekPending && isPaused
+            if (isAccurateSeek || !isPaused) {
                 forceAccurateSeekPending = false
             }
-            val isPaused = effectiveMode == PlayMode.PAUSED
+            if (!isPaused && isWaitingForFrame) {
+                isWaitingForFrame = false
+            }
             val isScrubbing = !isAccurateSeek && (effectiveMode == PlayMode.SCRUBBING ||
                     effectiveMode == PlayMode.FLINGING)
 
@@ -1856,24 +1957,7 @@ class PreviewRenderer(
                     renderOverlaysStage(frame.tUs)
 
             val isTransition = frame.isTransition && frame.clipBIndex >= 0
-            val isCatchingUp = checkIsCatchingUp(frame, isTransition)
-
-            if (isCatchingUp) {
-                // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (isPaused) {
-                    isWaitingForFrame = true
-                    val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
-                    if (activelyCatchingUp) {
-                        safeRequestRender()
-                    }
-                } else if (!isPlayingMode) {
-                    safeRequestRender()
-                }
-            } else if (isWaitingForFrame && isFirstFrameLatched) {
-                // Target frame is already decoded and latched on screen (e.g., ACCEPT_CURRENT);
-                // clear waiting state immediately so FrameDriver/loader do not spin or stall.
-                isWaitingForFrame = false
-            }
+            updateWaitingStateAfterDraw(frame, isTransition, isPaused, isPlayingMode)
                     return
                 }
             }
@@ -2227,24 +2311,7 @@ class PreviewRenderer(
             renderOverlaysStage(frame.tUs)
 
             val isTransition = frame.isTransition && frame.clipBIndex >= 0
-            val isCatchingUp = checkIsCatchingUp(frame, isTransition)
-
-            if (isCatchingUp) {
-                // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (isPaused) {
-                    isWaitingForFrame = true
-                    val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
-                    if (activelyCatchingUp) {
-                        safeRequestRender()
-                    }
-                } else if (!isPlayingMode) {
-                    safeRequestRender()
-                }
-            } else if (isWaitingForFrame && isFirstFrameLatched) {
-                // Target frame is already decoded and latched on screen (e.g., ACCEPT_CURRENT);
-                // clear waiting state immediately so FrameDriver/loader do not spin or stall.
-                isWaitingForFrame = false
-            }
+            updateWaitingStateAfterDraw(frame, isTransition, isPaused, isPlayingMode)
         } else {
             // --- Slot B is Primary (stB / texBId) ---
             val clipBChanged = frameSourceB == null ||
@@ -2511,24 +2578,7 @@ class PreviewRenderer(
             renderOverlaysStage(frame.tUs)
 
             val isTransition = frame.isTransition && frame.clipBIndex >= 0
-            val isCatchingUp = checkIsCatchingUp(frame, isTransition)
-
-            if (isCatchingUp) {
-                // Only show loader spinner when paused (not during scrubbing/flinging)
-                if (isPaused) {
-                    isWaitingForFrame = true
-                    val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
-                    if (activelyCatchingUp) {
-                        safeRequestRender()
-                    }
-                } else if (!isPlayingMode) {
-                    safeRequestRender()
-                }
-            } else if (isWaitingForFrame && isFirstFrameLatched) {
-                // Target frame is already decoded and latched on screen (e.g., ACCEPT_CURRENT);
-                // clear waiting state immediately so FrameDriver/loader do not spin or stall.
-                isWaitingForFrame = false
-            }
+            updateWaitingStateAfterDraw(frame, isTransition, isPaused, isPlayingMode)
         }
         } catch (e: Throwable) {
             PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame", e)
@@ -2740,7 +2790,7 @@ class PreviewRenderer(
     fun invalidateDecoders() {
         clearTrimPreview()
         forceAccurateSeekPending = false
-        isWaitingForFrame = true
+        isWaitingForFrame = false
         val gl = glSurfaceView
         if (gl != null) {
             gl.queueEvent {

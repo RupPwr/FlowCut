@@ -487,7 +487,7 @@ class FrameSource(
         if (isNearEos && lastRenderedPtsUs != -1L && (outputEos || lastRenderedPtsUs >= durationUs - 85_000L)) {
             return true
         }
-        if (lastRenderedPtsUs != -1L && lastRenderedPtsUs >= targetUs - 25_000L && lastRenderedPtsUs <= targetUs + 45_000L) {
+        if (PreviewLoadingCoordinator.isFramePtsNearTarget(lastRenderedPtsUs, targetUs, frameDurationUs)) {
             return true
         }
         return false
@@ -2388,9 +2388,11 @@ class FrameSource(
                                 outcome = SeekOutcome.BEST_EFFORT,
                                 lastRenderedPtsUs = lastRenderedPtsUs
                             )
-                            isAccuratePausedFrameLatched = !isScrubbing
                             isWaitingForFrame = false
                             onSeekAcceptedLastFrame?.invoke()
+                        }
+                        if (!isScrubbing) {
+                            isAccuratePausedFrameLatched = true
                         }
                     } else if (isPaused && !isScrubbing) {
                         isAccuratePausedFrameLatched = true

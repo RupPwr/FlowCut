@@ -333,6 +333,10 @@ fun EditorScreen(
     val onPlayheadUpdateState = rememberUpdatedState(onPlayheadUpdate)
 
     val stateDirtyCounter = remember { java.util.concurrent.atomic.AtomicLong(1L) }
+    val previewLoadingCoordinator = remember { com.flowcut.app.engine.PreviewLoadingCoordinator() }
+    val localLoadingManager = remember(coroutineScope, resolvedViewModel) {
+        resolvedViewModel?.loadingManager ?: LoadingStateManager(coroutineScope)
+    }
 
     val previewRenderer = remember {
         PreviewRenderer(
@@ -385,6 +389,23 @@ fun EditorScreen(
 
                 // 2. ViewModel state: NEVER trigger root UI state recomposition while actively scrolling,
                 // flinging, or playing! Sync to ViewModel only when settling to PAUSED (or paused discrete jumps).
+                if (mode != lastReportedMode) {
+                    val wasPlaying = lastReportedMode == PlayMode.PLAYING
+                    val decision = previewLoadingCoordinator.onModeChanged(
+                        mode = mode,
+                        targetTimeUs = tUs,
+                        isTimelineScrolling = isTimelineScrollingState.value
+                    )
+                    if (!decision.showSeekLoader) {
+                        localLoadingManager.setLoading(LoadingSources.SEEKING, false)
+                    }
+                    if (wasPlaying && mode == PlayMode.PAUSED) {
+                        previewRenderer.onPausedFromPlayback()
+                    } else if (mode != PlayMode.PAUSED && previewRenderer.isWaitingForFrame) {
+                        previewRenderer.isWaitingForFrame = false
+                    }
+                }
+
                 val stoppedMoving = (lastReportedMode == PlayMode.SCRUBBING || lastReportedMode == PlayMode.FLINGING) && mode == PlayMode.PAUSED
                 if (stoppedMoving) {
                     previewRenderer.requestAccurateSeek()
@@ -405,11 +426,14 @@ fun EditorScreen(
                 val isDirty = currentDirtyVersion != lastRenderDirtyVersion
                 val currentTrimPreviewUs = previewRenderer.trimPreviewTimeUs
                 val trimPreviewChanged = currentTrimPreviewUs != lastRequestedTrimPreviewUs
-                val isPausedJump = (mode == PlayMode.PAUSED) &&
-                        lastRequestedTimeUs != -1L &&
-                        kotlin.math.abs(tUs - lastRequestedTimeUs) > 15_000L
+                val isPausedJump = com.flowcut.app.engine.PreviewLoadingCoordinator.shouldTreatAsPausedJump(
+                    previousMode = lastRequestedMode,
+                    currentMode = mode,
+                    previousTimeUs = lastRequestedTimeUs,
+                    currentTimeUs = tUs
+                )
                 if (isPausedJump) {
-                    previewRenderer.isWaitingForFrame = true
+                    previewLoadingCoordinator.onExplicitSeekRequested(tUs)
                     previewRenderer.requestAccurateSeek()
                 }
                 val isTrimPlaybackActive = currentTrimPreviewUs >= 0L &&
@@ -444,10 +468,18 @@ fun EditorScreen(
     frameDriver.keepAlive = { previewRenderer.owesFrame }
 
     val stopTimelineScrollNow = {
+        val wasScrolling = isTimelineScrolling
         playbackController.pause()
         isTimelineScrolling = false
-        previewRenderer.isWaitingForFrame = true
-        previewRenderer.requestAccurateSeek()
+        if (wasScrolling) {
+            previewLoadingCoordinator.onExplicitSeekRequested(
+                targetTimeUs = playbackController.playhead.timeUs,
+                clearSettledUnconditionally = true
+            )
+            previewRenderer.requestAccurateSeek()
+        } else {
+            previewRenderer.onPausedFromPlayback()
+        }
         frameDriver.wake()
     }
     val currentStopTimelineScrollNow by rememberUpdatedState(stopTimelineScrollNow)
@@ -500,7 +532,10 @@ fun EditorScreen(
                         previewRenderer.resumeFromExport()
                     }
                     if (!isExportingNow) {
-                        previewRenderer.isWaitingForFrame = true
+                        previewLoadingCoordinator.onExplicitSeekRequested(
+                            targetTimeUs = playbackController.playhead.timeUs,
+                            clearSettledUnconditionally = true
+                        )
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     }
@@ -711,13 +746,11 @@ fun EditorScreen(
     val handleSplit: () -> Unit = {
         if (playbackController.playhead.mode == PlayMode.PLAYING) {
             playbackController.pause()
+            previewRenderer.onPausedFromPlayback()
             frameDriver.wake()
             onPlaybackStateChange(false)
         }
         val currentPlayheadUs = playbackController.playhead.timeUs
-        if (timeline.project.clips.isNotEmpty()) {
-            previewRenderer.isWaitingForFrame = true
-        }
         val result = resolvedViewModel?.splitAtPlayhead(
             playheadUs = currentPlayheadUs,
             preferredClipIndex = selectedClipIndex
@@ -725,6 +758,10 @@ fun EditorScreen(
         if (result != null) {
             snapshotHolder.current = result.newSnapshot
             playbackController.seekTo(currentPlayheadUs)
+            previewLoadingCoordinator.onExplicitSeekRequested(
+                targetTimeUs = currentPlayheadUs,
+                clearSettledUnconditionally = true
+            )
             previewRenderer.requestRender()
             frameDriver.wake()
         }
@@ -1117,46 +1154,94 @@ fun EditorScreen(
     val isMainTrackMuted = vmUiState?.isMainTrackMuted ?: false
     val currentFocus = vmUiState?.focusMode ?: com.flowcut.app.ui.timeline.TimelineFocusState.S0_NONE
 
-    val localLoadingManager = remember(coroutineScope) {
-        resolvedViewModel?.loadingManager ?: LoadingStateManager(coroutineScope)
-    }
     val isLoaderVisible by localLoadingManager.isLoadingVisible.collectAsState()
     val currentLoadingMessage by localLoadingManager.loadingMessage.collectAsState()
 
     // 1. Timeline scrolling / scrubbing must NEVER block interaction with a global Processing overlay.
     // Ensure any stale SEEKING loader clears immediately whenever user starts scrolling again.
     LaunchedEffect(isTimelineScrolling) {
+        previewLoadingCoordinator.onTimelineScrollingChanged(isTimelineScrolling)
         if (isTimelineScrolling) {
+            previewRenderer.isWaitingForFrame = false
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
         }
     }
 
-    // 2. Seeking / Frame catchup: only show loader when genuinely paused & waiting on a cold/slow seek,
-    // with a short safety timeout so an already-latched ACCEPT_CURRENT frame can never trap the UI.
-    DisposableEffect(previewRenderer, coroutineScope) {
+    // 2. Seeking / Frame catchup: thread-safe single-owner coordination across GLThread,
+    // SurfaceTexture callback thread, and Main thread with monotonic request-generation guards.
+    DisposableEffect(previewRenderer, coroutineScope, previewLoadingCoordinator, localLoadingManager) {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
         var seekLoaderGuardJob: Job? = null
+
+        fun runOnMain(block: () -> Unit) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post(block)
+            }
+        }
+
+        previewRenderer.onSeekRequested = {
+            val targetUs = playbackController.playhead.timeUs
+            previewLoadingCoordinator.onExplicitSeekRequested(
+                targetTimeUs = targetUs,
+                clearSettledUnconditionally = true
+            )
+            runOnMain {
+                seekLoaderGuardJob?.cancel()
+                seekLoaderGuardJob = null
+            }
+        }
+
         previewRenderer.onWaitingForFrameChanged = { waiting ->
-            seekLoaderGuardJob?.cancel()
-            seekLoaderGuardJob = null
-            val shouldShowSeekLoader = waiting &&
-                playbackController.playhead.mode == PlayMode.PAUSED &&
-                !isTimelineScrollingState.value
-            localLoadingManager.setLoading(LoadingSources.SEEKING, shouldShowSeekLoader, "Processing...")
-            if (shouldShowSeekLoader && previewRenderer.isFirstFrameLatched) {
-                seekLoaderGuardJob = coroutineScope.launch {
-                    delay(1200L)
-                    // If the target frame was already on screen (ACCEPT_CURRENT without a new surface buffer),
-                    // clear the waiting flag so the UI and FrameDriver do not spin or stay blocked.
-                    if (previewRenderer.isWaitingForFrame && previewRenderer.isFirstFrameLatched) {
-                        previewRenderer.isWaitingForFrame = false
+            val modeNow = playbackController.playhead.mode
+            val scrollingNow = isTimelineScrollingState.value
+            val targetUsNow = playbackController.playhead.timeUs
+            val firstLatchedNow = previewRenderer.isFirstFrameLatched
+            val decision = previewLoadingCoordinator.onRendererWaitingChanged(
+                waiting = waiting,
+                playMode = modeNow,
+                isTimelineScrolling = scrollingNow,
+                targetTimeUs = targetUsNow,
+                isFirstFrameLatched = firstLatchedNow
+            )
+            runOnMain {
+                if (decision.guardGeneration != previewLoadingCoordinator.currentGeneration()) {
+                    return@runOnMain
+                }
+                seekLoaderGuardJob?.cancel()
+                seekLoaderGuardJob = null
+                localLoadingManager.setLoading(
+                    LoadingSources.SEEKING,
+                    decision.showSeekLoader,
+                    "Processing..."
+                )
+                if (decision.showSeekLoader && decision.shouldStartGuardTimer) {
+                    val armedGeneration = decision.guardGeneration
+                    seekLoaderGuardJob = coroutineScope.launch {
+                        delay(1200L)
+                        val action = previewLoadingCoordinator.onGuardTimeout(
+                            firedGeneration = armedGeneration,
+                            currentTargetTimeUs = playbackController.playhead.timeUs
+                        )
+                        if (action.shouldSettleRenderer) {
+                            // Settle the renderer cleanly without requesting a redundant redraw,
+                            // preventing the loader from re-opening in a loop at the same position.
+                            previewRenderer.markPausedFrameSettled()
+                            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
+                        }
                     }
-                    localLoadingManager.setLoading(LoadingSources.SEEKING, false)
                 }
             }
         }
         onDispose {
-            seekLoaderGuardJob?.cancel()
+            runOnMain {
+                seekLoaderGuardJob?.cancel()
+                seekLoaderGuardJob = null
+            }
+            previewRenderer.onSeekRequested = null
             previewRenderer.onWaitingForFrameChanged = null
+            previewLoadingCoordinator.reset()
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
         }
     }
@@ -1732,6 +1817,9 @@ fun EditorScreen(
                         onPlaybackStateChange = onPlaybackStateChange,
                         onSeekScrub = onSeekScrub,
                         snapshotHolder = snapshotHolder,
+                        previewLoadingCoordinator = previewLoadingCoordinator,
+                        localLoadingManager = localLoadingManager,
+                        isTimelineScrolling = isTimelineScrolling,
                         onSetPlayPauseBounds = { bounds ->
                             playPauseBoundsInRoot = bounds
                         }
@@ -3425,6 +3513,9 @@ private fun TransportControlsRow(
     onPlaybackStateChange: (Boolean) -> Unit,
     onSeekScrub: (Long) -> Unit,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    previewLoadingCoordinator: com.flowcut.app.engine.PreviewLoadingCoordinator,
+    localLoadingManager: LoadingStateManager,
+    isTimelineScrolling: Boolean,
     onSetPlayPauseBounds: (androidx.compose.ui.geometry.Rect) -> Unit
 ) {
     val sliderScrubState = remember {
@@ -3499,6 +3590,13 @@ private fun TransportControlsRow(
                     sliderScrubState.lastTargetUs = -1L
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
                         playbackController.pause()
+                        previewLoadingCoordinator.onModeChanged(
+                            mode = PlayMode.PAUSED,
+                            targetTimeUs = playbackController.playhead.timeUs,
+                            isTimelineScrolling = isTimelineScrolling
+                        )
+                        previewRenderer.onPausedFromPlayback()
+                        localLoadingManager.setLoading(LoadingSources.SEEKING, false)
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     } else {
@@ -3507,7 +3605,13 @@ private fun TransportControlsRow(
                             playbackController.seekTo(0L)
                         }
                         playbackController.play()
+                        previewLoadingCoordinator.onModeChanged(
+                            mode = PlayMode.PLAYING,
+                            targetTimeUs = playbackController.playhead.timeUs,
+                            isTimelineScrolling = false
+                        )
                         previewRenderer.isWaitingForFrame = false
+                        localLoadingManager.setLoading(LoadingSources.SEEKING, false)
                         previewRenderer.requestRender()
                         frameDriver.wake()
                         onPlaybackStateChange(true)
@@ -3521,6 +3625,13 @@ private fun TransportControlsRow(
                     sliderScrubState.isDragging = true
                     sliderScrubState.lastTargetUs = playbackController.playhead.timeUs
                     playbackController.beginScrub()
+                    previewLoadingCoordinator.onModeChanged(
+                        mode = PlayMode.SCRUBBING,
+                        targetTimeUs = playbackController.playhead.timeUs,
+                        isTimelineScrolling = false
+                    )
+                    previewRenderer.isWaitingForFrame = false
+                    localLoadingManager.setLoading(LoadingSources.SEEKING, false)
                     frameDriver.wake()
                 }
             },
@@ -3541,6 +3652,7 @@ private fun TransportControlsRow(
                         }
                     } else {
                         playbackController.seekTo(targetUs)
+                        previewLoadingCoordinator.onExplicitSeekRequested(targetUs)
                     }
                     frameDriver.wake()
                 } else {
@@ -3556,7 +3668,10 @@ private fun TransportControlsRow(
                     if (finalTargetUs >= 0L) {
                         playbackController.seekTo(finalTargetUs)
                     }
-                    previewRenderer.isWaitingForFrame = true
+                    previewLoadingCoordinator.onExplicitSeekRequested(
+                        targetTimeUs = playbackController.playhead.timeUs,
+                        clearSettledUnconditionally = true
+                    )
                     previewRenderer.requestAccurateSeek()
                     frameDriver.wake()
                 }
