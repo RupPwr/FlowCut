@@ -1610,7 +1610,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         adjustSaturation: Float
     ) {
         if (texId <= 0) return
-        val effectiveOpacity = (transform.opacity * opacity).coerceIn(0f, 1f)
+        // Callers pass opacity = effTransform.opacity; avoid squaring opacity while respecting distinct external multipliers.
+        val effectiveOpacity = (if (kotlin.math.abs(opacity - transform.opacity) < 0.0001f) opacity else transform.opacity * opacity).coerceIn(0f, 1f)
         if (effectiveOpacity <= 0.001f) return
 
         if (isOverlayOffScreen(transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)) {
@@ -1680,7 +1681,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         displayWidth: Int,
         displayHeight: Int
     ) {
-        val effectiveOpacity = (transform.opacity * opacity).coerceIn(0f, 1f)
+        val effectiveOpacity = (if (kotlin.math.abs(opacity - transform.opacity) < 0.0001f) opacity else transform.opacity * opacity).coerceIn(0f, 1f)
         if (effectiveOpacity <= 0.001f) return
         if (videoTexId <= 0) return
 

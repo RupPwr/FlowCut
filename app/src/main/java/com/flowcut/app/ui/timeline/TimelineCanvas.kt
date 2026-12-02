@@ -79,6 +79,9 @@ import com.flowcut.app.engine.LayerTrackGroup
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.trackGroup
 import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.editor.EditorViewModel
+import com.flowcut.app.editor.KeyframeOps
+import com.flowcut.app.ui.FlowCutAccentEnd
 import com.flowcut.app.ui.media.PipThumbLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -380,6 +383,9 @@ fun TimelineCanvas(
     onOverlayTrimHandleTap: (overlayId: String, isRightHandle: Boolean, tapOffset: Offset) -> Unit = { _, _, _ -> },
     onCommitOverlayMove: (itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _, _ -> },
     onLiveOverlayMove: (itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _, _ -> },
+    onLiveMoveKeyframe: (itemId: String, keyframeIndex: Int, newOffsetUs: Long) -> Unit = { _, _, _ -> },
+    onCommitMoveKeyframe: (itemId: String, keyframeIndex: Int, newOffsetUs: Long) -> Unit = { _, _, _ -> },
+    onKeyframeSeek: (timeUs: Long) -> Unit = {},
     onTrimPreview: (trimPreviewTimeUs: Long) -> Unit = {},
     getClipNaturalDurationUs: (clipIndex: Int) -> Long = { index ->
         val c = holder.current.project.clips.getOrNull(index)
@@ -438,6 +444,9 @@ fun TimelineCanvas(
     val currentOnOverlayTrimHandleTap by rememberUpdatedState(onOverlayTrimHandleTap)
     val currentOnCommitOverlayMove by rememberUpdatedState(onCommitOverlayMove)
     val currentOnLiveOverlayMove by rememberUpdatedState(onLiveOverlayMove)
+    val currentOnLiveMoveKeyframe by rememberUpdatedState(onLiveMoveKeyframe)
+    val currentOnCommitMoveKeyframe by rememberUpdatedState(onCommitMoveKeyframe)
+    val currentOnKeyframeSeek by rememberUpdatedState(onKeyframeSeek)
     val currentOnTrimPreview by rememberUpdatedState(onTrimPreview)
     val currentGetClipNaturalDurationUs by rememberUpdatedState(getClipNaturalDurationUs)
     val currentOnWakeFrameDriver by rememberUpdatedState(onWakeFrameDriver)
@@ -452,6 +461,8 @@ fun TimelineCanvas(
 
     val clipNaturalDurationCache = remember { mutableMapOf<String, Long>() }
     val draggedOverlayId = remember { mutableStateOf<String?>(null) }
+    val draggedKeyframeItemId = remember { mutableStateOf<String?>(null) }
+    val draggedKeyframeOffsetUs = remember { mutableStateOf<Long?>(null) }
     val draggedGlowStroke = remember(density) { Stroke(width = 2.5f * density) }
 
     // Pre-allocated styling constants (Rule R10)
@@ -680,10 +691,62 @@ fun TimelineCanvas(
     val soundBarPath = remember { Path() }
 
     val keyframeDiamondPath = remember { Path() }
-    val keyframeDiamondFillColor = remember { Color(0xFF297CE8) }
-    val keyframeDiamondStrokeColor = remember { Color.White }
+    val keyframeInactiveFillColor = remember { Color.White }
+    val keyframeInactiveStrokeColor = remember { Color(0xCC0F172A) }
+    val keyframeActiveFillColor = FlowCutAccentEnd
+    val keyframeActiveStrokeColor = remember { Color.White }
     val keyframeDiamondStroke = remember(density) { Stroke(width = 1.2f * density) }
-    val keyframeGlowStroke = remember(density) { Stroke(width = 2.2f * density) }
+    val keyframeGlowStroke = remember(density) { Stroke(width = 2.0f * density) }
+
+    fun DrawScope.drawKeyframeDiamonds(
+        item: OverlayItem,
+        barCenterY: Float,
+        alpha: Float,
+        offsetPx: Long,
+        halfWidthInt: Int,
+        pxPerUs: Double,
+        tUs: Long,
+        canvasWidth: Float
+    ) {
+        val kfList = item.keyframes
+        if (kfList.isEmpty()) return
+
+        // Highlight only the actively dragged keyframe or the single closest match within 50ms.
+        val draggedItemId = draggedKeyframeItemId.value
+        val draggedOffUs = draggedKeyframeOffsetUs.value
+        val activeIdx = if (draggedItemId == item.id && draggedOffUs != null) {
+            KeyframeOps.findClosestIndex(kfList, draggedOffUs, toleranceUs = Long.MAX_VALUE)
+        } else {
+            KeyframeOps.findClosestIndex(kfList, tUs - item.startUs, EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US)
+        }
+
+        for (k in kfList.indices) {
+            val kfTimeUs = item.startUs + kfList[k].offsetUs
+            val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
+            if (kfX >= -20f && kfX <= canvasWidth + 20f) {
+                val isActive = (k == activeIdx)
+                val diamondRadius = (if (isActive) 5.0f else 3.8f) * density
+                keyframeDiamondPath.reset()
+                keyframeDiamondPath.moveTo(kfX, barCenterY - diamondRadius)
+                keyframeDiamondPath.lineTo(kfX + diamondRadius, barCenterY)
+                keyframeDiamondPath.lineTo(kfX, barCenterY + diamondRadius)
+                keyframeDiamondPath.lineTo(kfX - diamondRadius, barCenterY)
+                keyframeDiamondPath.close()
+
+                val baseFill = if (isActive) keyframeActiveFillColor else keyframeInactiveFillColor
+                val baseStroke = if (isActive) keyframeActiveStrokeColor else keyframeInactiveStrokeColor
+                val fill = if (alpha < 1f) baseFill.copy(alpha = alpha) else baseFill
+                val stroke = if (alpha < 1f) baseStroke.copy(alpha = alpha) else baseStroke
+
+                drawPath(path = keyframeDiamondPath, color = fill)
+                drawPath(
+                    path = keyframeDiamondPath,
+                    color = stroke,
+                    style = if (isActive) keyframeGlowStroke else keyframeDiamondStroke
+                )
+            }
+        }
+    }
 
     val activeTrimPlayheadUs = remember { mutableLongStateOf(Long.MIN_VALUE) }
 
@@ -1000,7 +1063,21 @@ fun TimelineCanvas(
                     val isTrimCandidate = trimHandleHit != TimelineHitTester.TrimHandleType.NONE
                     val isLeftHandle = trimHandleHit == TimelineHitTester.TrimHandleType.LEFT
 
-                    val overlayTrimHit = if (!currentIsLoaderActive && !isTrimCandidate && selectedOverlayId != null) {
+                    val keyframeHitOnDown = if (!currentIsLoaderActive && !isTrimCandidate && selectedOverlayId != null) {
+                        TimelineHitTester.hitTestOverlayKeyframe(
+                            tapX = down.position.x,
+                            tapY = down.position.y,
+                            selectedOverlayId = selectedOverlayId,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = playhead.timeUs,
+                            halfWidthPx = halfWidthPxOnDown,
+                            density = density,
+                            zoomState = zoomState,
+                            focusMode = focus
+                        )
+                    } else null
+
+                    val overlayTrimHitRaw = if (!currentIsLoaderActive && !isTrimCandidate && selectedOverlayId != null) {
                         TimelineHitTester.hitTestOverlayTrimHandle(
                             tapX = down.position.x,
                             tapY = down.position.y,
@@ -1016,13 +1093,38 @@ fun TimelineCanvas(
                         TimelineHitTester.OverlayTrimEdge.NONE
                     }
 
+                    val curKfItem = keyframeHitOnDown?.let { hit ->
+                        currentOverlayItems.firstOrNull { it.id == hit.itemId }
+                    }
+                    val preferKeyframeOverTrim = keyframeHitOnDown != null && curKfItem != null &&
+                        TimelineHitTester.isKeyframePreferredOverTrim(
+                            tapX = down.position.x,
+                            keyframeHit = keyframeHitOnDown,
+                            overlayTrimEdge = overlayTrimHitRaw,
+                            item = curKfItem,
+                            playheadUs = playhead.timeUs,
+                            halfWidthPx = halfWidthPxOnDown,
+                            density = density,
+                            zoomState = zoomState
+                        )
+                    val isKeyframeCandidate = (keyframeHitOnDown != null && curKfItem != null && preferKeyframeOverTrim)
+                    val initialKfOffsetUs = keyframeHitOnDown?.offsetUs ?: 0L
+                    val kfMaxOffsetUs = curKfItem?.durationUs ?: 0L
+                    var currentKfOffsetUs = initialKfOffsetUs
+                    var isKeyframeDragging = false
+
+                    val overlayTrimHit = if (isKeyframeCandidate) {
+                        TimelineHitTester.OverlayTrimEdge.NONE
+                    } else {
+                        overlayTrimHitRaw
+                    }
                     val isOverlayTrimCandidate = overlayTrimHit != TimelineHitTester.OverlayTrimEdge.NONE
                     val isOverlayLeftHandle = overlayTrimHit == TimelineHitTester.OverlayTrimEdge.LEFT
 
                     // Mode A: Direct Drag candidate on Row A pins
                     val rowATopPxOnDown = rowATopPx
                     val rowABottomPxOnDown = rowABottomPx
-                    val pinHitOnDown = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate) {
+                    val pinHitOnDown = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate && !isKeyframeCandidate) {
                         TimelineHitTester.hitTestRowAPins(
                             tapX = down.position.x,
                             tapY = down.position.y,
@@ -1060,7 +1162,7 @@ fun TimelineCanvas(
                     // Mode B: Long-Press Drag-and-Drop candidate on PIP / Audio bars
                     val isPipGroup = focus is TimelineFocusState.S1_PIP_GROUP || focus is TimelineFocusState.S2_PIP_ITEM
                     val isAudioGroup = focus is TimelineFocusState.S5_AUDIO_GROUP || focus is TimelineFocusState.S6_AUDIO_ITEM
-                    val barCandidateItem: OverlayItem? = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate && !isPinCandidate &&
+                    val barCandidateItem: OverlayItem? = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate && !isKeyframeCandidate && !isPinCandidate &&
                         (isPipGroup || isAudioGroup) && down.position.y in rowDTopPx..lower4RowsBottomPx) {
                         val lane = ((down.position.y - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                         val downTimeUs = zoomState.xToTimeUs(down.position.x, playhead.timeUs, halfWidthPxOnDown, density)
@@ -1081,7 +1183,7 @@ fun TimelineCanvas(
                     var isBarDragging = false
 
                     if (wasMovingOnDown) {
-                        if (isTrimCandidate || isOverlayTrimCandidate) {
+                        if (isTrimCandidate || isOverlayTrimCandidate || isKeyframeCandidate) {
                             controller.pause()
                         } else {
                             controller.beginScrub()
@@ -1333,6 +1435,55 @@ fun TimelineCanvas(
                         currentOnWakeFrameDriver()
                     }
 
+                    fun updateTimelineEdgeAutoScroll(onAutoScrolled: (Long) -> Unit) {
+                        val canvasW = size.width.toFloat()
+                        val inLeftZone = currentFingerX < edgeZonePx
+                        val inRightZone = currentFingerX > canvasW - edgeZonePx
+                        if ((inLeftZone || inRightZone) && autoScrollJob == null) {
+                            autoScrollJob = coroutineScope.launch {
+                                var lastNanos = System.nanoTime()
+                                while (isActive) {
+                                    delay(16L)
+                                    val nowNanos = System.nanoTime()
+                                    val dtSec = ((nowNanos - lastNanos) / 1_000_000_000.0).coerceIn(0.001, 0.050)
+                                    lastNanos = nowNanos
+
+                                    val w = size.width.toFloat()
+                                    val fX = currentFingerX
+                                    val speedFactor = when {
+                                        fX < edgeZonePx -> -((edgeZonePx - fX) / edgeZonePx).coerceIn(0f, 1f)
+                                        fX > w - edgeZonePx -> ((fX - (w - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
+                                        else -> 0f
+                                    }
+                                    if (speedFactor == 0f) break
+
+                                    val deltaPx = speedFactor * maxScrollSpeedPxPerSec * dtSec
+                                    if (pxPerUsAtStart > 0.0) {
+                                        val rawDeltaUs = (deltaPx / pxPerUsAtStart) + scrollRemainderUs
+                                        val deltaUs = rawDeltaUs.roundToLong()
+                                        scrollRemainderUs = rawDeltaUs - deltaUs
+                                        if (deltaUs != 0L) {
+                                            val totalTimelineUs = msToUs(holder.current.totalMs)
+                                            val prevPlayhead = playhead.timeUs
+                                            val nextPlayhead = (prevPlayhead + deltaUs).coerceIn(0L, maxOf(0L, totalTimelineUs))
+                                            val actualScrollDeltaUs = nextPlayhead - prevPlayhead
+                                            if (actualScrollDeltaUs != 0L) {
+                                                controller.seekTo(nextPlayhead)
+                                                accumulatedAutoScrollUs += actualScrollDeltaUs
+                                                onAutoScrolled(accumulatedAutoScrollUs)
+                                                currentOnWakeFrameDriver()
+                                            }
+                                        }
+                                    }
+                                }
+                                autoScrollJob = null
+                            }
+                        } else if (!inLeftZone && !inRightZone) {
+                            autoScrollJob?.cancel()
+                            autoScrollJob = null
+                        }
+                    }
+
                     val longPressJob = if (!currentIsLoaderActive && barCandidateItem != null) {
                         coroutineScope.launch {
                             delay(250L) // 250ms press hold for PIP / Audio bar drag
@@ -1345,7 +1496,7 @@ fun TimelineCanvas(
                                 currentOnWakeFrameDriver()
                             }
                         }
-                    } else if (!currentIsLoaderActive && !wasMovingOnDown && !isTrimCandidate && !isOverlayTrimCandidate && !isPinCandidate) {
+                    } else if (!currentIsLoaderActive && !wasMovingOnDown && !isTrimCandidate && !isOverlayTrimCandidate && !isKeyframeCandidate && !isPinCandidate) {
                         coroutineScope.launch {
                             delay(viewConfiguration.longPressTimeoutMillis)
                             if (!isDragging && !isZooming && !wasMovingOnDown) {
@@ -1571,6 +1722,43 @@ fun TimelineCanvas(
                                         }
                                     }
                                     change.consume()
+                                } else if (isKeyframeCandidate) {
+                                    val totalDxPx = change.position.x - startTouchX
+                                    val dragDist = abs(totalDxPx)
+                                    if (!isKeyframeDragging && dragDist > dragSlop) {
+                                        isKeyframeDragging = true
+                                        longPressJob?.cancel()
+                                        draggedKeyframeItemId.value = curKfItem.id
+                                        draggedKeyframeOffsetUs.value = initialKfOffsetUs
+                                        try {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } catch (_: Throwable) {}
+                                    }
+                                    if (isKeyframeDragging) {
+                                        currentFingerX = change.position.x
+                                        currentFingerY = change.position.y
+                                        if (pxPerUsAtStart > 0.0) {
+                                            val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
+                                            val newOffsetUs = (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            if (newOffsetUs != currentKfOffsetUs) {
+                                                currentKfOffsetUs = newOffsetUs
+                                                draggedKeyframeOffsetUs.value = newOffsetUs
+                                                currentOnLiveMoveKeyframe(curKfItem.id, keyframeHitOnDown.keyframeIndex, newOffsetUs)
+                                                currentOnWakeFrameDriver()
+                                            }
+                                        }
+                                        updateTimelineEdgeAutoScroll { accUs ->
+                                            val totalDx = currentFingerX - startTouchX
+                                            val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accUs
+                                            val nOffsetUs = (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            if (nOffsetUs != currentKfOffsetUs) {
+                                                currentKfOffsetUs = nOffsetUs
+                                                draggedKeyframeOffsetUs.value = nOffsetUs
+                                                currentOnLiveMoveKeyframe(curKfItem.id, keyframeHitOnDown.keyframeIndex, nOffsetUs)
+                                            }
+                                        }
+                                    }
+                                    change.consume()
                                 } else if (isPinCandidate && curPinItem != null) {
                                     val totalDxPx = change.position.x - startTouchX
                                     val dragDist = abs(totalDxPx)
@@ -1593,63 +1781,16 @@ fun TimelineCanvas(
                                                 currentOnWakeFrameDriver()
                                             }
                                         }
-
-                                        val canvasW = size.width.toFloat()
-                                        val inLeftZone = currentFingerX < edgeZonePx
-                                        val inRightZone = currentFingerX > canvasW - edgeZonePx
-
-                                        if ((inLeftZone || inRightZone) && autoScrollJob == null) {
-                                            autoScrollJob = coroutineScope.launch {
-                                                var lastNanos = System.nanoTime()
-                                                while (isActive) {
-                                                    delay(16L)
-                                                    val nowNanos = System.nanoTime()
-                                                    val dtSec = ((nowNanos - lastNanos) / 1_000_000_000.0).coerceIn(0.001, 0.050)
-                                                    lastNanos = nowNanos
-
-                                                    val w = size.width.toFloat()
-                                                    val fX = currentFingerX
-                                                    val speedFactor = when {
-                                                        fX < edgeZonePx -> -((edgeZonePx - fX) / edgeZonePx).coerceIn(0f, 1f)
-                                                        fX > w - edgeZonePx -> ((fX - (w - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
-                                                        else -> 0f
-                                                    }
-
-                                                    if (speedFactor == 0f) break
-
-                                                    val deltaPx = speedFactor * maxScrollSpeedPxPerSec * dtSec
-                                                    if (pxPerUsAtStart > 0.0) {
-                                                        val rawDeltaUs = (deltaPx / pxPerUsAtStart) + scrollRemainderUs
-                                                        val deltaUs = rawDeltaUs.roundToLong()
-                                                        scrollRemainderUs = rawDeltaUs - deltaUs
-
-                                                        if (deltaUs != 0L) {
-                                                            val totalTimelineUs = msToUs(holder.current.totalMs)
-                                                            val prevPlayhead = playhead.timeUs
-                                                            val nextPlayhead = (prevPlayhead + deltaUs).coerceIn(0L, maxOf(0L, totalTimelineUs))
-                                                            val actualScrollDeltaUs = nextPlayhead - prevPlayhead
-                                                            if (actualScrollDeltaUs != 0L) {
-                                                                controller.seekTo(nextPlayhead)
-                                                                accumulatedAutoScrollUs += actualScrollDeltaUs
-                                                                val totalDx = currentFingerX - startTouchX
-                                                                val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
-                                                                val nStartUs = (initialPinStartUs + dragDeltaUs).coerceIn(pinMinStartUs, pinMaxStartUs)
-                                                                val nEndUs = nStartUs + pinDurationUs
-                                                                if (nStartUs != currentPinStartUs) {
-                                                                    currentPinStartUs = nStartUs
-                                                                    currentPinEndUs = nEndUs
-                                                                    currentOnLiveOverlayMove(curPinItem.id, initialPinLane, nStartUs, nEndUs)
-                                                                }
-                                                                currentOnWakeFrameDriver()
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                autoScrollJob = null
+                                        updateTimelineEdgeAutoScroll { accUs ->
+                                            val totalDx = currentFingerX - startTouchX
+                                            val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accUs
+                                            val nStartUs = (initialPinStartUs + dragDeltaUs).coerceIn(pinMinStartUs, pinMaxStartUs)
+                                            val nEndUs = nStartUs + pinDurationUs
+                                            if (nStartUs != currentPinStartUs) {
+                                                currentPinStartUs = nStartUs
+                                                currentPinEndUs = nEndUs
+                                                currentOnLiveOverlayMove(curPinItem.id, initialPinLane, nStartUs, nEndUs)
                                             }
-                                        } else if (!inLeftZone && !inRightZone) {
-                                            autoScrollJob?.cancel()
-                                            autoScrollJob = null
                                         }
                                     }
                                     change.consume()
@@ -1790,6 +1931,8 @@ fun TimelineCanvas(
                         autoScrollJob?.cancel()
                         activeTrimPlayheadUs.longValue = Long.MIN_VALUE
                         draggedOverlayId.value = null
+                        draggedKeyframeItemId.value = null
+                        draggedKeyframeOffsetUs.value = null
                         if (didStartTrimPreview) {
                             didStartTrimPreview = false
                             currentOnTrimPreview(-1L)
@@ -1799,7 +1942,13 @@ fun TimelineCanvas(
                         }
                     }
 
-                    if (isPinCandidate && isPinDragging && curPinItem != null) {
+                    if (isKeyframeCandidate && isKeyframeDragging) {
+                        currentOnCommitMoveKeyframe(curKfItem.id, keyframeHitOnDown.keyframeIndex, currentKfOffsetUs)
+                        val targetSeekUs = KeyframeOps.computeVisibleSeekUs(curKfItem, currentKfOffsetUs)
+                        controller.seekTo(targetSeekUs)
+                        currentOnKeyframeSeek(targetSeekUs)
+                        currentOnWakeFrameDriver()
+                    } else if (isPinCandidate && isPinDragging && curPinItem != null) {
                         currentOnCommitOverlayMove(curPinItem.id, initialPinLane, currentPinStartUs, currentPinEndUs)
                         currentOnWakeFrameDriver()
                     } else if (isBarDragging && barCandidateItem != null) {
@@ -1833,8 +1982,21 @@ fun TimelineCanvas(
                         controller.endScrub(velocityUsPerSec, pxPerUsAtEnd)
                         currentOnScrollingStateChanged(playhead.mode == PlayMode.FLINGING)
                         currentOnWakeFrameDriver()
-                    } else if (!currentIsLoaderActive && !wasLongPressed && !isZooming && !isTrimming && !isPinDragging && !isBarDragging) {
-                        if (wasMovingOnDown) {
+                    } else if (!currentIsLoaderActive && !wasLongPressed && !isZooming && !isTrimming && !isPinDragging && !isBarDragging && !isKeyframeDragging) {
+                        if (isKeyframeCandidate) {
+                            if (wasMovingOnDown) {
+                                controller.pause()
+                                currentOnScrollingStateChanged(false)
+                            }
+                            try {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } catch (_: Throwable) {}
+                            val targetSeekUs = KeyframeOps.computeVisibleSeekUs(curKfItem, initialKfOffsetUs)
+                            controller.seekTo(targetSeekUs)
+                            currentOnSelect(TimelineSelection.OverlaySelected(curKfItem.id))
+                            currentOnKeyframeSeek(targetSeekUs)
+                            currentOnWakeFrameDriver()
+                        } else if (wasMovingOnDown) {
                             controller.pause()
                             currentOnScrollingStateChanged(false)
                             currentOnWakeFrameDriver()
@@ -2398,35 +2560,16 @@ fun TimelineCanvas(
                     }
 
                     // 5. Keyframe Diamonds (◆) centered vertically inside Row B bar
-                    if (selItem.keyframes.isNotEmpty()) {
-                        val kfList = selItem.keyframes
-                        val barCenterY = barTop + barH / 2f
-                        for (k in kfList.indices) {
-                            val kf = kfList[k]
-                            val kfTimeUs = selItem.startUs + kf.offsetUs
-                            val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
-                            if (kfX >= -20f && kfX <= size.width + 20f) {
-                                val isLocked = kotlin.math.abs(tUs - kfTimeUs) <= 50_000L
-                                val diamondRadius = if (isLocked) 4.5f * density else 3.5f * density
-                                keyframeDiamondPath.reset()
-                                keyframeDiamondPath.moveTo(kfX, barCenterY - diamondRadius)
-                                keyframeDiamondPath.lineTo(kfX + diamondRadius, barCenterY)
-                                keyframeDiamondPath.lineTo(kfX, barCenterY + diamondRadius)
-                                keyframeDiamondPath.lineTo(kfX - diamondRadius, barCenterY)
-                                keyframeDiamondPath.close()
-
-                                val diamondFill = if (alpha < 1f) keyframeDiamondFillColor.copy(alpha = alpha) else keyframeDiamondFillColor
-                                val diamondStroke = if (alpha < 1f) keyframeDiamondStrokeColor.copy(alpha = alpha) else keyframeDiamondStrokeColor
-
-                                drawPath(path = keyframeDiamondPath, color = diamondFill)
-                                drawPath(
-                                    path = keyframeDiamondPath,
-                                    color = diamondStroke,
-                                    style = if (isLocked) keyframeGlowStroke else keyframeDiamondStroke
-                                )
-                            }
-                        }
-                    }
+                    drawKeyframeDiamonds(
+                        item = selItem,
+                        barCenterY = barTop + barH / 2f,
+                        alpha = alpha,
+                        offsetPx = offsetPx,
+                        halfWidthInt = halfWidthInt,
+                        pxPerUs = pxPerUs,
+                        tUs = tUs,
+                        canvasWidth = size.width
+                    )
                 }
             }
         }
@@ -3105,32 +3248,16 @@ fun TimelineCanvas(
                 )
 
                 // Keyframe Diamonds (◆) centered vertically inside PIP bar
-                if (selPipItem.keyframes.isNotEmpty()) {
-                    val kfList = selPipItem.keyframes
-                    val barCenterY = laneTop + lowerRowHeightPx / 2f
-                    for (k in kfList.indices) {
-                        val kf = kfList[k]
-                        val kfTimeUs = selPipItem.startUs + kf.offsetUs
-                        val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
-                        if (kfX >= -20f && kfX <= size.width + 20f) {
-                            val isLocked = kotlin.math.abs(tUs - kfTimeUs) <= 50_000L
-                            val diamondRadius = if (isLocked) 4.5f * density else 3.5f * density
-                            keyframeDiamondPath.reset()
-                            keyframeDiamondPath.moveTo(kfX, barCenterY - diamondRadius)
-                            keyframeDiamondPath.lineTo(kfX + diamondRadius, barCenterY)
-                            keyframeDiamondPath.lineTo(kfX, barCenterY + diamondRadius)
-                            keyframeDiamondPath.lineTo(kfX - diamondRadius, barCenterY)
-                            keyframeDiamondPath.close()
-
-                            drawPath(path = keyframeDiamondPath, color = keyframeDiamondFillColor)
-                            drawPath(
-                                path = keyframeDiamondPath,
-                                color = keyframeDiamondStrokeColor,
-                                style = if (isLocked) keyframeGlowStroke else keyframeDiamondStroke
-                            )
-                        }
-                    }
-                }
+                drawKeyframeDiamonds(
+                    item = selPipItem,
+                    barCenterY = laneTop + lowerRowHeightPx / 2f,
+                    alpha = 1f,
+                    offsetPx = offsetPx,
+                    halfWidthInt = halfWidthInt,
+                    pxPerUs = pxPerUs,
+                    tUs = tUs,
+                    canvasWidth = size.width
+                )
             }
         } else if (isAudioExpanded) {
             // Expanded 4 Audio Rows — Single-pass over overlayItems (P7)

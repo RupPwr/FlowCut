@@ -490,7 +490,7 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         speed = speed,
         sourceInUs = sourceInUs,
         naturalDurationUs = naturalDurationUs,
-        keyframes = keyframes.map { it.toDomain() },
+        keyframes = keyframes.map { it.toDomain() }.sortedBy { it.offsetUs },
         maskType = maskType,
         maskFeather = maskFeather,
         maskInvert = maskInvert,

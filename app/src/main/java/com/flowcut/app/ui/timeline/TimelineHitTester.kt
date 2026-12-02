@@ -312,6 +312,110 @@ object TimelineHitTester {
         }
     }
 
+    data class KeyframeHit(
+        val itemId: String,
+        val keyframeIndex: Int,
+        val offsetUs: Long
+    )
+
+    /**
+     * Hit-tests keyframe diamonds on the currently selected visual overlay item
+     * in Row B (TEXT / STICKER / MOSAIC) or expanded Row D PIP (IMAGE / VIDEO).
+     * Picks the single closest diamond within [hitRadiusDp] horizontally when [tapY] is within the bar.
+     */
+    fun hitTestOverlayKeyframe(
+        tapX: Float,
+        tapY: Float,
+        selectedOverlayId: String?,
+        overlayItems: List<OverlayItem>,
+        playheadUs: Long,
+        halfWidthPx: Float,
+        density: Float,
+        zoomState: TimelineZoomState,
+        focusMode: TimelineFocusState = TimelineFocusState.S0_NONE,
+        hitRadiusDp: Float = 14f
+    ): KeyframeHit? {
+        if (selectedOverlayId == null) return null
+        val item = overlayItems.firstOrNull { it.id == selectedOverlayId } ?: return null
+        if (item.keyframes.isEmpty()) return null
+
+        val isUpperVisual = item.type == LayerType.TEXT ||
+            item.type == LayerType.STICKER ||
+            item.type == LayerType.MOSAIC
+        val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
+        if (!isUpperVisual && !isPip) return null
+
+        val isUpperPinSel = isUpperPinLayerSelected(focusMode)
+        val rowDTopDp = rowDTopDp(isUpperPinSel)
+
+        val itemTopPx: Float
+        val itemBottomPx: Float
+        if (isUpperVisual) {
+            if (!isUpperPinSel) return null
+            itemTopPx = ROW_B_TOP_DP * density
+            itemBottomPx = ROW_B_BOTTOM_DP * density
+        } else {
+            val isPipExpanded = focusMode is TimelineFocusState.S1_PIP_GROUP || focusMode is TimelineFocusState.S2_PIP_ITEM
+            if (!isPipExpanded) return null
+            val lane = item.laneIndex.coerceIn(0, 3)
+            itemTopPx = (rowDTopDp + (lane * LOWER_ROW_STEP_DP)) * density
+            itemBottomPx = itemTopPx + (LOWER_ROW_HEIGHT_DP * density)
+        }
+
+        val vertMarginPx = 6f * density
+        if (tapY < itemTopPx - vertMarginPx || tapY > itemBottomPx + vertMarginPx) {
+            return null
+        }
+
+        val maxRadiusPx = hitRadiusDp * density
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (i in item.keyframes.indices) {
+            val kfTimeUs = item.startUs + item.keyframes[i].offsetUs
+            val kfX = zoomState.timeUsToX(kfTimeUs, playheadUs, halfWidthPx, density)
+            val dist = abs(tapX - kfX)
+            if (dist <= maxRadiusPx && dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        if (bestIdx < 0) return null
+        return KeyframeHit(
+            itemId = item.id,
+            keyframeIndex = bestIdx,
+            offsetUs = item.keyframes[bestIdx].offsetUs
+        )
+    }
+
+    /**
+     * Resolves edge touch ambiguity when both a keyframe diamond and an overlay trim handle match:
+     * touching closer to the diamond center than to the outer trim handle center prefers keyframe.
+     */
+    fun isKeyframePreferredOverTrim(
+        tapX: Float,
+        keyframeHit: KeyframeHit,
+        overlayTrimEdge: OverlayTrimEdge,
+        item: OverlayItem,
+        playheadUs: Long,
+        halfWidthPx: Float,
+        density: Float,
+        zoomState: TimelineZoomState,
+        handleWidthDp: Float = TRIM_HANDLE_WIDTH_DP
+    ): Boolean {
+        if (overlayTrimEdge == OverlayTrimEdge.NONE) return true
+        val leftX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
+        val rightX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
+        val kfX = zoomState.timeUsToX(item.startUs + keyframeHit.offsetUs, playheadUs, halfWidthPx, density)
+        val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
+        val effectiveHandleWidthPx = (if (isPip) 10f else handleWidthDp) * density
+        val handleCenterX = when (overlayTrimEdge) {
+            OverlayTrimEdge.LEFT -> leftX - (effectiveHandleWidthPx / 2f)
+            OverlayTrimEdge.RIGHT -> rightX + (effectiveHandleWidthPx / 2f)
+            OverlayTrimEdge.NONE -> return true
+        }
+        return abs(tapX - kfX) <= abs(tapX - handleCenterX)
+    }
+
     fun hitTestTrackMuteButton(
         tapX: Float,
         tapY: Float,
@@ -681,6 +785,20 @@ object TimelineHitTester {
         // PRIORITY 0.5: Trim Handles of Currently Selected Overlay Item (Row B or Row D)
         // -----------------------------------------------------------------------------------------
         if (selectedOverlayId != null) {
+            val keyframeHit = hitTestOverlayKeyframe(
+                tapX = tapX,
+                tapY = tapY,
+                selectedOverlayId = selectedOverlayId,
+                overlayItems = overlayItems,
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoomState,
+                focusMode = focusMode
+            )
+            if (keyframeHit != null) {
+                return TimelineSelection.OverlaySelected(selectedOverlayId)
+            }
             val overlayTrimHit = hitTestOverlayTrimHandle(
                 tapX = tapX,
                 tapY = tapY,

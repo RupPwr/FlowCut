@@ -299,6 +299,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var trimAnchorSourceInUs: Long = 0L
     private var trimAnchorKeyframes: List<OverlayKeyframe> = emptyList()
 
+    private var keyframeMoveAnchorItemId: String? = null
+    private var keyframeMoveAnchorList: List<OverlayKeyframe> = emptyList()
+    private var keyframeMoveAnchorIndex: Int = -1
+
+    private fun clearOverlayDragAnchors() {
+        trimAnchorItemId = null
+        trimAnchorKeyframes = emptyList()
+        keyframeMoveAnchorItemId = null
+        keyframeMoveAnchorList = emptyList()
+        keyframeMoveAnchorIndex = -1
+    }
+
     private fun captureOverlayUndoIfNeeded() {
         if (pendingOverlayUndoSnapshot == null) {
             pendingOverlayUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
@@ -324,6 +336,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelOverlayEditSession() {
         val pre = pendingOverlayUndoSnapshot
         pendingOverlayUndoSnapshot = null
+        clearOverlayDragAnchors()
         if (pre != null) {
             val preIds = pre.layerItems.mapTo(HashSet()) { it.id }
             for (cur in _layerItems) {
@@ -361,13 +374,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         baseKeyframes: List<OverlayKeyframe>,
         deltaStartUs: Long,
         newDurationUs: Long
-    ): List<OverlayKeyframe> {
-        if (baseKeyframes.isEmpty()) return baseKeyframes
-        return baseKeyframes.mapNotNull { kf ->
-            val newOffset = kf.offsetUs - deltaStartUs
-            if (newOffset in 0L..newDurationUs) kf.copy(offsetUs = newOffset) else null
-        }
-    }
+    ): List<OverlayKeyframe> = KeyframeOps.shiftForTrim(baseKeyframes, deltaStartUs, newDurationUs, animEvaluator)
 
     private fun resolveValidFilterEffectMoveStart(
         itemId: String,
@@ -1835,14 +1842,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         isBold: Boolean,
         isItalic: Boolean,
         isUnderline: Boolean,
-        isUppercase: Boolean
+        isUppercase: Boolean,
+        playheadUs: Long? = null
     ): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
-        val updated = item.copy(
+        val updated = itemWithUpdatedOpacity(item, opacity, playheadUs).copy(
             textAlign = textAlign,
             letterSpacing = letterSpacing,
             lineSpacing = lineSpacing,
-            transform = item.transform.copy(opacity = opacity),
             isBold = isBold,
             isItalic = isItalic,
             isUnderline = isUnderline,
@@ -1860,17 +1867,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         isBold: Boolean,
         isItalic: Boolean,
         isUnderline: Boolean,
-        isUppercase: Boolean
+        isUppercase: Boolean,
+        playheadUs: Long? = null
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
-        _layerItems[idx] = cur.copy(
+        _layerItems[idx] = itemWithUpdatedOpacity(cur, opacity, playheadUs).copy(
             textAlign = textAlign,
             letterSpacing = letterSpacing,
             lineSpacing = lineSpacing,
-            transform = cur.transform.copy(opacity = opacity),
             isBold = isBold,
             isItalic = isItalic,
             isUnderline = isUnderline,
@@ -2064,14 +2071,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         opacity: Float,
         brightness: Float,
         contrast: Float,
-        saturation: Float
+        saturation: Float,
+        playheadUs: Long? = null
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         captureOverlayUndoIfNeeded()
         val cur = _layerItems[idx]
-        _layerItems[idx] = cur.copy(
-            transform = cur.transform.copy(opacity = opacity.coerceIn(0f, 1f)),
+        _layerItems[idx] = itemWithUpdatedOpacity(cur, opacity, playheadUs).copy(
             adjustBrightness = brightness.coerceIn(-0.5f, 0.5f),
             adjustContrast = contrast.coerceIn(0.5f, 1.8f),
             adjustSaturation = saturation.coerceIn(0.0f, 2.0f)
@@ -2084,11 +2091,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         opacity: Float,
         brightness: Float,
         contrast: Float,
-        saturation: Float
+        saturation: Float,
+        playheadUs: Long? = null
     ): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
-        return updateLayerItem(item.copy(
-            transform = item.transform.copy(opacity = opacity.coerceIn(0f, 1f)),
+        return updateLayerItem(itemWithUpdatedOpacity(item, opacity, playheadUs).copy(
             adjustBrightness = brightness.coerceIn(-0.5f, 0.5f),
             adjustContrast = contrast.coerceIn(0.5f, 1.8f),
             adjustSaturation = saturation.coerceIn(0.0f, 2.0f)
@@ -2400,44 +2407,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val leftDurationUs = playheadUs - item.startUs
         val rightDurationUs = item.endUs - playheadUs
 
-        val leftKeyframes = item.keyframes.filter { it.offsetUs <= splitOffsetUs }.toMutableList()
-        val rightKeyframes = item.keyframes.filter { it.offsetUs >= splitOffsetUs }.map {
-            it.copy(offsetUs = (it.offsetUs - splitOffsetUs).coerceAtLeast(0L))
-        }.toMutableList()
-
-        // Interpolate boundary keyframe at split point if keyframes span across it (Fix M2)
-        if (item.keyframes.size >= 2) {
-            val firstKf = item.keyframes.first()
-            val lastKf = item.keyframes.last()
-            if (splitOffsetUs > firstKf.offsetUs && splitOffsetUs < lastKf.offsetUs) {
-                val eff = animEvaluator.evaluate(item, playheadUs)
-                if (leftKeyframes.none { kotlin.math.abs(it.offsetUs - splitOffsetUs) <= 1_000L }) {
-                    leftKeyframes.add(
-                        OverlayKeyframe(
-                            offsetUs = splitOffsetUs,
-                            panX = eff.panX,
-                            panY = eff.panY,
-                            scale = eff.scale,
-                            rotationDeg = eff.rotationDeg,
-                            opacity = eff.opacity
-                        )
-                    )
-                }
-                if (rightKeyframes.none { it.offsetUs <= 1_000L }) {
-                    rightKeyframes.add(
-                        0,
-                        OverlayKeyframe(
-                            offsetUs = 0L,
-                            panX = eff.panX,
-                            panY = eff.panY,
-                            scale = eff.scale,
-                            rotationDeg = eff.rotationDeg,
-                            opacity = eff.opacity
-                        )
-                    )
-                }
-            }
-        }
+        val (leftKeyframes, rightKeyframes) = KeyframeOps.splitKeyframes(item, splitOffsetUs, playheadUs, animEvaluator)
 
         val leftMaxFade = (leftDurationUs / 2L).coerceAtLeast(0L)
         val rightMaxFade = (rightDurationUs / 2L).coerceAtLeast(0L)
@@ -2529,19 +2499,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return true
     }
 
-    fun rotateSelectedOverlay(): ClipTransform? {
+    fun rotateSelectedOverlay(playheadUs: Long? = null): ClipTransform? {
         val selectedId = _uiState.value.selectedOverlayId ?: return null
         val idx = _layerItems.indexOfFirst { it.id == selectedId }
         if (idx < 0) return null
         val item = _layerItems[idx]
 
-        val current = item.transform
-        val nextDeg = (((Math.round(current.rotationDeg / 90.0) * 90 + 90) % 360 + 360) % 360).toFloat()
-        val newTransform = current.copy(rotationDeg = nextDeg)
+        val (updatedItem, newTransform) = KeyframeOps.computeNextRotation(item, playheadUs, animEvaluator)
 
         pushUndoState()
         val topZ = getTopZIndex()
-        _layerItems[idx] = item.copy(transform = newTransform, zIndex = topZ)
+        _layerItems[idx] = updatedItem.copy(zIndex = topZ)
         syncLayerPlan()
         _uiState.update {
             it.copy(
@@ -2909,29 +2877,46 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return true
     }
 
-    fun setOverlayOpacityLive(itemId: String, opacity: Float) {
+    fun setOverlayOpacityLive(itemId: String, opacity: Float, playheadUs: Long? = null) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
         captureOverlayUndoIfNeeded()
         val item = _layerItems[idx]
-        val clamped = opacity.coerceIn(0f, 1f)
-        _layerItems[idx] = item.copy(transform = item.transform.copy(opacity = clamped))
+        _layerItems[idx] = itemWithUpdatedOpacity(item, opacity, playheadUs)
         syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
-    fun commitOverlayOpacity(itemId: String, opacity: Float) {
+    fun commitOverlayOpacity(itemId: String, opacity: Float, playheadUs: Long? = null) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) {
             pendingOverlayUndoSnapshot = null
             return
         }
         val item = _layerItems[idx]
-        val clamped = opacity.coerceIn(0f, 1f)
 
         pushOverlayUndoFromPendingOrNow()
-        _layerItems[idx] = item.copy(transform = item.transform.copy(opacity = clamped))
+        _layerItems[idx] = itemWithUpdatedOpacity(item, opacity, playheadUs)
         syncLayerPlan(audioChanged = false, scheduleSave = true)
         updateProject(_uiState.value.project, recordUndo = false)
+    }
+
+    private fun itemWithUpdatedOpacity(
+        item: OverlayItem,
+        opacity: Float,
+        playheadUs: Long?
+    ): OverlayItem = KeyframeOps.withUpdatedOpacity(item, opacity, playheadUs, animEvaluator)
+
+    /**
+     * Returns the effective keyframe-interpolated (or base) transform for [itemId] at [playheadUs]
+     * without transient IN/OUT/LOOP offsets, for UI controls such as opacity/adjust sliders.
+     */
+    fun getOverlayTransformAt(itemId: String, playheadUs: Long): ClipTransform? {
+        val item = _layerItems.firstOrNull { it.id == itemId } ?: return null
+        return KeyframeOps.evaluateWithoutTransientAnimations(
+            animEvaluator,
+            item,
+            playheadUs.coerceIn(item.startUs, item.endUs)
+        )
     }
 
     fun resolveTargetVisualOverlay(playheadUs: Long): Pair<Int, OverlayItem>? {
@@ -2942,32 +2927,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 is TimelineFocusState.S4_TEXT_ITEM -> fm.itemId
                 else -> null
             }
-        if (explicitId != null) {
-            val idx = _layerItems.indexOfFirst { it.id == explicitId }
-            if (idx >= 0) {
-                val item = _layerItems[idx]
-                if (item.type == LayerType.TEXT || item.type == LayerType.STICKER ||
-                    item.type == LayerType.MOSAIC || item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
-                    return Pair(idx, item)
-                }
-            }
-        }
-        // Fallback: topmost visual overlay under playheadUs
-        var topIdx = -1
-        var topItem: OverlayItem? = null
-        for (i in _layerItems.indices) {
-            val item = _layerItems[i]
-            if (item.type == LayerType.TEXT || item.type == LayerType.STICKER ||
-                item.type == LayerType.MOSAIC || item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) {
-                if (playheadUs in item.startUs..item.endUs) {
-                    if (topItem == null || item.zIndex > topItem.zIndex) {
-                        topItem = item
-                        topIdx = i
-                    }
-                }
-            }
-        }
-        return if (topIdx >= 0 && topItem != null) Pair(topIdx, topItem) else null
+        val idx = KeyframeOps.resolveTargetOverlayIndex(_layerItems, explicitId, playheadUs)
+        return if (idx >= 0) Pair(idx, _layerItems[idx]) else null
     }
 
     fun addOrUpdateKeyframeAtPlayhead(playheadUs: Long): Boolean {
@@ -2975,38 +2936,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val idx = resolved.first
         val item = resolved.second
 
-        val effectivePlayheadUs = playheadUs.coerceIn(item.startUs, item.endUs)
-        val localUs = (effectivePlayheadUs - item.startUs).coerceIn(0L, item.durationUs)
-        val effTransform = animEvaluator.evaluate(item, effectivePlayheadUs)
-
         pushUndoState()
-
-        val newKf = OverlayKeyframe(
-            offsetUs = localUs,
-            panX = effTransform.panX,
-            panY = effTransform.panY,
-            scale = effTransform.scale,
-            rotationDeg = effTransform.rotationDeg,
-            opacity = effTransform.opacity
-        )
-
-        val updated = item.keyframes.filterNot { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }.toMutableList()
-        updated.add(newKf)
-        updated.sortBy { it.offsetUs }
-
-        _layerItems[idx] = item.copy(keyframes = updated)
+        val updatedItem = KeyframeOps.addOrUpdateAtPlayhead(item, playheadUs, animEvaluator)
+        _layerItems[idx] = updatedItem
         syncLayerPlan(audioChanged = false)
         _uiState.update {
             it.copy(
                 selectedOverlayId = item.id,
                 selectedClipIndex = null,
                 selectedJunctionIndex = null,
-                focusMode = when (item.type) {
-                    LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(item.id)
-                    LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(item.id)
-                    LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(item.id)
-                    else -> it.focusMode
-                }
+                focusMode = KeyframeOps.focusModeForVisualOverlay(item, it.focusMode)
             )
         }
         updateProject(_uiState.value.project, recordUndo = false)
@@ -3017,32 +2956,86 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val resolved = resolveTargetVisualOverlay(playheadUs) ?: return false
         val idx = resolved.first
         val item = resolved.second
-        if (item.keyframes.isEmpty()) return false
-
-        val effectivePlayheadUs = playheadUs.coerceIn(item.startUs, item.endUs)
-        val localUs = (effectivePlayheadUs - item.startUs).coerceIn(0L, item.durationUs)
-        val hasMatch = item.keyframes.any { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }
-        if (!hasMatch) return false
+        val updatedItem = KeyframeOps.removeAtPlayhead(item, playheadUs) ?: return false
 
         pushUndoState()
-        val updated = item.keyframes.filterNot { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }
-        _layerItems[idx] = item.copy(keyframes = updated)
+        _layerItems[idx] = updatedItem
         syncLayerPlan(audioChanged = false)
         _uiState.update {
             it.copy(
                 selectedOverlayId = item.id,
                 selectedClipIndex = null,
                 selectedJunctionIndex = null,
-                focusMode = when (item.type) {
-                    LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(item.id)
-                    LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(item.id)
-                    LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(item.id)
-                    else -> it.focusMode
-                }
+                focusMode = KeyframeOps.focusModeForVisualOverlay(item, it.focusMode)
             )
         }
         updateProject(_uiState.value.project, recordUndo = false)
         return true
+    }
+
+    fun liveMoveKeyframe(itemId: String, keyframeIndex: Int, newOffsetUs: Long) {
+        val idx = _layerItems.indexOfFirst { it.id == itemId }
+        if (idx < 0) return
+        val item = _layerItems[idx]
+        if (item.keyframes.isEmpty()) return
+        captureOverlayUndoIfNeeded()
+        if (keyframeMoveAnchorItemId != itemId || keyframeMoveAnchorIndex < 0) {
+            if (keyframeIndex !in item.keyframes.indices) return
+            keyframeMoveAnchorItemId = itemId
+            keyframeMoveAnchorList = item.keyframes
+            keyframeMoveAnchorIndex = keyframeIndex
+        }
+        val movedKfs = KeyframeOps.buildMovedList(
+            anchorList = keyframeMoveAnchorList,
+            anchorIndex = keyframeMoveAnchorIndex,
+            newOffsetUs = newOffsetUs,
+            durationUs = item.durationUs
+        )
+        _layerItems[idx] = item.copy(keyframes = movedKfs)
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
+    }
+
+    fun commitMoveKeyframe(itemId: String, keyframeIndex: Int, newOffsetUs: Long) {
+        val idx = _layerItems.indexOfFirst { it.id == itemId }
+        if (idx < 0) {
+            keyframeMoveAnchorItemId = null
+            keyframeMoveAnchorList = emptyList()
+            keyframeMoveAnchorIndex = -1
+            pendingOverlayUndoSnapshot = null
+            return
+        }
+        val item = _layerItems[idx]
+        val hasAnchor = (keyframeMoveAnchorItemId == itemId && keyframeMoveAnchorIndex >= 0)
+        val anchorList = if (hasAnchor) keyframeMoveAnchorList else item.keyframes
+        val anchorIndex = if (hasAnchor) keyframeMoveAnchorIndex else keyframeIndex
+        keyframeMoveAnchorItemId = null
+        keyframeMoveAnchorList = emptyList()
+        keyframeMoveAnchorIndex = -1
+
+        if (anchorIndex !in anchorList.indices) {
+            pendingOverlayUndoSnapshot = null
+            return
+        }
+
+        pushOverlayUndoFromPendingOrNow()
+        val topZ = getTopZIndex()
+        val movedKfs = KeyframeOps.buildMovedList(
+            anchorList = anchorList,
+            anchorIndex = anchorIndex,
+            newOffsetUs = newOffsetUs,
+            durationUs = item.durationUs
+        )
+        _layerItems[idx] = item.copy(keyframes = movedKfs, zIndex = topZ)
+        syncLayerPlan(audioChanged = false, scheduleSave = true)
+        _uiState.update {
+            it.copy(
+                selectedOverlayId = itemId,
+                selectedClipIndex = null,
+                selectedJunctionIndex = null,
+                focusMode = KeyframeOps.focusModeForVisualOverlay(item, it.focusMode)
+            )
+        }
+        updateProject(_uiState.value.project, recordUndo = false)
     }
 
     fun setOverlayTransformLive(itemId: String, transform: ClipTransform, playheadUs: Long? = null) {
@@ -3050,23 +3043,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (idx < 0) return
         captureOverlayUndoIfNeeded()
         val item = _layerItems[idx]
-        if (item.keyframes.isNotEmpty() && playheadUs != null && playheadUs >= item.startUs && playheadUs <= item.endUs) {
-            val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
-            val newKf = OverlayKeyframe(
-                offsetUs = localUs,
-                panX = transform.panX,
-                panY = transform.panY,
-                scale = transform.scale,
-                rotationDeg = transform.rotationDeg,
-                opacity = transform.opacity
-            )
-            val updated = item.keyframes.filterNot { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }.toMutableList()
-            updated.add(newKf)
-            updated.sortBy { it.offsetUs }
-            _layerItems[idx] = item.copy(keyframes = updated)
-        } else {
-            _layerItems[idx] = item.copy(transform = transform)
-        }
+        _layerItems[idx] = KeyframeOps.applyTransformForEdit(item, transform, playheadUs)
         syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
@@ -3080,23 +3057,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         pushOverlayUndoFromPendingOrNow()
         val topZ = getTopZIndex()
-        if (item.keyframes.isNotEmpty() && playheadUs != null && playheadUs >= item.startUs && playheadUs <= item.endUs) {
-            val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
-            val newKf = OverlayKeyframe(
-                offsetUs = localUs,
-                panX = transform.panX,
-                panY = transform.panY,
-                scale = transform.scale,
-                rotationDeg = transform.rotationDeg,
-                opacity = transform.opacity
-            )
-            val updated = item.keyframes.filterNot { kotlin.math.abs(it.offsetUs - localUs) <= 50_000L }.toMutableList()
-            updated.add(newKf)
-            updated.sortBy { it.offsetUs }
-            _layerItems[idx] = item.copy(keyframes = updated, zIndex = topZ)
-        } else {
-            _layerItems[idx] = item.copy(transform = transform, zIndex = topZ)
-        }
+        _layerItems[idx] = KeyframeOps.applyTransformForEdit(item, transform, playheadUs).copy(zIndex = topZ)
         syncLayerPlan(audioChanged = false, scheduleSave = true)
         _uiState.update {
             it.copy(
@@ -4633,6 +4594,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun clearInMemoryProjectState() {
+        clearOverlayDragAnchors()
+        pendingOverlayUndoSnapshot = null
         undoHistory.clear()
         clipTimeMaps.clear()
         clipNaturalDurations.clear()
@@ -5786,6 +5749,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun restoreSnapshot(restored: EditorUndoSnapshot) {
+        clearOverlayDragAnchors()
+        pendingOverlayUndoSnapshot = null
         clipTimeMaps.clear()
         clipTimeMaps.putAll(restored.timeMaps)
 
@@ -6056,6 +6021,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
+        const val KEYFRAME_MATCH_TOLERANCE_US: Long = KeyframeOps.MATCH_TOLERANCE_US
+
         fun calculateRecommendedBitrateBps(resolution: Int, fps: Int): Int =
             computeRecommendedExportBitrateBps(resolution, fps)
 

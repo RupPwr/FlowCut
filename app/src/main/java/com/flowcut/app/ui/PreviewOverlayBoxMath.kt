@@ -366,16 +366,15 @@ object PreviewOverlayBoxMath {
         allowScaleSnap: Boolean,
         allowRotationSnap: Boolean
     ): OverlaySnapResult {
-        // 1. Rotation snap (cardinal 0° / 90° / 180° / 270°)
+        // 1. Rotation snap (cardinal multiples of 90°, preserving sign/turns for keyframe interpolation)
         var snapRotationCardinal = false
         var snappedRotationDeg = rawRotationDeg
         if (allowRotationSnap) {
-            val normRot = ((rawRotationDeg % 360f) + 360f) % 360f
-            val nearestCardinal = (Math.round(normRot / 90f) * 90f).toFloat()
-            val diffRot = abs(normRot - nearestCardinal)
+            val nearestCardinal = (Math.round(rawRotationDeg / 90f) * 90f).toFloat()
+            val diffRot = abs(rawRotationDeg - nearestCardinal)
             if (diffRot <= ROTATION_SNAP_THRESHOLD_DEG) {
                 snapRotationCardinal = true
-                snappedRotationDeg = nearestCardinal % 360f
+                snappedRotationDeg = if (nearestCardinal == 0f) 0f else nearestCardinal
             }
         }
 

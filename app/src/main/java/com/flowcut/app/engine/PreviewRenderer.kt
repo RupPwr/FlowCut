@@ -2599,11 +2599,15 @@ class PreviewRenderer(
     internal fun resolveFilterAndEffect(clip: com.flowcut.app.core.model.Clip?, tUs: Long) {
         // Snapshot plan once per frame so Base Pass + OverlayStagePass evaluate the exact same plan and reuse activeLayerSet (Rule R10 / P5)
         val plan = currentLayerPlan
+        // CompiledLayerPlan segments are half-open [startUs, endUs). Clamp exact end-of-timeline tUs
+        // identically to MainIndex so overlays ending at totalUs stay visible at the final timestamp.
+        val totalUs = msToUs(holder.current.totalMs)
+        val planResolveUs = if (totalUs > 0L && tUs >= totalUs) (totalUs - 1L).coerceAtLeast(0L) else tUs
         resolveFilterAndEffectInto(
             clip = clip,
             liveOverride = if (clip?.id != null && liveFilterOverrides.isNotEmpty()) liveFilterOverrides[clip.id] else null,
             plan = plan,
-            tUs = tUs,
+            tUs = planResolveUs,
             activeLayerSet = activeLayerSet,
             out = resolvedFilterOut
         )

@@ -152,39 +152,52 @@ class AnimatedTransformEvaluator {
                 scale = kf.scale
                 rotationDeg = kf.rotationDeg
                 opacity = kf.opacity
-            } else if (localUs <= kfs[0].offsetUs) {
-                val kf = kfs[0]
-                panX = kf.panX
-                panY = kf.panY
-                scale = kf.scale
-                rotationDeg = kf.rotationDeg
-                opacity = kf.opacity
-            } else if (localUs >= kfs[kfs.size - 1].offsetUs) {
-                val kf = kfs[kfs.size - 1]
-                panX = kf.panX
-                panY = kf.panY
-                scale = kf.scale
-                rotationDeg = kf.rotationDeg
-                opacity = kf.opacity
             } else {
-                var idx = 0
-                for (i in 0 until kfs.size - 1) {
-                    if (localUs >= kfs[i].offsetUs && localUs <= kfs[i + 1].offsetUs) {
-                        idx = i
-                        break
+                // Single-pass scan handles sorted or unsorted lists without allocations.
+                var minKf = kfs[0]
+                var maxKf = kfs[0]
+                var bestBefore: OverlayKeyframe? = null
+                var bestAfter: OverlayKeyframe? = null
+                for (i in 0 until kfs.size) {
+                    val kf = kfs[i]
+                    if (kf.offsetUs < minKf.offsetUs) minKf = kf
+                    if (kf.offsetUs >= maxKf.offsetUs) maxKf = kf
+                    if (kf.offsetUs <= localUs && (bestBefore == null || kf.offsetUs >= bestBefore.offsetUs)) {
+                        bestBefore = kf
+                    }
+                    if (kf.offsetUs >= localUs && (bestAfter == null || kf.offsetUs <= bestAfter.offsetUs)) {
+                        bestAfter = kf
                     }
                 }
-                val kfA = kfs[idx]
-                val kfB = kfs[idx + 1]
-                val span = (kfB.offsetUs - kfA.offsetUs).coerceAtLeast(1L).toFloat()
-                val linearT = ((localUs - kfA.offsetUs).toFloat() / span).coerceIn(0f, 1f)
-                val t = linearT * linearT * (3f - 2f * linearT)
+                if (bestBefore == null) {
+                    panX = minKf.panX
+                    panY = minKf.panY
+                    scale = minKf.scale
+                    rotationDeg = minKf.rotationDeg
+                    opacity = minKf.opacity
+                } else if (bestAfter == null) {
+                    panX = maxKf.panX
+                    panY = maxKf.panY
+                    scale = maxKf.scale
+                    rotationDeg = maxKf.rotationDeg
+                    opacity = maxKf.opacity
+                } else if (bestBefore.offsetUs >= bestAfter.offsetUs) {
+                    panX = bestBefore.panX
+                    panY = bestBefore.panY
+                    scale = bestBefore.scale
+                    rotationDeg = bestBefore.rotationDeg
+                    opacity = bestBefore.opacity
+                } else {
+                    val span = (bestAfter.offsetUs - bestBefore.offsetUs).coerceAtLeast(1L).toDouble()
+                    val linearT = ((localUs - bestBefore.offsetUs).toDouble() / span).coerceIn(0.0, 1.0).toFloat()
+                    val t = linearT * linearT * (3f - 2f * linearT)
 
-                panX = kfA.panX + (kfB.panX - kfA.panX) * t
-                panY = kfA.panY + (kfB.panY - kfA.panY) * t
-                scale = kfA.scale + (kfB.scale - kfA.scale) * t
-                rotationDeg = kfA.rotationDeg + (kfB.rotationDeg - kfA.rotationDeg) * t
-                opacity = kfA.opacity + (kfB.opacity - kfA.opacity) * t
+                    panX = bestBefore.panX + (bestAfter.panX - bestBefore.panX) * t
+                    panY = bestBefore.panY + (bestAfter.panY - bestBefore.panY) * t
+                    scale = bestBefore.scale + (bestAfter.scale - bestBefore.scale) * t
+                    rotationDeg = bestBefore.rotationDeg + (bestAfter.rotationDeg - bestBefore.rotationDeg) * t
+                    opacity = bestBefore.opacity + (bestAfter.opacity - bestBefore.opacity) * t
+                }
             }
         }
 

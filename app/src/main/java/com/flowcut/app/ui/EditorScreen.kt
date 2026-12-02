@@ -408,9 +408,10 @@ fun EditorScreen(
                 val trimPreviewChanged = currentTrimPreviewUs != lastRequestedTrimPreviewUs
                 val isPausedJump = (mode == PlayMode.PAUSED) &&
                         lastRequestedTimeUs != -1L &&
-                        kotlin.math.abs(tUs - lastRequestedTimeUs) > 80_000L
+                        kotlin.math.abs(tUs - lastRequestedTimeUs) > 15_000L
                 if (isPausedJump) {
                     previewRenderer.isWaitingForFrame = true
+                    previewRenderer.requestAccurateSeek()
                 }
                 val isTrimPlaybackActive = currentTrimPreviewUs >= 0L &&
                         previewRenderer.trimPreviewMode == PlayMode.PLAYING
@@ -1481,7 +1482,11 @@ fun EditorScreen(
                                 @Suppress("UNUSED_VARIABLE")
                                 val tick = frameTick.longValue
                                 val playheadUs = playbackController.playhead.timeUs
-                                playheadUs >= ov.startUs && playheadUs <= ov.endUs
+                                val totalUs = msToUs(snapshotHolder.current.totalMs)
+                                playheadUs >= ov.startUs && (
+                                    playheadUs < ov.endUs ||
+                                        (totalUs > 0L && ov.endUs >= totalUs && playheadUs >= totalUs)
+                                )
                             }
                         }
                     }
@@ -2129,7 +2134,7 @@ fun EditorScreen(
                 },
                 onRotateClick = onRotateClip ?: {
                     if (vmUiState?.selectedOverlayId != null) {
-                        resolvedViewModel?.rotateSelectedOverlay()
+                        resolvedViewModel?.rotateSelectedOverlay(playbackController.playhead.timeUs)
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     } else {
@@ -2484,6 +2489,7 @@ fun EditorScreen(
             isOpacitySheetVisible = isOpacitySheetVisible,
             selectedClipIndex = selectedClipIndex,
             selectedOverlayId = vmUiState?.selectedOverlayId,
+            playheadUs = playbackController.playhead.timeUs,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             onWakeFrameDriver = { frameDriver.wake() },
@@ -2563,6 +2569,7 @@ fun EditorScreen(
             isOverlayAdjustVisible = isOverlayAdjustSheetVisible,
             isAutoCaptionsVisible = isAutoCaptionsSheetVisible,
             selectedOverlayId = vmUiState?.selectedOverlayId,
+            playheadUs = playbackController.playhead.timeUs,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             onWakeFrameDriver = { frameDriver.wake() },
@@ -2840,6 +2847,22 @@ private fun EditorTimelineCanvasHost(
             },
             onLiveOverlayMove = { id, laneIndex, startUs, endUs ->
                 resolvedViewModel?.liveOverlayMove(id, laneIndex, startUs, endUs)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onLiveMoveKeyframe = { id, keyframeIndex, newOffsetUs ->
+                resolvedViewModel?.liveMoveKeyframe(id, keyframeIndex, newOffsetUs)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitMoveKeyframe = { id, keyframeIndex, newOffsetUs ->
+                resolvedViewModel?.commitMoveKeyframe(id, keyframeIndex, newOffsetUs)
+                previewRenderer.requestAccurateSeek()
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onKeyframeSeek = { _ ->
+                previewRenderer.requestAccurateSeek()
                 previewRenderer.requestRender()
                 frameDriver.wake()
             },
@@ -3383,8 +3406,10 @@ private fun KeyframeDiamondButton(
     density: Float
 ) {
     val context = LocalContext.current
-    val explicitVisualOverlay = remember(allOverlayItems, selectedOverlayId, selection, currentFocus) {
-        val explicitId = selectedOverlayId
+    val diamondPath = remember { Path() }
+
+    fun resolveExplicitId(): String? =
+        selectedOverlayId
             ?: (selection as? TimelineSelection.OverlaySelected)?.itemId
             ?: when (val fm = currentFocus) {
                 is TimelineFocusState.S2_PIP_ITEM -> fm.itemId
@@ -3392,37 +3417,12 @@ private fun KeyframeDiamondButton(
                 is TimelineFocusState.S4_TEXT_ITEM -> fm.itemId
                 else -> null
             }
-        explicitId?.let { id -> allOverlayItems.firstOrNull { it.id == id } }?.takeIf {
-            it.type == com.flowcut.app.engine.LayerType.TEXT ||
-                it.type == com.flowcut.app.engine.LayerType.STICKER ||
-                it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
-                it.type == com.flowcut.app.engine.LayerType.IMAGE ||
-                it.type == com.flowcut.app.engine.LayerType.VIDEO
-        }
-    }
-    val visualOverlays = remember(allOverlayItems) {
-        allOverlayItems.filter {
-            it.type == com.flowcut.app.engine.LayerType.TEXT ||
-                it.type == com.flowcut.app.engine.LayerType.STICKER ||
-                it.type == com.flowcut.app.engine.LayerType.MOSAIC ||
-                it.type == com.flowcut.app.engine.LayerType.IMAGE ||
-                it.type == com.flowcut.app.engine.LayerType.VIDEO
-        }
-    }
-    val diamondPath = remember { Path() }
 
+    // Read directly from live layerItems instead of caching a mutable SnapshotStateList identity in remember().
     fun resolveTargetOverlay(playheadUs: Long): com.flowcut.app.engine.OverlayItem? {
-        if (explicitVisualOverlay != null) return explicitVisualOverlay
-        var best: com.flowcut.app.engine.OverlayItem? = null
-        for (i in visualOverlays.indices) {
-            val item = visualOverlays[i]
-            if (playheadUs in item.startUs..item.endUs) {
-                if (best == null || item.zIndex > best.zIndex) {
-                    best = item
-                }
-            }
-        }
-        return best
+        val items = resolvedViewModel?.layerItems ?: allOverlayItems
+        val idx = com.flowcut.app.editor.KeyframeOps.resolveTargetOverlayIndex(items, resolveExplicitId(), playheadUs)
+        return if (idx >= 0) items[idx] else null
     }
 
     Box(
@@ -3437,14 +3437,27 @@ private fun KeyframeDiamondButton(
                     if (selectedOverlayId != targetKeyframeOverlay.id) {
                         resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
                     }
-                    val effectivePlayheadUs = currentPlayheadUs.coerceIn(targetKeyframeOverlay.startUs, targetKeyframeOverlay.endUs)
+                    val wasInRange = currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs
+                    val effectivePlayheadUs = if (wasInRange && currentPlayheadUs < targetKeyframeOverlay.endUs) {
+                        currentPlayheadUs
+                    } else {
+                        com.flowcut.app.editor.KeyframeOps.computeVisibleSeekUs(
+                            targetKeyframeOverlay,
+                            (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                        )
+                    }
                     if (currentPlayheadUs != effectivePlayheadUs) {
                         playbackController.seekTo(effectivePlayheadUs)
-                        frameDriver.wake()
+                        previewRenderer.requestAccurateSeek()
                     }
                     val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                    val hasMatch = targetKeyframeOverlay.keyframes.any { kotlin.math.abs(it.offsetUs - effLocalUs) <= 50_000L }
-                    if (hasMatch) {
+                    val hasMatch = com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                        targetKeyframeOverlay.keyframes,
+                        effLocalUs
+                    ) >= 0
+                    if (!wasInRange && hasMatch) {
+                        // Button showed '+' outside overlay bounds; jump to reveal the boundary keyframe rather than deleting it.
+                    } else if (hasMatch) {
                         resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
                     } else {
                         resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
@@ -3458,27 +3471,17 @@ private fun KeyframeDiamondButton(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(22.dp)) {
-            // Read frameTick strictly inside draw phase (Rule R3), and skip observing it when no visual overlays exist
-            val targetKeyframeOverlay = if (visualOverlays.isEmpty() && explicitVisualOverlay == null) {
-                null
-            } else {
-                @Suppress("UNUSED_VARIABLE")
-                val tick = frameTick.longValue
-                resolveTargetOverlay(playbackController.playhead.timeUs)
-            }
-            val currentPlayheadUs = if (targetKeyframeOverlay != null) playbackController.playhead.timeUs else 0L
+            @Suppress("UNUSED_VARIABLE")
+            val tick = frameTick.longValue
+            val currentPlayheadUs = playbackController.playhead.timeUs
+            val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
             val canKeyframe = targetKeyframeOverlay != null
-            var hasKeyframeAtPlayhead = false
-            if (targetKeyframeOverlay != null && currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs) {
-                val localUs = (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                val kfs = targetKeyframeOverlay.keyframes
-                for (i in kfs.indices) {
-                    if (kotlin.math.abs(kfs[i].offsetUs - localUs) <= 50_000L) {
-                        hasKeyframeAtPlayhead = true
-                        break
-                    }
-                }
-            }
+            val hasKeyframeAtPlayhead = targetKeyframeOverlay != null &&
+                currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs &&
+                com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                    targetKeyframeOverlay.keyframes,
+                    (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                ) >= 0
 
             val alpha = if (canKeyframe) 1f else 0.35f
             val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
@@ -3653,6 +3656,7 @@ private fun OverlayOpacitySheetHost(
     isOpacitySheetVisible: Boolean,
     selectedClipIndex: Int?,
     selectedOverlayId: String?,
+    playheadUs: Long,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
     previewRenderer: PreviewRenderer,
     onWakeFrameDriver: () -> Unit,
@@ -3663,15 +3667,21 @@ private fun OverlayOpacitySheetHost(
     val activeOverlay = resolvedViewModel?.getOverlayItem(activeOverlayId) ?: return
 
     val colors = FlowCutTheme.colors
-    val origOpacity = remember(activeOverlayId) { activeOverlay.transform.opacity }
+    val sessionPlayheadUs = remember(activeOverlayId) { playheadUs }
+    val origOpacity = remember(activeOverlayId) {
+        resolvedViewModel.getOverlayTransformAt(activeOverlayId, sessionPlayheadUs)?.opacity ?: activeOverlay.transform.opacity
+    }
     var sliderOpacity by remember(activeOverlayId) { mutableFloatStateOf(origOpacity) }
-    var isCommitted by remember { mutableStateOf(false) }
+    var isCommitted by remember(activeOverlayId) { mutableStateOf(false) }
+
+    LaunchedEffect(activeOverlayId) {
+        resolvedViewModel.beginOverlayEditSession()
+    }
 
     BackHandler {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
-            resolvedViewModel?.discardPendingOverlayUndo()
+            resolvedViewModel.cancelOverlayEditSession()
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -3681,8 +3691,7 @@ private fun OverlayOpacitySheetHost(
     DisposableEffect(activeOverlayId) {
         onDispose {
             if (!isCommitted) {
-                resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
-                resolvedViewModel?.discardPendingOverlayUndo()
+                resolvedViewModel.cancelOverlayEditSession()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -3697,7 +3706,8 @@ private fun OverlayOpacitySheetHost(
         },
         onDismiss = {
             if (!isCommitted) {
-                resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
+                isCommitted = true
+                resolvedViewModel.cancelOverlayEditSession()
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -3718,11 +3728,12 @@ private fun OverlayOpacitySheetHost(
             ) {
                 IconButton(
                     onClick = {
-                        isCommitted = true
-                        resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, origOpacity)
-                        resolvedViewModel?.discardPendingOverlayUndo()
-                        previewRenderer.requestRender()
-                        onWakeFrameDriver()
+                        if (!isCommitted) {
+                            isCommitted = true
+                            resolvedViewModel.cancelOverlayEditSession()
+                            previewRenderer.requestRender()
+                            onWakeFrameDriver()
+                        }
                         onDismiss()
                     },
                     modifier = Modifier.size(36.dp)
@@ -3746,7 +3757,7 @@ private fun OverlayOpacitySheetHost(
                     TextButton(
                         onClick = {
                             sliderOpacity = 1.0f
-                            resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, 1.0f)
+                            resolvedViewModel.setOverlayOpacityLive(activeOverlayId, 1.0f, sessionPlayheadUs)
                             previewRenderer.requestRender()
                             onWakeFrameDriver()
                         }
@@ -3762,7 +3773,7 @@ private fun OverlayOpacitySheetHost(
                     IconButton(
                         onClick = {
                             isCommitted = true
-                            resolvedViewModel?.commitOverlayOpacity(activeOverlayId, sliderOpacity)
+                            resolvedViewModel.commitOverlayOpacity(activeOverlayId, sliderOpacity, sessionPlayheadUs)
                             previewRenderer.requestRender()
                             onWakeFrameDriver()
                             onDismiss()
@@ -3800,7 +3811,7 @@ private fun OverlayOpacitySheetHost(
                     value = sliderOpacity,
                     onValueChange = { newOp ->
                         sliderOpacity = newOp
-                        resolvedViewModel?.setOverlayOpacityLive(activeOverlayId, newOp)
+                        resolvedViewModel.setOverlayOpacityLive(activeOverlayId, newOp, sessionPlayheadUs)
                         previewRenderer.requestRender()
                         onWakeFrameDriver()
                     },
@@ -4150,41 +4161,44 @@ private fun TextAndStickerSheetsHost(
         val targetId = activeTextOverlayId
         val textItem = resolvedViewModel?.getOverlayItem(targetId)
         if (textItem != null) {
-            val origAlign = remember(targetId) { textItem.textAlign }
-            val origLetter = remember(targetId) { textItem.letterSpacing }
-            val origLine = remember(targetId) { textItem.lineSpacing }
-            val origAlpha = remember(targetId) { textItem.transform.opacity }
-            val origBold = remember(targetId) { textItem.isBold }
-            val origItalic = remember(targetId) { textItem.isItalic }
-            val origUnderline = remember(targetId) { textItem.isUnderline }
-            val origUppercase = remember(targetId) { textItem.isUppercase }
+            val sessionPlayheadUs = remember(targetId) { playheadUs }
+            val initialOpacity = remember(targetId) {
+                resolvedViewModel.getOverlayTransformAt(targetId, sessionPlayheadUs)?.opacity ?: textItem.transform.opacity
+            }
+            LaunchedEffect(targetId) {
+                resolvedViewModel.beginOverlayEditSession()
+            }
 
             TextAdjustSheet(
                 initialTextAlign = textItem.textAlign,
                 initialLetterSpacing = textItem.letterSpacing,
                 initialLineSpacing = textItem.lineSpacing,
-                initialTextAlpha = textItem.transform.opacity,
+                initialTextAlpha = initialOpacity,
                 initialIsBold = textItem.isBold,
                 initialIsItalic = textItem.isItalic,
                 initialIsUnderline = textItem.isUnderline,
                 initialIsUppercase = textItem.isUppercase,
                 onLiveChange = { align, letter, line, alpha, bold, italic, underline, uppercase ->
-                    resolvedViewModel?.liveUpdateTextAdjust(targetId, align, letter, line, alpha, bold, italic, underline, uppercase)
+                    resolvedViewModel.liveUpdateTextAdjust(
+                        targetId, align, letter, line, alpha,
+                        bold, italic, underline, uppercase,
+                        playheadUs = sessionPlayheadUs
+                    )
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { align, letter, line, alpha, bold, italic, underline, uppercase ->
-                    resolvedViewModel?.updateTextAdjust(targetId, align, letter, line, alpha, bold, italic, underline, uppercase)
+                    resolvedViewModel.updateTextAdjust(
+                        targetId, align, letter, line, alpha,
+                        bold, italic, underline, uppercase,
+                        playheadUs = sessionPlayheadUs
+                    )
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onCloseTextAdjust()
                 },
                 onCancel = {
-                    resolvedViewModel?.liveUpdateTextAdjust(
-                        targetId,
-                        origAlign, origLetter, origLine, origAlpha,
-                        origBold, origItalic, origUnderline, origUppercase
-                    )
+                    resolvedViewModel.cancelOverlayEditSession()
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onCloseTextAdjust()
@@ -4205,6 +4219,7 @@ private fun Phase8SheetsHost(
     isOverlayAdjustVisible: Boolean,
     isAutoCaptionsVisible: Boolean,
     selectedOverlayId: String?,
+    playheadUs: Long,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
     previewRenderer: PreviewRenderer,
     onWakeFrameDriver: () -> Unit,
@@ -4214,29 +4229,32 @@ private fun Phase8SheetsHost(
     if (isOverlayAdjustVisible && selectedOverlayId != null) {
         val overlayItem = resolvedViewModel?.getOverlayItem(selectedOverlayId)
         if (overlayItem != null) {
-            val origOpacity = remember(selectedOverlayId) { overlayItem.transform.opacity }
-            val origBrightness = remember(selectedOverlayId) { overlayItem.adjustBrightness }
-            val origContrast = remember(selectedOverlayId) { overlayItem.adjustContrast }
-            val origSaturation = remember(selectedOverlayId) { overlayItem.adjustSaturation }
+            val sessionPlayheadUs = remember(selectedOverlayId) { playheadUs }
+            val initialOpacity = remember(selectedOverlayId) {
+                resolvedViewModel.getOverlayTransformAt(selectedOverlayId, sessionPlayheadUs)?.opacity ?: overlayItem.transform.opacity
+            }
+            LaunchedEffect(selectedOverlayId) {
+                resolvedViewModel.beginOverlayEditSession()
+            }
 
             OverlayAdjustSheet(
-                initialOpacity = overlayItem.transform.opacity,
+                initialOpacity = initialOpacity,
                 initialBrightness = overlayItem.adjustBrightness,
                 initialContrast = overlayItem.adjustContrast,
                 initialSaturation = overlayItem.adjustSaturation,
                 onLiveChange = { op, br, co, sa ->
-                    resolvedViewModel.liveUpdateOverlayAdjust(selectedOverlayId, op, br, co, sa)
+                    resolvedViewModel.liveUpdateOverlayAdjust(selectedOverlayId, op, br, co, sa, playheadUs = sessionPlayheadUs)
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { op, br, co, sa ->
-                    resolvedViewModel.updateOverlayAdjust(selectedOverlayId, op, br, co, sa)
+                    resolvedViewModel.updateOverlayAdjust(selectedOverlayId, op, br, co, sa, playheadUs = sessionPlayheadUs)
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onDismissOverlayAdjust()
                 },
                 onCancel = {
-                    resolvedViewModel.liveUpdateOverlayAdjust(selectedOverlayId, origOpacity, origBrightness, origContrast, origSaturation)
+                    resolvedViewModel.cancelOverlayEditSession()
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onDismissOverlayAdjust()
