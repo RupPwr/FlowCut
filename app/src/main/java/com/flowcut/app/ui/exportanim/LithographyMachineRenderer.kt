@@ -10,337 +10,98 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
 
 /**
- * Renders the 3D futuristic industrial Photolithography Machine based on the ASML-style
- * semiconductor wafer scanner reference:
+ * Renders the complete, physically grounded industrial Semiconductor Lithography Machine:
  *
- * - Pass 1 ([drawChamberAndWaferStage]): Drawn BEHIND the wafer and volumetric EUV beams.
- *   Includes deep cleanroom chamber backdrop, left background gantry wall, 3/4 isometric
- *   brushed-titanium wafer chuck platform with extruded vertical walls, 4 recessed black
- *   vacuum-chuck leveling pucks, graphite wafer alignment clamps, micro-sensor wires, and
- *   the iconic curved cyan-blue pneumatic micro-tube with white coupler fittings.
+ * - Pass 1 ([drawChamberAndWaferStage]): Drawn BEHIND the wafer and single scanning beam.
+ *   1. Seamless full-width dark chamber floor plane + deep ambient occlusion contact shadow
+ *      grounding the entire machine firmly on the surface (zero floating appearance).
+ *   2. Enclosed rear structural bulkhead wall with vertical stiffener ribs & cross-brace.
+ *   3. Heavy anti-vibration base platform deck with pneumatic isolation leveling feet,
+ *      solid front apron wall with recessed slot & hex fasteners, and recessed X/Y linear
+ *      rail bed with twin polished stainless steel guide shafts & rail end-blocks.
+ *   4. Precision stage carriage + heavy cylindrical machined Electrostatic Wafer Chuck +
+ *      rear articulated mechanical wafer holder clamps.
  *
- * - Pass 2 ([drawUpperOpticalColumn]): Drawn IN FRONT of the upper beam origin for genuine
- *   3D occlusion & depth. Includes the cantilevered multi-bevel optical projection lens head
- *   with curved beam aperture throat illuminated dynamically by EUV beam bounce, cast under-
- *   housing shadows, and the top-left cylindrical optical collimator/mirror turret.
+ * - Pass 2 ([drawFrontWaferClamps]): Drawn right AFTER the circular silicon wafer so the
+ *   front mechanical wafer holder clamps physically grip and overlap the front wafer rim.
+ *
+ * - Pass 3 ([drawUpperOpticalColumn]): Drawn IN FRONT of the upper beam origin for genuine
+ *   3D occlusion & depth. Includes dual vertical Gantry Support Columns bolted solidly onto
+ *   the base deck with flange plates & triangular structural gussets, the rigid horizontal
+ *   Upper Optical Bridge with cooling ribs & bolted end caps, and the centered multi-tiered
+ *   Central Scanning Unit (projection optics barrel, thermal fins, tapered focusing cone,
+ *   and single central emitter aperture nozzle).
  *
  * Zero per-frame Path allocations.
  */
 class LithographyMachineRenderer {
 
-    private val stageTopPath = Path()
-    private val stageFrontLeftPath = Path()
-    private val stageFrontRightPath = Path()
-    private val leftClampPath = Path()
-    private val rightClampPath = Path()
-    private val tubePath = Path()
-    private val wire1Path = Path()
-    private val wire2Path = Path()
-
-    private val leftGantryPath = Path()
-    private val rightOpticsMainPath = Path()
-    private val rightOpticsUnderPath = Path()
-    private val rightOpticsLeftFacePath = Path()
-    private val leftOpticsWingPath = Path()
-    private val beamThroatGlowPath = Path()
-    private val collimatorBeamPath = Path()
+    private val deckTopPath = Path()
+    private val railWellPath = Path()
+    private val bridgeTopPath = Path()
+    private val nozzleConePath = Path()
+    private val leftGussetPath = Path()
+    private val rightGussetPath = Path()
+    private val clampPath = Path()
 
     /**
-     * Pass 1: Cleanroom industrial chamber + 3D isometric Wafer Chuck Stage Platform.
+     * Pass 1: Chamber floor + grounded base platform + linear rail bed + rear structural
+     * bulkhead + wafer stage carriage + cylindrical electrostatic chuck + rear wafer clamps.
      */
     fun drawChamberAndWaferStage(
         drawScope: DrawScope,
         geometry: LithographySceneGeometry,
         snapshot: LithographyAnimationSnapshot
     ) {
-        val w = geometry.width
-        val h = geometry.height
-
-        // 1. Cleanroom dark metallic vacuum chamber backdrop
-        drawScope.drawRect(
-            brush = Brush.verticalGradient(
-                colorStops = arrayOf(
-                    0.00f to Color(0xFF0A0C12),
-                    0.42f to Color(0xFF141822),
-                    0.75f to Color(0xFF0E1118),
-                    1.00f to Color(0xFF08090E)
-                )
-            ),
-            size = Size(w, h)
-        )
-
-        // Subtle left chamber wall metallic sheen & cleanroom deck reflection (matches bright left floor plane in reference)
-        leftGantryPath.reset()
-        leftGantryPath.moveTo(0f, h * 0.45f)
-        leftGantryPath.lineTo(w * 0.44f, h * 0.41f)
-        leftGantryPath.lineTo(w * 0.14f, h * 0.78f)
-        leftGantryPath.lineTo(0f, h * 0.74f)
-        leftGantryPath.close()
-        drawScope.drawPath(
-            path = leftGantryPath,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF282D39), Color(0xFF474E5E), Color(0xFF1D202A)),
-                start = Offset(0f, h * 0.45f),
-                end = Offset(w * 0.35f, h * 0.76f)
-            )
-        )
-
-        // Dark mechanical rail recess under front-left of stage
-        drawScope.drawLine(
-            color = Color(0xFF06070B),
-            start = Offset(0f, h * 0.86f),
-            end = Offset(w * 0.28f, h * 0.62f),
-            strokeWidth = h * 0.045f
-        )
-
-        // 2. Heavy 3/4 Isometric Precision Wafer Chuck / Stage Platform
+        val canvasW = geometry.width
+        val canvasH = geometry.height
+        val left = geometry.machineLeft
+        val top = geometry.machineTop
+        val mW = geometry.machineWidth
+        val mH = geometry.machineHeight
         val cx = geometry.waferCenterX
-        val cy = geometry.waferCenterY
-        val rx = geometry.waferRx
-        val ry = geometry.waferRy
 
-        // Isometric deck polygon corners (tilted slightly to match reference camera angle)
-        val pTopLeft = Offset(cx - rx * 1.48f, cy - ry * 0.36f)
-        val pTopBack = Offset(cx - rx * 0.34f, cy - ry * 1.62f)
-        val pTopRight = Offset(cx + rx * 1.62f, cy - ry * 0.56f)
-        val pTopFront = Offset(cx + rx * 0.56f, cy + ry * 1.54f)
-
-        val stageDepthY = ry * 0.52f
-
-        // Drop shadow under floating precision stage
-        stageFrontLeftPath.reset()
-        stageFrontLeftPath.moveTo(pTopLeft.x - rx * 0.06f, pTopLeft.y + stageDepthY * 0.85f)
-        stageFrontLeftPath.lineTo(pTopFront.x, pTopFront.y + stageDepthY * 1.25f)
-        stageFrontLeftPath.lineTo(pTopRight.x + rx * 0.05f, pTopRight.y + stageDepthY * 1.15f)
-        stageFrontLeftPath.lineTo(pTopRight.x, pTopRight.y + stageDepthY * 0.35f)
-        stageFrontLeftPath.close()
-        drawScope.drawPath(
-            path = stageFrontLeftPath,
-            color = Color(0xAA030407)
+        // 1. Seamless full-width obsidian chamber backdrop & grounded floor horizon
+        drawChamberFloorAndShadow(
+            drawScope = drawScope,
+            canvasW = canvasW,
+            canvasH = canvasH,
+            cx = cx,
+            mW = mW,
+            mH = mH,
+            top = top
         )
 
-        // Extruded front-left metallic wall of stage
-        stageFrontLeftPath.reset()
-        stageFrontLeftPath.moveTo(pTopLeft.x, pTopLeft.y)
-        stageFrontLeftPath.lineTo(pTopFront.x, pTopFront.y)
-        stageFrontLeftPath.lineTo(pTopFront.x, pTopFront.y + stageDepthY)
-        stageFrontLeftPath.lineTo(pTopLeft.x, pTopLeft.y + stageDepthY)
-        stageFrontLeftPath.close()
-        drawScope.drawPath(
-            path = stageFrontLeftPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF6B7282), Color(0xFF474D5C), Color(0xFF333845)),
-                startY = pTopLeft.y,
-                endY = pTopFront.y + stageDepthY
-            )
-        )
+        // 2. Enclosed rear structural bulkhead connecting left/right columns & base deck
+        drawRearBulkhead(drawScope = drawScope, left = left, top = top, mW = mW, mH = mH)
 
-        // Extruded front-right shaded metallic wall of stage
-        stageFrontRightPath.reset()
-        stageFrontRightPath.moveTo(pTopFront.x, pTopFront.y)
-        stageFrontRightPath.lineTo(pTopRight.x, pTopRight.y)
-        stageFrontRightPath.lineTo(pTopRight.x, pTopRight.y + stageDepthY)
-        stageFrontRightPath.lineTo(pTopFront.x, pTopFront.y + stageDepthY)
-        stageFrontRightPath.close()
-        drawScope.drawPath(
-            path = stageFrontRightPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(Color(0xFF434957), Color(0xFF282C36), Color(0xFF1A1D25)),
-                startY = pTopRight.y,
-                endY = pTopFront.y + stageDepthY
-            )
-        )
+        // 3. Anti-vibration isolation feet, heavy base deck plinth, and recessed linear rail bed
+        drawBasePlatformAndRails(drawScope = drawScope, left = left, top = top, mW = mW, mH = mH)
 
-        // Top machined brushed-titanium/ceramic stage deck
-        stageTopPath.reset()
-        stageTopPath.moveTo(pTopLeft.x, pTopLeft.y)
-        stageTopPath.lineTo(pTopBack.x, pTopBack.y)
-        stageTopPath.lineTo(pTopRight.x, pTopRight.y)
-        stageTopPath.lineTo(pTopFront.x, pTopFront.y)
-        stageTopPath.close()
-        drawScope.drawPath(
-            path = stageTopPath,
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to Color(0xFF8B93A4),
-                    0.35f to Color(0xFF777F90),
-                    0.70f to Color(0xFF596070),
-                    1.00f to Color(0xFF3D4351)
-                ),
-                start = pTopLeft,
-                end = pTopRight
-            )
-        )
-
-        // Crisp machined top bevel highlight along stage perimeter
-        drawScope.drawPath(
-            path = stageTopPath,
-            color = Color(0x55E2E8F0),
-            style = Stroke(width = 1.4f)
-        )
-
-        // Subtle recessed inner stage groove line along front-left edge
-        drawScope.drawLine(
-            color = Color(0x4410131A),
-            start = Offset(pTopLeft.x + (pTopFront.x - pTopLeft.x) * 0.04f, pTopLeft.y + stageDepthY * 0.45f),
-            end = Offset(pTopFront.x - (pTopFront.x - pTopLeft.x) * 0.04f, pTopFront.y + stageDepthY * 0.45f),
-            strokeWidth = 1.2f
-        )
-
-        // 3. Four matte-black precision vacuum-chuck corner bolts (iconic detail from reference image!)
-        val boltRx = rx * 0.105f
-        val boltRy = ry * 0.095f
-        val bolts = arrayOf(
-            Offset(cx - rx * 1.16f, cy + ry * 0.04f),
-            Offset(cx + rx * 0.44f, cy + ry * 1.18f),
-            Offset(cx + rx * 1.18f, cy - ry * 0.42f),
-            Offset(cx - rx * 0.34f, cy - ry * 1.18f)
-        )
-        for (b in bolts) {
-            drawScope.drawOval(
-                color = Color(0xFF0E1015),
-                topLeft = Offset(b.x - boltRx, b.y - boltRy),
-                size = Size(boltRx * 2f, boltRy * 2f)
-            )
-            drawScope.drawOval(
-                color = Color(0x33FFFFFF),
-                topLeft = Offset(b.x - boltRx, b.y - boltRy),
-                size = Size(boltRx * 2f, boltRy * 2f),
-                style = Stroke(width = 0.9f)
-            )
-        }
-
-        // 4. Dark graphite wafer alignment clamp brackets (left-rear & right-front of circular wafer)
-        leftClampPath.reset()
-        leftClampPath.moveTo(cx - rx * 1.14f, cy - ry * 0.46f)
-        leftClampPath.lineTo(cx - rx * 0.80f, cy - ry * 0.82f)
-        leftClampPath.lineTo(cx - rx * 0.56f, cy - ry * 0.62f)
-        leftClampPath.lineTo(cx - rx * 0.92f, cy - ry * 0.24f)
-        leftClampPath.close()
-        drawScope.drawPath(path = leftClampPath, color = Color(0xFF282B33))
-
-        rightClampPath.reset()
-        rightClampPath.moveTo(cx + rx * 0.86f, cy - ry * 0.12f)
-        rightClampPath.lineTo(cx + rx * 1.24f, cy + ry * 0.06f)
-        rightClampPath.lineTo(cx + rx * 0.84f, cy + ry * 0.68f)
-        rightClampPath.lineTo(cx + rx * 0.50f, cy + ry * 0.46f)
-        rightClampPath.close()
-        drawScope.drawPath(path = rightClampPath, color = Color(0xFF1F2229))
-        drawScope.drawPath(path = rightClampPath, color = Color(0x28FFFFFF), style = Stroke(width = 1f))
-
-        // 5. Left-side Cyan-Blue Pneumatic/Coolant Micro-Tubing + Dual Black Sensor Wires (reference signature detail!)
-        val tubeStart = Offset(cx - rx * 1.06f, cy - ry * 0.04f)
-        val tubeCtrl = Offset(cx - rx * 1.26f, cy + ry * 0.42f)
-        val tubeEnd = Offset(cx - rx * 0.72f, cy + ry * 0.66f)
-        val couplerEnd = Offset(cx - rx * 0.42f, cy + ry * 0.82f)
-
-        // Subtle shadow beneath tubing
-        tubePath.reset()
-        tubePath.moveTo(tubeStart.x, tubeStart.y + 3f)
-        tubePath.quadraticTo(tubeCtrl.x, tubeCtrl.y + 3f, tubeEnd.x, tubeEnd.y + 3f)
-        drawScope.drawPath(
-            path = tubePath,
-            color = Color(0x44000000),
-            style = Stroke(width = rx * 0.042f, cap = StrokeCap.Round)
-        )
-
-        // Curved cyan-blue coolant micro-tube
-        tubePath.reset()
-        tubePath.moveTo(tubeStart.x, tubeStart.y)
-        tubePath.quadraticTo(tubeCtrl.x, tubeCtrl.y, tubeEnd.x, tubeEnd.y)
-        drawScope.drawPath(
-            path = tubePath,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF4DA6E8), Color(0xFF69C3FF), Color(0xFF3E8ED0)),
-                start = tubeStart,
-                end = tubeEnd
-            ),
-            style = Stroke(width = rx * 0.036f, cap = StrokeCap.Round)
-        )
-
-        // White ceramic coupler manifold + collar rings
-        drawScope.drawLine(
-            color = Color(0xFFDDE3EC),
-            start = tubeEnd,
-            end = couplerEnd,
-            strokeWidth = rx * 0.046f,
-            cap = StrokeCap.Round
-        )
-        drawScope.drawCircle(
-            color = Color(0xFFEAF0F7),
-            radius = rx * 0.044f,
-            center = couplerEnd
-        )
-        drawScope.drawCircle(
-            color = Color(0xFF94A3B8),
-            radius = rx * 0.020f,
-            center = couplerEnd
-        )
-        // Black ferrule collar joining cyan tube to white coupler
-        drawScope.drawCircle(
-            color = Color(0xFF151820),
-            radius = rx * 0.022f,
-            center = tubeEnd
-        )
-
-        // Dual fine black micro-sensor leads connecting chuck rim to coupler
-        val sensorPad = Offset(cx - rx * 0.90f, cy + ry * 0.06f)
-        wire1Path.reset()
-        wire1Path.moveTo(sensorPad.x, sensorPad.y)
-        wire1Path.quadraticTo(cx - rx * 0.96f, cy + ry * 0.42f, tubeEnd.x + rx * 0.06f, tubeEnd.y + ry * 0.02f)
-        drawScope.drawPath(
-            path = wire1Path,
-            color = Color(0xFF1B1F27),
-            style = Stroke(width = 1.4f, cap = StrokeCap.Round)
-        )
-        wire2Path.reset()
-        wire2Path.moveTo(sensorPad.x + rx * 0.05f, sensorPad.y + ry * 0.04f)
-        wire2Path.quadraticTo(cx - rx * 0.86f, cy + ry * 0.44f, tubeEnd.x + rx * 0.14f, tubeEnd.y + ry * 0.07f)
-        drawScope.drawPath(
-            path = wire2Path,
-            color = Color(0xFF1B1F27),
-            style = Stroke(width = 1.3f, cap = StrokeCap.Round)
-        )
-
-        // 6. Subtle industrial status indicator LED bar embedded on front-left stage face
-        val ledColor = when (snapshot.status) {
-            LithographyStatus.SCANNING -> Color(0xFF6B8AFF)
-            LithographyStatus.COMPLETED -> Color(0xFF34D399)
-            LithographyStatus.CANCELLED -> Color(0xFFF59E0B)
-            LithographyStatus.ERROR -> Color(0xFFFF4D4F)
-            LithographyStatus.IDLE -> Color(0xFF64748B)
-        }
-        val ledStart = Offset(
-            pTopLeft.x + (pTopFront.x - pTopLeft.x) * 0.66f,
-            pTopLeft.y + (pTopFront.y - pTopLeft.y) * 0.66f + stageDepthY * 0.48f
-        )
-        val ledEnd = Offset(
-            pTopLeft.x + (pTopFront.x - pTopLeft.x) * 0.86f,
-            pTopLeft.y + (pTopFront.y - pTopLeft.y) * 0.86f + stageDepthY * 0.48f
-        )
-        val ledAlpha = if (snapshot.status == LithographyStatus.IDLE) 0.35f else (0.65f + 0.35f * snapshot.statusPulse)
-        drawScope.drawLine(
-            color = ledColor.copy(alpha = ledAlpha * 0.35f),
-            start = ledStart,
-            end = ledEnd,
-            strokeWidth = 7f,
-            cap = StrokeCap.Round,
-            blendMode = BlendMode.Plus
-        )
-        drawScope.drawLine(
-            color = ledColor.copy(alpha = ledAlpha),
-            start = ledStart,
-            end = ledEnd,
-            strokeWidth = 2.4f,
-            cap = StrokeCap.Round
-        )
+        // 4. Precision wafer stage carriage, cylindrical electrostatic chuck & rear holder clamps
+        drawWaferStageAndChuck(drawScope = drawScope, geometry = geometry, mW = mW, mH = mH)
     }
 
     /**
-     * Pass 2: Cantilevered Upper Optical Projection Lens Housing & Top-Left Collimator Turret.
-     * Drawn AFTER beams so the upper optical throat genuinely wraps around and occludes the beam origin!
+     * Pass 2: Front mechanical wafer holder clamps gripping the front rim of the silicon wafer.
+     */
+    fun drawFrontWaferClamps(
+        drawScope: DrawScope,
+        geometry: LithographySceneGeometry
+    ) {
+        drawWaferClampAtAngle(drawScope = drawScope, geometry = geometry, angleDeg = 142f)
+        drawWaferClampAtAngle(drawScope = drawScope, geometry = geometry, angleDeg = 38f)
+    }
+
+    /**
+     * Pass 3: Dual vertical gantry support columns (bolted to base deck), horizontal upper
+     * optical bridge, and centered Central Scanning Unit with single emitter nozzle.
      */
     fun drawUpperOpticalColumn(
         drawScope: DrawScope,
@@ -348,204 +109,906 @@ class LithographyMachineRenderer {
         beamController: ScanningBeamController,
         snapshot: LithographyAnimationSnapshot
     ) {
-        val w = geometry.width
-        val h = geometry.height
-        val apX = geometry.apertureCenterX
-        val apW = geometry.apertureHalfWidth
+        val left = geometry.machineLeft
+        val top = geometry.machineTop
+        val mW = geometry.machineWidth
+        val mH = geometry.machineHeight
 
         val primaryBeam = beamController.beams.firstOrNull()
-        val beamShiftX = (primaryBeam?.currentX ?: 0f) * geometry.waferRx * 0.12f
-        val beamGlowStrength = snapshot.beamPower
+        val liveIntensity = if (snapshot.beamPower > 0.02f) {
+            (primaryBeam?.intensity ?: snapshot.beamPower).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
 
-        // 1. Left-side angled metallic housing wing (matches left-side sloped gray optical chassis in reference!)
-        leftOpticsWingPath.reset()
-        leftOpticsWingPath.moveTo(0f, 0f)
-        leftOpticsWingPath.lineTo(apX - apW * 1.12f, 0f)
-        leftOpticsWingPath.lineTo(apX - apW * 0.90f, h * 0.37f)
-        leftOpticsWingPath.lineTo(w * 0.21f, h * 0.35f)
-        leftOpticsWingPath.lineTo(w * 0.14f, h * 0.19f)
-        leftOpticsWingPath.lineTo(w * 0.19f, h * 0.18f)
-        leftOpticsWingPath.lineTo(w * 0.10f, 0f)
-        leftOpticsWingPath.close()
+        // 1. Dual vertical gantry support columns with base mounting flanges & structural gussets
+        drawGantryColumnsAndBridge(drawScope = drawScope, left = left, top = top, mW = mW, mH = mH)
+
+        // 2. Central Scanning Unit (projection optics barrel + single central aperture nozzle)
+        drawCentralScanningUnit(
+            drawScope = drawScope,
+            geometry = geometry,
+            top = top,
+            mW = mW,
+            mH = mH,
+            liveIntensity = liveIntensity
+        )
+    }
+
+    private fun drawChamberFloorAndShadow(
+        drawScope: DrawScope,
+        canvasW: Float,
+        canvasH: Float,
+        cx: Float,
+        mW: Float,
+        mH: Float,
+        top: Float
+    ) {
+        val horizonY = top + mH * 0.70f
+        val baseBottomY = top + mH * 0.935f
+
+        // Seamless edge-to-edge obsidian background
+        drawScope.drawRect(
+            color = Color(0xFF0A0B0E),
+            size = Size(canvasW, canvasH)
+        )
+
+        // Subtle chamber floor plane below horizon spanning 100% screen width
+        drawScope.drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFF0B0D12),
+                    Color(0xFF0F1219),
+                    Color(0xFF0A0B0E)
+                ),
+                startY = horizonY,
+                endY = canvasH
+            ),
+            topLeft = Offset(0f, horizonY),
+            size = Size(canvasW, (canvasH - horizonY).coerceAtLeast(0f))
+        )
+
+        // Subtle machined floor horizon seam line
+        drawScope.drawLine(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color(0xFF202634).copy(alpha = 0.45f),
+                    Color(0xFF2C3446).copy(alpha = 0.55f),
+                    Color(0xFF202634).copy(alpha = 0.45f),
+                    Color.Transparent
+                ),
+                startX = 0f,
+                endX = canvasW
+            ),
+            start = Offset(0f, horizonY),
+            end = Offset(canvasW, horizonY),
+            strokeWidth = 1.2f
+        )
+
+        // Heavy grounded ambient-occlusion contact shadow directly under base & leveling feet
+        val shadowRx = mW * 0.55f
+        val shadowRy = mH * 0.068f
+        drawScope.drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.Black.copy(alpha = 0.82f),
+                    Color.Black.copy(alpha = 0.44f),
+                    Color.Transparent
+                ),
+                center = Offset(cx, baseBottomY + mH * 0.014f),
+                radius = shadowRx
+            ),
+            topLeft = Offset(cx - shadowRx, baseBottomY - shadowRy * 0.40f),
+            size = Size(shadowRx * 2f, shadowRy * 1.95f)
+        )
+    }
+
+    private fun drawRearBulkhead(
+        drawScope: DrawScope,
+        left: Float,
+        top: Float,
+        mW: Float,
+        mH: Float
+    ) {
+        val wallLeft = left + mW * 0.145f
+        val wallRight = left + mW * 0.855f
+        val wallTop = top + mH * 0.165f
+        val wallBottom = top + mH * 0.560f
+        val wallW = wallRight - wallLeft
+        val wallH = wallBottom - wallTop
+
+        // Recessed industrial chamber backplate uniting left/right gantry columns
+        drawScope.drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFF0E1118),
+                    Color(0xFF131722),
+                    Color(0xFF0D1017)
+                ),
+                startY = wallTop,
+                endY = wallBottom
+            ),
+            topLeft = Offset(wallLeft, wallTop),
+            size = Size(wallW, wallH)
+        )
+
+        // Vertical structural stiffener ribs on rear bulkhead
+        val ribW = mW * 0.014f
+        val ribPositions = floatArrayOf(0.24f, 0.37f, 0.63f, 0.76f)
+        for (pos in ribPositions) {
+            val rx = left + mW * pos
+            drawScope.drawRect(
+                color = Color(0xFF1A202D),
+                topLeft = Offset(rx - ribW * 0.5f, wallTop + mH * 0.02f),
+                size = Size(ribW, wallH - mH * 0.02f)
+            )
+            drawScope.drawLine(
+                color = Color(0xFF090B10),
+                start = Offset(rx + ribW * 0.5f, wallTop + mH * 0.02f),
+                end = Offset(rx + ribW * 0.5f, wallBottom),
+                strokeWidth = 1.2f
+            )
+        }
+
+        // Rear horizontal structural cross-brace behind optical axis
+        val braceY = top + mH * 0.425f
+        val braceH = mH * 0.036f
+        drawScope.drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF1E2433), Color(0xFF131721)),
+                startY = braceY,
+                endY = braceY + braceH
+            ),
+            topLeft = Offset(wallLeft, braceY),
+            size = Size(wallW, braceH)
+        )
+        drawScope.drawLine(
+            color = Color(0xFF2F384C).copy(alpha = 0.65f),
+            start = Offset(wallLeft, braceY),
+            end = Offset(wallRight, braceY),
+            strokeWidth = 1f
+        )
+    }
+
+    private fun drawBasePlatformAndRails(
+        drawScope: DrawScope,
+        left: Float,
+        top: Float,
+        mW: Float,
+        mH: Float
+    ) {
+        val deckBackY = top + mH * 0.545f
+        val deckFrontY = top + mH * 0.865f
+        val apronBottomY = top + mH * 0.922f
+        val footBottomY = top + mH * 0.958f
+
+        // 1. Pneumatic Anti-Vibration Leveling Feet anchored under base corners
+        val footW = mW * 0.115f
+        val footH = footBottomY - apronBottomY
+        val footPositions = floatArrayOf(left + mW * 0.075f, left + mW * 0.810f)
+        for (fx in footPositions) {
+            drawScope.drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color(0xFF191E28), Color(0xFF333C4F), Color(0xFF151923)),
+                    startX = fx,
+                    endX = fx + footW
+                ),
+                topLeft = Offset(fx, apronBottomY - 1f),
+                size = Size(footW, footH * 0.62f)
+            )
+            drawScope.drawRoundRect(
+                color = Color(0xFF0E1117),
+                topLeft = Offset(fx - footW * 0.06f, apronBottomY + footH * 0.56f),
+                size = Size(footW * 1.12f, footH * 0.44f),
+                cornerRadius = CornerRadius(3f, 3f)
+            )
+            drawScope.drawLine(
+                color = Color(0xFF45516A).copy(alpha = 0.62f),
+                start = Offset(fx, apronBottomY + footH * 0.56f),
+                end = Offset(fx + footW, apronBottomY + footH * 0.56f),
+                strokeWidth = 1f
+            )
+        }
+
+        // 2. Heavy Machined Base Platform Top Deck (3/4 perspective trapezoid)
+        deckTopPath.reset()
+        deckTopPath.moveTo(left + mW * 0.088f, deckBackY)
+        deckTopPath.lineTo(left + mW * 0.912f, deckBackY)
+        deckTopPath.lineTo(left + mW * 0.975f, deckFrontY)
+        deckTopPath.lineTo(left + mW * 0.025f, deckFrontY)
+        deckTopPath.close()
 
         drawScope.drawPath(
-            path = leftOpticsWingPath,
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to Color(0xFF424752),
-                    0.50f to Color(0xFF606675),
-                    0.85f to Color(0xFF7B8292),
-                    1.00f to Color(0xFF515866)
+            path = deckTopPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFF181D27),
+                    Color(0xFF222938),
+                    Color(0xFF283042)
                 ),
-                start = Offset(0f, 0f),
-                end = Offset(apX, h * 0.36f)
+                startY = deckBackY,
+                endY = deckFrontY
             )
         )
         drawScope.drawPath(
-            path = leftOpticsWingPath,
-            color = Color(0x30FFFFFF),
+            path = deckTopPath,
+            color = Color(0xFF3D475E).copy(alpha = 0.58f),
+            style = Stroke(width = 1.2f)
+        )
+
+        // 3. Recessed X/Y Precision Linear Rail Bed inset into Base Platform
+        val wellBackY = top + mH * 0.578f
+        val wellFrontY = top + mH * 0.835f
+        railWellPath.reset()
+        railWellPath.moveTo(left + mW * 0.182f, wellBackY)
+        railWellPath.lineTo(left + mW * 0.818f, wellBackY)
+        railWellPath.lineTo(left + mW * 0.858f, wellFrontY)
+        railWellPath.lineTo(left + mW * 0.142f, wellFrontY)
+        railWellPath.close()
+
+        drawScope.drawPath(
+            path = railWellPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF0C0F15), Color(0xFF121722)),
+                startY = wellBackY,
+                endY = wellFrontY
+            )
+        )
+        drawScope.drawPath(
+            path = railWellPath,
+            color = Color(0xFF30394D).copy(alpha = 0.62f),
             style = Stroke(width = 1.1f)
         )
 
-        // 2. Massive Right-Side Cantilevered Projection Optics Column (dominant architectural hero in reference!)
-        val throatRightTopX = apX + apW * 1.15f
-        val throatRightBotX = apX + apW * 0.72f
-        val columnBottomY = h * 0.445f
-
-        // Shaded inner curved throat face facing the EUV beam
-        rightOpticsLeftFacePath.reset()
-        rightOpticsLeftFacePath.moveTo(throatRightTopX, 0f)
-        rightOpticsLeftFacePath.lineTo(throatRightTopX + w * 0.04f, 0f)
-        rightOpticsLeftFacePath.lineTo(throatRightBotX + w * 0.03f, columnBottomY)
-        rightOpticsLeftFacePath.lineTo(throatRightBotX - w * 0.01f, columnBottomY * 0.95f)
-        rightOpticsLeftFacePath.close()
-
-        drawScope.drawPath(
-            path = rightOpticsLeftFacePath,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF3B4254), Color(0xFF565E73), Color(0xFF2B303D)),
-                start = Offset(throatRightTopX, 0f),
-                end = Offset(throatRightBotX, columnBottomY)
-            )
+        // Twin polished stainless linear guide rails with bolted rail end-blocks
+        drawLinearGuideRail(
+            drawScope = drawScope,
+            startX = left + mW * 0.184f,
+            endX = left + mW * 0.816f,
+            y = top + mH * 0.618f,
+            thickness = mH * 0.012f
+        )
+        drawLinearGuideRail(
+            drawScope = drawScope,
+            startX = left + mW * 0.152f,
+            endX = left + mW * 0.848f,
+            y = top + mH * 0.806f,
+            thickness = mH * 0.015f
         )
 
-        // Main outer brushed titanium face of the right cantilevered optics column
-        rightOpticsMainPath.reset()
-        rightOpticsMainPath.moveTo(throatRightTopX + w * 0.032f, 0f)
-        rightOpticsMainPath.lineTo(w, 0f)
-        rightOpticsMainPath.lineTo(w, columnBottomY + h * 0.055f)
-        rightOpticsMainPath.lineTo(w * 0.78f, columnBottomY + h * 0.045f)
-        rightOpticsMainPath.lineTo(w * 0.65f, columnBottomY + h * 0.015f)
-        rightOpticsMainPath.lineTo(throatRightBotX + w * 0.025f, columnBottomY)
-        rightOpticsMainPath.close()
-
-        drawScope.drawPath(
-            path = rightOpticsMainPath,
-            brush = Brush.linearGradient(
-                colorStops = arrayOf(
-                    0.00f to Color(0xFF4A505D),
-                    0.35f to Color(0xFF666D7D),
-                    0.75f to Color(0xFF7B8291),
-                    1.00f to Color(0xFF555B69)
-                ),
-                start = Offset(throatRightTopX, 0f),
-                end = Offset(w, columnBottomY)
-            )
-        )
-
-        // Under-belly dark recessed lens step on bottom edge of right housing
-        rightOpticsUnderPath.reset()
-        rightOpticsUnderPath.moveTo(throatRightBotX + w * 0.025f, columnBottomY)
-        rightOpticsUnderPath.lineTo(w * 0.65f, columnBottomY + h * 0.015f)
-        rightOpticsUnderPath.lineTo(w * 0.65f, columnBottomY + h * 0.032f)
-        rightOpticsUnderPath.lineTo(throatRightBotX + w * 0.045f, columnBottomY + h * 0.014f)
-        rightOpticsUnderPath.close()
-        drawScope.drawPath(path = rightOpticsUnderPath, color = Color(0xFF2C313B))
-
-        // Sharp machined specular ridge running down the optical throat edge
-        drawScope.drawLine(
+        // 4. Solid Front Vertical Apron Wall of Base Platform
+        val frontLeft = left + mW * 0.025f
+        val frontW = mW * 0.950f
+        val apronH = apronBottomY - deckFrontY
+        drawScope.drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    Color(0x66CBD5E1),
-                    Color(0x99E2E8F0),
-                    Color(0x4494A3B8)
+                    Color(0xFF242B3B),
+                    Color(0xFF171C26),
+                    Color(0xFF11151D)
                 ),
-                startY = 0f,
-                endY = columnBottomY
+                startY = deckFrontY,
+                endY = apronBottomY
             ),
-            start = Offset(throatRightTopX + w * 0.032f, 0f),
-            end = Offset(throatRightBotX + w * 0.025f, columnBottomY),
+            topLeft = Offset(frontLeft, deckFrontY),
+            size = Size(frontW, apronH)
+        )
+
+        // Crisp front-top chamfer specular line
+        drawScope.drawLine(
+            color = Color(0xFF525F7B),
+            start = Offset(frontLeft, deckFrontY),
+            end = Offset(frontLeft + frontW, deckFrontY),
             strokeWidth = 1.6f
         )
 
-        // 3. Dynamic EUV Beam-Bounce Specular Light inside the metallic aperture cavity!
-        if (beamGlowStrength > 0.02f) {
-            beamThroatGlowPath.reset()
-            beamThroatGlowPath.moveTo(throatRightTopX - w * 0.01f, 0f)
-            beamThroatGlowPath.lineTo(throatRightTopX + w * 0.055f, 0f)
-            beamThroatGlowPath.lineTo(throatRightBotX + w * 0.045f, columnBottomY)
-            beamThroatGlowPath.lineTo(throatRightBotX - w * 0.02f, columnBottomY * 0.96f)
-            beamThroatGlowPath.close()
+        // Recessed central service slot on front apron
+        val slotW = mW * 0.34f
+        val slotH = apronH * 0.34f
+        val slotX = left + (mW - slotW) * 0.5f
+        val slotY = deckFrontY + (apronH - slotH) * 0.5f
+        drawScope.drawRoundRect(
+            color = Color(0xFF0A0C12),
+            topLeft = Offset(slotX, slotY),
+            size = Size(slotW, slotH),
+            cornerRadius = CornerRadius(2f, 2f)
+        )
+        drawScope.drawLine(
+            color = Color(0xFF313A4D),
+            start = Offset(slotX, slotY + slotH),
+            end = Offset(slotX + slotW, slotY + slotH),
+            strokeWidth = 1f
+        )
 
-            drawScope.drawPath(
-                path = beamThroatGlowPath,
-                brush = Brush.horizontalGradient(
-                    colors = listOf(
-                        Color(0xFF8396FF).copy(alpha = 0.42f * beamGlowStrength),
-                        Color(0xFF6376FF).copy(alpha = 0.14f * beamGlowStrength),
-                        Color.Transparent
-                    ),
-                    startX = throatRightBotX - w * 0.01f + beamShiftX * 0.25f,
-                    endX = throatRightTopX + w * 0.06f
+        // Machined hex fasteners on front apron shoulders
+        val boltY = deckFrontY + apronH * 0.5f
+        val boltR = (mW * 0.0055f).coerceIn(1.8f, 3.6f)
+        val boltOffsets = floatArrayOf(0.065f, 0.108f, 0.892f, 0.935f)
+        for (bxNorm in boltOffsets) {
+            val bx = left + mW * bxNorm
+            drawScope.drawCircle(color = Color(0xFF0B0D12), radius = boltR * 1.25f, center = Offset(bx, boltY))
+            drawScope.drawCircle(color = Color(0xFF455069), radius = boltR * 0.78f, center = Offset(bx, boltY))
+        }
+    }
+
+    private fun drawLinearGuideRail(
+        drawScope: DrawScope,
+        startX: Float,
+        endX: Float,
+        y: Float,
+        thickness: Float
+    ) {
+        val w = endX - startX
+        drawScope.drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFF535F78),
+                    Color(0xFF8492AD),
+                    Color(0xFF2B3242),
+                    Color(0xFF141821)
                 ),
-                blendMode = BlendMode.Plus
+                startY = y - thickness * 0.5f,
+                endY = y + thickness * 0.5f
+            ),
+            topLeft = Offset(startX, y - thickness * 0.5f),
+            size = Size(w, thickness)
+        )
+        val blockW = w * 0.036f
+        val blockH = thickness * 1.9f
+        drawScope.drawRect(
+            color = Color(0xFF272F3F),
+            topLeft = Offset(startX, y - blockH * 0.5f),
+            size = Size(blockW, blockH)
+        )
+        drawScope.drawRect(
+            color = Color(0xFF272F3F),
+            topLeft = Offset(endX - blockW, y - blockH * 0.5f),
+            size = Size(blockW, blockH)
+        )
+    }
+
+    private fun drawWaferStageAndChuck(
+        drawScope: DrawScope,
+        geometry: LithographySceneGeometry,
+        mW: Float,
+        mH: Float
+    ) {
+        val waferCx = geometry.waferCenterX
+        val waferCy = geometry.waferCenterY
+        val chuckRx = geometry.chuckRx
+        val chuckRy = geometry.chuckRy
+        val chuckSkirtH = mH * 0.048f
+        val carriageY = waferCy + chuckSkirtH + mH * 0.008f
+
+        // 1. Contact shadow cast by wafer chuck pedestal onto linear rail bed
+        drawScope.drawOval(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color.Black.copy(alpha = 0.74f),
+                    Color.Black.copy(alpha = 0.28f),
+                    Color.Transparent
+                ),
+                center = Offset(waferCx, carriageY + mH * 0.006f),
+                radius = chuckRx * 1.14f
+            ),
+            topLeft = Offset(waferCx - chuckRx * 1.14f, carriageY - chuckRy * 0.94f),
+            size = Size(chuckRx * 2.28f, chuckRy * 2.02f)
+        )
+
+        // 2. Precision Stage Sub-Carriage Ring seated directly on the twin linear guide rails
+        val carriageRx = chuckRx * 1.07f
+        val carriageRy = chuckRy * 1.04f
+        drawScope.drawOval(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF151923), Color(0xFF2C3548), Color(0xFF12161F)),
+                startX = waferCx - carriageRx,
+                endX = waferCx + carriageRx
+            ),
+            topLeft = Offset(waferCx - carriageRx, carriageY - carriageRy),
+            size = Size(carriageRx * 2f, carriageRy * 2f)
+        )
+        drawScope.drawOval(
+            color = Color(0xFF3A445C),
+            topLeft = Offset(waferCx - carriageRx, carriageY - mH * 0.012f - carriageRy),
+            size = Size(carriageRx * 2f, carriageRy * 2f),
+            style = Stroke(width = 1.2f)
+        )
+
+        // 3. Heavy Cylindrical Machined Electrostatic Wafer Chuck Pedestal
+        val chuckBottomCy = waferCy + chuckSkirtH
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0xFF181D27),
+                    Color(0xFF2B3447),
+                    Color(0xFF3E4962),
+                    Color(0xFF242B3A),
+                    Color(0xFF131720)
+                ),
+                startX = waferCx - chuckRx,
+                endX = waferCx + chuckRx
+            ),
+            topLeft = Offset(waferCx - chuckRx, waferCy),
+            size = Size(chuckRx * 2f, chuckSkirtH)
+        )
+
+        // Curved bottom lip of cylindrical chuck
+        drawScope.drawOval(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0xFF161A24),
+                    Color(0xFF2E374B),
+                    Color(0xFF3C4760),
+                    Color(0xFF212836),
+                    Color(0xFF12161F)
+                ),
+                startX = waferCx - chuckRx,
+                endX = waferCx + chuckRx
+            ),
+            topLeft = Offset(waferCx - chuckRx, chuckBottomCy - chuckRy),
+            size = Size(chuckRx * 2f, chuckRy * 2f)
+        )
+
+        // Top chamfered metallic chuck shoulder
+        drawScope.drawOval(
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF343E54), Color(0xFF1F2635)),
+                startY = waferCy - chuckRy,
+                endY = waferCy + chuckRy
+            ),
+            topLeft = Offset(waferCx - chuckRx, waferCy - chuckRy),
+            size = Size(chuckRx * 2f, chuckRy * 2f)
+        )
+        drawScope.drawOval(
+            color = Color(0xFF556380).copy(alpha = 0.72f),
+            topLeft = Offset(waferCx - chuckRx, waferCy - chuckRy),
+            size = Size(chuckRx * 2f, chuckRy * 2f),
+            style = Stroke(width = 1.3f)
+        )
+
+        // Inner recessed dark ceramic electrostatic vacuum platen
+        val platenRx = chuckRx * 0.93f
+        val platenRy = chuckRy * 0.93f
+        drawScope.drawOval(
+            color = Color(0xFF10141D),
+            topLeft = Offset(waferCx - platenRx, waferCy - platenRy),
+            size = Size(platenRx * 2f, platenRy * 2f)
+        )
+
+        // 4. Rear Wafer Holder Clamps (back-left & back-right, anchored on chuck shoulder)
+        drawWaferClampAtAngle(drawScope = drawScope, geometry = geometry, angleDeg = -142f)
+        drawWaferClampAtAngle(drawScope = drawScope, geometry = geometry, angleDeg = -38f)
+    }
+
+    private fun drawWaferClampAtAngle(
+        drawScope: DrawScope,
+        geometry: LithographySceneGeometry,
+        angleDeg: Float
+    ) {
+        val waferCx = geometry.waferCenterX
+        val waferCy = geometry.waferCenterY
+        val chuckRx = geometry.chuckRx
+        val chuckRy = geometry.chuckRy
+        val waferRx = geometry.waferRx
+        val waferRy = geometry.waferRy
+        val mW = geometry.machineWidth
+
+        val rad = angleDeg * (PI / 180.0)
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+
+        // Outer anchor bolted onto machined chuck shoulder
+        val outerX = waferCx + cosA * chuckRx * 0.98f
+        val outerY = waferCy + sinA * chuckRy * 0.98f
+
+        // Inner retaining jaw gripping wafer rim
+        val innerX = waferCx + cosA * waferRx * 0.95f
+        val innerY = waferCy + sinA * waferRy * 0.95f - mW * 0.004f
+
+        val dx = innerX - outerX
+        val dy = innerY - outerY
+        val len = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val px = -dy / len
+        val py = dx / len
+        val halfBase = mW * 0.017f
+        val halfTip = mW * 0.009f
+
+        clampPath.reset()
+        clampPath.moveTo(outerX + px * halfBase, outerY + py * halfBase)
+        clampPath.lineTo(innerX + px * halfTip, innerY + py * halfTip)
+        clampPath.lineTo(innerX - px * halfTip, innerY - py * halfTip)
+        clampPath.lineTo(outerX - px * halfBase, outerY - py * halfBase)
+        clampPath.close()
+
+        drawScope.drawPath(
+            path = clampPath,
+            color = Color.Black.copy(alpha = 0.45f),
+            style = Stroke(width = 2.4f)
+        )
+        drawScope.drawPath(
+            path = clampPath,
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFF556480), Color(0xFF2B3447)),
+                start = Offset(outerX, outerY),
+                end = Offset(innerX, innerY)
+            )
+        )
+        drawScope.drawPath(
+            path = clampPath,
+            color = Color(0xFF7485A6).copy(alpha = 0.72f),
+            style = Stroke(width = 1f)
+        )
+
+        val boltR = (mW * 0.007f).coerceIn(2f, 4.5f)
+        drawScope.drawCircle(color = Color(0xFF141822), radius = boltR, center = Offset(outerX, outerY))
+        drawScope.drawCircle(color = Color(0xFF8394B5), radius = boltR * 0.52f, center = Offset(outerX, outerY))
+    }
+
+    private fun drawGantryColumnsAndBridge(
+        drawScope: DrawScope,
+        left: Float,
+        top: Float,
+        mW: Float,
+        mH: Float
+    ) {
+        val colTopY = top + mH * 0.160f
+        val colBottomY = top + mH * 0.765f
+        val colW = mW * 0.088f
+        val leftColX = left + mW * 0.072f
+        val rightColX = left + mW * 0.840f
+
+        // 1. Structural triangular gusset brackets bracing columns solidly onto base deck
+        val gussetTopY = colBottomY - mH * 0.11f
+        val gussetFootY = colBottomY + mH * 0.010f
+
+        leftGussetPath.reset()
+        leftGussetPath.moveTo(leftColX + colW, gussetTopY)
+        leftGussetPath.lineTo(leftColX + colW + mW * 0.052f, gussetFootY)
+        leftGussetPath.lineTo(leftColX + colW, gussetFootY)
+        leftGussetPath.close()
+        drawScope.drawPath(
+            path = leftGussetPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF2A3346), Color(0xFF181D28)),
+                startY = gussetTopY,
+                endY = gussetFootY
+            )
+        )
+        drawScope.drawPath(
+            path = leftGussetPath,
+            color = Color(0xFF424E69).copy(alpha = 0.65f),
+            style = Stroke(width = 1f)
+        )
+
+        rightGussetPath.reset()
+        rightGussetPath.moveTo(rightColX, gussetTopY)
+        rightGussetPath.lineTo(rightColX - mW * 0.052f, gussetFootY)
+        rightGussetPath.lineTo(rightColX, gussetFootY)
+        rightGussetPath.close()
+        drawScope.drawPath(
+            path = rightGussetPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF2A3346), Color(0xFF181D28)),
+                startY = gussetTopY,
+                endY = gussetFootY
+            )
+        )
+        drawScope.drawPath(
+            path = rightGussetPath,
+            color = Color(0xFF424E69).copy(alpha = 0.65f),
+            style = Stroke(width = 1f)
+        )
+
+        // 2. Dual vertical machined gantry columns
+        drawVerticalGantryColumn(drawScope, leftColX, colTopY, colBottomY, colW, mH, isLeft = true)
+        drawVerticalGantryColumn(drawScope, rightColX, colTopY, colBottomY, colW, mH, isLeft = false)
+
+        // 3. Upper horizontal optical bridge crossbeam spanning cleanly over both columns
+        val bridgeTopBackY = top + mH * 0.040f
+        val bridgeFrontTopY = top + mH * 0.080f
+        val bridgeFrontBottomY = top + mH * 0.168f
+        val bridgeLeft = left + mW * 0.052f
+        val bridgeRight = left + mW * 0.948f
+        val bridgeW = bridgeRight - bridgeLeft
+        val bridgeFaceH = bridgeFrontBottomY - bridgeFrontTopY
+
+        bridgeTopPath.reset()
+        bridgeTopPath.moveTo(left + mW * 0.088f, bridgeTopBackY)
+        bridgeTopPath.lineTo(left + mW * 0.912f, bridgeTopBackY)
+        bridgeTopPath.lineTo(bridgeRight, bridgeFrontTopY)
+        bridgeTopPath.lineTo(bridgeLeft, bridgeFrontTopY)
+        bridgeTopPath.close()
+
+        drawScope.drawPath(
+            path = bridgeTopPath,
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFF2C3548), Color(0xFF39445C)),
+                startY = bridgeTopBackY,
+                endY = bridgeFrontTopY
+            )
+        )
+
+        drawScope.drawRect(
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    Color(0xFF272F40),
+                    Color(0xFF1B212E),
+                    Color(0xFF131721)
+                ),
+                startY = bridgeFrontTopY,
+                endY = bridgeFrontBottomY
+            ),
+            topLeft = Offset(bridgeLeft, bridgeFrontTopY),
+            size = Size(bridgeW, bridgeFaceH)
+        )
+
+        // Top chamfer highlight & bottom structural shadow lip
+        drawScope.drawLine(
+            color = Color(0xFF5A6885),
+            start = Offset(bridgeLeft, bridgeFrontTopY),
+            end = Offset(bridgeRight, bridgeFrontTopY),
+            strokeWidth = 1.6f
+        )
+        drawScope.drawLine(
+            color = Color(0xFF0A0C11),
+            start = Offset(bridgeLeft, bridgeFrontBottomY),
+            end = Offset(bridgeRight, bridgeFrontBottomY),
+            strokeWidth = 1.8f
+        )
+
+        // Horizontal machined stiffening/cooling ribs along bridge front face
+        val ribStart = left + mW * 0.20f
+        val ribEnd = left + mW * 0.80f
+        for (r in 0..2) {
+            val ry = bridgeFrontTopY + bridgeFaceH * (0.30f + r * 0.21f)
+            drawScope.drawLine(
+                color = Color(0xFF0E1118),
+                start = Offset(ribStart, ry),
+                end = Offset(ribEnd, ry),
+                strokeWidth = 1.4f
+            )
+            drawScope.drawLine(
+                color = Color(0xFF353F54).copy(alpha = 0.62f),
+                start = Offset(ribStart, ry + 1.4f),
+                end = Offset(ribEnd, ry + 1.4f),
+                strokeWidth = 0.9f
             )
         }
 
-        // 4. Upper-Left Secondary Cylindrical Optical Collimator / Mirror Turret (iconic top-left detail in reference!)
-        val turretCx = w * 0.265f
-        val turretCy = h * 0.045f
-        val turretRx = w * 0.082f
-        val turretRy = turretRx * 0.34f
-        val turretHeight = h * 0.055f
-
-        // Cylindrical metallic wall of collimator ring
-        drawScope.drawRoundRect(
-            brush = Brush.horizontalGradient(
-                colors = listOf(Color(0xFF6D7484), Color(0xFFACB4C4), Color(0xFF565D6C)),
-                startX = turretCx - turretRx,
-                endX = turretCx + turretRx
-            ),
-            topLeft = Offset(turretCx - turretRx, turretCy),
-            size = Size(turretRx * 2f, turretHeight),
-            cornerRadius = CornerRadius(turretRx * 0.35f, turretRy)
-        )
-
-        // Bottom rim lip of turret
-        drawScope.drawOval(
-            color = Color(0xFF8A92A3),
-            topLeft = Offset(turretCx - turretRx, turretCy + turretHeight - turretRy),
-            size = Size(turretRx * 2f, turretRy * 2f)
-        )
-        drawScope.drawOval(
-            color = Color(0xFF2B303C),
-            topLeft = Offset(turretCx - turretRx * 0.92f, turretCy + turretHeight - turretRy * 0.85f),
-            size = Size(turretRx * 1.84f, turretRy * 1.70f)
-        )
-
-        // Top glowing EUV violet-blue crystal lens inside collimator turret
-        val turretGlow = if (snapshot.status == LithographyStatus.SCANNING) {
-            0.65f + 0.35f * snapshot.statusPulse
-        } else if (snapshot.status == LithographyStatus.COMPLETED) {
-            0.35f
-        } else {
-            0.12f
+        // Bolted bridge-to-column end-cap plates
+        val capW = colW * 1.15f
+        val rivetR = (mW * 0.0042f).coerceIn(1.4f, 3f)
+        val capPositions = floatArrayOf(bridgeLeft + mW * 0.015f, bridgeRight - capW - mW * 0.015f)
+        for (cxPos in capPositions) {
+            drawScope.drawRect(
+                color = Color(0xFF242B3B),
+                topLeft = Offset(cxPos, bridgeFrontTopY + bridgeFaceH * 0.14f),
+                size = Size(capW, bridgeFaceH * 0.72f)
+            )
+            drawScope.drawRect(
+                color = Color(0xFF3F4A62).copy(alpha = 0.62f),
+                topLeft = Offset(cxPos, bridgeFrontTopY + bridgeFaceH * 0.14f),
+                size = Size(capW, bridgeFaceH * 0.72f),
+                style = Stroke(width = 1f)
+            )
+            drawScope.drawCircle(
+                color = Color(0xFF606E8B),
+                radius = rivetR,
+                center = Offset(cxPos + capW * 0.25f, bridgeFrontTopY + bridgeFaceH * 0.5f)
+            )
+            drawScope.drawCircle(
+                color = Color(0xFF606E8B),
+                radius = rivetR,
+                center = Offset(cxPos + capW * 0.75f, bridgeFrontTopY + bridgeFaceH * 0.5f)
+            )
         }
-        collimatorBeamPath.reset()
-        collimatorBeamPath.moveTo(turretCx - turretRx * 0.78f, 0f)
-        collimatorBeamPath.lineTo(turretCx + turretRx * 0.78f, 0f)
-        collimatorBeamPath.lineTo(turretCx + turretRx * 0.72f, turretCy + turretRy * 0.35f)
-        collimatorBeamPath.lineTo(turretCx - turretRx * 0.72f, turretCy + turretRy * 0.35f)
-        collimatorBeamPath.close()
+    }
+
+    private fun drawVerticalGantryColumn(
+        drawScope: DrawScope,
+        x: Float,
+        topY: Float,
+        bottomY: Float,
+        colW: Float,
+        mH: Float,
+        isLeft: Boolean
+    ) {
+        val colH = bottomY - topY
+
+        // Heavy base mounting flange seated squarely on the base deck shoulder
+        val flangePad = colW * 0.24f
+        val flangeH = mH * 0.032f
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF191E29), Color(0xFF343F54), Color(0xFF151923)),
+                startX = x - flangePad,
+                endX = x + colW + flangePad
+            ),
+            topLeft = Offset(x - flangePad, bottomY - flangeH * 0.45f),
+            size = Size(colW + flangePad * 2f, flangeH)
+        )
+        drawScope.drawLine(
+            color = Color(0xFF4E5B78),
+            start = Offset(x - flangePad, bottomY - flangeH * 0.45f),
+            end = Offset(x + colW + flangePad, bottomY - flangeH * 0.45f),
+            strokeWidth = 1.2f
+        )
+
+        // Main vertical brushed titanium pillar body
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = if (isLeft) {
+                    listOf(Color(0xFF151922), Color(0xFF2A3346), Color(0xFF374259), Color(0xFF1C222F))
+                } else {
+                    listOf(Color(0xFF1C222F), Color(0xFF374259), Color(0xFF2A3346), Color(0xFF151922))
+                },
+                startX = x,
+                endX = x + colW
+            ),
+            topLeft = Offset(x, topY),
+            size = Size(colW, colH)
+        )
+
+        // Recessed precision vertical channel groove
+        val slotW = colW * 0.24f
+        val slotX = x + (colW - slotW) * 0.5f
+        drawScope.drawRect(
+            color = Color(0xFF0E1118),
+            topLeft = Offset(slotX, topY + mH * 0.03f),
+            size = Size(slotW, colH - mH * 0.06f)
+        )
+
+        // Inner vertical linear conduit shaft
+        val conduitX = if (isLeft) x + colW - colW * 0.08f else x + colW * 0.08f
+        drawScope.drawLine(
+            color = Color(0xFF4C5975).copy(alpha = 0.72f),
+            start = Offset(conduitX, topY + mH * 0.02f),
+            end = Offset(conduitX, bottomY - mH * 0.02f),
+            strokeWidth = 1.8f
+        )
+
+        // Crisp outer silhouette edge highlight
+        val edgeX = if (isLeft) x else x + colW
+        drawScope.drawLine(
+            color = Color(0xFF495670).copy(alpha = 0.58f),
+            start = Offset(edgeX, topY),
+            end = Offset(edgeX, bottomY),
+            strokeWidth = 1.1f
+        )
+    }
+
+    private fun drawCentralScanningUnit(
+        drawScope: DrawScope,
+        geometry: LithographySceneGeometry,
+        top: Float,
+        mW: Float,
+        mH: Float,
+        liveIntensity: Float
+    ) {
+        val cx = geometry.apertureCenterX
+        val nozzleY = geometry.apertureOriginY
+
+        // 1. Upper Mounting Flange bolted into the underside of the Upper Bridge
+        val flangeTop = top + mH * 0.166f
+        val flangeH = mH * 0.032f
+        val flangeHalfW = mW * 0.134f
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF171C26), Color(0xFF303A4F), Color(0xFF404C66), Color(0xFF252D3D), Color(0xFF141821)),
+                startX = cx - flangeHalfW,
+                endX = cx + flangeHalfW
+            ),
+            topLeft = Offset(cx - flangeHalfW, flangeTop),
+            size = Size(flangeHalfW * 2f, flangeH)
+        )
+        drawScope.drawLine(
+            color = Color(0xFF536280).copy(alpha = 0.72f),
+            start = Offset(cx - flangeHalfW, flangeTop + flangeH),
+            end = Offset(cx + flangeHalfW, flangeTop + flangeH),
+            strokeWidth = 1.1f
+        )
+
+        // 2. Main Cylindrical Projection Optics Barrel
+        val barrelTop = flangeTop + flangeH
+        val barrelH = mH * 0.092f
+        val barrelHalfW = mW * 0.095f
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0xFF151923),
+                    Color(0xFF273042),
+                    Color(0xFF43506B),
+                    Color(0xFF293245),
+                    Color(0xFF12161F)
+                ),
+                startX = cx - barrelHalfW,
+                endX = cx + barrelHalfW
+            ),
+            topLeft = Offset(cx - barrelHalfW, barrelTop),
+            size = Size(barrelHalfW * 2f, barrelH)
+        )
+
+        // Precision machined thermal cooling fins on barrel
+        for (fin in 1..3) {
+            val fy = barrelTop + barrelH * (fin * 0.24f)
+            drawScope.drawLine(
+                color = Color(0xFF0A0C12),
+                start = Offset(cx - barrelHalfW, fy),
+                end = Offset(cx + barrelHalfW, fy),
+                strokeWidth = 1.8f
+            )
+            drawScope.drawLine(
+                color = Color(0xFF536280).copy(alpha = 0.58f),
+                start = Offset(cx - barrelHalfW, fy + 1.8f),
+                end = Offset(cx + barrelHalfW, fy + 1.8f),
+                strokeWidth = 0.9f
+            )
+        }
+
+        // 3. Stepped Precision Optics Collar
+        val collarTop = barrelTop + barrelH
+        val collarH = mH * 0.034f
+        val collarHalfW = mW * 0.070f
+        drawScope.drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF161B25), Color(0xFF333E54), Color(0xFF495876), Color(0xFF242C3C), Color(0xFF131720)),
+                startX = cx - collarHalfW,
+                endX = cx + collarHalfW
+            ),
+            topLeft = Offset(cx - collarHalfW, collarTop),
+            size = Size(collarHalfW * 2f, collarH)
+        )
+
+        // 4. Tapered Focusing Cone ending cleanly at the Single Central Emitter Nozzle
+        val coneTop = collarTop + collarH
+        val coneTopHalfW = mW * 0.058f
+        val coneTipHalfW = geometry.apertureHalfWidth
+
+        nozzleConePath.reset()
+        nozzleConePath.moveTo(cx - coneTopHalfW, coneTop)
+        nozzleConePath.lineTo(cx + coneTopHalfW, coneTop)
+        nozzleConePath.lineTo(cx + coneTipHalfW, nozzleY)
+        nozzleConePath.lineTo(cx - coneTipHalfW, nozzleY)
+        nozzleConePath.close()
 
         drawScope.drawPath(
-            path = collimatorBeamPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color(0xFF8D9EFF).copy(alpha = 0.65f * turretGlow),
-                    Color(0xFF6D80FF).copy(alpha = 0.38f * turretGlow)
-                ),
-                startY = 0f,
-                endY = turretCy + turretRy
-            ),
-            blendMode = BlendMode.Plus
+            path = nozzleConePath,
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFF171C26), Color(0xFF3B4760), Color(0xFF576787), Color(0xFF283042), Color(0xFF131720)),
+                startX = cx - coneTopHalfW,
+                endX = cx + coneTopHalfW
+            )
+        )
+        drawScope.drawLine(
+            color = Color(0xFF66789A).copy(alpha = 0.68f),
+            start = Offset(cx - coneTopHalfW, coneTop),
+            end = Offset(cx + coneTopHalfW, coneTop),
+            strokeWidth = 1.1f
         )
 
+        // 5. Single Central Optical Emitter Aperture Ring
+        val apertureRx = coneTipHalfW * 0.96f
+        val apertureRy = apertureRx * 0.42f
         drawScope.drawOval(
-            color = Color(0xFFD0D8E8),
-            topLeft = Offset(turretCx - turretRx, turretCy - turretRy),
-            size = Size(turretRx * 2f, turretRy * 2f),
-            style = Stroke(width = 1.6f)
+            color = Color(0xFF0A0D14),
+            topLeft = Offset(cx - apertureRx, nozzleY - apertureRy),
+            size = Size(apertureRx * 2f, apertureRy * 2f)
         )
+        drawScope.drawOval(
+            color = if (liveIntensity > 0.02f) Color(0xFF6EC4FF) else Color(0xFF4B5872),
+            topLeft = Offset(cx - apertureRx, nozzleY - apertureRy),
+            size = Size(apertureRx * 2f, apertureRy * 2f),
+            style = Stroke(width = 1.4f)
+        )
+
+        if (liveIntensity > 0.02f) {
+            drawScope.drawOval(
+                color = Color(0xFFE3F5FF).copy(alpha = 0.88f * liveIntensity),
+                topLeft = Offset(cx - apertureRx * 0.56f, nozzleY - apertureRy * 0.56f),
+                size = Size(apertureRx * 1.12f, apertureRy * 1.12f),
+                blendMode = BlendMode.Plus
+            )
+        }
     }
 }

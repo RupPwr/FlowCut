@@ -5,17 +5,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -29,10 +23,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,21 +38,20 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
- * Production-ready Futuristic Lithography Export Animation Canvas.
+ * Full-width, borderless Industrial Semiconductor Lithography Export Animation Canvas.
  *
- * Orchestrates all 7 modular subsystems at 60 FPS without ever blocking the UI thread
- * or the active video encoding pipeline:
+ * Orchestrates all subsystems at 60 FPS without blocking the UI thread or export encoder:
  * 1. [AnimationStateManager] + [ExportProgressController] — real export progress sync (`0.0f..1.0f`)
  * 2. [RandomPixelRevealEngine] — non-linear, multi-quadrant randomized pixel & micro-cluster reveal
- * 3. [WaferSurfaceRenderer] + [WaferPixelCompositor] — 3D isometric circular silicon wafer printing
- * 4. [LithographyMachineRenderer] — 3D optical gantry, titanium wafer chuck, pneumatic tubing, collimator
- * 5. [ScanningBeamController] + [ScanningBeamRenderer] — multi-beam high-speed EUV volumetric cones
- * 6. [GlowAndLightingEffects] — surface bloom, polished silicon reflection, photonic sparks & state halos
+ * 3. [WaferSurfaceRenderer] + [WaferPixelCompositor] — circular silicon wafer live pixel printing
+ * 4. [LithographyMachineRenderer] — complete grounded machine body, base, rails, chuck, clamps, gantry & central optics
+ * 5. [ScanningBeamController] + [ScanningBeamRenderer] — strictly ONE rapid central scanning beam
+ * 6. [GlowAndLightingEffects] — realistic surface bloom, photonic sparks & subtle state cues
  *
- * @param progress Real export progress strictly in `0.0f..1.0f` from Export Pipeline.
- * @param status Current [LithographyStatus] (`SCANNING`, `COMPLETED`, `CANCELLED`, `ERROR`, `IDLE`).
- * @param sourceFrame Edited video preview [Bitmap] to be randomly pixel-printed onto the wafer.
- * @param modifier Layout modifier (recommended aspect ratio ~1:1 or 4:3.6 for cinematic machine framing).
+ * Design guarantees:
+ * - Zero container border/outline; designed to stretch 100% full screen width seamlessly.
+ * - Zero technical status labels ("EUV PRINTING", "WAFER COMPLETE", "SCAN HALTED", etc.).
+ * - Unboxed, borderless percentage readout with no background box or outline.
  */
 @Composable
 fun LithographyExportCanvas(
@@ -78,7 +70,9 @@ fun LithographyExportCanvas(
     } else {
         RandomPixelRevealEngine.DEFAULT_GRID_SIZE
     }
-    val beamCount = if (isLowRamDevice) 2 else 3
+
+    // Strictly ONE scanning beam emitted from the single central scanning unit
+    val beamCount = 1
 
     // Modular engine instances (retained across recompositions, zero GC churn per frame)
     val stateManager = remember { AnimationStateManager() }
@@ -211,33 +205,10 @@ fun LithographyExportCanvas(
         }
     }
 
-    val borderBrush = remember(status) {
-        when (status) {
-            LithographyStatus.SCANNING -> Brush.linearGradient(
-                listOf(Color(0xFF5D6BFF).copy(alpha = 0.72f), Color(0xFF2B3146), Color(0xFF839BFF).copy(alpha = 0.52f))
-            )
-            LithographyStatus.COMPLETED -> Brush.linearGradient(
-                listOf(Color(0xFF34D399).copy(alpha = 0.75f), Color(0xFF233834), Color(0xFF38BDF8).copy(alpha = 0.55f))
-            )
-            LithographyStatus.CANCELLED -> Brush.linearGradient(
-                listOf(Color(0xFFF59E0B).copy(alpha = 0.65f), Color(0xFF362E22))
-            )
-            LithographyStatus.ERROR -> Brush.linearGradient(
-                listOf(Color(0xFFFF4D4F).copy(alpha = 0.75f), Color(0xFF3A2226))
-            )
-            LithographyStatus.IDLE -> Brush.linearGradient(
-                listOf(Color(0xFF2B2F3F), Color(0xFF1F222E))
-            )
-        }
-    }
-
+    // Borderless, full-width container seamlessly blended into the ExportScreen obsidian background
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Color(0xFF0A0C12))
-            .border(width = 1.2.dp, brush = borderBrush, shape = RoundedCornerShape(20.dp))
+        modifier = modifier.background(Color(0xFF0A0B0E))
     ) {
-        // Multi-pass 3D Photolithography Renderer
         Canvas(modifier = Modifier.fillMaxSize()) {
             // Read frameInvalidationTick to guarantee crisp 60 FPS Canvas redraws
             @Suppress("UNUSED_VARIABLE")
@@ -245,85 +216,52 @@ fun LithographyExportCanvas(
 
             geometry.update(size.width, size.height)
 
-            // Pass 1: Cleanroom industrial chamber + 3D Isometric Wafer Stage Platform
+            // Pass 1: Grounded Chamber Floor, Rear Bulkhead, Base Platform, Linear Rails, Wafer Chuck & Rear Clamps
             machineRenderer.drawChamberAndWaferStage(this, geometry, snapshot)
 
             // Pass 2: Circular Semiconductor Wafer with Live Random-Pixel Video Printing
             waferRenderer.drawWafer(this, geometry, waferCompositor, snapshot)
 
-            // Pass 3: Multi-Beam High-Speed Volumetric EUV Scanning Cones & Die Impact Patches
+            // Pass 2.5: Front Mechanical Wafer Holder Clamps gripping front rim of wafer
+            machineRenderer.drawFrontWaferClamps(this, geometry)
+
+            // Pass 3: Strictly ONE High-Speed Central Scanning Beam & Pixel Impact Flash
             beamRenderer.drawBeams(this, geometry, beamController, snapshot)
 
-            // Pass 4: Upper Cantilevered Optical Projection Column & Collimator Turret (true 3D occlusion!)
+            // Pass 4: Dual Gantry Support Columns, Upper Optical Bridge & Central Scanning Unit (true 3D occlusion!)
             machineRenderer.drawUpperOpticalColumn(this, geometry, beamController, snapshot)
 
-            // Pass 5: HDR Surface Bloom, Silicon Light Reflection, Photonic Sparks & State Halos
+            // Pass 5: Realistic Surface Bloom, Photonic Sparks & Subtle State Lighting
             lightingEffects.drawLightingAndEffects(this, geometry, beamController, snapshot)
         }
 
-        // Minimal, studio-grade corner status badge (top-left, crisp & unobtrusive)
-        val badgeColor = when (status) {
-            LithographyStatus.SCANNING -> Color(0xFF7D92FF)
-            LithographyStatus.COMPLETED -> Color(0xFF34D399)
-            LithographyStatus.CANCELLED -> Color(0xFFF59E0B)
-            LithographyStatus.ERROR -> Color(0xFFFF4D4F)
-            LithographyStatus.IDLE -> Color(0xFF94A3B8)
-        }
-        val statusText = when (status) {
-            LithographyStatus.SCANNING -> "EUV PRINTING"
-            LithographyStatus.COMPLETED -> "WAFER COMPLETE"
-            LithographyStatus.CANCELLED -> "SCAN HALTED"
-            LithographyStatus.ERROR -> "SYSTEM FAULT"
-            LithographyStatus.IDLE -> "STANDBY"
-        }
-
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(12.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xB80B0D14))
-                .border(0.8.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                .padding(horizontal = 9.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(badgeColor.copy(alpha = if (status == LithographyStatus.SCANNING) 0.55f + 0.45f * snapshot.statusPulse else 1f))
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = statusText,
-                color = Color(0xFFE6ECFF),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.8.sp
-            )
-        }
-
-        // Clean real-progress readout in bottom-right corner of the lithography chamber
+        // Clean, unboxed, borderless percentage counter (no background box, no outline, no status messages)
         val realPct = when (status) {
             LithographyStatus.COMPLETED -> 100
             else -> (snapshot.realProgress * 100f).roundToInt().coerceIn(0, 100)
         }
-        Box(
+        Row(
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(12.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xC40B0D14))
-                .border(0.8.dp, badgeColor.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
-                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 10.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.Center
         ) {
             Text(
-                text = "$realPct%",
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.4.sp
+                text = "$realPct",
+                color = Color(0xFFF3F6FA),
+                fontSize = 36.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = (-0.5).sp
+            )
+            Text(
+                text = "%",
+                color = Color(0xFF8B95A7),
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(start = 3.dp, bottom = 5.dp)
             )
         }
     }

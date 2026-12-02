@@ -5,14 +5,17 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Runtime state for a single high-speed EUV scanning beam targeting random wafer locations.
+ * Runtime state for the single high-speed scanning beam targeting random pixel
+ * and pixel-cluster locations across the silicon wafer.
  */
 class ScanningBeamState(
     val index: Int,
@@ -64,39 +67,33 @@ class ScanningBeamState(
     }
 
     companion object {
-        const val TRAIL_CAPACITY = 8
+        const val TRAIL_CAPACITY = 10
     }
 }
 
 /**
- * Pure-Kotlin high-speed multi-beam stepper kinematics controller.
+ * Pure-Kotlin high-speed single-beam stepper kinematics controller.
  *
- * Drives 1 massive Primary EUV projection cone (matching the dramatic wide violet beam
- * in the reference lithography scanner) plus 2 ultra-fast Secondary micro-exposure beams
- * darting simultaneously across independent random pixel clusters on the circular wafer.
+ * Drives strictly ONE ultra-fast scanning beam emitted from the machine's central
+ * projection nozzle, snapping dynamically across random pixel and pixel-cluster
+ * locations across the entire circular silicon wafer.
  */
 class ScanningBeamController(
-    beamCount: Int = 3
+    beamCount: Int = 1
 ) {
-    val beams: Array<ScanningBeamState> = Array(beamCount.coerceIn(1, 4)) { idx ->
+    val beams: Array<ScanningBeamState> = Array(beamCount.coerceIn(1, 3)) { idx ->
         when (idx) {
             0 -> ScanningBeamState(
                 index = 0,
                 isPrimary = true,
-                hopIntervalSec = 0.068f, // ~14.7 rapid industrial reticle jumps/sec
-                slewSpeed = 28f
-            )
-            1 -> ScanningBeamState(
-                index = 1,
-                isPrimary = false,
-                hopIntervalSec = 0.048f, // ~20.8 rapid micro-cluster hits/sec
-                slewSpeed = 36f
+                hopIntervalSec = 0.036f, // ~27.8 rapid random cluster strikes/sec
+                slewSpeed = 54f
             )
             else -> ScanningBeamState(
                 index = idx,
                 isPrimary = false,
-                hopIntervalSec = 0.041f + (idx - 2) * 0.009f, // ~24 hits/sec
-                slewSpeed = 40f
+                hopIntervalSec = 0.044f + (idx - 1) * 0.008f,
+                slewSpeed = 42f
             )
         }
     }
@@ -106,8 +103,9 @@ class ScanningBeamController(
     }
 
     /**
-     * Advances all scanning beams by `deltaSec`, locking onto freshly revealed random cells
-     * from [revealEngine] across different areas of the wafer simultaneously.
+     * Advances the scanning beam by `deltaSec`, locking rapidly onto random freshly
+     * revealed or frontier pixel clusters from [revealEngine] while maintaining wide
+     * dynamic spatial jumps across the wafer.
      */
     fun step(
         deltaSec: Float,
@@ -121,10 +119,10 @@ class ScanningBeamController(
         for (i in beams.indices) {
             val b = beams[i]
 
-            // Decay photonic trail points
+            // Decay photonic afterglow trail points cleanly
             for (t in 0 until ScanningBeamState.TRAIL_CAPACITY) {
                 if (b.trailLife[t] > 0f) {
-                    b.trailLife[t] = (b.trailLife[t] - dt * 3.8f).coerceAtLeast(0f)
+                    b.trailLife[t] = (b.trailLife[t] - dt * 4.4f).coerceAtLeast(0f)
                 }
             }
 
@@ -135,23 +133,29 @@ class ScanningBeamController(
             }
 
             // Advance hop cadence; accelerate slightly when real export delivers fresh pixel bursts
-            val speedBoost = if (hasProgressBurst) 1.35f else 1.0f
+            val speedBoost = if (hasProgressBurst) 1.32f else 1.0f
             b.hopTimer += dt * speedBoost
 
             if (b.hopTimer >= b.hopIntervalSec || (b.hopCount == 0 && beamPower > 0.05f)) {
                 b.hopTimer = 0f
                 b.hopCount++
 
-                // Pick a distinct random target cell for this beam
+                // Pick a spatially dynamic random target cell across the wafer
                 var candidate = revealEngine.pickBeamTargetCell(b.index, b.hopCount)
-                // Avoid stacking secondary beam right on top of primary beam if another cell exists
-                if (!b.isPrimary && beams.isNotEmpty()) {
-                    val primary = beams[0]
-                    val dx = candidate.normX - primary.targetX
-                    val dy = candidate.normY - primary.targetY
-                    if (dx * dx + dy * dy < 0.09f) {
-                        candidate = revealEngine.pickBeamTargetCell(b.index + 3, b.hopCount + 5)
+                var bestCandidate = candidate
+                var bestDistSq = distSq(candidate.normX, candidate.normY, b.targetX, b.targetY)
+
+                if (bestDistSq < 0.14f) {
+                    for (attempt in 1..4) {
+                        val alt = revealEngine.pickBeamTargetCell(b.index + attempt * 2, b.hopCount + attempt * 5)
+                        val dSq = distSq(alt.normX, alt.normY, b.targetX, b.targetY)
+                        if (dSq > bestDistSq) {
+                            bestDistSq = dSq
+                            bestCandidate = alt
+                            if (dSq >= 0.24f) break
+                        }
                     }
+                    candidate = bestCandidate
                 }
 
                 b.targetX = candidate.normX
@@ -167,30 +171,36 @@ class ScanningBeamController(
 
             // Clamp strictly inside circular wafer boundary
             val rSq = b.currentX * b.currentX + b.currentY * b.currentY
-            if (rSq > 0.98f * 0.98f) {
-                val inv = 0.98f / kotlin.math.sqrt(rSq)
+            if (rSq > 0.96f * 0.96f) {
+                val inv = 0.96f / sqrt(rSq)
                 b.currentX *= inv
                 b.currentY *= inv
             }
 
-            b.impactSurge = (b.impactSurge - dt * 6.5f).coerceAtLeast(0f)
-            val flicker = 0.88f + 0.12f * sin(b.hopCount * 2.17f + b.hopTimer * 45f)
+            b.impactSurge = (b.impactSurge - dt * 7.2f).coerceAtLeast(0f)
+            val flicker = 0.90f + 0.10f * sin(b.hopCount * 2.31f + b.hopTimer * 52f)
             b.intensity = (beamPower * flicker).coerceIn(0f, 1f)
         }
+    }
+
+    private fun distSq(x1: Float, y1: Float, x2: Float, y2: Float): Float {
+        val dx = x1 - x2
+        val dy = y1 - y2
+        return dx * dx + dy * dy
     }
 }
 
 /**
- * Renders the volumetric EUV/DUV scanning beam cones, laser core filaments,
- * glowing isometric die-exposure impact squares, and rapid photonic trails.
+ * Renders strictly ONE focused scanning beam emitted directly from the Central Scanning Unit's
+ * aperture nozzle onto the active random pixel cluster on the silicon wafer, accompanied by
+ * subtle realistic volumetric glow, plasma impact flash, and decaying pixel-exposure trails.
  *
- * Zero per-frame Path allocations (reuses pre-allocated [Path] instances).
+ * Zero per-frame Path allocations.
  */
 class ScanningBeamRenderer {
 
     private val outerConePath = Path()
     private val mainConePath = Path()
-    private val coreConePath = Path()
     private val spotDiamondPath = Path()
     private val innerSpotPath = Path()
 
@@ -202,151 +212,165 @@ class ScanningBeamRenderer {
     ) {
         if (snapshot.beamPower <= 0.005f) return
 
-        // 1. Draw subtle photonic afterimage dots on wafer surface first
-        drawImpactTrails(drawScope, geometry, controller, snapshot.beamPower)
+        // Strictly draw ONLY the single primary scanning beam from the central unit
+        val primary = controller.beams.firstOrNull() ?: return
 
-        // 2. Draw secondary high-speed micro-beams behind the main volumetric projection cone
-        for (i in controller.beams.lastIndex downTo 1) {
-            val beam = controller.beams[i]
-            if (beam.intensity > 0.02f) {
-                drawSingleVolumetricBeam(drawScope, geometry, beam)
-            }
-        }
+        // 1. Subtle decaying photonic afterglow on recently printed random clusters
+        drawImpactTrails(drawScope, geometry, primary, snapshot.beamPower)
 
-        // 3. Draw primary dramatic tapered EUV projection cone on top (signature visual from reference image)
-        val primary = controller.beams.firstOrNull()
-        if (primary != null && primary.intensity > 0.02f) {
-            drawSingleVolumetricBeam(drawScope, geometry, primary)
+        // 2. Single focused optical beam from exact central nozzle aperture to active target cluster
+        if (primary.intensity > 0.02f) {
+            drawSingleCentralBeam(drawScope, geometry, primary)
         }
     }
 
     private fun drawImpactTrails(
         drawScope: DrawScope,
         geometry: LithographySceneGeometry,
-        controller: ScanningBeamController,
+        beam: ScanningBeamState,
         beamPower: Float
     ) {
-        for (beam in controller.beams) {
-            val spotRadius = if (beam.isPrimary) geometry.waferRx * 0.042f else geometry.waferRx * 0.028f
-            for (t in 0 until ScanningBeamState.TRAIL_CAPACITY) {
-                val life = beam.trailLife[t]
-                if (life <= 0.04f) continue
-                val pos = geometry.waferUvToScreen(beam.trailX[t], beam.trailY[t])
-                val alpha = (life * life * 0.48f * beamPower).coerceIn(0f, 1f)
-                drawScope.drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFFDCE6FF).copy(alpha = alpha),
-                            Color(0xFF6B7CFF).copy(alpha = alpha * 0.5f),
-                            Color.Transparent
-                        ),
-                        center = pos,
-                        radius = spotRadius * (1.2f + (1f - life) * 0.6f)
+        val spotRadius = geometry.waferRx * 0.044f
+        for (t in 0 until ScanningBeamState.TRAIL_CAPACITY) {
+            val life = beam.trailLife[t]
+            if (life <= 0.04f) continue
+            val pos = geometry.waferUvToScreen(beam.trailX[t], beam.trailY[t])
+            val alpha = (life * life * 0.44f * beamPower).coerceIn(0f, 1f)
+            val r = spotRadius * (1.0f + (1f - life) * 0.45f)
+            drawScope.drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFFDCEFFF).copy(alpha = alpha),
+                        Color(0xFF3E9BFF).copy(alpha = alpha * 0.46f),
+                        Color.Transparent
                     ),
-                    radius = spotRadius * (1.2f + (1f - life) * 0.6f),
                     center = pos,
-                    blendMode = BlendMode.Plus
-                )
-            }
+                    radius = r
+                ),
+                radius = r,
+                center = pos,
+                blendMode = BlendMode.Plus
+            )
         }
     }
 
-    private fun drawSingleVolumetricBeam(
+    private fun drawSingleCentralBeam(
         drawScope: DrawScope,
         geometry: LithographySceneGeometry,
         beam: ScanningBeamState
     ) {
         val hit = geometry.waferUvToScreen(beam.currentX, beam.currentY)
 
-        // Upper optical aperture origin shifts slightly with target X for authentic lens steering parallax
-        val apertureOriginX = geometry.apertureCenterX + beam.currentX * geometry.waferRx * (if (beam.isPrimary) 0.10f else 0.22f)
-        val apertureOriginY = geometry.apertureOriginY
+        // Exact fixed center origin at the Central Scanning Unit emitter nozzle
+        val originX = geometry.apertureCenterX
+        val originY = geometry.apertureOriginY
 
-        val topHalfW = if (beam.isPrimary) geometry.apertureHalfWidth * 1.02f else geometry.apertureHalfWidth * 0.26f
-        val botHalfW = if (beam.isPrimary) geometry.waferRx * 0.052f else geometry.waferRx * 0.024f
+        val dx = hit.x - originX
+        val dy = hit.y - originY
+        val len = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)
+        val perpX = -dy / len
+        val perpY = dx / len
+
         val intensity = beam.intensity
+        val surge = 0.85f + 0.15f * beam.impactSurge
 
-        // A. Wide atmospheric outer scatter sheath
+        // A. Subtle outer atmospheric volumetric glow sheath around the single beam
+        val outerTopHalfW = geometry.apertureHalfWidth * 1.15f
+        val outerBotHalfW = geometry.waferRx * 0.055f
         outerConePath.reset()
-        outerConePath.moveTo(apertureOriginX - topHalfW * 1.48f, apertureOriginY)
-        outerConePath.lineTo(apertureOriginX + topHalfW * 1.48f, apertureOriginY)
-        outerConePath.lineTo(hit.x + botHalfW * 2.4f, hit.y)
-        outerConePath.lineTo(hit.x - botHalfW * 2.4f, hit.y)
+        outerConePath.moveTo(originX + perpX * outerTopHalfW, originY + perpY * outerTopHalfW)
+        outerConePath.lineTo(hit.x + perpX * outerBotHalfW, hit.y + perpY * outerBotHalfW)
+        outerConePath.lineTo(hit.x - perpX * outerBotHalfW, hit.y - perpY * outerBotHalfW)
+        outerConePath.lineTo(originX - perpX * outerTopHalfW, originY - perpY * outerTopHalfW)
         outerConePath.close()
 
-        val outerAlpha = (if (beam.isPrimary) 0.24f else 0.14f) * intensity
+        val outerAlpha = 0.16f * intensity * surge
         drawScope.drawPath(
             path = outerConePath,
-            brush = Brush.verticalGradient(
+            brush = Brush.linearGradient(
                 colorStops = arrayOf(
-                    0.0f to Color(0xFF5D6BFF).copy(alpha = outerAlpha * 0.9f),
-                    0.55f to Color(0xFF6F80FF).copy(alpha = outerAlpha * 0.68f),
-                    1.0f to Color(0xFF8AA8FF).copy(alpha = outerAlpha * 0.95f)
+                    0.0f to Color(0xFF4BA8FF).copy(alpha = outerAlpha * 1.15f),
+                    0.50f to Color(0xFF3A8FFF).copy(alpha = outerAlpha * 0.72f),
+                    1.0f to Color(0xFF7BC8FF).copy(alpha = outerAlpha * 1.25f)
                 ),
-                startY = apertureOriginY,
-                endY = hit.y
+                start = Offset(originX, originY),
+                end = hit
             ),
             blendMode = BlendMode.Plus
         )
 
-        // B. Crisp tapered main EUV volumetric cone (reference image iconic periwinkle-violet cone!)
+        // B. Focused optical beam body emerging cleanly from nozzle aperture
+        val mainTopHalfW = geometry.apertureHalfWidth * 0.52f
+        val mainBotHalfW = geometry.waferRx * 0.024f
         mainConePath.reset()
-        mainConePath.moveTo(apertureOriginX - topHalfW, apertureOriginY)
-        mainConePath.lineTo(apertureOriginX + topHalfW, apertureOriginY)
-        mainConePath.lineTo(hit.x + botHalfW, hit.y)
-        mainConePath.lineTo(hit.x - botHalfW, hit.y)
+        mainConePath.moveTo(originX + perpX * mainTopHalfW, originY + perpY * mainTopHalfW)
+        mainConePath.lineTo(hit.x + perpX * mainBotHalfW, hit.y + perpY * mainBotHalfW)
+        mainConePath.lineTo(hit.x - perpX * mainBotHalfW, hit.y - perpY * mainBotHalfW)
+        mainConePath.lineTo(originX - perpX * mainTopHalfW, originY - perpY * mainTopHalfW)
         mainConePath.close()
 
-        val mainAlpha = (if (beam.isPrimary) 0.64f else 0.36f) * intensity
+        val mainAlpha = 0.44f * intensity * surge
         drawScope.drawPath(
             path = mainConePath,
-            brush = Brush.verticalGradient(
+            brush = Brush.linearGradient(
                 colorStops = arrayOf(
-                    0.0f to Color(0xFF7B8BFF).copy(alpha = mainAlpha),
-                    0.45f to Color(0xFF7286FF).copy(alpha = mainAlpha * 0.88f),
-                    0.85f to Color(0xFF8CA5FF).copy(alpha = mainAlpha * 0.94f),
-                    1.0f to Color(0xFFD6E2FF).copy(alpha = min(1f, mainAlpha * 1.25f))
+                    0.0f to Color(0xFF7CC4FF).copy(alpha = mainAlpha),
+                    0.48f to Color(0xFF4CA4FF).copy(alpha = mainAlpha * 0.85f),
+                    1.0f to Color(0xFFD4EEFF).copy(alpha = min(1f, mainAlpha * 1.35f))
                 ),
-                startY = apertureOriginY,
-                endY = hit.y
-            )
-        )
-
-        // C. High-energy inner photonic filament core
-        coreConePath.reset()
-        coreConePath.moveTo(apertureOriginX - topHalfW * 0.36f, apertureOriginY)
-        coreConePath.lineTo(apertureOriginX + topHalfW * 0.36f, apertureOriginY)
-        coreConePath.lineTo(hit.x + botHalfW * 0.55f, hit.y)
-        coreConePath.lineTo(hit.x - botHalfW * 0.55f, hit.y)
-        coreConePath.close()
-
-        val coreAlpha = (if (beam.isPrimary) 0.34f else 0.28f) * intensity * (0.85f + 0.15f * beam.impactSurge)
-        drawScope.drawPath(
-            path = coreConePath,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    Color(0xFFB3C4FF).copy(alpha = coreAlpha * 0.65f),
-                    Color(0xFFEAF0FF).copy(alpha = coreAlpha)
-                ),
-                startY = apertureOriginY,
-                endY = hit.y
+                start = Offset(originX, originY),
+                end = hit
             ),
             blendMode = BlendMode.Plus
         )
 
-        // D. Sharp isometric die-exposure light patch on wafer surface (bright glowing tilted square in reference!)
-        val patchRx = if (beam.isPrimary) geometry.waferRx * 0.068f else geometry.waferRx * 0.038f
+        // C. Razor-sharp high-energy core filament connecting nozzle tip to active pixel cluster
+        val coreStroke = (geometry.machineWidth * 0.0046f).coerceIn(1.5f, 3.8f)
+        drawScope.drawLine(
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    Color(0xFFEAF7FF).copy(alpha = 0.90f * intensity),
+                    Color(0xFFB5E0FF).copy(alpha = 0.86f * intensity),
+                    Color(0xFFFFFFFF).copy(alpha = 0.98f * intensity)
+                ),
+                start = Offset(originX, originY),
+                end = hit
+            ),
+            start = Offset(originX, originY),
+            end = hit,
+            strokeWidth = coreStroke,
+            cap = StrokeCap.Round
+        )
+
+        // D. Subtle nozzle aperture emission bloom right at the central emitter exit
+        val nozzleGlowR = geometry.apertureHalfWidth * 2.4f
+        drawScope.drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0xFFB8E2FF).copy(alpha = 0.48f * intensity),
+                    Color(0xFF3E9BFF).copy(alpha = 0.16f * intensity),
+                    Color.Transparent
+                ),
+                center = Offset(originX, originY),
+                radius = nozzleGlowR
+            ),
+            radius = nozzleGlowR,
+            center = Offset(originX, originY),
+            blendMode = BlendMode.Plus
+        )
+
+        // E. Sharp perspective die-exposure impact patch on the wafer surface
+        val patchRx = geometry.waferRx * (0.044f + 0.012f * beam.impactSurge)
         val patchRy = patchRx * (geometry.waferRy / geometry.waferRx)
-        // Slight isometric tilt matching stage axes
-        val angle = 0.24f
+        val angle = 0.14f
         val ca = cos(angle)
         val sa = sin(angle)
 
-        fun buildTiltedQuad(path: Path, rx: Float, ry: Float) {
+        fun buildImpactQuad(path: Path, rx: Float, ry: Float) {
             path.reset()
             val ux = rx * ca
             val uy = ry * sa
-            val vx = -rx * sa * 0.7f
+            val vx = -rx * sa * 0.65f
             val vy = ry * ca
             path.moveTo(hit.x - ux - vx, hit.y - uy - vy)
             path.lineTo(hit.x + ux - vx, hit.y + uy - vy)
@@ -355,24 +379,26 @@ class ScanningBeamRenderer {
             path.close()
         }
 
-        buildTiltedQuad(spotDiamondPath, patchRx * 1.15f, patchRy * 1.15f)
+        buildImpactQuad(spotDiamondPath, patchRx * 1.25f, patchRy * 1.25f)
         drawScope.drawPath(
             path = spotDiamondPath,
-            color = Color(0xFFB5C8FF).copy(alpha = (0.72f * intensity).coerceIn(0f, 1f)),
+            color = Color(0xFF7CC8FF).copy(alpha = (0.68f * intensity).coerceIn(0f, 1f)),
             blendMode = BlendMode.Plus
         )
 
-        buildTiltedQuad(innerSpotPath, patchRx * 0.78f, patchRy * 0.78f)
+        buildImpactQuad(innerSpotPath, patchRx * 0.72f, patchRy * 0.72f)
         drawScope.drawPath(
             path = innerSpotPath,
-            color = Color(0xFFF3F6FF).copy(alpha = (0.95f * intensity).coerceIn(0f, 1f))
+            color = Color(0xFFF5FAFF).copy(alpha = (0.96f * intensity).coerceIn(0f, 1f))
         )
     }
 }
 
 /**
- * Shared 3D isometric scene coordinate projection so Machine, Wafer, Beams, and Lighting
- * align with sub-pixel geometric precision across every phone screen aspect ratio.
+ * Shared 3D industrial scene coordinate projection so the complete grounded Machine Body,
+ * Base Platform, Wafer Stage & Clamps, Circular Silicon Wafer, Central Scanning Unit,
+ * Single Scanning Beam, and Lighting align with sub-pixel geometric precision across every
+ * screen width and aspect ratio.
  */
 class LithographySceneGeometry {
     var width: Float = 1f
@@ -380,7 +406,17 @@ class LithographySceneGeometry {
     var height: Float = 1f
         private set
 
-    // Circular silicon wafer projected into 3/4 isometric ellipse
+    // Complete grounded machine chassis bounding frame inside the full-width canvas
+    var machineLeft: Float = 0f
+        private set
+    var machineTop: Float = 0f
+        private set
+    var machineWidth: Float = 1f
+        private set
+    var machineHeight: Float = 1f
+        private set
+
+    // Circular silicon wafer projected into 3/4 perspective ellipse seated on the electrostatic chuck
     var waferCenterX: Float = 0f
         private set
     var waferCenterY: Float = 0f
@@ -390,7 +426,13 @@ class LithographySceneGeometry {
     var waferRy: Float = 1f
         private set
 
-    // Optical projection aperture origin (top-center lens throat where beam emerges)
+    // Wafer chuck outer radius (surrounding the wafer and supporting the 4 holder clamps)
+    var chuckRx: Float = 1f
+        private set
+    var chuckRy: Float = 1f
+        private set
+
+    // Central Scanning Unit single emitter nozzle coordinates (dead-center above wafer)
     var apertureCenterX: Float = 0f
         private set
     var apertureOriginY: Float = 0f
@@ -403,16 +445,28 @@ class LithographySceneGeometry {
         width = canvasWidth.coerceAtLeast(1f)
         height = canvasHeight.coerceAtLeast(1f)
 
-        // Position circular wafer in lower-center of stage matching the reference framing
-        waferCenterX = width * 0.53f
-        waferCenterY = height * 0.645f
-        waferRx = min(width * 0.305f, height * 0.37f)
-        waferRy = waferRx * 0.56f // 3/4 isometric foreshortening ratio
+        // Reserve clean bottom zone (~15% height) for unboxed percentage counter so nothing overlaps
+        val stageH = height * 0.85f
+        machineWidth = min(width * 0.92f, stageH * 1.14f)
+        machineHeight = machineWidth * 0.84f
+        machineLeft = (width - machineWidth) * 0.5f
+        machineTop = ((stageH - machineHeight) * 0.52f).coerceAtLeast(height * 0.025f)
 
-        // Upper optical lens aperture slightly left-of-center above wafer (matches beam angle in photo)
-        apertureCenterX = width * 0.475f
-        apertureOriginY = height * 0.02f
-        apertureHalfWidth = waferRx * 0.34f
+        val cx = width * 0.5f
+
+        // Circular silicon wafer seated squarely on the machined wafer chuck platform
+        waferCenterX = cx
+        waferCenterY = machineTop + machineHeight * 0.665f
+        waferRx = machineWidth * 0.258f
+        waferRy = waferRx * 0.45f
+
+        chuckRx = waferRx * 1.15f
+        chuckRy = waferRy * 1.15f
+
+        // Single Central Scanning Unit emitter nozzle directly above wafer center
+        apertureCenterX = cx
+        apertureOriginY = machineTop + machineHeight * 0.370f
+        apertureHalfWidth = machineWidth * 0.024f
     }
 
     /** Projects wafer-local unit-circle coordinates `nx, ny in [-1..1]` onto 2D Canvas screen space. */

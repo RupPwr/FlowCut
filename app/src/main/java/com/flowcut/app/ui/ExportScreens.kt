@@ -1,9 +1,8 @@
 package com.flowcut.app.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,7 +29,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,6 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -479,7 +478,7 @@ fun ExportScreen(
     }
 
     val titleText = when (lithographyStatus) {
-        LithographyStatus.SCANNING -> "Exporting Video"
+        LithographyStatus.SCANNING -> "Exporting"
         LithographyStatus.COMPLETED -> "Export Complete"
         LithographyStatus.CANCELLED -> "Export Cancelled"
         LithographyStatus.ERROR -> "Export Failed"
@@ -497,25 +496,27 @@ fun ExportScreen(
     }
     val bitrateMbps = targetBitrate / 1_000_000f
 
+    val surfaceObsidian = Color(0xFF0A0B0E)
+    val tonalSurface = Color(0xFF151821)
+    val buttonShape = RoundedCornerShape(4.dp)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0E0F13))
+            .background(surfaceObsidian)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 1. Top Bar
+            // 1. Minimal Industrial Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .height(44.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -525,235 +526,183 @@ fun ExportScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back",
-                        tint = Color.White
+                        tint = Color(0xFFE8ECF4)
                     )
                 }
 
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Text(
                     text = titleText,
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
+                    color = Color(0xFFF3F6FA),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.2.sp
                 )
             }
 
-            // 2. Center Hero Stage: Custom Futuristic Photolithography Wafer Export Animation
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+            // 2. Full-Width Borderless Lithography Animation Stage (100% horizontal screen width, zero border/outline)
+            LithographyExportCanvas(
+                progress = realProgress,
+                status = lithographyStatus,
+                sourceFrame = editedPreviewBitmap,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-            ) {
-                LithographyExportCanvas(
-                    progress = realProgress,
-                    status = lithographyStatus,
-                    sourceFrame = editedPreviewBitmap,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1.06f)
-                )
+            )
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Settings badge
-                Box(
-                    modifier = Modifier
-                        .background(Color(0xFF1B1D27), RoundedCornerShape(14.dp))
-                        .border(BorderStroke(1.dp, Color(0xFF2B2E3D)), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "${uiState.exportResolution}p  •  ${uiState.exportFps} FPS  •  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                val fallbackNotice = uiState.exportFallbackNotice ?: ExportCoordinator.fallbackNotice
-                if (fallbackNotice != null) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0x33FFB300), RoundedCornerShape(8.dp))
-                            .border(BorderStroke(1.dp, Color(0x66FFB300)), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = fallbackNotice,
-                            color = Color(0xFFFFD54F),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
-            }
-
-            // 3. Bottom Action & Status Panel
+            // 3. Minimal Industrial-Tech Bottom Controls Panel (no unnecessary borders, pills, or excess rounding)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Unboxed export specification metadata
+                Text(
+                    text = "${uiState.exportResolution}p  ·  ${uiState.exportFps} FPS  ·  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
+                    color = Color(0xFF8C96A8),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.3.sp,
+                    textAlign = TextAlign.Center
+                )
+
+                val fallbackNotice = uiState.exportFallbackNotice ?: ExportCoordinator.fallbackNotice
+                if (fallbackNotice != null) {
+                    Text(
+                        text = fallbackNotice,
+                        color = Color(0xFFE5B84B),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
                 when (state) {
                     is ExportState.Exporting -> {
-                        Text(
-                            text = "Please don't lock the screen or switch apps",
-                            color = Color.White.copy(alpha = 0.58f),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-
-                        Spacer(modifier = Modifier.height(4.dp))
-
-                        OutlinedButton(
-                            onClick = { handleBackOrCancel() },
+                        FlowCutGradientProgressBar(
+                            progress = realProgress,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color(0xFF383C4D))
-                        ) {
-                            Text(
-                                text = "Cancel Export",
-                                color = Color(0xFFFF453A),
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                                .height(3.dp),
+                            trackColor = Color(0xFF1C202B),
+                            shape = RoundedCornerShape(2.dp)
+                        )
+
+                        Text(
+                            text = "Keep the app open until export finishes",
+                            color = Color(0xFF757F91),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Normal,
+                            textAlign = TextAlign.Center
+                        )
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        ExportTonalActionButton(
+                            text = "Cancel Export",
+                            textColor = Color(0xFFEF5350),
+                            containerColor = tonalSurface,
+                            shape = buttonShape,
+                            onClick = { handleBackOrCancel() }
+                        )
                     }
 
                     is ExportState.Done -> {
                         Text(
-                            text = "Video Saved to Gallery!",
-                            color = Color.White,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
                             text = "Saved to Movies/FlowCut",
-                            color = Color.White.copy(alpha = 0.55f),
-                            fontSize = 13.sp
+                            color = Color(0xFF9EA8B8),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
                         )
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
 
                         FlowCutGradientButton(
                             onClick = onShareExport,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp)
+                                .height(46.dp),
+                            shape = buttonShape
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Share,
                                 contentDescription = "Share",
                                 tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "Share Video",
                                 color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = onBackClick,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color(0xFF383C4D))
-                        ) {
-                            Text(
-                                text = "Back to Editor",
-                                color = Color.White,
-                                fontSize = 14.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+
+                        ExportTonalActionButton(
+                            text = "Back to Editor",
+                            textColor = Color(0xFFE5EAF2),
+                            containerColor = tonalSurface,
+                            shape = buttonShape,
+                            onClick = onBackClick
+                        )
                     }
 
                     is ExportState.Failed -> {
                         Text(
-                            text = if (lithographyStatus == LithographyStatus.CANCELLED) "Export Cancelled" else "Export Failed",
-                            color = Color.White,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
                             text = uiState.exportErrorMessage ?: "Export was stopped. Try again.",
-                            color = Color(0xFFFF6961),
-                            fontSize = 13.sp,
+                            color = Color(0xFFF26D6D),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Normal,
                             textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp)
                         )
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
 
                         FlowCutGradientButton(
                             onClick = onRetryExport,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp)
+                                .height(46.dp),
+                            shape = buttonShape
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "Retry",
                                 tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "Retry Export",
                                 color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = onBackClick,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color(0xFF383C4D))
-                        ) {
-                            Text(
-                                text = "Back to Editor",
-                                color = Color.White,
-                                fontSize = 14.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+
+                        ExportTonalActionButton(
+                            text = "Back to Editor",
+                            textColor = Color(0xFFE5EAF2),
+                            containerColor = tonalSurface,
+                            shape = buttonShape,
+                            onClick = onBackClick
+                        )
                     }
 
                     else -> {
-                        OutlinedButton(
-                            onClick = onBackClick,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color(0xFF383C4D))
-                        ) {
-                            Text(
-                                text = "Back to Editor",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                        ExportTonalActionButton(
+                            text = "Back to Editor",
+                            textColor = Color(0xFFE5EAF2),
+                            containerColor = tonalSurface,
+                            shape = buttonShape,
+                            onClick = onBackClick
+                        )
                     }
                 }
             }
@@ -762,22 +711,23 @@ fun ExportScreen(
         if (showCancelConfirmDialog) {
             AlertDialog(
                 onDismissRequest = { showCancelConfirmDialog = false },
+                shape = RoundedCornerShape(6.dp),
                 title = {
                     Text(
                         text = "Cancel Export?",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                        color = Color(0xFFF3F6FA),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 },
                 text = {
                     Text(
-                        text = "Your video is still exporting. Do you want to stop exporting and return to the editor?",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 14.sp
+                        text = "Your video is still exporting. Stop exporting and return to the editor?",
+                        color = Color(0xFFB4BDCB),
+                        fontSize = 13.5.sp
                     )
                 },
-                containerColor = Color(0xFF1C1E28),
+                containerColor = Color(0xFF141720),
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -788,8 +738,8 @@ fun ExportScreen(
                     ) {
                         Text(
                             text = "Cancel Export",
-                            color = PINK_RED_ACCENT,
-                            fontWeight = FontWeight.Bold
+                            color = Color(0xFFEF5350),
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 },
@@ -801,12 +751,38 @@ fun ExportScreen(
                     ) {
                         Text(
                             text = "Continue",
-                            color = Color.White.copy(alpha = 0.7f),
+                            color = Color(0xFF9EA8B8),
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun ExportTonalActionButton(
+    text: String,
+    textColor: Color,
+    containerColor: Color,
+    shape: RoundedCornerShape,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(shape)
+            .background(containerColor, shape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = textColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }

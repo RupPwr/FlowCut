@@ -147,11 +147,13 @@ class LithographyExportAnimTest {
     }
 
     @Test
-    fun scanningBeamController_targetsMultipleDistinctLocationsWithinWafer_andPowersDownOnStop() {
+    fun scanningBeamController_defaultsToSingleBeam_targetsRandomLocationsWithinWafer_andPowersDownOnStop() {
         val reveal = RandomPixelRevealEngine(gridSize = 36, seed = 777L)
-        val controller = ScanningBeamController(beamCount = 3)
+        val controller = ScanningBeamController()
 
-        // Advance progress & step beams
+        assertEquals("Default scanning controller must emit strictly one beam", 1, controller.beams.size)
+
+        // Advance progress & step single beam rapidly
         val newlyExposed = reveal.updateForProgress(0.30f, nowSec = 0.2f)
         repeat(30) {
             controller.step(
@@ -162,17 +164,26 @@ class LithographyExportAnimTest {
             )
         }
 
-        // All beams must remain strictly inside the circular silicon wafer and have active intensity
-        for (beam in controller.beams) {
-            val rSq = beam.currentX * beam.currentX + beam.currentY * beam.currentY
-            assertTrue("Beam ${beam.index} escaped wafer boundary (rSq=$rSq)", rSq <= 1.0f)
-            assertTrue("Beam ${beam.index} should be active during scanning", beam.intensity > 0.5f)
-        }
+        val beam = controller.beams[0]
+        val rSq = beam.currentX * beam.currentX + beam.currentY * beam.currentY
+        assertTrue("Single beam escaped wafer boundary (rSq=$rSq)", rSq <= 1.0f)
+        assertTrue("Single beam should be active during scanning", beam.intensity > 0.5f)
+        assertTrue("Single beam should perform rapid hops", beam.hopCount >= 10)
 
         // Power down cleanly when stopped
         controller.step(deltaSec = 0.016f, beamPower = 0f, newlyRevealedCount = 0, revealEngine = reveal)
-        for (beam in controller.beams) {
-            assertEquals("Beam ${beam.index} intensity must drop to 0 when powered off", 0f, beam.intensity, 0.0001f)
-        }
+        assertEquals("Single beam intensity must drop to 0 when powered off", 0f, beam.intensity, 0.0001f)
+    }
+
+    @Test
+    fun lithographySceneGeometry_centersSingleNozzleDirectlyAboveWaferInsideBounds() {
+        val geom = LithographySceneGeometry()
+        geom.update(1080f, 1200f)
+
+        assertEquals(540f, geom.waferCenterX, 0.5f)
+        assertEquals(540f, geom.apertureCenterX, 0.5f)
+        assertTrue("Nozzle must sit clearly above wafer top rim", geom.apertureOriginY < geom.waferCenterY - geom.waferRy)
+        assertTrue("Wafer chuck must remain inside machine horizontal span", geom.chuckRx < geom.machineWidth * 0.40f)
+        assertTrue("Machine must fit inside canvas width", geom.machineLeft >= 0f && geom.machineLeft + geom.machineWidth <= geom.width)
     }
 }
