@@ -122,6 +122,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -762,6 +763,7 @@ fun EditorScreen(
     var isOverlayAdjustSheetVisible by remember { mutableStateOf(false) }
     var isAutoCaptionsSheetVisible by remember { mutableStateOf(false) }
     var isAspectRatioSheetVisible by remember { mutableStateOf(false) }
+    val clipCropSheet = remember { ClipCropSheetState() }
 
     LaunchedEffect(Unit) {
         val fonts = withContext(Dispatchers.IO) {
@@ -1059,6 +1061,7 @@ fun EditorScreen(
             isOverlayAdjustSheetVisible = false
             isAutoCaptionsSheetVisible = false
             isAspectRatioSheetVisible = false
+            clipCropSheet.dismiss()
             isTrimSheetVisible = true
         } else {
             Toast.makeText(context, "No clips in project", Toast.LENGTH_SHORT).show()
@@ -1093,6 +1096,7 @@ fun EditorScreen(
                 isAdjustSheetVisible = false
                 isBackgroundSheetVisible = false
                 isOpacitySheetVisible = false
+                clipCropSheet.dismiss()
                 isSpeedSheetVisible = true
             }
         } else {
@@ -1410,6 +1414,7 @@ fun EditorScreen(
                     filterEffectSheets.dismissAll()
                     isOverlayAdjustSheetVisible = false
                     isAutoCaptionsSheetVisible = false
+                    clipCropSheet.dismiss()
 
                     resolvedViewModel?.startAspectRatioEditing()
                     isAspectRatioSheetVisible = true
@@ -2037,6 +2042,25 @@ fun EditorScreen(
                     }
                 },
                 onTrimClick = handleOpenTrim,
+                onCropClick = {
+                    if (selectedClipIndex != null && selectedClipIndex in 0 until timeline.project.clips.size) {
+                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                            playbackController.pause()
+                            frameDriver.wake()
+                            onPlaybackStateChange(false)
+                        }
+                        isTrimSheetVisible = false
+                        isVolumeSheetVisible = false
+                        isSpeedSheetVisible = false
+                        isAdjustSheetVisible = false
+                        isBackgroundSheetVisible = false
+                        isOpacitySheetVisible = false
+                        isAspectRatioSheetVisible = false
+                        filterEffectSheets.dismissAll()
+                        resolvedViewModel?.startAspectRatioEditing()
+                        clipCropSheet.open()
+                    }
+                },
                 onVolumeClick = {
                     if (isAudioItemSelected || (isPipItemSelected && isPipVideo)) {
                         isAudioVolumeSheetVisible = true
@@ -2046,6 +2070,7 @@ fun EditorScreen(
                         isSpeedSheetVisible = false
                         isTrimSheetVisible = false
                         isOpacitySheetVisible = false
+                        clipCropSheet.dismiss()
                         isVolumeSheetVisible = true
                     }
                 },
@@ -2084,6 +2109,7 @@ fun EditorScreen(
                         isBackgroundSheetVisible = false
                         isTrimSheetVisible = false
                         isOpacitySheetVisible = false
+                        clipCropSheet.dismiss()
                         isAdjustSheetVisible = true
                     }
                 },
@@ -2098,6 +2124,7 @@ fun EditorScreen(
                     isAdjustSheetVisible = false
                     isTrimSheetVisible = false
                     isOpacitySheetVisible = false
+                    clipCropSheet.dismiss()
                     isBackgroundSheetVisible = true
                 },
                 onRotateClick = onRotateClip ?: {
@@ -2162,6 +2189,7 @@ fun EditorScreen(
                         isAdjustSheetVisible = false
                         isBackgroundSheetVisible = false
                         isTrimSheetVisible = false
+                        clipCropSheet.dismiss()
                         isOpacitySheetVisible = true
                     }
                 },
@@ -2424,246 +2452,32 @@ fun EditorScreen(
             onCloseExportSheet = onCloseExportSheet
         )
 
-        // Trim BottomSheet / Panel for selected clip OR global timeline trim
-        if (isTrimSheetVisible) {
-            val activeTrimIndex = trimTargetClipIndex
-            TrimSheet(
-                clipIndex = activeTrimIndex,
-                snapshotHolder = snapshotHolder,
-                previewRenderer = previewRenderer,
-                frameDriver = frameDriver,
-                getClipNaturalDurationUs = { k ->
-                    resolvedViewModel?.getClipNaturalDurationUs(k)
-                        ?: run {
-                            val clip = snapshotHolder.current.project.clips.getOrNull(k)
-                            clip?.let { c ->
-                                try {
-                                    val file = java.io.File(c.path)
-                                    if (file.exists()) {
-                                        val retriever = android.media.MediaMetadataRetriever()
-                                        retriever.setDataSource(file.absolutePath)
-                                        val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                        retriever.release()
-                                        durStr?.toLongOrNull()?.let { msToUs(it) } ?: msToUs(c.durationMs)
-                                    } else msToUs(c.durationMs)
-                                } catch (_: Exception) {
-                                    msToUs(c.durationMs)
-                                }
-                            } ?: 0L
-                        }
-                },
-                onCommitTrim = { k, inUs, outUs ->
-                    val vm = resolvedViewModel
-                    if (vm != null) {
-                        vm.commitClipTrim(k, inUs, outUs)
-                        val updatedSnapshot = vm.getSnapshot()
-                        val updatedDurMs = updatedSnapshot.project.clips.getOrNull(k)?.durationMs
-                            ?: usToMs((outUs - inUs).coerceAtLeast(0L))
-                        onCommitTrim(k, inUs, outUs, updatedDurMs)
-                        snapshotHolder.current = updatedSnapshot
-                        val newTotalUs = msToUs(updatedSnapshot.totalMs)
-                        val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, newTotalUs)
-                        playbackController.seekTo(clampedPlayheadUs)
-                        onPlayheadUpdate(usToMs(clampedPlayheadUs))
-                    } else {
-                        val fallbackDurMs = usToMs((outUs - inUs).coerceAtLeast(0L))
-                        onCommitTrim(k, inUs, outUs, fallbackDurMs)
-                    }
-                    previewRenderer.requestAccurateSeek()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onCommitGlobalTrim = { startUs, endUs ->
-                    val vm = resolvedViewModel
-                    if (vm != null) {
-                        vm.onPlayheadUpdate(usToMs(playbackController.playhead.timeUs))
-                        val committed = vm.commitGlobalTimelineTrim(startUs, endUs)
-                        val updatedSnapshot = vm.getSnapshot()
-                        snapshotHolder.current = updatedSnapshot
-                        if (committed) {
-                            val newTotalUs = msToUs(updatedSnapshot.totalMs)
-                            val targetPlayheadUs = msToUs(vm.uiState.value.currentMs).coerceIn(0L, newTotalUs)
-                            playbackController.seekTo(targetPlayheadUs)
-                            onPlayheadUpdate(usToMs(targetPlayheadUs))
-                        }
-                    }
-                    previewRenderer.requestAccurateSeek()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onDismiss = {
-                    isTrimSheetVisible = false
-                }
-            )
-        }
-
-        // Volume BottomSheet (0% to 200%) for selected clip
-        if (isVolumeSheetVisible && selectedClipIndex != null) {
-            VolumeSheet(
-                clipIndex = selectedClipIndex,
-                snapshotHolder = snapshotHolder,
-                getClipVolume = { id -> resolvedViewModel?.getClipVolume(id) ?: 1.0f },
-                getPreMuteVolume = { id -> resolvedViewModel?.getPreMuteVolume(id) ?: 1.0f },
-                onSetLiveVolume = { id, vol -> ClipAudioContributor.setClipVolume(id, vol) },
-                onCommitSingleVolume = { idx, vol -> resolvedViewModel?.commitClipVolume(idx, vol) },
-                onCommitApplyAllVolume = { vol -> resolvedViewModel?.commitApplyVolumeToAll(vol) },
-                onDismiss = { isVolumeSheetVisible = false }
-            )
-        }
-
-        // Speed BottomSheet (0.2x to 4.0x) for selected clip
-        if (isSpeedSheetVisible && selectedClipIndex != null) {
-            val currentProject = vmUiState?.project ?: com.flowcut.app.model.Project()
-            val initialProject = remember(selectedClipIndex) { currentProject }
-            val initialTimeMaps = remember(selectedClipIndex) { HashMap(resolvedViewModel?.clipTimeMaps ?: emptyMap()) }
-
-            SpeedSheet(
-                clipIndex = selectedClipIndex,
-                snapshotHolder = snapshotHolder,
-                previewRenderer = previewRenderer,
-                onWakeFrameDriver = { frameDriver.wake() },
-                getClipSpeed = { id -> resolvedViewModel?.getClipSpeed(id) ?: 1.0f },
-                getMaxSpeedForClip = { k -> resolvedViewModel?.getMaxSpeedForClip(k) ?: 4.0f },
-                onSetLiveSpeed = { k, spd ->
-                    resolvedViewModel?.setLiveClipSpeed(k, spd)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                    }
-                },
-                onCommitSingleSpeed = { k, spd, initProj, initMaps ->
-                    resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
-                    }
-                },
-                onCommitApplyAllSpeed = { spd, initProj, initMaps ->
-                    resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
-                    }
-                },
-                onRevertSpeed = { initProj, initMaps ->
-                    resolvedViewModel?.revertSpeedEdit(initProj, initMaps)
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
-                    }
-                },
-                initialProject = initialProject,
-                initialTimeMaps = initialTimeMaps,
-                onDismiss = { isSpeedSheetVisible = false }
-            )
-        }
-
-        // Color Adjust BottomSheet (CapCut/VN style) for selected clip
-        if (isAdjustSheetVisible && selectedClipIndex != null) {
-            AdjustSheet(
-                clipIndex = selectedClipIndex,
-                snapshotHolder = snapshotHolder,
-                previewRenderer = previewRenderer,
-                onWakeFrameDriver = { frameDriver.wake() },
-                getClipColorAdjust = { id -> resolvedViewModel?.getClipColorAdjust(id) ?: ClipColorAdjust.DEFAULT },
-                onCommitSingleAdjust = { idx, adj ->
-                    resolvedViewModel?.commitClipColorAdjust(idx, adj)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onCommitApplyAllAdjust = { adj ->
-                    resolvedViewModel?.commitApplyColorAdjustToAll(adj)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onDismiss = { isAdjustSheetVisible = false }
-            )
-        }
-
-        // Canvas Background BottomSheet (CapCut/VN style) for selected clip
-        if (isBackgroundSheetVisible && selectedClipIndex != null) {
-            BackgroundSheet(
-                clipIndex = selectedClipIndex,
-                snapshotHolder = snapshotHolder,
-                previewRenderer = previewRenderer,
-                onWakeFrameDriver = { frameDriver.wake() },
-                getClipBackground = { id -> resolvedViewModel?.getClipBackground(id) ?: ClipBackground.DEFAULT },
-                onCommitSingleBackground = { idx, bg ->
-                    resolvedViewModel?.commitClipBackground(idx, bg)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onCommitApplyAllBackground = { bg ->
-                    resolvedViewModel?.commitApplyBackgroundToAll(bg)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onDismiss = { isBackgroundSheetVisible = false }
-            )
-        }
-
-        // Filter Picker, Filter Adjustment, Effect Picker & Effect Adjustment BottomSheets
-        FilterAndEffectSheetsHost(
-            state = filterEffectSheets,
-            playheadUs = playbackController.playhead.timeUs,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() }
-        )
-
-        // Main Clip Layer Long-Press Reorder BottomSheet
-        ClipReorderSheetHost(
-            state = clipReorderSheet,
-            clips = timeline.project.clips,
-            resolvedViewModel = resolvedViewModel,
+        // Main Clip Action BottomSheets (Trim, Volume, Speed, Adjust, Background, Opacity)
+        ClipActionSheetsHost(
+            isTrimSheetVisible = isTrimSheetVisible,
+            trimTargetClipIndex = trimTargetClipIndex,
+            isVolumeSheetVisible = isVolumeSheetVisible,
+            isSpeedSheetVisible = isSpeedSheetVisible,
+            isAdjustSheetVisible = isAdjustSheetVisible,
+            isBackgroundSheetVisible = isBackgroundSheetVisible,
+            isOpacitySheetVisible = isOpacitySheetVisible,
+            selectedClipIndex = selectedClipIndex,
+            currentProject = vmUiState?.project ?: com.flowcut.app.model.Project(),
             snapshotHolder = snapshotHolder,
             playbackController = playbackController,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onSeek = onPlayheadUpdate,
-            onSelectClip = onSelectClip
-        )
-
-        // PIP Advanced GPU Tools BottomSheets (Phase 7: Mask, Crop, Cutout)
-        PipAdvancedSheetsHost(
-            isMaskVisible = isPipMaskSheetVisible,
-            isCropVisible = isPipCropSheetVisible,
-            isCutoutVisible = isPipCutoutSheetVisible,
-            selectedOverlayId = vmUiState?.selectedOverlayId,
+            frameDriver = frameDriver,
             resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onDismissMask = { isPipMaskSheetVisible = false },
-            onDismissCrop = { isPipCropSheetVisible = false },
-            onDismissCutout = { isPipCutoutSheetVisible = false }
+            onCommitTrim = onCommitTrim,
+            onPlayheadUpdate = onPlayheadUpdate,
+            triggerApplyToAllPill = triggerApplyToAllPill,
+            onDismissTrim = { isTrimSheetVisible = false },
+            onDismissVolume = { isVolumeSheetVisible = false },
+            onDismissSpeed = { isSpeedSheetVisible = false },
+            onDismissAdjust = { isAdjustSheetVisible = false },
+            onDismissBackground = { isBackgroundSheetVisible = false },
+            onDismissOpacity = { isOpacitySheetVisible = false }
         )
-
-        // Opacity BottomSheet (0% to 100%) for selected clip
-        if (isOpacitySheetVisible && selectedClipIndex != null) {
-            OpacitySheet(
-                clipIndex = selectedClipIndex,
-                snapshotHolder = snapshotHolder,
-                getClipOpacity = { id ->
-                    resolvedViewModel?.getClipOpacity(id) ?: PreviewRenderer.getClipOpacity(id)
-                },
-                onSetLiveOpacity = { id, opacity ->
-                    resolvedViewModel?.setClipOpacityLive(id, opacity)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onCommitSingleOpacity = { idx, opacity ->
-                    resolvedViewModel?.commitClipOpacity(idx, opacity)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onCommitApplyAllOpacity = { opacity ->
-                    resolvedViewModel?.applyOpacityToAll(opacity)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    triggerApplyToAllPill()
-                },
-                onDismiss = { isOpacitySheetVisible = false }
-            )
-        }
 
         // Opacity BottomSheet for selected overlay item
         OverlayOpacitySheetHost(
@@ -2677,41 +2491,28 @@ fun EditorScreen(
         )
 
         // Aspect Ratio BottomSheet
-        if (isAspectRatioSheetVisible) {
-            val currentMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode
-            AspectRatioSheet(
-                activeRatio = currentMode,
-                onRatioChanged = { mode ->
-                    resolvedViewModel?.setAspectRatioLive(mode)
-                    previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onDone = { mode ->
-                    resolvedViewModel?.commitAspectRatio(mode)
-                    previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAspectRatioSheetVisible = false
-                },
-                onCancel = {
-                    resolvedViewModel?.cancelAspectRatio()
-                    val restored = resolvedViewModel?.uiState?.value?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode
-                    previewRenderer.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAspectRatioSheetVisible = false
-                },
-                onDismiss = {
-                    resolvedViewModel?.cancelAspectRatio()
-                    val restored = resolvedViewModel?.uiState?.value?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode
-                    previewRenderer.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAspectRatioSheetVisible = false
-                }
-            )
-        }
+        AspectRatioSheetHost(
+            isVisible = isAspectRatioSheetVisible,
+            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
+            timeline = timeline,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onDismiss = { isAspectRatioSheetVisible = false }
+        )
+
+        // Main Clip Crop & Rotation Ruler BottomSheet
+        ClipCropSheetHost(
+            state = clipCropSheet,
+            selectedClipIndex = selectedClipIndex,
+            timeline = timeline,
+            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            snapshotHolder = snapshotHolder,
+            useNewCore = USE_NEW_CORE,
+            onWakeFrameDriver = { frameDriver.wake() }
+        )
 
         // Text & Sticker BottomSheets (Phase 3 Typography Suite)
         TextAndStickerSheetsHost(
@@ -5386,24 +5187,14 @@ private fun PreviewClipTransformOverlay(
                         }
                     }
 
-                    // Rotation / Scale Badge
+                    // Rotation / Scale live readout (cardless)
                     if (guideBadgeText != null) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xCC000000),
-                            border = BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.6f)),
+                        PreviewTransformReadout(
+                            text = guideBadgeText!!,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(top = 12.dp)
-                        ) {
-                            Text(
-                                text = guideBadgeText!!,
-                                color = Color(0xFF00E5FF),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                                .padding(top = 10.dp)
+                        )
                     }
                 }
             }
@@ -6211,24 +6002,14 @@ private fun PreviewOverlayTransformBox(
                         }
                     }
 
-                    // Snapping Info Badge
+                    // Snapping / Transform live readout (cardless)
                     if (guideBadgeText != null) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xCC141414),
-                            border = BorderStroke(1.dp, Color(0xFF00E5FF).copy(alpha = 0.6f)),
+                        PreviewTransformReadout(
+                            text = guideBadgeText!!,
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(top = 12.dp)
-                        ) {
-                            Text(
-                                text = guideBadgeText!!,
-                                color = Color(0xFF00E5FF),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                                .padding(top = 10.dp)
+                        )
                     }
                 }
             }
@@ -6279,5 +6060,342 @@ private fun PreviewApplyToAllButton(
         }
     }
 }
+
+@Composable
+private fun AspectRatioSheetHost(
+    isVisible: Boolean,
+    activeRatioMode: AspectRatioMode,
+    timeline: ProgramTimeline,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: PreviewRenderer,
+    onWakeFrameDriver: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (!isVisible) return
+    val handleCancel = {
+        resolvedViewModel?.cancelAspectRatio()
+        val restored = resolvedViewModel?.uiState?.value?.aspectRatioMode
+            ?: PreviewRenderer.currentAspectRatioMode
+        previewRenderer.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
+        previewRenderer.requestRender()
+        onWakeFrameDriver()
+        onDismiss()
+    }
+    AspectRatioSheet(
+        activeRatio = activeRatioMode,
+        onRatioChanged = { mode ->
+            resolvedViewModel?.setAspectRatioLive(mode)
+            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        },
+        onDone = { mode ->
+            resolvedViewModel?.commitAspectRatio(mode)
+            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+            onDismiss()
+        },
+        onCancel = handleCancel,
+        onDismiss = handleCancel
+    )
+}
+
+/**
+ * Minimal, compact, cardless live transform readout floating over the top-center of the preview.
+ * Uses crisp tabular monospace typography with a tight high-contrast dark shadow so rotation angles
+ * and scale percentages remain effortlessly legible over any footage without a background card.
+ */
+@Composable
+private fun PreviewTransformReadout(
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    val readoutStyle = TextStyle(
+        color = Color.White,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontFamily = FontFamily.Monospace,
+        fontFeatureSettings = "tnum",
+        letterSpacing = 0.3.sp,
+        shadow = Shadow(
+            color = Color(0xEC000000),
+            offset = Offset(0f, 1.5f),
+            blurRadius = 6f
+        )
+    )
+    val separatorStyle = TextStyle(
+        color = Color.White.copy(alpha = 0.62f),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        fontFamily = FontFamily.Monospace,
+        shadow = Shadow(
+            color = Color(0xEC000000),
+            offset = Offset(0f, 1.5f),
+            blurRadius = 6f
+        )
+    )
+
+    val parts = text.split("•")
+    if (parts.size > 1) {
+        Row(
+            modifier = modifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            parts.forEachIndexed { index, rawPart ->
+                if (index > 0) {
+                    Text(
+                        text = "·",
+                        style = separatorStyle,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    text = rawPart.trim(),
+                    style = readoutStyle,
+                    maxLines = 1
+                )
+            }
+        }
+    } else {
+        Text(
+            text = text,
+            style = readoutStyle,
+            maxLines = 1,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun ClipActionSheetsHost(
+    isTrimSheetVisible: Boolean,
+    trimTargetClipIndex: Int,
+    isVolumeSheetVisible: Boolean,
+    isSpeedSheetVisible: Boolean,
+    isAdjustSheetVisible: Boolean,
+    isBackgroundSheetVisible: Boolean,
+    isOpacitySheetVisible: Boolean,
+    selectedClipIndex: Int?,
+    currentProject: com.flowcut.app.model.Project,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: com.flowcut.app.core.playback.PlaybackController,
+    previewRenderer: com.flowcut.app.engine.PreviewRenderer,
+    frameDriver: com.flowcut.app.engine.FrameDriver,
+    resolvedViewModel: EditorViewModel?,
+    onCommitTrim: (clipIndex: Int, inUs: Long, outUs: Long, newDurationMs: Long) -> Unit,
+    onPlayheadUpdate: (Long) -> Unit,
+    triggerApplyToAllPill: () -> Unit,
+    onDismissTrim: () -> Unit,
+    onDismissVolume: () -> Unit,
+    onDismissSpeed: () -> Unit,
+    onDismissAdjust: () -> Unit,
+    onDismissBackground: () -> Unit,
+    onDismissOpacity: () -> Unit
+) {
+    // Trim BottomSheet / Panel for selected clip OR global timeline trim
+    if (isTrimSheetVisible) {
+        TrimSheet(
+            clipIndex = trimTargetClipIndex,
+            snapshotHolder = snapshotHolder,
+            previewRenderer = previewRenderer,
+            frameDriver = frameDriver,
+            getClipNaturalDurationUs = { k ->
+                resolvedViewModel?.getClipNaturalDurationUs(k)
+                    ?: run {
+                        val clip = snapshotHolder.current.project.clips.getOrNull(k)
+                        clip?.let { c ->
+                            try {
+                                val file = java.io.File(c.path)
+                                if (file.exists()) {
+                                    val retriever = android.media.MediaMetadataRetriever()
+                                    retriever.setDataSource(file.absolutePath)
+                                    val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    retriever.release()
+                                    durStr?.toLongOrNull()?.let { msToUs(it) } ?: msToUs(c.durationMs)
+                                } else msToUs(c.durationMs)
+                            } catch (_: Exception) {
+                                msToUs(c.durationMs)
+                            }
+                        } ?: 0L
+                    }
+            },
+            onCommitTrim = { k, inUs, outUs ->
+                val vm = resolvedViewModel
+                if (vm != null) {
+                    vm.commitClipTrim(k, inUs, outUs)
+                    val updatedSnapshot = vm.getSnapshot()
+                    val updatedDurMs = updatedSnapshot.project.clips.getOrNull(k)?.durationMs
+                        ?: usToMs((outUs - inUs).coerceAtLeast(0L))
+                    onCommitTrim(k, inUs, outUs, updatedDurMs)
+                    snapshotHolder.current = updatedSnapshot
+                    val newTotalUs = msToUs(updatedSnapshot.totalMs)
+                    val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, newTotalUs)
+                    playbackController.seekTo(clampedPlayheadUs)
+                    onPlayheadUpdate(usToMs(clampedPlayheadUs))
+                } else {
+                    val fallbackDurMs = usToMs((outUs - inUs).coerceAtLeast(0L))
+                    onCommitTrim(k, inUs, outUs, fallbackDurMs)
+                }
+                previewRenderer.requestAccurateSeek()
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitGlobalTrim = { startUs, endUs ->
+                val vm = resolvedViewModel
+                if (vm != null) {
+                    vm.onPlayheadUpdate(usToMs(playbackController.playhead.timeUs))
+                    val committed = vm.commitGlobalTimelineTrim(startUs, endUs)
+                    val updatedSnapshot = vm.getSnapshot()
+                    snapshotHolder.current = updatedSnapshot
+                    if (committed) {
+                        val newTotalUs = msToUs(updatedSnapshot.totalMs)
+                        val targetPlayheadUs = msToUs(vm.uiState.value.currentMs).coerceIn(0L, newTotalUs)
+                        playbackController.seekTo(targetPlayheadUs)
+                        onPlayheadUpdate(usToMs(targetPlayheadUs))
+                    }
+                }
+                previewRenderer.requestAccurateSeek()
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onDismiss = onDismissTrim
+        )
+    }
+
+    // Volume BottomSheet (0% to 200%) for selected clip
+    if (isVolumeSheetVisible && selectedClipIndex != null) {
+        VolumeSheet(
+            clipIndex = selectedClipIndex,
+            snapshotHolder = snapshotHolder,
+            getClipVolume = { id -> resolvedViewModel?.getClipVolume(id) ?: 1.0f },
+            getPreMuteVolume = { id -> resolvedViewModel?.getPreMuteVolume(id) ?: 1.0f },
+            onSetLiveVolume = { id, vol -> ClipAudioContributor.setClipVolume(id, vol) },
+            onCommitSingleVolume = { idx, vol -> resolvedViewModel?.commitClipVolume(idx, vol) },
+            onCommitApplyAllVolume = { vol -> resolvedViewModel?.commitApplyVolumeToAll(vol) },
+            onDismiss = onDismissVolume
+        )
+    }
+
+    // Speed BottomSheet (0.2x to 4.0x) for selected clip
+    if (isSpeedSheetVisible && selectedClipIndex != null) {
+        val initialProject = remember(selectedClipIndex) { currentProject }
+        val initialTimeMaps = remember(selectedClipIndex) { HashMap(resolvedViewModel?.clipTimeMaps ?: emptyMap()) }
+
+        SpeedSheet(
+            clipIndex = selectedClipIndex,
+            snapshotHolder = snapshotHolder,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            getClipSpeed = { id -> resolvedViewModel?.getClipSpeed(id) ?: 1.0f },
+            getMaxSpeedForClip = { k -> resolvedViewModel?.getMaxSpeedForClip(k) ?: 4.0f },
+            onSetLiveSpeed = { k, spd ->
+                resolvedViewModel?.setLiveClipSpeed(k, spd)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                }
+            },
+            onCommitSingleSpeed = { k, spd, initProj, initMaps ->
+                resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                    frameDriver.wake()
+                }
+            },
+            onCommitApplyAllSpeed = { spd, initProj, initMaps ->
+                resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                    frameDriver.wake()
+                }
+            },
+            onRevertSpeed = { initProj, initMaps ->
+                resolvedViewModel?.revertSpeedEdit(initProj, initMaps)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                    frameDriver.wake()
+                }
+            },
+            initialProject = initialProject,
+            initialTimeMaps = initialTimeMaps,
+            onDismiss = onDismissSpeed
+        )
+    }
+
+    // Color Adjust BottomSheet (CapCut/VN style) for selected clip
+    if (isAdjustSheetVisible && selectedClipIndex != null) {
+        AdjustSheet(
+            clipIndex = selectedClipIndex,
+            snapshotHolder = snapshotHolder,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            getClipColorAdjust = { id -> resolvedViewModel?.getClipColorAdjust(id) ?: ClipColorAdjust.DEFAULT },
+            onCommitSingleAdjust = { idx, adj ->
+                resolvedViewModel?.commitClipColorAdjust(idx, adj)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitApplyAllAdjust = { adj ->
+                resolvedViewModel?.commitApplyColorAdjustToAll(adj)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onDismiss = onDismissAdjust
+        )
+    }
+
+    // Canvas Background BottomSheet (CapCut/VN style) for selected clip
+    if (isBackgroundSheetVisible && selectedClipIndex != null) {
+        BackgroundSheet(
+            clipIndex = selectedClipIndex,
+            snapshotHolder = snapshotHolder,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            getClipBackground = { id -> resolvedViewModel?.getClipBackground(id) ?: ClipBackground.DEFAULT },
+            onCommitSingleBackground = { idx, bg ->
+                resolvedViewModel?.commitClipBackground(idx, bg)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitApplyAllBackground = { bg ->
+                resolvedViewModel?.commitApplyBackgroundToAll(bg)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onDismiss = onDismissBackground
+        )
+    }
+
+    // Opacity BottomSheet (0% to 100%) for selected clip
+    if (isOpacitySheetVisible && selectedClipIndex != null) {
+        OpacitySheet(
+            clipIndex = selectedClipIndex,
+            snapshotHolder = snapshotHolder,
+            getClipOpacity = { id ->
+                resolvedViewModel?.getClipOpacity(id) ?: PreviewRenderer.getClipOpacity(id)
+            },
+            onSetLiveOpacity = { id, opacity ->
+                resolvedViewModel?.setClipOpacityLive(id, opacity)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitSingleOpacity = { idx, opacity ->
+                resolvedViewModel?.commitClipOpacity(idx, opacity)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onCommitApplyAllOpacity = { opacity ->
+                resolvedViewModel?.applyOpacityToAll(opacity)
+                previewRenderer.requestRender()
+                frameDriver.wake()
+                triggerApplyToAllPill()
+            },
+            onDismiss = onDismissOpacity
+        )
+    }
+}
+
+
 
 

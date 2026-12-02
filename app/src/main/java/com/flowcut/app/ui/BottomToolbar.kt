@@ -131,6 +131,7 @@ fun BottomToolbar(
     onAddOverlayClick: () -> Unit = {},
     onSplitClick: () -> Unit = {},
     onTrimClick: () -> Unit = {},
+    onCropClick: () -> Unit = {},
     onVolumeClick: () -> Unit = {},
     onSpeedClick: () -> Unit = {},
     onAdjustClick: () -> Unit = {},
@@ -222,6 +223,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onSplitClick = onSplitClick,
                             onTrimClick = onTrimClick,
+                            onCropClick = onCropClick,
                             onVolumeClick = onVolumeClick,
                             onSpeedClick = onSpeedClick,
                             onAdjustClick = onAdjustClick,
@@ -370,6 +372,7 @@ private fun SelectedClipToolbar(
     onClearSelection: () -> Unit,
     onSplitClick: () -> Unit,
     onTrimClick: () -> Unit,
+    onCropClick: () -> Unit,
     onVolumeClick: () -> Unit,
     onSpeedClick: () -> Unit,
     onAdjustClick: () -> Unit,
@@ -472,6 +475,34 @@ private fun SelectedClipToolbar(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "TRIM",
+                            color = colors.textPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Crop Action (Aspect Ratio + Real-Time Rotation Ruler)
+                    Column(
+                        modifier = Modifier
+                            .widthIn(min = 52.dp)
+                            .fillMaxHeight()
+                            .clickable { onCropClick() }
+                            .padding(horizontal = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Crop,
+                            contentDescription = "CROP",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "CROP",
                             color = colors.textPrimary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,

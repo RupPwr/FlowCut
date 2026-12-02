@@ -1355,6 +1355,63 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
+     * Atomically commits both the selected crop [AspectRatioMode] and clip [rotationDeg] from
+     * ClipCropSheet as a single Undo history step, preserving panX/panY/scale/flip/opacity.
+     */
+    fun commitClipCropAndRotation(
+        clipIndex: Int,
+        mode: AspectRatioMode,
+        rotationDeg: Float
+    ) {
+        val currentProject = _uiState.value.project
+        val clip = currentProject.clips.getOrNull(clipIndex)
+        val originalTransform = if (clip != null) {
+            clipTransforms[clip.id] ?: ClipTransform.DEFAULT
+        } else {
+            ClipTransform.DEFAULT
+        }
+        val cleanRotation = if (rotationDeg.isFinite()) rotationDeg else originalTransform.rotationDeg
+        var angleDiff = (cleanRotation - originalTransform.rotationDeg) % 360f
+        if (angleDiff > 180f) angleDiff -= 360f else if (angleDiff < -180f) angleDiff += 360f
+        val ratioChanged = mode != preSheetAspectRatioMode
+        val rotationChanged = clip != null && kotlin.math.abs(angleDiff) >= 0.001f
+
+        if (ratioChanged || rotationChanged) {
+            pushUndoState(
+                projectSnapshot = currentProject,
+                aspectRatioSnapshot = preSheetAspectRatioMode
+            )
+            if (ratioChanged) {
+                isAspectRatioUserLocked = true
+                preSheetAspectRatioMode = mode
+            }
+            if (clip != null && rotationChanged) {
+                val updatedTransform = originalTransform.copy(rotationDeg = cleanRotation)
+                clipTransforms[clip.id] = updatedTransform
+                PreviewRenderer.setClipTransform(clip.id, updatedTransform)
+            }
+            _uiState.update {
+                it.copy(
+                    aspectRatioMode = mode,
+                    canUndo = undoHistory.canUndo,
+                    canRedo = undoHistory.canRedo
+                )
+            }
+            val effective = resolveEffectiveAspect(mode)
+            PreviewRenderer.setAspectRatioMode(mode, currentProject.clips.firstOrNull())
+            PreviewRenderer.setCanvasAspectRatio(effective)
+            updateProject(currentProject, recordUndo = false)
+        } else {
+            val effective = resolveEffectiveAspect(mode)
+            PreviewRenderer.setAspectRatioMode(mode, currentProject.clips.firstOrNull())
+            PreviewRenderer.setCanvasAspectRatio(effective)
+            if (clip != null) {
+                PreviewRenderer.setClipTransform(clip.id, originalTransform)
+            }
+        }
+    }
+
+    /**
      * Imports a custom photo sticker from StickerPickerSheet into Row A / Row B as LayerType.STICKER.
      */
     fun addImageStickerOverlay(
