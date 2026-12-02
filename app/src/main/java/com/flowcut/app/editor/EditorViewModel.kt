@@ -131,6 +131,7 @@ data class EditorUiState(
     val exportedUri: Uri? = null,
     val exportErrorMessage: String? = null,
     val exportFallbackNotice: String? = null,
+    val exportVerifiedSummary: String? = null,
     val exportResolution: Int = 1080,
     val exportFps: Int = 30,
     val exportBitratePreset: Int = 1,
@@ -4337,7 +4338,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 exportState = ExportState.Done,
                                 exportedUri = ExportCoordinator.exportedUri,
-                                exportFallbackNotice = ExportCoordinator.fallbackNotice
+                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
+                                exportVerifiedSummary = ExportCoordinator.lastVerification?.summaryLabel()
                             )
                         }
                     }
@@ -4345,7 +4347,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Failed,
-                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again."
+                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again.",
+                                exportVerifiedSummary = null
                             )
                         }
                     }
@@ -5876,6 +5879,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         bitrateBps: Int = _uiState.value.exportBitrateBps
     ) {
         pause()
+        // Reclaim UI thumbnail & overlay cache memory before export so low-RAM devices have maximum headroom
+        try { ThumbnailService.trimActiveMemory(0) } catch (_: Throwable) {}
+        try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         _uiState.update {
             it.copy(
                 exportResolution = resolution,
@@ -5885,7 +5891,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 currentScreen = AppScreen.EXPORT,
                 exportState = ExportState.Exporting(0f),
                 exportErrorMessage = null,
-                exportFallbackNotice = null
+                exportFallbackNotice = null,
+                exportVerifiedSummary = null
             )
         }
 

@@ -372,12 +372,12 @@ fun ExportConfigSheet(
                 // Calm informational note when device hardware encoder isn't available for this preset
                 if (usesSoftwareFallback) {
                     Text(
-                        text = "Software encoding will be used (may take longer)",
+                        text = "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)",
                         color = Color.White.copy(alpha = 0.56f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Normal,
                         textAlign = TextAlign.Center,
-                        maxLines = 1,
+                        maxLines = 2,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 2.dp)
@@ -612,6 +612,17 @@ fun ExportScreen(
                     }
 
                     is ExportState.Done -> {
+                        val verifiedSummary = uiState.exportVerifiedSummary ?: ExportCoordinator.lastVerification?.summaryLabel()
+                        if (verifiedSummary != null) {
+                            Text(
+                                text = verifiedSummary,
+                                color = Color(0xFF66BB6A),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                         Text(
                             text = "Saved to Movies/FlowCut",
                             color = Color(0xFF9EA8B8),

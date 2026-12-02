@@ -842,14 +842,18 @@ fun EditorScreen(
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        vm.addAudioOverlay(
+                        val createdAudio = vm.addAudioOverlay(
                             mediaPath = cachePath,
                             title = rawName,
                             startUs = playheadUs,
                             durationUs = finalDurUs,
                             audioSubType = 0
                         )
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        if (createdAudio != null) {
+                            vm.selectOverlay(createdAudio.id)
+                        } else {
+                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        }
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     } else {
@@ -902,14 +906,18 @@ fun EditorScreen(
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        vm.addAudioOverlay(
+                        val createdAudio = vm.addAudioOverlay(
                             mediaPath = cachePath,
                             title = "Extracted Audio",
                             startUs = playheadUs,
                             durationUs = finalDurUs,
                             audioSubType = 0
                         )
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        if (createdAudio != null) {
+                            vm.selectOverlay(createdAudio.id)
+                        } else {
+                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        }
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     }
@@ -1015,6 +1023,7 @@ fun EditorScreen(
                     frameDriver.wake()
                     onPlaybackStateChange(false)
                 }
+                isStickerReplaceMode = false
                 isVolumeSheetVisible = false
                 isSpeedSheetVisible = false
                 isAdjustSheetVisible = false
@@ -1022,6 +1031,7 @@ fun EditorScreen(
                 isOpacitySheetVisible = false
                 isTrimSheetVisible = false
                 isTextSheetVisible = false
+                filterEffectSheets.dismissAll()
                 isStickerSheetVisible = true
             }
         }
@@ -1850,6 +1860,25 @@ fun EditorScreen(
             val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem || isMosaicOverlay
             val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
 
+            val dismissNonFilterSheets: () -> Unit = {
+                isVolumeSheetVisible = false
+                isSpeedSheetVisible = false
+                isAdjustSheetVisible = false
+                isBackgroundSheetVisible = false
+                isTrimSheetVisible = false
+                isOpacitySheetVisible = false
+                isPipMaskSheetVisible = false
+                isPipCropSheetVisible = false
+                isPipCutoutSheetVisible = false
+                isOverlayAdjustSheetVisible = false
+                isTextAdjustSheetVisible = false
+                isTextSheetVisible = false
+                isStickerSheetVisible = false
+                isAspectRatioSheetVisible = false
+                isAutoCaptionsSheetVisible = false
+                clipCropSheet.dismiss()
+            }
+
             Box(modifier = Modifier.fillMaxWidth()) {
                 BottomToolbar(
                 isClipSelected = selectedClipIndex != null,
@@ -1876,12 +1905,7 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
+                    dismissNonFilterSheets()
                     openMosaicFromToolbar(
                         state = filterEffectSheets,
                         resolvedViewModel = resolvedViewModel,
@@ -1897,6 +1921,7 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
+                    dismissNonFilterSheets()
                     openMosaicFromToolbar(
                         state = filterEffectSheets,
                         resolvedViewModel = resolvedViewModel,
@@ -1912,7 +1937,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicEdit(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openMosaicEdit(target)
+                    }
                 },
                 onAdjustMosaicClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1920,7 +1954,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openMosaicAdjust(target)
+                    }
                 },
                 onAddStickerClick = {
                     isStickerReplaceMode = false
@@ -1971,8 +2014,38 @@ fun EditorScreen(
                     }
                     isAutoCaptionsSheetVisible = true
                 },
+                onAddFilterOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    openFilterFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = true,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                },
                 onEditFilterOverlayClick = {
-                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterEdit(it) }
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openFilterEdit(target)
+                    }
                 },
                 onAdjustFilterOverlayClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1980,10 +2053,49 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openFilterAdjust(target)
+                    }
+                },
+                onAddEffectOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    openEffectFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = true,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 },
                 onEditEffectOverlayClick = {
-                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectEdit(it) }
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openEffectEdit(target)
+                    }
                 },
                 onAdjustEffectOverlayClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1991,7 +2103,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openEffectAdjust(target)
+                    }
                 },
                 onPipCutoutClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2025,7 +2146,16 @@ fun EditorScreen(
                 },
                 onAddOverlayClick = openOverlayPicker,
                 onAudioClick = {
-                    resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    val playheadUs = playbackController.playhead.timeUs
+                    val audioAtPlayhead = resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.AUDIO &&
+                            playheadUs in it.startUs..it.endUs
+                    }
+                    if (audioAtPlayhead != null) {
+                        resolvedViewModel?.selectOverlay(audioAtPlayhead.id)
+                    } else {
+                        resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                 },
                 onBackToAudioGroup = {
                     resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
@@ -2403,28 +2533,15 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
-                    val curSelId = vmUiState?.selectedOverlayId
-                    val selItem = curLayers.firstOrNull { it.id == curSelId }
-                    val playheadUs = playbackController.playhead.timeUs
-                    val targetItem = if (selItem?.type == com.flowcut.app.engine.LayerType.FILTER) {
-                        selItem
-                    } else {
-                        curLayers.firstOrNull { it.type == com.flowcut.app.engine.LayerType.FILTER && playheadUs in it.startUs..it.endUs }
-                    }
-                    if (targetItem != null) {
-                        resolvedViewModel?.selectOverlay(targetItem.id)
-                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.FILTER)) {
-                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.FILTER), Toast.LENGTH_SHORT).show()
-                        return@BottomToolbar
-                    }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
-                    filterEffectSheets.openFilterForTarget(targetItem)
+                    dismissNonFilterSheets()
+                    openFilterFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = false,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 },
                 onEffectClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2432,28 +2549,15 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
-                    val curSelId = vmUiState?.selectedOverlayId
-                    val selItem = curLayers.firstOrNull { it.id == curSelId }
-                    val playheadUs = playbackController.playhead.timeUs
-                    val targetItem = if (selItem?.type == com.flowcut.app.engine.LayerType.EFFECT) {
-                        selItem
-                    } else {
-                        curLayers.firstOrNull { it.type == com.flowcut.app.engine.LayerType.EFFECT && playheadUs in it.startUs..it.endUs }
-                    }
-                    if (targetItem != null) {
-                        resolvedViewModel?.selectOverlay(targetItem.id)
-                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.EFFECT)) {
-                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.EFFECT), Toast.LENGTH_SHORT).show()
-                        return@BottomToolbar
-                    }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
-                    filterEffectSheets.openEffectForTarget(targetItem)
+                    dismissNonFilterSheets()
+                    openEffectFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = false,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 }
             )
             TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
@@ -2601,6 +2705,42 @@ fun EditorScreen(
             onDismissAutoCaptions = { isAutoCaptionsSheetVisible = false }
         )
 
+        // Filter, Effect, and Mosaic Picker + Intensity Adjustment BottomSheets
+        FilterAndEffectSheetsHost(
+            state = filterEffectSheets,
+            playheadUs = playbackController.playhead.timeUs,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() }
+        )
+
+        // PIP Advanced GPU Tools BottomSheets (Mask, Crop, Cutout)
+        PipAdvancedSheetsHost(
+            isMaskVisible = isPipMaskSheetVisible,
+            isCropVisible = isPipCropSheetVisible,
+            isCutoutVisible = isPipCutoutSheetVisible,
+            selectedOverlayId = vmUiState?.selectedOverlayId,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onDismissMask = { isPipMaskSheetVisible = false },
+            onDismissCrop = { isPipCropSheetVisible = false },
+            onDismissCutout = { isPipCutoutSheetVisible = false }
+        )
+
+        // Main Clip Reorder BottomSheet (long-press drag & drop)
+        ClipReorderSheetHost(
+            state = clipReorderSheet,
+            clips = timeline.project.clips,
+            resolvedViewModel = resolvedViewModel,
+            snapshotHolder = snapshotHolder,
+            playbackController = playbackController,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onSeek = onSeekScrub,
+            onSelectClip = onSelectClip
+        )
+
         // Overlapping Layer Conflict Picker Dialog
         OverlappingLayerConflictDialog(
             conflictItemIds = overlappingConflictItemIds,
@@ -2627,14 +2767,18 @@ fun EditorScreen(
                     val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
                     val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                     val durUs = minOf(5_000_000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = title,
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 0
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioSoundsSheetVisible = false
@@ -2650,14 +2794,18 @@ fun EditorScreen(
                     val vm = resolvedViewModel ?: return@AudioEffectsSheet
                     val playheadUs = playbackController.playhead.timeUs
                     val durUs = (durSec * 1_000_000L).toLong().coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = title,
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 0
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioEffectsSheetVisible = false
@@ -2672,14 +2820,18 @@ fun EditorScreen(
                 onAddRecording = { path, durUs ->
                     val vm = resolvedViewModel ?: return@AudioVoiceRecordSheet
                     val playheadUs = playbackController.playhead.timeUs
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = "Voiceover",
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 1
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioRecordSheetVisible = false

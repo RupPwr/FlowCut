@@ -22,11 +22,11 @@ enum class ExportThermalLevel {
 }
 
 enum class FailureRecoveryAction {
-    /** Do not retry lower encoders (e.g. user cancel, disk full ENOSPC, no clips, storage permission). */
+    /** Do not retry (e.g. user cancel, disk full ENOSPC, no clips, storage permission, output verification mismatch). */
     ABORT_IMMEDIATELY,
-    /** Reclaim memory and skip remaining candidates with >= failed pixel area to recover at lower resolution. */
-    OOM_STEP_DOWN,
-    /** Try the next encoder / codec / fallback candidate in the attempt plan. */
+    /** Reclaim memory and retry at the exact same resolution & FPS using low-memory resource mode. */
+    RETRY_LOW_MEMORY_SAME_SPEC,
+    /** Try the next compatible encoder / codec at the exact same resolution & FPS. */
     TRY_NEXT_CANDIDATE
 }
 
@@ -89,12 +89,15 @@ object ExportDevicePolicy {
 
     /**
      * Builds the initial device-adaptive resource & memory plan for an offline export session.
+     * When [lowMemoryMode] is true, resource caches and buffers are tightened aggressively while
+     * strictly preserving the user-selected output resolution and FPS.
      */
     fun buildRuntimePlan(
         profile: DeviceProfile,
         spec: OutputSpec,
         signals: ExportRuntimeSignals = ExportRuntimeSignals(),
-        isHardwareEncoder: Boolean = true
+        isHardwareEncoder: Boolean = true,
+        lowMemoryMode: Boolean = false
     ): ExportRuntimePlan {
         val tier = resolveEffectiveTier(profile)
         val outSize = spec.size()
@@ -102,7 +105,8 @@ object ExportDevicePolicy {
         val longSide = maxOf(outSize.w, outSize.h)
         val isHighRes = shortSide >= 1440
         val is4k = shortSide >= 2160
-        val isMemoryConstrained = signals.isLowMemory ||
+        val isMemoryConstrained = lowMemoryMode ||
+            signals.isLowMemory ||
             profile.isLowRam ||
             !profile.is64Bit ||
             (signals.availableRamMb in 1L..500L)
@@ -114,6 +118,7 @@ object ExportDevicePolicy {
             Tier.HIGH -> 128
         }
         val overlayTexBudgetMb = when {
+            lowMemoryMode -> 12
             isMemoryConstrained -> (baseTexBudgetMb / 2).coerceIn(16, 48)
             !isHardwareEncoder && is4k -> (baseTexBudgetMb * 3 / 4).coerceAtLeast(24)
             else -> baseTexBudgetMb
@@ -123,21 +128,23 @@ object ExportDevicePolicy {
         // preventing 4x texture RAM spikes on low-RAM / 32-bit Android 11+ devices.
         val idealBakeScale = (shortSide.toFloat() / 1080f).coerceIn(1.0f, 2.0f)
         val textBakeScale = when {
-            tier == Tier.LOW || isMemoryConstrained -> 1.0f
+            lowMemoryMode || tier == Tier.LOW || isMemoryConstrained -> 1.0f
             tier == Tier.MID -> idealBakeScale.coerceAtMost(if (isHardwareEncoder) 1.5f else 1.25f)
             else -> idealBakeScale.coerceAtMost(if (isHardwareEncoder) 2.0f else 1.5f)
         }
 
         // Video PIP decode cap: avoid exhausting MediaMetadataRetriever / RAM on low-end or SW exports
-        val pipTierCap = when (tier) {
-            Tier.LOW -> if (isHardwareEncoder && !isMemoryConstrained) 720 else 640
-            Tier.MID -> if (isHardwareEncoder && !isMemoryConstrained) 1080 else 720
-            Tier.HIGH -> if (isHardwareEncoder) 1440 else 1080
+        val pipTierCap = when {
+            lowMemoryMode -> 480
+            tier == Tier.LOW -> if (isHardwareEncoder && !isMemoryConstrained) 720 else 640
+            tier == Tier.MID -> if (isHardwareEncoder && !isMemoryConstrained) 1080 else 720
+            else -> if (isHardwareEncoder) 1440 else 1080
         }
         val pipMaxDim = minOf(longSide, pipTierCap).coerceIn(480, pipTierCap)
 
         // Audio overlay decoder concurrency cap (keeps MediaCodec audio slots within OS limits)
         val maxAudioOverlayDecoders = when {
+            lowMemoryMode -> 1
             tier == Tier.LOW || isMemoryConstrained -> 2
             tier == Tier.MID -> 4
             else -> 6
@@ -145,6 +152,7 @@ object ExportDevicePolicy {
 
         // Cap pre-muxer pending sample buffer in heap while tracks initialize
         val maxPendingMuxerBytes = when {
+            lowMemoryMode -> 2L * 1024L * 1024L
             tier == Tier.LOW || isMemoryConstrained -> 4L * 1024L * 1024L
             tier == Tier.MID -> 8L * 1024L * 1024L
             else -> 16L * 1024L * 1024L
@@ -152,6 +160,7 @@ object ExportDevicePolicy {
 
         // Periodic cache pruning interval (more frequent on constrained / high-res / SW exports)
         val periodicTrimIntervalFrames = when {
+            lowMemoryMode -> 12
             tier == Tier.LOW || isMemoryConstrained -> 24
             !isHardwareEncoder || is4k -> 45
             tier == Tier.MID -> 60
@@ -166,13 +175,17 @@ object ExportDevicePolicy {
             thermalLevel = signals.thermalLevel
         )
 
-        val copyBufferSizeBytes = if (tier == Tier.LOW || isMemoryConstrained) 32 * 1024 else 64 * 1024
+        val copyBufferSizeBytes = when {
+            lowMemoryMode -> 16 * 1024
+            tier == Tier.LOW || isMemoryConstrained -> 32 * 1024
+            else -> 64 * 1024
+        }
 
-        // AAC audio bitrate: 128 kbps on low-end / power-save mode, 192 kbps on mid/high
-        val audioBitrateBps = if (tier == Tier.LOW || signals.isPowerSaveMode) 128_000 else 192_000
+        // AAC audio bitrate: 128 kbps on low-end / low-memory / power-save mode, 192 kbps on mid/high
+        val audioBitrateBps = if (lowMemoryMode || tier == Tier.LOW || signals.isPowerSaveMode) 128_000 else 192_000
 
-        // Lower worker priority on <= 4-core or LOW-tier devices so system UI never ANRs during export
-        val useLowCpuPriority = (tier == Tier.LOW || profile.cpuCores <= 4 || !isHardwareEncoder)
+        // Lower worker priority on <= 4-core or LOW-tier or SW exports so system UI never ANRs
+        val useLowCpuPriority = (lowMemoryMode || tier == Tier.LOW || profile.cpuCores <= 4 || !isHardwareEncoder)
 
         return ExportRuntimePlan(
             tier = tier,
@@ -192,13 +205,15 @@ object ExportDevicePolicy {
 
     /**
      * Adapts target video bitrate to the device tier & encoder mode while honoring codec bounds.
-     * Prevents low-RAM / software-encoded 2K & 4K exports from stalling or exhausting encoder buffers.
+     * Prevents low-RAM / software-encoded 2K & 4K exports from stalling or exhausting encoder buffers,
+     * while NEVER reducing resolution or FPS.
      */
     fun effectiveBitrateBps(
         profile: DeviceProfile,
         spec: OutputSpec,
         choice: ExportCapabilities.Choice,
-        requestedBps: Int
+        requestedBps: Int,
+        lowMemoryMode: Boolean = false
     ): Int {
         val baseSafe = ExportCapabilities.effectiveBitrateBps(spec, choice, requestedBps)
         val tier = resolveEffectiveTier(profile)
@@ -206,6 +221,7 @@ object ExportDevicePolicy {
         val is2k = minOf(choice.width, choice.height) >= 1440
 
         val tierScale = when {
+            lowMemoryMode -> if (is4k) 0.55f else if (is2k) 0.65f else 0.75f
             choice.hardware -> when (tier) {
                 Tier.LOW -> if (is4k) 0.80f else if (is2k) 0.88f else 1.0f
                 else -> 1.0f
@@ -270,12 +286,15 @@ object ExportDevicePolicy {
 
     /**
      * Classifies an export attempt failure so [ExportCoordinator] avoids pointless retries on
-     * non-recoverable errors (disk full, permission, cancellation) and jumps directly below the
-     * failing pixel area on OutOfMemoryError.
+     * non-recoverable errors (disk full, permission, cancellation, verification mismatch) and
+     * switches to low-memory resource mode at the exact same resolution & FPS on OutOfMemoryError.
      */
     fun classifyFailureAction(error: Throwable): FailureRecoveryAction {
+        if (error is ExportVerificationException) {
+            return FailureRecoveryAction.ABORT_IMMEDIATELY
+        }
         if (error is OutOfMemoryError || error.cause is OutOfMemoryError) {
-            return FailureRecoveryAction.OOM_STEP_DOWN
+            return FailureRecoveryAction.RETRY_LOW_MEMORY_SAME_SPEC
         }
         val msg = error.message.orEmpty()
         return when {
@@ -312,15 +331,15 @@ object ExportDevicePolicy {
         thermalLevel: ExportThermalLevel
     ): Long {
         var timeoutMs = when (tier) {
-            Tier.LOW -> 4500L
-            Tier.MID -> 3500L
-            Tier.HIGH -> 2500L
+            Tier.LOW -> 7500L
+            Tier.MID -> 5000L
+            Tier.HIGH -> 3500L
         }
-        if (!isHardwareEncoder) timeoutMs += 1000L
-        if (isHighRes) timeoutMs += 500L
+        if (!isHardwareEncoder) timeoutMs += 3000L
+        if (isHighRes) timeoutMs += 2000L
         if (thermalLevel == ExportThermalLevel.SEVERE || thermalLevel == ExportThermalLevel.CRITICAL) {
-            timeoutMs += 1000L
+            timeoutMs += 2500L
         }
-        return timeoutMs.coerceIn(2500L, 6500L)
+        return timeoutMs.coerceIn(3500L, 15000L)
     }
 }

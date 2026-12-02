@@ -298,9 +298,11 @@ class ExportEngine(private val context: Context) {
         spec: OutputSpec,
         explicitBitrateBps: Int?,
         allowSoftware: Boolean = true,
+        lowMemoryMode: Boolean = false,
         renderState: ExportRenderState = ExportRenderState.captureFromRenderStateStore(),
         deviceProfile: DeviceProfile? = null,
         onEncoderSelected: (ExportCapabilities.Choice) -> Unit = {},
+        onVerified: (com.flowcut.app.engine.export.ExportVerificationResult) -> Unit = {},
         onProgress: (Float) -> Unit
     ): Uri = withContext(Dispatchers.IO) {
         isCancelled.set(false)
@@ -394,13 +396,22 @@ class ExportEngine(private val context: Context) {
                 }
                 val requestedBps = explicitBitrateBps
                     ?: BitrateTable.videoBps(candidate.width, candidate.height, fps, spec.quality, spec.codec)
-                val safeBps = ExportDevicePolicy.effectiveBitrateBps(profile, spec, candidate, requestedBps)
+                val safeBps = ExportDevicePolicy.effectiveBitrateBps(profile, spec, candidate, requestedBps, lowMemoryMode = lowMemoryMode)
 
-                val formatsToTry = listOf(
-                    ExportCapabilities.buildVideoFormat(spec, candidate, safeBps),
-                    ExportCapabilities.buildCompatibleVideoFormat(spec, candidate, safeBps),
-                    ExportCapabilities.buildMinimalVideoFormat(spec, candidate, safeBps)
-                )
+                val formatsToTry = if (lowMemoryMode) {
+                    listOf(
+                        ExportCapabilities.buildLowMemoryVideoFormat(spec, candidate, safeBps),
+                        ExportCapabilities.buildMinimalVideoFormat(spec, candidate, safeBps),
+                        ExportCapabilities.buildCompatibleVideoFormat(spec, candidate, safeBps)
+                    )
+                } else {
+                    listOf(
+                        ExportCapabilities.buildVideoFormat(spec, candidate, safeBps),
+                        ExportCapabilities.buildCompatibleVideoFormat(spec, candidate, safeBps),
+                        ExportCapabilities.buildMinimalVideoFormat(spec, candidate, safeBps),
+                        ExportCapabilities.buildLowMemoryVideoFormat(spec, candidate, safeBps)
+                    )
+                }
 
                 for (format in formatsToTry) {
                     var codec: MediaCodec? = null
@@ -435,6 +446,7 @@ class ExportEngine(private val context: Context) {
             encoderInputSurface = inputSurface
             val width = choice.width
             val height = choice.height
+            val isHighResExport = minOf(width, height) >= 1440
             val bitrateBps = startedBitrateBps
             onEncoderSelected(choice)
 
@@ -443,7 +455,8 @@ class ExportEngine(private val context: Context) {
                 profile = profile,
                 spec = spec,
                 signals = initialSignals,
-                isHardwareEncoder = choice.hardware
+                isHardwareEncoder = choice.hardware,
+                lowMemoryMode = lowMemoryMode
             )
             if (runtimePlan.useLowCpuPriority) {
                 try {
@@ -745,6 +758,7 @@ class ExportEngine(private val context: Context) {
 
             fun drainVideo(endOfStream: Boolean) {
                 val timeoutUs = if (endOfStream) 10_000L else 0L
+                val maxEosTries = if (!choice.hardware || isHighResExport) 3000 else 1000
                 var triesWithoutOutput = 0
                 while (true) {
                     if (endOfStream && isCancelled.get()) {
@@ -754,7 +768,7 @@ class ExportEngine(private val context: Context) {
                     if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
                         triesWithoutOutput++
-                        if (triesWithoutOutput > 500) break
+                        if (triesWithoutOutput > maxEosTries) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         videoTrackIndex = mux.addTrack(vEnc.outputFormat)
                         checkStartMuxer()
@@ -849,7 +863,6 @@ class ExportEngine(private val context: Context) {
             }
 
             // Step 6: Render frame-by-frame loop with lockstep audio blocks and adaptive thermal/RAM pacing
-            val isHighResExport = minOf(width, height) >= 1440
             var lastPacingCheckMs = SystemClock.uptimeMillis()
             var currentPacing = ExportDevicePolicy.evaluatePacing(
                 profile = profile,
@@ -1101,11 +1114,17 @@ class ExportEngine(private val context: Context) {
                 drawSpec.aspectRatio = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
 
                 val timeSec = (res.tUs.toDouble() / 1_000_000.0).toFloat()
+                val exportTotalUs = totalDurationMs * 1000L
+                val planResolveUs = if (exportTotalUs > 0L && res.tUs >= exportTotalUs) {
+                    (exportTotalUs - 1L).coerceAtLeast(0L)
+                } else {
+                    res.tUs
+                }
                 val resolvedFilter = PreviewRenderer.resolveFilterAndEffectState(
                     clip = clipA,
                     liveOverride = renderState.getLiveFilterOverride(clipA.id),
                     plan = exportPlan,
-                    tUs = res.tUs,
+                    tUs = planResolveUs,
                     activeLayerSet = activeLayerSet
                 )
 
@@ -1143,7 +1162,7 @@ class ExportEngine(private val context: Context) {
 
                 // Overlay compositor hook: explicitly resolve active overlay layers and isolate per-layer failures
                 if (exportPlan.segments.isNotEmpty()) {
-                    exportPlan.resolveAt(res.tUs, activeLayerSet)
+                    exportPlan.resolveAt(planResolveUs, activeLayerSet)
                 } else {
                     activeLayerSet.reset()
                 }
@@ -1242,7 +1261,7 @@ class ExportEngine(private val context: Context) {
                         otc.pruneToBudget()
                     } catch (_: Throwable) {}
                 }
-                if (currentPacing.shouldFlushGpu) {
+                if (currentPacing.shouldFlushGpu || (lowMemoryMode && i > 0 && i % runtimePlan.periodicTrimIntervalFrames == 0)) {
                     try {
                         GLES30.glFinish()
                     } catch (_: Throwable) {}
@@ -1297,6 +1316,20 @@ class ExportEngine(private val context: Context) {
                 error("Export failed: output file is missing or corrupted (${tempFile.length()} bytes)")
             }
 
+            // Step 8b: Verify actual output resolution and FPS strictly match user-selected settings
+            val verification = com.flowcut.app.engine.export.ExportVerifier.verifyFile(
+                file = tempFile,
+                requestedSpec = spec,
+                expectedWidth = width,
+                expectedHeight = height,
+                codecName = choice.codecName,
+                isHardwareEncoded = choice.hardware
+            )
+            if (!verification.passed) {
+                throw com.flowcut.app.engine.export.ExportVerificationException(verification)
+            }
+            onVerified(verification)
+
             // Step 9: Insert into MediaStore and copy finalized MP4 bytes
             val contentResolver = context.contentResolver
             val outputSizeBytes = tempFile.length()
@@ -1306,8 +1339,8 @@ class ExportEngine(private val context: Context) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/FlowCut")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
                 put(MediaStore.Video.Media.DURATION, totalDurationMs)
-                put(MediaStore.Video.Media.WIDTH, width)
-                put(MediaStore.Video.Media.HEIGHT, height)
+                put(MediaStore.Video.Media.WIDTH, verification.actualWidth)
+                put(MediaStore.Video.Media.HEIGHT, verification.actualHeight)
                 put(MediaStore.Video.Media.SIZE, outputSizeBytes)
             }
 

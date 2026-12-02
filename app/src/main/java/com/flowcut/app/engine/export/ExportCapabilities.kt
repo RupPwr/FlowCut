@@ -178,6 +178,23 @@ class ExportCapabilities(
         }
 
         /**
+         * Conservative low-memory format fallback: strictly keeps the exact user-selected
+         * width, height, and FPS while reducing bitrate pressure and keyframe frequency for
+         * constrained hardware/software encoders.
+         */
+        fun buildLowMemoryVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
+            val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val baseSafe = effectiveBitrateBps(spec, c, bps)
+            val reducedBps = clampBitrate(((baseSafe.toLong() * 2L) / 3L).toInt(), c.minBps, c.maxBps)
+            return MediaFormat.createVideoFormat(mime, c.width, c.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, reducedBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            }
+        }
+
+        /**
          * Builds ordered AAC-LC audio encoder formats (48 kHz stereo) with a stripped 128 kbps
          * fallback so Android 11+ OEM audio encoders never fail export initialization.
          */

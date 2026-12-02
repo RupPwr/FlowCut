@@ -210,13 +210,28 @@ class ExportDevicePolicyTest {
     }
 
     @Test
-    fun classifyFailureAction_distinguishesAbortOomAndRetryableErrors() {
+    fun classifyFailureAction_distinguishesAbortLowMemorySameSpecAndRetryableErrors() {
+        val req = OutputSpec(Aspect.R16_9, 2160, 60, Quality.HIGH, OutCodec.AVC)
+        val failedVerification = ExportVerifier.verifyMetrics(
+            requestedSpec = req,
+            expectedWidth = 3840,
+            expectedHeight = 2160,
+            actualWidth = 2560,
+            actualHeight = 1440,
+            actualFps = 30.0,
+            videoSampleCount = 180,
+            fileSizeBytes = 200_000L
+        )
         assertEquals(
-            FailureRecoveryAction.OOM_STEP_DOWN,
+            FailureRecoveryAction.ABORT_IMMEDIATELY,
+            ExportDevicePolicy.classifyFailureAction(ExportVerificationException(failedVerification))
+        )
+        assertEquals(
+            FailureRecoveryAction.RETRY_LOW_MEMORY_SAME_SPEC,
             ExportDevicePolicy.classifyFailureAction(OutOfMemoryError("Failed to allocate 32MB"))
         )
         assertEquals(
-            FailureRecoveryAction.OOM_STEP_DOWN,
+            FailureRecoveryAction.RETRY_LOW_MEMORY_SAME_SPEC,
             ExportDevicePolicy.classifyFailureAction(RuntimeException("Wrapper", OutOfMemoryError()))
         )
         assertEquals(
@@ -235,6 +250,33 @@ class ExportDevicePolicyTest {
             FailureRecoveryAction.TRY_NEXT_CANDIDATE,
             ExportDevicePolicy.classifyFailureAction(IllegalStateException("MediaCodec configure failed"))
         )
+    }
+
+    @Test
+    fun buildRuntimePlan_lowMemoryModeTightensCachesWithoutReducingResolution() {
+        val spec4k60 = OutputSpec(Aspect.R16_9, 2160, 60, Quality.HIGH, OutCodec.AVC)
+        val normalSw = ExportDevicePolicy.buildRuntimePlan(
+            profile = midRangeAndroid13,
+            spec = spec4k60,
+            isHardwareEncoder = false,
+            lowMemoryMode = false
+        )
+        val lowMemSw = ExportDevicePolicy.buildRuntimePlan(
+            profile = midRangeAndroid13,
+            spec = spec4k60,
+            isHardwareEncoder = false,
+            lowMemoryMode = true
+        )
+
+        assertTrue(lowMemSw.isMemoryConstrained)
+        assertEquals(12, lowMemSw.overlayTexBudgetMb)
+        assertEquals(1.0f, lowMemSw.textBakeScale, 0.001f)
+        assertEquals(480, lowMemSw.pipMaxDim)
+        assertEquals(1, lowMemSw.maxAudioOverlayDecoders)
+        assertEquals(12, lowMemSw.periodicTrimIntervalFrames)
+        assertTrue(lowMemSw.overlayTexBudgetMb < normalSw.overlayTexBudgetMb)
+        assertTrue(lowMemSw.maxPendingMuxerBytes < normalSw.maxPendingMuxerBytes)
+        assertTrue(lowMemSw.frameGateTimeoutMs >= 10_000L)
     }
 
     @Test
