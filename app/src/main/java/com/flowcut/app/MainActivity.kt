@@ -389,10 +389,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Non-dismissible blocking import dialog: "Importing 2/3..."
+                // Blocking import dialog with real incremental progress & safe cancellation
                 if (uiState.isImporting) {
                     FlowCutProgressDialog(
-                        title = uiState.importProgressText
+                        title = uiState.importProgressText.ifBlank { "Importing..." },
+                        progress = uiState.importProgressFraction,
+                        onCancel = { viewModel.cancelImport() }
                     )
                 }
             }

@@ -255,7 +255,7 @@ class ExportPipelineAuditTest {
         val clipFreeze = Clip(
             id = "c2",
             path = "/tmp/2.mp4",
-            durationMs = 1000L,
+            durationMs = 1500L,
             width = 1920,
             height = 1080,
             rotation = 0,

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -121,6 +122,8 @@ fun FlowCutCustomDialog(
 fun FlowCutProgressDialog(
     title: String,
     subtitle: String? = null,
+    progress: Float? = null,
+    onCancel: (() -> Unit)? = null,
     onDismissRequest: () -> Unit = {},
     properties: DialogProperties = DialogProperties(
         dismissOnBackPress = false,
@@ -128,23 +131,37 @@ fun FlowCutProgressDialog(
     )
 ) {
     val colors = FlowCutTheme.colors
+    val clampedProgress = progress?.coerceIn(0f, 1f)
     Dialog(
         onDismissRequest = onDismissRequest,
         properties = properties
     ) {
         Column(
             modifier = Modifier
+                .fillMaxWidth()
                 .clip(FlowCutDialogTokens.Shape)
                 .background(FlowCutDialogTokens.ContainerColor, FlowCutDialogTokens.Shape)
-                .padding(horizontal = 28.dp, vertical = 22.dp),
+                .padding(horizontal = 24.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            CircularProgressIndicator(
-                color = colors.accent,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(30.dp)
-            )
+            if (clampedProgress == null) {
+                CircularProgressIndicator(
+                    color = colors.accent,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(30.dp)
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { clampedProgress },
+                    color = colors.accent,
+                    trackColor = FlowCutDialogTokens.InputBorderColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(FlowCutShapes.Control)
+                )
+            }
             Spacer(modifier = Modifier.height(14.dp))
             Text(
                 text = title,
@@ -152,13 +169,31 @@ fun FlowCutProgressDialog(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            if (!subtitle.isNullOrBlank()) {
+            val resolvedSubtitle = when {
+                !subtitle.isNullOrBlank() -> subtitle
+                clampedProgress != null -> "${(clampedProgress * 100f).toInt().coerceIn(0, 100)}%"
+                else -> null
+            }
+            if (!resolvedSubtitle.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = subtitle,
+                    text = resolvedSubtitle,
                     color = FlowCutDialogTokens.BodyColor,
                     fontSize = 12.5.sp
                 )
+            }
+            if (onCancel != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                TextButton(
+                    onClick = onCancel,
+                    shape = FlowCutShapes.Control
+                ) {
+                    Text(
+                        text = "Cancel",
+                        color = FlowCutDialogTokens.DismissTextColor,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
     }

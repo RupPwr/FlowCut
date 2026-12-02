@@ -6,11 +6,7 @@ import android.media.MediaFormat
 import android.os.Build
 
 class ExportCapabilities(
-    private val encoders: List<MediaCodecInfo> = try {
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
-    } catch (_: Throwable) {
-        emptyList()
-    }
+    private val encoders: List<MediaCodecInfo> = discoverEncoders()
 ) {
     data class Choice(
         val codecName: String,
@@ -23,11 +19,24 @@ class ExportCapabilities(
         val supportedProfile: Int = 0,
         val supportedLevel: Int = 0,
         val supportsCbr: Boolean = true,
-        val isCanonicalCodec2: Boolean = false
+        val isCanonicalCodec2: Boolean = false,
+        val encodeRotationDegrees: Int = 0,
+        val displayWidth: Int = width,
+        val displayHeight: Int = height
     )
 
     data class EncoderCandidateInfo(
         val choice: Choice,
+        val sizeSupported: Boolean,
+        val sizeAndRateSupported: Boolean
+    )
+
+    data class OrientationSupportResult(
+        val encodeWidth: Int,
+        val encodeHeight: Int,
+        val displayWidth: Int,
+        val displayHeight: Int,
+        val encodeRotationDegrees: Int,
         val sizeSupported: Boolean,
         val sizeAndRateSupported: Boolean
     )
@@ -76,17 +85,161 @@ class ExportCapabilities(
             return clampBitrate(target, c.minBps, c.maxBps)
         }
 
+        private fun discoverEncoders(): List<MediaCodecInfo> {
+            val seen = LinkedHashSet<String>()
+            val out = mutableListOf<MediaCodecInfo>()
+            fun addFrom(kind: Int) {
+                try {
+                    for (info in MediaCodecList(kind).codecInfos) {
+                        if (info.isEncoder && seen.add(info.name)) {
+                            out.add(info)
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+            addFrom(MediaCodecList.REGULAR_CODECS)
+            addFrom(MediaCodecList.ALL_CODECS)
+            return out
+        }
+
+        private fun floorAlign(value: Int, align: Int): Int {
+            val safeAlign = align.coerceAtLeast(2)
+            return ((value / safeAlign) * safeAlign).coerceAtLeast(safeAlign)
+        }
+
+        /**
+         * Pure-Kotlin orientation & alignment evaluator for hardware and software encoders.
+         *
+         * Handles two real-world OEM quirks that otherwise break 4K 60 FPS export on devices
+         * like Xiaomi / MediaTek:
+         * 1. Portrait 4K (`2160x3840`): many hardware encoders declare `maxWidth=3840, maxHeight=2160`
+         *    (landscape-only silicon). When direct `(2160, 3840)` is rejected, we test landscape
+         *    `(3840, 2160)` and return `encodeRotationDegrees = 90` (paired with `muxer.setOrientationHint(90)`).
+         * 2. Coarse CTU alignment (`heightAlignment = 32` or `64`): half-up rounding turns `2160` into
+         *    `2176`, which exceeds a `2160` upper height cap. We test exact 16-aligned dimensions first,
+         *    then strict aligned, then floor-aligned (within 16px).
+         */
+        fun evaluateOrientationSupport(
+            spec: OutputSpec,
+            alignW: Int,
+            alignH: Int,
+            isSizeSupported: (Int, Int) -> Boolean,
+            areSizeAndRateSupported: (Int, Int, Double) -> Boolean
+        ): OrientationSupportResult {
+            val safeAlignW = alignW.coerceAtLeast(2)
+            val safeAlignH = alignH.coerceAtLeast(2)
+            val base16 = spec.size(minOf(safeAlignW, 16), minOf(safeAlignH, 16))
+            val strictAligned = spec.size(safeAlignW, safeAlignH)
+            val floorDirect = OutSize(
+                floorAlign(base16.w, safeAlignW),
+                floorAlign(base16.h, safeAlignH)
+            )
+            val directVariants = linkedSetOf(base16, strictAligned, floorDirect)
+
+            var bestDirect: OrientationSupportResult? = null
+            for (cand in directVariants) {
+                val okSize = try { isSizeSupported(cand.w, cand.h) } catch (_: Throwable) { false }
+                if (!okSize) continue
+                val okRate = try { areSizeAndRateSupported(cand.w, cand.h, spec.fps.toDouble()) } catch (_: Throwable) { false }
+                val res = OrientationSupportResult(
+                    encodeWidth = cand.w,
+                    encodeHeight = cand.h,
+                    displayWidth = cand.w,
+                    displayHeight = cand.h,
+                    encodeRotationDegrees = 0,
+                    sizeSupported = true,
+                    sizeAndRateSupported = okRate
+                )
+                if (okRate) return res
+                if (bestDirect == null) bestDirect = res
+            }
+
+            // If direct orientation is portrait (height > width) and either unsupported OR only
+            // rate-limited while landscape supports full rate, evaluate landscape-rotated encoding.
+            if (base16.h > base16.w) {
+                val swappedSpec = spec.copy(aspect = Aspect(spec.aspect.h, spec.aspect.w))
+                val rot16 = swappedSpec.size(minOf(safeAlignW, 16), minOf(safeAlignH, 16))
+                val rotStrict = swappedSpec.size(safeAlignW, safeAlignH)
+                val rotFloor = OutSize(
+                    floorAlign(rot16.w, safeAlignW),
+                    floorAlign(rot16.h, safeAlignH)
+                )
+                val rotatedVariants = linkedSetOf(rot16, rotStrict, rotFloor)
+
+                var bestRotated: OrientationSupportResult? = null
+                for (cand in rotatedVariants) {
+                    val okSize = try { isSizeSupported(cand.w, cand.h) } catch (_: Throwable) { false }
+                    if (!okSize) continue
+                    val okRate = try { areSizeAndRateSupported(cand.w, cand.h, spec.fps.toDouble()) } catch (_: Throwable) { false }
+                    val res = OrientationSupportResult(
+                        encodeWidth = cand.w,
+                        encodeHeight = cand.h,
+                        displayWidth = cand.h,
+                        displayHeight = cand.w,
+                        encodeRotationDegrees = 90,
+                        sizeSupported = true,
+                        sizeAndRateSupported = okRate
+                    )
+                    if (okRate) {
+                        // Prefer full-rate rotated hardware over rate-limited direct orientation
+                        return res
+                    }
+                    if (bestRotated == null) bestRotated = res
+                }
+                if (bestDirect != null) return bestDirect
+                if (bestRotated != null) return bestRotated
+            } else if (bestDirect != null) {
+                return bestDirect
+            }
+
+            return OrientationSupportResult(
+                encodeWidth = strictAligned.w,
+                encodeHeight = strictAligned.h,
+                displayWidth = strictAligned.w,
+                displayHeight = strictAligned.h,
+                encodeRotationDegrees = 0,
+                sizeSupported = false,
+                sizeAndRateSupported = false
+            )
+        }
+
+        /**
+         * Pure-Kotlin preferred codec selector for high-resolution/high-FPS exports.
+         * Keeps AVC first when AVC hardware matches or exceeds HEVC hardware, but automatically
+         * prefers HEVC first for 4K 50/60 FPS when HEVC hardware natively supports 4K60 while
+         * AVC hardware does not (matching CapCut behavior on MediaTek/mid-range SoCs).
+         */
+        fun choosePreferredCodec(
+            shortSide: Int,
+            fps: Int,
+            avcHwCandidates: List<EncoderCandidateInfo>,
+            hevcHwCandidates: List<EncoderCandidateInfo>
+        ): OutCodec {
+            val avcHasRateHw = avcHwCandidates.any { it.choice.hardware && it.sizeSupported && it.sizeAndRateSupported }
+            val hevcHasRateHw = hevcHwCandidates.any { it.choice.hardware && it.sizeSupported && it.sizeAndRateSupported }
+            val avcHasAnyHw = avcHwCandidates.any { it.choice.hardware && it.sizeSupported }
+            val hevcHasAnyHw = hevcHwCandidates.any { it.choice.hardware && it.sizeSupported }
+
+            if (shortSide >= 2160 && fps >= 50) {
+                if (hevcHasRateHw && !avcHasRateHw) return OutCodec.HEVC
+                if (hevcHasAnyHw && !avcHasAnyHw) return OutCodec.HEVC
+            } else if (!avcHasAnyHw && hevcHasAnyHw) {
+                return OutCodec.HEVC
+            }
+            return OutCodec.AVC
+        }
+
         /**
          * Pure-Kotlin tiered encoder ranking:
-         * 0. Hardware + size & rate supported (ideal real-time HW)
-         * 1. Hardware + size supported (offline frame-by-frame HW)
+         * 0. Hardware + size & rate supported (ideal real-time HW, direct or landscape-rotated)
+         * 1. Hardware + size supported (offline frame-by-frame HW, direct or landscape-rotated)
          * 2. Software + size & rate supported (when allowSoftware = true)
          * 3. Software + size supported (offline SW)
          * 4. Software best-effort (when allowSoftware = true, even if conservative
          *    VideoCapabilities under-reports 4K60 offline encoding)
          *
-         * Within the same tier, canonical Codec2 (c2.*, non-alias) encoders are preferred
-         * over legacy OMX.* wrappers on Android 11+.
+         * Within the same tier, canonical Codec2 (c2.*, non-alias) and unrotated encoders are
+         * preferred, while hardware rotated encoders always outrank software encoders.
          */
         fun rankCandidates(
             candidates: List<EncoderCandidateInfo>,
@@ -110,6 +263,7 @@ class ExportCapabilities(
                 .sortedWith(
                     compareBy<Pair<Int, Choice>> { it.first }
                         .thenBy { if (it.second.isCanonicalCodec2) 0 else 1 }
+                        .thenBy { if (it.second.encodeRotationDegrees == 0) 0 else 1 }
                 )
                 .map { it.second }
         }
@@ -229,9 +383,30 @@ class ExportCapabilities(
     }
 
     /**
+     * Selects the best starting codec (AVC vs HEVC) for the requested export spec based on
+     * actual device hardware capabilities (e.g. preferring HW HEVC for 4K 60 FPS on SoCs
+     * where AVC HW is capped at 4K 30 FPS).
+     */
+    fun selectPreferredCodec(
+        aspect: Aspect,
+        shortSide: Int,
+        fps: Int,
+        quality: Quality
+    ): OutCodec {
+        val avcSpec = OutputSpec(aspect, shortSide, fps, quality, OutCodec.AVC)
+        val hevcSpec = OutputSpec(aspect, shortSide, fps, quality, OutCodec.HEVC)
+        val avcHw = collectCandidates(avcSpec, allowSoftware = false)
+        val hevcHw = collectCandidates(hevcSpec, allowSoftware = false)
+        return choosePreferredCodec(shortSide, fps, avcHw, hevcHw)
+    }
+
+    /**
      * Returns all viable encoders for [spec] in priority order (Hardware first, then Software).
      */
-    fun findAll(spec: OutputSpec, allowSoftware: Boolean = true): List<Choice> {
+    fun findAll(spec: OutputSpec, allowSoftware: Boolean = true): List<Choice> =
+        rankCandidates(collectCandidates(spec, allowSoftware), allowSoftware)
+
+    private fun collectCandidates(spec: OutputSpec, allowSoftware: Boolean): List<EncoderCandidateInfo> {
         val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
         val preferHighAvcProfile = spec.codec == OutCodec.AVC && (spec.shortSide >= 1440 || spec.fps > 30)
         val primaryProfile = when {
@@ -279,22 +454,13 @@ class ExportCapabilities(
             val vc = caps.videoCapabilities ?: continue
             val alignW = vc.widthAlignment.coerceAtLeast(2)
             val alignH = vc.heightAlignment.coerceAtLeast(2)
-            val size = spec.size(alignW, alignH)
-
-            val sizeSupported = try {
-                vc.isSizeSupported(size.w, size.h)
-            } catch (_: Throwable) {
-                false
-            }
-            val sizeAndRateSupported = if (sizeSupported) {
-                try {
-                    vc.areSizeAndRateSupported(size.w, size.h, spec.fps.toDouble())
-                } catch (_: Throwable) {
-                    false
-                }
-            } else {
-                false
-            }
+            val orient = evaluateOrientationSupport(
+                spec = spec,
+                alignW = alignW,
+                alignH = alignH,
+                isSizeSupported = { w, h -> vc.isSizeSupported(w, h) },
+                areSizeAndRateSupported = { w, h, fps -> vc.areSizeAndRateSupported(w, h, fps) }
+            )
 
             val range = vc.bitrateRange
             val minBps = range?.lower ?: 200_000
@@ -336,25 +502,28 @@ class ExportCapabilities(
             val choice = Choice(
                 codecName = info.name,
                 hardware = hw,
-                width = size.w,
-                height = size.h,
+                width = orient.encodeWidth,
+                height = orient.encodeHeight,
                 minBps = minBps,
                 maxBps = maxBps,
                 supportsVbr = supportsVbr,
                 supportedProfile = matchedProfile,
                 supportedLevel = maxLevelForProfile,
                 supportsCbr = supportsCbr,
-                isCanonicalCodec2 = isCanonicalCodec2
+                isCanonicalCodec2 = isCanonicalCodec2,
+                encodeRotationDegrees = orient.encodeRotationDegrees,
+                displayWidth = orient.displayWidth,
+                displayHeight = orient.displayHeight
             )
             candidates.add(
                 EncoderCandidateInfo(
                     choice = choice,
-                    sizeSupported = sizeSupported,
-                    sizeAndRateSupported = sizeAndRateSupported
+                    sizeSupported = orient.sizeSupported,
+                    sizeAndRateSupported = orient.sizeAndRateSupported
                 )
             )
         }
-        return rankCandidates(candidates, allowSoftware)
+        return candidates
     }
 
     fun dumpSupportedSummary(): String {

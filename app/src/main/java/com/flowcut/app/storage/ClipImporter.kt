@@ -21,6 +21,7 @@ import android.opengl.GLES20
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.Surface
 import com.flowcut.app.core.time.TimeMap
@@ -37,14 +38,20 @@ import com.flowcut.app.model.MAX_CLIP_MS
 import com.flowcut.app.model.MAX_SIDE_PX
 import com.flowcut.app.model.MAX_TOTAL_MS
 import com.flowcut.app.model.MIN_CLIP_MS
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -81,15 +88,26 @@ class ClipImporter(private val context: Context) {
         uris: List<Uri>,
         currentTotalMs: Long,
         onProgress: (current: Int, total: Int) -> Unit,
-        onError: (message: String) -> Unit
+        onError: (message: String) -> Unit,
+        onProgressFraction: (Float) -> Unit = {}
     ): List<Clip> = withContext(Dispatchers.IO) {
         val importedClips = mutableListOf<Clip>()
         var runningTotalMs = currentTotalMs
         val total = uris.size
 
         for ((index, uri) in uris.withIndex()) {
+            currentCoroutineContext().ensureActive()
             onProgress(index + 1, total)
-            when (val res = validateAndImport(uri, runningTotalMs)) {
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 0f))
+            val res = validateAndImport(
+                uri = uri,
+                currentTotalMs = runningTotalMs,
+                isCancelled = { !coroutineContext.isActive },
+                onProgressFraction = { itemFrac ->
+                    onProgressFraction(ImportProgressMath.overallProgress(index, total, itemFrac))
+                }
+            )
+            when (res) {
                 is ImportValidationResult.Success -> {
                     importedClips.add(res.clip)
                     runningTotalMs += res.clip.durationMs
@@ -100,6 +118,50 @@ class ClipImporter(private val context: Context) {
                     }
                 }
             }
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 1f))
+        }
+        importedClips
+    }
+
+    /**
+     * Imports already-probed [PreEditVideoCandidate] entries without running a redundant
+     * second MediaExtractor + MediaMetadataRetriever probe pass per clip.
+     */
+    suspend fun importProbedCandidates(
+        candidates: List<PreEditVideoCandidate>,
+        currentTotalMs: Long,
+        onProgress: (current: Int, total: Int) -> Unit,
+        onError: (message: String) -> Unit,
+        onProgressFraction: (Float) -> Unit = {}
+    ): List<Clip> = withContext(Dispatchers.IO) {
+        val importedClips = mutableListOf<Clip>()
+        var runningTotalMs = currentTotalMs
+        val total = candidates.size
+
+        for ((index, candidate) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            onProgress(index + 1, total)
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 0f))
+            val res = importSingleCandidate(
+                candidate = candidate,
+                currentTotalMs = runningTotalMs,
+                isCancelled = { !coroutineContext.isActive },
+                onProgressFraction = { itemFrac ->
+                    onProgressFraction(ImportProgressMath.overallProgress(index, total, itemFrac))
+                }
+            )
+            when (res) {
+                is ImportValidationResult.Success -> {
+                    importedClips.add(res.clip)
+                    runningTotalMs += res.clip.durationMs
+                }
+                is ImportValidationResult.Error -> {
+                    withContext(Dispatchers.Main) {
+                        onError(res.message)
+                    }
+                }
+            }
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 1f))
         }
         importedClips
     }
@@ -111,12 +173,15 @@ class ClipImporter(private val context: Context) {
     suspend fun probeUris(
         uris: List<Uri>,
         onProgress: (current: Int, total: Int) -> Unit,
-        onError: (message: String) -> Unit
+        onError: (message: String) -> Unit,
+        onProgressFraction: (Float) -> Unit = {}
     ): List<PreEditVideoCandidate> = withContext(Dispatchers.IO) {
         val results = mutableListOf<PreEditVideoCandidate>()
         val total = uris.size
         for ((index, uri) in uris.withIndex()) {
+            currentCoroutineContext().ensureActive()
             onProgress(index + 1, total)
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 0.2f))
             when (val res = probeSingleUri(uri, index)) {
                 is ProbeVideoResult.Success -> results.add(res.candidate)
                 is ProbeVideoResult.Error -> {
@@ -125,8 +190,153 @@ class ClipImporter(private val context: Context) {
                     }
                 }
             }
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 1f))
         }
         results
+    }
+
+    private fun copyStreamWithProgress(
+        input: InputStream,
+        output: OutputStream,
+        totalBytes: Long,
+        isCancelled: () -> Boolean,
+        onFraction: (Float) -> Unit
+    ) {
+        val buffer = ByteArray(64 * 1024)
+        var copied = 0L
+        var lastReportedPct = -1
+        while (true) {
+            if (isCancelled()) throw CancellationException("Import cancelled")
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) {
+                output.write(buffer, 0, read)
+                copied += read
+                if (totalBytes > 0L) {
+                    val frac = ImportProgressMath.copyFraction(copied, totalBytes)
+                    val pct = (frac * 100f).toInt()
+                    if (pct >= lastReportedPct + 2 || pct == 100) {
+                        lastReportedPct = pct
+                        onFraction(frac)
+                    }
+                }
+            }
+        }
+        output.flush()
+        onFraction(1f)
+    }
+
+    private fun importSingleCandidate(
+        candidate: PreEditVideoCandidate,
+        currentTotalMs: Long,
+        isCancelled: () -> Boolean,
+        onProgressFraction: (Float) -> Unit
+    ): ImportValidationResult {
+        if (isCancelled()) throw CancellationException("Import cancelled")
+
+        val shortSide = minOf(candidate.displayWidth, candidate.displayHeight)
+        val longSide = maxOf(candidate.displayWidth, candidate.displayHeight)
+        if (candidate.durationMs < MIN_CLIP_MS) {
+            return ImportValidationResult.Error("Clip must be at least 1 second")
+        }
+        if (candidate.durationMs > MAX_CLIP_MS) {
+            return ImportValidationResult.Error("Video exceeds 15-minute limit")
+        }
+        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+            return ImportValidationResult.Error(
+                "Video resolution (${candidate.displayWidth}x${candidate.displayHeight}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+            )
+        }
+        if (currentTotalMs + candidate.durationMs > MAX_TOTAL_MS) {
+            return ImportValidationResult.Error("Project duration exceeds 15-minute limit")
+        }
+
+        val uri = Uri.parse(candidate.uriString)
+        val tempId = UUID.randomUUID().toString()
+        val tempFile = File(clipsDir, "temp_$tempId.mp4")
+        val clipId = UUID.randomUUID().toString()
+        val destFile = File(clipsDir, "$clipId.mp4")
+        try {
+            val mime = candidate.videoMime.ifBlank { MediaFormat.MIMETYPE_VIDEO_AVC }
+            val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
+            val canHwDecode = isWithin1080p || isHardwareDecoderSupported(mime, candidate.rawWidth, candidate.rawHeight)
+            val copyWeightEnd = if (canHwDecode) 0.96f else 0.35f
+
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        totalBytes = candidate.fileSizeBytes,
+                        isCancelled = isCancelled,
+                        onFraction = { frac ->
+                            onProgressFraction(ImportProgressMath.stageProgress(0f, copyWeightEnd, frac))
+                        }
+                    )
+                }
+            } ?: return ImportValidationResult.Error("Unsupported video format")
+
+            if (isCancelled()) throw CancellationException("Import cancelled")
+
+            var finalWidth = candidate.rawWidth
+            var finalHeight = candidate.rawHeight
+            var finalRotation = candidate.rotation
+
+            if (canHwDecode) {
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.copyTo(destFile, overwrite = true)
+                    tempFile.delete()
+                }
+                onProgressFraction(1f)
+            } else {
+                val (targetW, targetH) = computeTarget1080pDimensions(candidate.displayWidth, candidate.displayHeight)
+                val ok = downscaleTo1080p(
+                    sourceFile = tempFile,
+                    outputFile = destFile,
+                    videoMime = mime,
+                    targetW = targetW,
+                    targetH = targetH,
+                    durationUs = msToUs(candidate.durationMs),
+                    isCancelled = isCancelled,
+                    onProgressFraction = { frac ->
+                        onProgressFraction(ImportProgressMath.stageProgress(copyWeightEnd, 0.98f, frac))
+                    }
+                )
+                tempFile.delete()
+                if (!ok || !destFile.exists() || destFile.length() <= 0L) {
+                    destFile.delete()
+                    return ImportValidationResult.Error("Failed to transcode high-resolution video")
+                }
+                finalWidth = targetW
+                finalHeight = targetH
+                finalRotation = 0
+                onProgressFraction(1f)
+            }
+
+            importerScope.launch {
+                KeyframeIndex.build(destFile.absolutePath, destFile.absolutePath.replace(".mp4", ".idx"))
+            }
+
+            return ImportValidationResult.Success(
+                Clip(
+                    id = clipId,
+                    path = destFile.absolutePath,
+                    durationMs = candidate.durationMs,
+                    width = finalWidth,
+                    height = finalHeight,
+                    rotation = finalRotation,
+                    frameRate = candidate.frameRate
+                )
+            )
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            destFile.delete()
+            throw ce
+        } catch (_: Exception) {
+            tempFile.delete()
+            destFile.delete()
+            return ImportValidationResult.Error("Unsupported video format")
+        }
     }
 
     private fun queryDisplayName(uri: Uri, fallbackIndex: Int): String {
@@ -308,13 +518,22 @@ class ClipImporter(private val context: Context) {
     suspend fun importConfirmedSegments(
         segments: List<ConfirmedImportSegment>,
         onProgress: (current: Int, total: Int) -> Unit,
-        onError: (message: String) -> Unit
+        onError: (message: String) -> Unit,
+        onProgressFraction: (Float) -> Unit = {}
     ): List<ImportedSegmentResult> = withContext(Dispatchers.IO) {
         val imported = mutableListOf<ImportedSegmentResult>()
         val total = segments.size
         for ((index, seg) in segments.withIndex()) {
+            currentCoroutineContext().ensureActive()
             onProgress(index + 1, total)
-            val res = importSingleConfirmedSegment(seg)
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 0f))
+            val res = importSingleConfirmedSegment(
+                seg = seg,
+                isCancelled = { !coroutineContext.isActive },
+                onProgressFraction = { itemFrac ->
+                    onProgressFraction(ImportProgressMath.overallProgress(index, total, itemFrac))
+                }
+            )
             if (res != null) {
                 imported.add(res)
             } else {
@@ -322,6 +541,7 @@ class ClipImporter(private val context: Context) {
                     onError("Failed to import ${seg.candidate.displayName}")
                 }
             }
+            onProgressFraction(ImportProgressMath.overallProgress(index, total, 1f))
         }
         imported
     }
@@ -332,7 +552,12 @@ class ClipImporter(private val context: Context) {
         val muxedDurationUs: Long = 0L
     )
 
-    private fun importSingleConfirmedSegment(seg: ConfirmedImportSegment): ImportedSegmentResult? {
+    private fun importSingleConfirmedSegment(
+        seg: ConfirmedImportSegment,
+        isCancelled: () -> Boolean,
+        onProgressFraction: (Float) -> Unit
+    ): ImportedSegmentResult? {
+        if (isCancelled()) throw CancellationException("Import cancelled")
         val c = seg.candidate
         val uri = Uri.parse(c.uriString)
         val isUntrimmedShort = seg.startMs <= 50L &&
@@ -340,7 +565,7 @@ class ClipImporter(private val context: Context) {
             c.durationMs <= MAX_CLIP_MS
 
         if (isUntrimmedShort) {
-            return when (val direct = validateAndImport(uri, 0L)) {
+            return when (val direct = importSingleCandidate(c, 0L, isCancelled, onProgressFraction)) {
                 is ImportValidationResult.Success -> ImportedSegmentResult(
                     clip = direct.clip,
                     timeMap = null,
@@ -360,6 +585,12 @@ class ClipImporter(private val context: Context) {
         val destFile = File(clipsDir, "$clipId.mp4")
 
         try {
+            val shortSide = minOf(c.displayWidth, c.displayHeight)
+            val longSide = maxOf(c.displayWidth, c.displayHeight)
+            val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
+            val canHwDecode = isWithin1080p || isHardwareDecoderSupported(c.videoMime, c.rawWidth, c.rawHeight)
+            val extractWeightEnd = if (canHwDecode) 0.95f else 0.40f
+
             val remux = extractTrimmedSegmentToFile(
                 uri = uri,
                 outputFile = tempFile,
@@ -367,6 +598,8 @@ class ClipImporter(private val context: Context) {
                 endUs = endUs,
                 orientationHint = c.rotation
             )
+            if (isCancelled()) throw CancellationException("Import cancelled")
+            onProgressFraction(extractWeightEnd)
 
             var clipTimeMap: TimeMap?
             var naturalDurationUs: Long
@@ -386,17 +619,22 @@ class ClipImporter(private val context: Context) {
                 }
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(tempFile).use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
+                        copyStreamWithProgress(
+                            input = input,
+                            output = output,
+                            totalBytes = c.fileSizeBytes,
+                            isCancelled = isCancelled,
+                            onFraction = { frac ->
+                                onProgressFraction(ImportProgressMath.stageProgress(0.1f, extractWeightEnd, frac))
+                            }
+                        )
                     }
                 } ?: return null
                 clipTimeMap = TimeMap(startUs, endUs)
                 naturalDurationUs = msToUs(c.durationMs)
             }
 
-            val shortSide = minOf(c.displayWidth, c.displayHeight)
-            val longSide = maxOf(c.displayWidth, c.displayHeight)
-            val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
-            val canHwDecode = isWithin1080p || isHardwareDecoderSupported(c.videoMime, c.rawWidth, c.rawHeight)
+            if (isCancelled()) throw CancellationException("Import cancelled")
 
             var finalWidth = c.rawWidth
             var finalHeight = c.rawHeight
@@ -407,9 +645,21 @@ class ClipImporter(private val context: Context) {
                     tempFile.copyTo(destFile, overwrite = true)
                     tempFile.delete()
                 }
+                onProgressFraction(1f)
             } else {
                 val (targetW, targetH) = computeTarget1080pDimensions(c.displayWidth, c.displayHeight)
-                val ok = downscaleTo1080p(tempFile, destFile, c.videoMime, targetW, targetH)
+                val ok = downscaleTo1080p(
+                    sourceFile = tempFile,
+                    outputFile = destFile,
+                    videoMime = c.videoMime,
+                    targetW = targetW,
+                    targetH = targetH,
+                    durationUs = targetDurationUs,
+                    isCancelled = isCancelled,
+                    onProgressFraction = { frac ->
+                        onProgressFraction(ImportProgressMath.stageProgress(extractWeightEnd, 0.98f, frac))
+                    }
+                )
                 tempFile.delete()
                 if (!ok || !destFile.exists() || destFile.length() <= 0L) {
                     destFile.delete()
@@ -418,6 +668,7 @@ class ClipImporter(private val context: Context) {
                 finalWidth = targetW
                 finalHeight = targetH
                 finalRotation = 0
+                onProgressFraction(1f)
             }
 
             importerScope.launch {
@@ -617,7 +868,13 @@ class ClipImporter(private val context: Context) {
         }
     }
 
-    private fun validateAndImport(uri: Uri, currentTotalMs: Long): ImportValidationResult {
+    private fun validateAndImport(
+        uri: Uri,
+        currentTotalMs: Long,
+        isCancelled: () -> Boolean = { false },
+        onProgressFraction: (Float) -> Unit = {}
+    ): ImportValidationResult {
+        if (isCancelled()) throw CancellationException("Import cancelled")
         val contentResolver = context.contentResolver
         val pfd = contentResolver.openFileDescriptor(uri, "r")
             ?: return ImportValidationResult.Error("Unsupported video format")
@@ -801,19 +1058,34 @@ class ClipImporter(private val context: Context) {
         // 4. All validations passed: Copy URI stream to tempFile using 64KB buffer
         val tempId = UUID.randomUUID().toString()
         val tempFile = File(clipsDir, "temp_$tempId.mp4")
+        val clipId = UUID.randomUUID().toString()
+        val destFile = File(clipsDir, "$clipId.mp4")
         try {
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
-                }
-            } ?: return ImportValidationResult.Error("Unsupported video format")
-
-            val clipId = UUID.randomUUID().toString()
-            val destFile = File(clipsDir, "$clipId.mp4")
-
             val mime = videoMime ?: MediaFormat.MIMETYPE_VIDEO_AVC
             val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
             val canHwDecode = isWithin1080p || isHardwareDecoderSupported(mime, rawWidth, rawHeight)
+            val copyWeightEnd = if (canHwDecode) 0.96f else 0.35f
+            val totalBytes = try {
+                contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            } catch (_: Throwable) {
+                0L
+            }
+
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    copyStreamWithProgress(
+                        input = input,
+                        output = output,
+                        totalBytes = totalBytes,
+                        isCancelled = isCancelled,
+                        onFraction = { frac ->
+                            onProgressFraction(ImportProgressMath.stageProgress(0.10f, copyWeightEnd, frac))
+                        }
+                    )
+                }
+            } ?: return ImportValidationResult.Error("Unsupported video format")
+
+            if (isCancelled()) throw CancellationException("Import cancelled")
 
             var finalWidth = rawWidth
             var finalHeight = rawHeight
@@ -825,10 +1097,22 @@ class ClipImporter(private val context: Context) {
                     tempFile.copyTo(destFile, overwrite = true)
                     tempFile.delete()
                 }
+                onProgressFraction(1f)
             } else {
                 // Gracefully downscale/transcode 2K/4K to 1080p preserving aspect ratio
                 val (targetW, targetH) = computeTarget1080pDimensions(displayWidth, displayHeight)
-                val ok = downscaleTo1080p(tempFile, destFile, mime, targetW, targetH)
+                val ok = downscaleTo1080p(
+                    sourceFile = tempFile,
+                    outputFile = destFile,
+                    videoMime = mime,
+                    targetW = targetW,
+                    targetH = targetH,
+                    durationUs = msToUs(durationMs),
+                    isCancelled = isCancelled,
+                    onProgressFraction = { frac ->
+                        onProgressFraction(ImportProgressMath.stageProgress(copyWeightEnd, 0.98f, frac))
+                    }
+                )
                 tempFile.delete()
                 if (!ok || !destFile.exists() || destFile.length() <= 0L) {
                     destFile.delete()
@@ -837,6 +1121,7 @@ class ClipImporter(private val context: Context) {
                 finalWidth = targetW
                 finalHeight = targetH
                 finalRotation = 0
+                onProgressFraction(1f)
             }
 
             // Trigger keyframe index in background (Section 19.8)
@@ -854,8 +1139,13 @@ class ClipImporter(private val context: Context) {
                 frameRate = frameRate
             )
             return ImportValidationResult.Success(clip)
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            destFile.delete()
+            throw ce
         } catch (e: Exception) {
             tempFile.delete()
+            destFile.delete()
             return ImportValidationResult.Error("Unsupported video format")
         }
     }
@@ -913,7 +1203,10 @@ class ClipImporter(private val context: Context) {
         outputFile: File,
         videoMime: String,
         targetW: Int,
-        targetH: Int
+        targetH: Int,
+        durationUs: Long = 0L,
+        isCancelled: () -> Boolean = { false },
+        onProgressFraction: (Float) -> Unit = {}
     ): Boolean {
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
@@ -1133,8 +1426,13 @@ class ClipImporter(private val context: Context) {
             var eosRetries = 0
             var lastEncodedPtsUs = -1L
             var lastMuxedVideoPtsUs = -1L
+            val stallWatchdog = CodecStallWatchdog()
+            var lastReportedPct = -1
 
             while (!encoderOutputEos) {
+                if (isCancelled()) throw CancellationException("Import cancelled")
+                var madeProgress = false
+
                 // Feed decoder
                 if (!inputEos) {
                     val inIdx = vDec.dequeueInputBuffer(10_000L)
@@ -1151,6 +1449,7 @@ class ClipImporter(private val context: Context) {
                                 vDec.queueInputBuffer(inIdx, 0, sampleSize, pts, codecFlags)
                                 ext.advance()
                             }
+                            madeProgress = true
                         }
                     }
                 }
@@ -1159,6 +1458,7 @@ class ClipImporter(private val context: Context) {
                 if (!decoderOutputEos) {
                     val decStatus = vDec.dequeueOutputBuffer(decBufferInfo, 10_000L)
                     if (decStatus >= 0) {
+                        madeProgress = true
                         val render = decBufferInfo.size > 0
                         if (render) {
                             frameGate.arm()
@@ -1190,6 +1490,7 @@ class ClipImporter(private val context: Context) {
                     if (encStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         break
                     } else if (encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        madeProgress = true
                         if (!muxerStarted) {
                             videoTrackIndexInMuxer = mux.addTrack(vEnc.outputFormat)
                             if (audioFormat != null) {
@@ -1203,6 +1504,7 @@ class ClipImporter(private val context: Context) {
                             muxerStarted = true
                         }
                     } else if (encStatus >= 0) {
+                        madeProgress = true
                         val outBuf = vEnc.getOutputBuffer(encStatus)
                         if (outBuf != null && encBufferInfo.size > 0 && muxerStarted) {
                             if ((encBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
@@ -1218,6 +1520,14 @@ class ClipImporter(private val context: Context) {
                                 mux.writeSampleData(videoTrackIndexInMuxer, outBuf, encBufferInfo)
                                 // Interleave audio packets up to the current muxed video PTS
                                 drainAudioUpTo(lastMuxedVideoPtsUs)
+                                if (durationUs > 0L) {
+                                    val frac = (lastMuxedVideoPtsUs.toDouble() / durationUs.toDouble()).toFloat().coerceIn(0f, 1f)
+                                    val pct = (frac * 100f).toInt()
+                                    if (pct >= lastReportedPct + 2) {
+                                        lastReportedPct = pct
+                                        onProgressFraction(frac)
+                                    }
+                                }
                             }
                         }
                         vEnc.releaseOutputBuffer(encStatus, false)
@@ -1226,6 +1536,13 @@ class ClipImporter(private val context: Context) {
                             break
                         }
                     }
+                }
+
+                val nowMs = SystemClock.uptimeMillis()
+                if (madeProgress) {
+                    stallWatchdog.recordProgress(nowMs)
+                } else if (stallWatchdog.recordIdle(nowMs)) {
+                    return false
                 }
 
                 if (decoderOutputEos && !encoderOutputEos) {
@@ -1241,7 +1558,9 @@ class ClipImporter(private val context: Context) {
                 drainAudioUpTo(Long.MAX_VALUE)
             }
 
-            return true
+            return muxerStarted
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             return false
         } finally {

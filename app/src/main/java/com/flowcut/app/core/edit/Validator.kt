@@ -1,6 +1,8 @@
 package com.flowcut.app.core.edit
 
 import com.flowcut.app.core.model.Project
+import com.flowcut.app.core.model.TransitionConstraints
+import com.flowcut.app.core.model.TransitionType
 
 class ValidationException(message: String) : IllegalArgumentException(message)
 
@@ -43,7 +45,7 @@ object Validator {
             }
         }
 
-        // 4. Transitions non-negative duration and <= adjacent clips
+        // 4. Transitions non-negative duration, >= 1.40s on both adjacent clips, and <= adjacent clips
         for (i in project.transitions.indices) {
             val trans = project.transitions[i]
             if (trans.durationMs < 0L) {
@@ -52,7 +54,16 @@ object Validator {
                 )
             }
             if (i < project.clips.size - 1) {
-                val maxAllowed = minOf(project.clips[i].durationMs, project.clips[i + 1].durationMs)
+                val leftDur = project.clips[i].durationMs
+                val rightDur = project.clips[i + 1].durationMs
+                if ((trans.type != TransitionType.NONE || trans.durationMs > 0L) &&
+                    !TransitionConstraints.isEligible(leftDur, rightDur)
+                ) {
+                    return ValidationResult.Invalid(
+                        "Transition at index $i requires both adjacent clips to be at least ${TransitionConstraints.MIN_CLIP_DURATION_MS}ms (found ${leftDur}ms and ${rightDur}ms)"
+                    )
+                }
+                val maxAllowed = minOf(leftDur, rightDur)
                 if (trans.durationMs > maxAllowed) {
                     return ValidationResult.Invalid(
                         "Transition at index $i duration ${trans.durationMs}ms exceeds adjacent clip duration ${maxAllowed}ms"

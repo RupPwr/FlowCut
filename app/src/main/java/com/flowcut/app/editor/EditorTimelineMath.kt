@@ -1,5 +1,6 @@
 package com.flowcut.app.editor
 
+import com.flowcut.app.core.model.TransitionConstraints
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
@@ -63,17 +64,25 @@ fun toCoreProject(
             renderParams = clip.renderParams
         )
     }
-    val coreTransitions = project.transitions.map { trans ->
-        com.flowcut.app.core.model.Transition(
-            type = when (trans.type) {
-                TransitionType.NONE -> com.flowcut.app.core.model.TransitionType.NONE
-                TransitionType.SLIDE -> com.flowcut.app.core.model.TransitionType.SLIDE
-                TransitionType.CIRCLE -> com.flowcut.app.core.model.TransitionType.CIRCLE
-                TransitionType.ZOOM -> com.flowcut.app.core.model.TransitionType.ZOOM
-                TransitionType.FADE -> com.flowcut.app.core.model.TransitionType.FADE
-            },
-            durationMs = trans.durationMs
-        )
+    val coreTransitions = project.transitions.mapIndexed { idx, trans ->
+        val eligible = isJunctionTransitionEligible(project.clips, idx)
+        if (!eligible || trans.type == TransitionType.NONE) {
+            com.flowcut.app.core.model.Transition(
+                type = com.flowcut.app.core.model.TransitionType.NONE,
+                durationMs = 0L
+            )
+        } else {
+            com.flowcut.app.core.model.Transition(
+                type = when (trans.type) {
+                    TransitionType.NONE -> com.flowcut.app.core.model.TransitionType.NONE
+                    TransitionType.SLIDE -> com.flowcut.app.core.model.TransitionType.SLIDE
+                    TransitionType.CIRCLE -> com.flowcut.app.core.model.TransitionType.CIRCLE
+                    TransitionType.ZOOM -> com.flowcut.app.core.model.TransitionType.ZOOM
+                    TransitionType.FADE -> com.flowcut.app.core.model.TransitionType.FADE
+                },
+                durationMs = trans.durationMs
+            )
+        }
     }
     return com.flowcut.app.core.model.Project(coreClips, coreTransitions)
 }
@@ -156,7 +165,81 @@ fun inferTransitionModeFromModelType(type: TransitionType?): Int = when (type) {
 }
 
 /**
- * Enforces the transition duration invariant (`durationMs <= min(left.durationMs, right.durationMs) / 2`)
+ * Returns true iff junction [junctionIndex] connects two main-track clips that BOTH have
+ * at least [TransitionConstraints.MIN_CLIP_DURATION_MS] (1.40s) available duration.
+ */
+fun isJunctionTransitionEligible(
+    clips: List<Clip>,
+    junctionIndex: Int
+): Boolean {
+    if (junctionIndex < 0 || junctionIndex >= clips.size - 1) return false
+    return TransitionConstraints.isEligible(
+        clips[junctionIndex].durationMs,
+        clips[junctionIndex + 1].durationMs
+    )
+}
+
+/**
+ * Sanitizes all main-track transitions and optional GL junction style modes against
+ * the 1.40s minimum adjacent clip duration rule and half-min-duration overlap invariant.
+ * Returns true if any transition or junction mode was modified.
+ */
+fun sanitizeTransitionsForClipDurations(
+    clips: List<Clip>,
+    transitions: MutableList<Transition>,
+    junctionModes: MutableMap<Int, Int>? = null
+): Boolean {
+    var changed = false
+    val expectedSize = maxOf(0, clips.size - 1)
+    while (transitions.size < expectedSize) {
+        transitions.add(Transition(TransitionType.NONE, 0L))
+        changed = true
+    }
+    while (transitions.size > expectedSize) {
+        transitions.removeAt(transitions.lastIndex)
+        changed = true
+    }
+
+    if (junctionModes != null) {
+        val outOfBoundsKeys = junctionModes.keys.filter { it < 0 || it >= expectedSize }
+        for (k in outOfBoundsKeys) {
+            junctionModes.remove(k)
+            changed = true
+        }
+    }
+
+    for (j in 0 until expectedSize) {
+        val current = transitions[j]
+        if (!isJunctionTransitionEligible(clips, j)) {
+            if (current.type != TransitionType.NONE || current.durationMs != 0L) {
+                transitions[j] = Transition(TransitionType.NONE, 0L)
+                changed = true
+            }
+            if (junctionModes?.remove(j) != null) {
+                changed = true
+            }
+        } else if (current.type == TransitionType.NONE) {
+            if (current.durationMs != 0L) {
+                transitions[j] = Transition(TransitionType.NONE, 0L)
+                changed = true
+            }
+            if (junctionModes?.remove(j) != null) {
+                changed = true
+            }
+        } else {
+            val maxAllowed = minOf(clips[j].durationMs, clips[j + 1].durationMs)
+            if (current.durationMs > maxAllowed) {
+                transitions[j] = current.copy(durationMs = maxAllowed)
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+/**
+ * Enforces both the 1.40s minimum adjacent clip duration rule (clearing ineligible transitions
+ * to NONE) and the transition duration invariant (`durationMs <= min(left, right) / 2`)
  * across the inclusive junction range [startJunction..endJunction].
  */
 fun clampAdjacentTransitionDurations(
@@ -169,6 +252,10 @@ fun clampAdjacentTransitionDurations(
     val from = startJunction.coerceAtLeast(0)
     val to = endJunction.coerceAtMost(minOf(transitions.lastIndex, clips.size - 2))
     for (j in from..to) {
+        if (!isJunctionTransitionEligible(clips, j)) {
+            transitions[j] = Transition(TransitionType.NONE, 0L)
+            continue
+        }
         val maxAllowed = minOf(clips[j].durationMs, clips[j + 1].durationMs) / 2L
         if (transitions[j].durationMs > maxAllowed) {
             transitions[j] = transitions[j].copy(durationMs = maxAllowed)

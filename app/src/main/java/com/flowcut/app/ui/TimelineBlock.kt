@@ -289,20 +289,35 @@ fun TimelineBlock(
                             for (j in j0..j1) {
                                 key("node_$j") {
                                     val junction = timeline.getJunctionLayout(j)
-                                    val isSelected = selectedJunctionIndex == j
-                                    val isApplied = junction.type != TransitionType.NONE
+                                    val isEligible = timeline.isTransitionEligible(j)
+                                    val isSelected = isEligible && selectedJunctionIndex == j
+                                    val isApplied = isEligible && junction.type != TransitionType.NONE
 
-                                    val nodeBg = if (isSelected) colors.bgAccent else colors.surface2
-                                    val nodeBorderColor = if (isSelected || isApplied) colors.accent else colors.borderStrong
+                                    val nodeBg = when {
+                                        !isEligible -> colors.surface1.copy(alpha = 0.6f)
+                                        isSelected -> colors.bgAccent
+                                        else -> colors.surface2
+                                    }
+                                    val nodeBorderColor = when {
+                                        !isEligible -> colors.borderStrong.copy(alpha = 0.3f)
+                                        isSelected || isApplied -> colors.accent
+                                        else -> colors.borderStrong
+                                    }
                                     val nodeBorderWidth = if (isSelected) 2.dp else 1.5.dp
-                                    val iconColor = if (isSelected || isApplied) colors.accent else colors.textMuted
+                                    val iconColor = when {
+                                        !isEligible -> colors.textMuted.copy(alpha = 0.35f)
+                                        isSelected || isApplied -> colors.accent
+                                        else -> colors.textMuted
+                                    }
 
                                     Box(
                                         modifier = Modifier
                                             .offset(x = (junction.centerX - 24f).dp, y = (-2).dp)
                                             .size(48.dp)
                                             .combinedClickable(
+                                                enabled = isEligible,
                                                 onClick = {
+                                                    if (!isEligible) return@combinedClickable
                                                     if (isSelected && isApplied) {
                                                         onOpenDurationSheet()
                                                     } else {
@@ -322,7 +337,7 @@ fun TimelineBlock(
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.SwapHoriz,
-                                                contentDescription = "Transition",
+                                                contentDescription = if (isEligible) "Transition" else "Transition disabled",
                                                 tint = iconColor,
                                                 modifier = Modifier.size(14.dp)
                                             )

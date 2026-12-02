@@ -544,6 +544,9 @@ fun TimelineCanvas(
     val junctionSelectedColor = remember { Color(0xFF297CE8) }
     val junctionCharcoalBg = remember { Color(0xFF1E1F26) }
     val junctionActivePinkBg = remember { Color(0xFF297CE8) }
+    val junctionDisabledBg = remember { Color(0xFF141519) }
+    val junctionDisabledBorderColor = remember { Color(0x38FFFFFF) }
+    val junctionDisabledIconColor = remember { Color(0x45FFFFFF) }
     val playheadColor = remember { Color(0xFF297CE8) }
     val whiteColor = remember { Color.White }
     val chevronColor = remember { Color(0xFF141414) }
@@ -2985,10 +2988,17 @@ fun TimelineCanvas(
                     val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L
                     val jx = zoomState.timeUsToX(msToUs(centerMs), offsetPx, halfWidthInt, pxPerUs)
                     if (jx in -50f..size.width + 50f) {
-                        val jType = snapshot.main.types.getOrNull(j) ?: TransitionType.NONE
-                        val isJunctionSelected = selectedJunctionIdx == j
-                        val hasTransition = jType != TransitionType.NONE
-                        val jBg = if (hasTransition) junctionActivePinkBg else junctionCharcoalBg
+                        val isEligible = snapshot.main.isTransitionEligible(j)
+                        val jType = if (isEligible) (snapshot.main.types.getOrNull(j) ?: TransitionType.NONE) else TransitionType.NONE
+                        val isJunctionSelected = isEligible && selectedJunctionIdx == j
+                        val hasTransition = isEligible && jType != TransitionType.NONE
+                        val jBg = when {
+                            !isEligible -> junctionDisabledBg
+                            hasTransition -> junctionActivePinkBg
+                            else -> junctionCharcoalBg
+                        }
+                        val jBorderColor = if (isEligible) whiteColor else junctionDisabledBorderColor
+                        val jIconColor = if (isEligible) whiteColor else junctionDisabledIconColor
 
                         val boxTopLeft = Offset(jx - junctionHalfBoxPx, junctionCenterY - junctionHalfBoxPx)
                         drawRoundRect(
@@ -2998,7 +3008,7 @@ fun TimelineCanvas(
                             cornerRadius = junctionCornerRadius
                         )
                         drawRoundRect(
-                            color = whiteColor,
+                            color = jBorderColor,
                             topLeft = boxTopLeft,
                             size = junctionBoxSize,
                             cornerRadius = junctionCornerRadius,
@@ -3017,11 +3027,11 @@ fun TimelineCanvas(
                             junctionBowtiePath.lineTo(leftX, bottomY)
                             junctionBowtiePath.lineTo(rightX, topY)
                             junctionBowtiePath.close()
-                            drawPath(junctionBowtiePath, color = whiteColor)
+                            drawPath(junctionBowtiePath, color = jIconColor)
                         } else {
-                            // Crisp white diagonal slash
+                            // Crisp white diagonal slash (dimmed when disabled)
                             drawLine(
-                                color = whiteColor,
+                                color = jIconColor,
                                 start = Offset(jx + junctionHalfBoxPx - slashInsetPx, junctionCenterY - junctionHalfBoxPx + slashInsetPx),
                                 end = Offset(jx - junctionHalfBoxPx + slashInsetPx, junctionCenterY + junctionHalfBoxPx - slashInsetPx),
                                 strokeWidth = slashStrokeWidthPx,

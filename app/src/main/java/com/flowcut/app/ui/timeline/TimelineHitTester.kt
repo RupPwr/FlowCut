@@ -867,6 +867,9 @@ object TimelineHitTester {
                 if (activeClipIndex in 0 until n && (j == activeClipIndex - 1 || j == activeClipIndex)) {
                     continue
                 }
+                if (!snapshot.main.isTransitionEligible(j)) {
+                    continue
+                }
                 val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L
                 val junctionCenterPx = zoomState.timeUsToX(msToUs(centerMs), playheadUs, halfWidthPx, density)
                 val dx = abs(tapX - junctionCenterPx)

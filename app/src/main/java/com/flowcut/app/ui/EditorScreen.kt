@@ -613,7 +613,7 @@ fun EditorScreen(
                     }
                     if (cachePath != null) {
                         val addedItem = if (isVideo) {
-                            vm.addVideoOverlay(cachePath, playheadUs, 3_000_000L)
+                            vm.addVideoOverlayAsync(cachePath, playheadUs, 3_000_000L)
                         } else {
                             vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
                         }
@@ -653,7 +653,7 @@ fun EditorScreen(
                     }
                     if (cachePath != null) {
                         val addedItem = if (isVideo) {
-                            vm.addVideoOverlay(cachePath, playheadUs, 3_000_000L)
+                            vm.addVideoOverlayAsync(cachePath, playheadUs, 3_000_000L)
                         } else {
                             vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
                         }
@@ -2946,8 +2946,16 @@ private fun EditorTimelineCanvasHost(
                     is TimelineSelection.ClipSelected -> {
                         onSelectClip(sel.index)
                     }
-                    is TimelineSelection.JunctionSelected -> onSelectJunction(sel.index)
-                    is TimelineSelection.TransitionClicked -> onSelectJunction(sel.junctionIndex)
+                    is TimelineSelection.JunctionSelected -> {
+                        if (resolvedViewModel?.isJunctionTransitionEligible(sel.index) != false) {
+                            onSelectJunction(sel.index)
+                        }
+                    }
+                    is TimelineSelection.TransitionClicked -> {
+                        if (resolvedViewModel?.isJunctionTransitionEligible(sel.junctionIndex) != false) {
+                            onSelectJunction(sel.junctionIndex)
+                        }
+                    }
                     is TimelineSelection.OverlaySelected -> {
                         onSetOverlappingConflictItemIds(null)
                         resolvedViewModel?.selectOverlay(sel.itemId)
@@ -2986,9 +2994,11 @@ private fun EditorTimelineCanvasHost(
                     }
                     is TimelineSelection.JunctionSelected -> {
                         val j = sel.index
-                        val currentT = timelineTransitions.getOrNull(j)
-                        if (currentT != null && currentT.type != TransitionType.NONE) {
-                            onApplyTransition(currentT.type)
+                        if (resolvedViewModel?.isJunctionTransitionEligible(j) != false) {
+                            val currentT = timelineTransitions.getOrNull(j)
+                            if (currentT != null && currentT.type != TransitionType.NONE) {
+                                onApplyTransition(currentT.type)
+                            }
                         }
                     }
                     else -> {}
@@ -3238,23 +3248,10 @@ private fun resolveClipNaturalDurationUs(
     resolvedViewModel: EditorViewModel?,
     k: Int
 ): Long {
+    // Never run synchronous MediaMetadataRetriever I/O on the Compose/Main thread.
     return resolvedViewModel?.getClipNaturalDurationUs(k)
-        ?: run {
-            clip?.let { c ->
-                try {
-                    val file = java.io.File(c.path)
-                    if (file.exists()) {
-                        val retriever = android.media.MediaMetadataRetriever()
-                        retriever.setDataSource(file.absolutePath)
-                        val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        retriever.release()
-                        durStr?.toLongOrNull()?.let { msToUs(it) } ?: msToUs(c.durationMs)
-                    } else msToUs(c.durationMs)
-                } catch (_: Exception) {
-                    msToUs(c.durationMs)
-                }
-            } ?: 0L
-        }
+        ?: clip?.let { msToUs(it.durationMs) }
+        ?: 0L
 }
 
 private fun Modifier.editorTouchInterceptor(
@@ -4686,8 +4683,21 @@ private fun TransitionSheetHost(
 ) {
     if (selectedJunctionIndex == null) return
     val j = selectedJunctionIndex
+    val isEligible = resolvedViewModel?.isJunctionTransitionEligible(j) ?: true
+    if (!isEligible) {
+        LaunchedEffect(j) {
+            onDeselectAll()
+        }
+        return
+    }
     val initialMode = resolvedViewModel?.getJunctionTransitionMode(j) ?: 0
     val maxDur = resolvedViewModel?.getMaxTransitionDuration(j) ?: 1000L
+    if (maxDur <= 0L) {
+        LaunchedEffect(j) {
+            onDeselectAll()
+        }
+        return
+    }
     val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
     val existingDur = resolvedViewModel?.uiState?.value?.project?.transitions?.getOrNull(j)?.durationMs
     val initialDur = if (initialMode <= 0 || existingDur == null || existingDur <= 0L) {
@@ -6378,24 +6388,8 @@ private fun ClipActionSheetsHost(
             previewRenderer = previewRenderer,
             frameDriver = frameDriver,
             getClipNaturalDurationUs = { k ->
-                resolvedViewModel?.getClipNaturalDurationUs(k)
-                    ?: run {
-                        val clip = snapshotHolder.current.project.clips.getOrNull(k)
-                        clip?.let { c ->
-                            try {
-                                val file = java.io.File(c.path)
-                                if (file.exists()) {
-                                    val retriever = android.media.MediaMetadataRetriever()
-                                    retriever.setDataSource(file.absolutePath)
-                                    val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                    retriever.release()
-                                    durStr?.toLongOrNull()?.let { msToUs(it) } ?: msToUs(c.durationMs)
-                                } else msToUs(c.durationMs)
-                            } catch (_: Exception) {
-                                msToUs(c.durationMs)
-                            }
-                        } ?: 0L
-                    }
+                val clip = snapshotHolder.current.project.clips.getOrNull(k)
+                resolveClipNaturalDurationUs(clip, resolvedViewModel, k)
             },
             onCommitTrim = { k, inUs, outUs ->
                 val vm = resolvedViewModel

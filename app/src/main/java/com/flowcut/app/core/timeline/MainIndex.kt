@@ -1,6 +1,7 @@
 package com.flowcut.app.core.timeline
 
 import com.flowcut.app.core.model.Project
+import com.flowcut.app.core.model.TransitionConstraints
 import com.flowcut.app.core.model.TransitionType
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
@@ -8,8 +9,20 @@ import com.flowcut.app.core.time.usToMs
 class MainIndex(project: Project) {
     val n: Int = project.clips.size
     val durMs: LongArray = LongArray(n) { project.clips[it].durationMs }
-    val dMs: LongArray = LongArray(maxOf(0, n - 1)) { project.transitions[it].durationMs }
-    val types: Array<TransitionType> = Array(maxOf(0, n - 1)) { project.transitions[it].type }
+    val types: Array<TransitionType> = Array(maxOf(0, n - 1)) { j ->
+        if (TransitionConstraints.isEligible(durMs[j], durMs[j + 1])) {
+            project.transitions[j].type
+        } else {
+            TransitionType.NONE
+        }
+    }
+    val dMs: LongArray = LongArray(maxOf(0, n - 1)) { j ->
+        if (types[j] != TransitionType.NONE && TransitionConstraints.isEligible(durMs[j], durMs[j + 1])) {
+            project.transitions[j].durationMs
+        } else {
+            0L
+        }
+    }
     val startMs: LongArray = LongArray(n)
     val endMs: LongArray = LongArray(n)
     val totalMs: Long
@@ -23,6 +36,10 @@ class MainIndex(project: Project) {
         }
         totalMs = if (n == 0) 0L else endMs[n - 1]
     }
+
+    fun isTransitionEligible(junctionIndex: Int): Boolean =
+        junctionIndex in 0 until (n - 1) &&
+            TransitionConstraints.isEligible(durMs[junctionIndex], durMs[junctionIndex + 1])
 
     fun lastStartAtOrBefore(tMs: Long): Int {
         var lo = 0

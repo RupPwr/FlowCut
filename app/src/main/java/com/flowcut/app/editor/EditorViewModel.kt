@@ -39,6 +39,7 @@ import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.export.Aspect
+import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportRequest
 import com.flowcut.app.engine.export.OutCodec
@@ -77,6 +78,7 @@ import com.flowcut.app.storage.ClipImporter
 import com.flowcut.app.storage.DraftLibraryUtils
 import com.flowcut.app.storage.FullProjectDraft
 import com.flowcut.app.storage.JunctionTransitionDraft
+import com.flowcut.app.storage.ImportProgressMath
 import com.flowcut.app.storage.NewerProjectException
 import com.flowcut.app.storage.PreEditImportMode
 import com.flowcut.app.storage.PreEditSelectionLogic
@@ -88,6 +90,7 @@ import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.ui.media.ThumbnailService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -96,6 +99,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -125,6 +129,7 @@ data class EditorUiState(
     val isImporting: Boolean = false,
     val isProcessingEdit: Boolean = false,
     val importProgressText: String = "",
+    val importProgressFraction: Float? = null,
     val durationSheetVisible: Boolean = false,
     val exportSheetVisible: Boolean = false,
     val exportState: ExportState = ExportState.Ready,
@@ -238,12 +243,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var isNewerProjectBlocked = false
     private var exportJob: Job? = null
     private var autoPlayJob: Job? = null
+    private var activeImportJob: Job? = null
+    private val hydratingDurationPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private var preDragProjectSnapshot: Project? = null
 
     val clipTimeMaps = mutableMapOf<String, TimeMap>()
     val clipNaturalDurations = java.util.concurrent.ConcurrentHashMap<String, Long>()
     val pathNaturalDurationsCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    fun cancelImport() {
+        val job = activeImportJob
+        activeImportJob = null
+        job?.cancel()
+        resetImportUiState()
+    }
+
+    private fun resetImportUiState() {
+        _uiState.update {
+            it.copy(
+                isImporting = false,
+                importProgressText = "",
+                importProgressFraction = null
+            )
+        }
+    }
 
     // Per-clip volume (0.0f to 2.0f, default 1.0f) and pre-mute memory
     val clipVolumes = mutableMapOf<String, Float>()
@@ -1631,6 +1655,150 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             intrinsicWidth = intrinsicWidth,
             intrinsicHeight = intrinsicHeight,
             naturalDurationUs = if (naturalDurUs > 0L) naturalDurUs else durationUs
+        )
+        val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
+        if (added != null && (qualityBudget.autoProxy || qualityGovernor.currentLevel != Level.FULL)) {
+            pipProxyGenerator.getOrGenerateProxy(mediaPath).invokeOnCompletion {
+                previewEngine?.requestRender()
+            }
+        }
+        return added
+    }
+
+    /**
+     * Suspending version of [addVideoOverlay] that runs MediaExtractor + MediaMetadataRetriever
+     * probing strictly on [Dispatchers.IO] and commits the resulting overlay on the caller thread.
+     */
+    suspend fun addVideoOverlayAsync(
+        mediaPath: String,
+        startUs: Long,
+        durationUs: Long = 3_000_000L
+    ): OverlayItem? {
+        if (!canAddLayerItem(_layerItems, LayerType.VIDEO)) {
+            showToast(getLayerCapLimitMessage(LayerType.VIDEO))
+            withContext(Dispatchers.IO) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            }
+            return null
+        }
+
+        data class ProbeOutcome(
+            val errorToast: String? = null,
+            val displayW: Int = 0,
+            val displayH: Int = 0,
+            val naturalDurUs: Long = 0L
+        )
+
+        val outcome = withContext(Dispatchers.IO) {
+            val extractor = MediaExtractor()
+            var videoTrackFormat: MediaFormat? = null
+            try {
+                extractor.setDataSource(mediaPath)
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("video/")) {
+                        videoTrackFormat = format
+                        break
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { extractor.release() } catch (_: Throwable) {}
+            }
+
+            if (videoTrackFormat == null) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return@withContext ProbeOutcome(errorToast = "Unsupported video format")
+            }
+
+            val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+            val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            if (videoMime.contains("dolby-vision", ignoreCase = true)) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
+            }
+            if (!isAvc && !isHevc) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return@withContext ProbeOutcome(errorToast = "Unsupported video format")
+            }
+            if (ColorInfoCheck.check(videoTrackFormat) != ColorInfoCheck.Verdict.OK) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
+            }
+
+            val formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
+            val formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
+            val formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION) else -1
+            var naturalDurUs = 0L
+            var retrW = 0
+            var retrH = 0
+            var retrRot = 0
+
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(mediaPath)
+                naturalDurUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
+                retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            } catch (_: Throwable) {
+            } finally {
+                try { retriever.release() } catch (_: Throwable) {}
+            }
+
+            val canonicalRot = when {
+                formatRot in listOf(0, 90, 180, 270) -> formatRot
+                retrRot in listOf(0, 90, 180, 270) -> retrRot
+                else -> 0
+            }
+            val rawW: Int
+            val rawH: Int
+            if (formatW > 0 && formatH > 0) {
+                rawW = formatW
+                rawH = formatH
+            } else if (retrW > 0 && retrH > 0) {
+                if ((canonicalRot == 90 || canonicalRot == 270) && retrW < retrH) {
+                    rawW = retrH
+                    rawH = retrW
+                } else {
+                    rawW = retrW
+                    rawH = retrH
+                }
+            } else {
+                rawW = maxOf(formatW, retrW)
+                rawH = maxOf(formatH, retrH)
+            }
+            val displayW = if (canonicalRot == 90 || canonicalRot == 270) rawH else rawW
+            val displayH = if (canonicalRot == 90 || canonicalRot == 270) rawW else rawH
+            val shortSide = minOf(displayW, displayH)
+            val longSide = maxOf(displayW, displayH)
+            if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return@withContext ProbeOutcome(
+                    errorToast = "Video resolution (${displayW}x${displayH}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+                )
+            }
+            ProbeOutcome(displayW = displayW, displayH = displayH, naturalDurUs = naturalDurUs)
+        }
+
+        if (outcome.errorToast != null) {
+            showToast(outcome.errorToast)
+            return null
+        }
+
+        val item = OverlayItem(
+            id = UUID.randomUUID().toString(),
+            type = LayerType.VIDEO,
+            laneIndex = -1,
+            zIndex = 0,
+            startUs = startUs,
+            endUs = startUs + durationUs,
+            mediaPath = mediaPath,
+            intrinsicWidth = outcome.displayW,
+            intrinsicHeight = outcome.displayH,
+            naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
         )
         val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
         if (added != null && (qualityBudget.autoProxy || qualityGovernor.currentLevel != Level.FULL)) {
@@ -3331,10 +3499,60 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateProject(currentProject, recordUndo = false)
     }
 
+    /**
+     * Non-blocking natural duration lookup safe to call from Compose / Main thread.
+     * Returns the cached exact file duration if available, otherwise immediately falls back
+     * to clip metadata and asynchronously hydrates exact media duration on [Dispatchers.IO].
+     */
     fun getClipNaturalDurationUs(clipIndex: Int): Long {
         val clip = _uiState.value.project.clips.getOrNull(clipIndex) ?: return 0L
-        return clipNaturalDurations.getOrPut(clip.id) {
-            getMediaFileDurationUs(clip)
+        clipNaturalDurations[clip.id]?.let { return it }
+        pathNaturalDurationsCache[clip.path]?.let { cached ->
+            clipNaturalDurations[clip.id] = cached
+            return cached
+        }
+        val fallbackUs = msToUs(clip.durationMs)
+        hydrateClipNaturalDurationAsync(clip)
+        return fallbackUs
+    }
+
+    private fun hydrateClipNaturalDurationAsync(clip: Clip) {
+        if (clip.path.isBlank()) return
+        if (!hydratingDurationPaths.add(clip.path)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val exactUs = getMediaFileDurationUs(clip)
+                if (exactUs > 0L) {
+                    clipNaturalDurations[clip.id] = exactUs
+                }
+            } catch (_: Throwable) {
+            } finally {
+                hydratingDurationPaths.remove(clip.path)
+            }
+        }
+    }
+
+    private fun hydrateProjectNaturalDurationsAsync(clips: List<Clip>) {
+        if (clips.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            for (clip in clips) {
+                if (clip.path.isBlank()) continue
+                val cached = pathNaturalDurationsCache[clip.path]
+                if (cached != null && cached > 0L) {
+                    clipNaturalDurations[clip.id] = cached
+                    continue
+                }
+                if (!hydratingDurationPaths.add(clip.path)) continue
+                try {
+                    val exactUs = getMediaFileDurationUs(clip)
+                    if (exactUs > 0L) {
+                        clipNaturalDurations[clip.id] = exactUs
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    hydratingDurationPaths.remove(clip.path)
+                }
+            }
         }
     }
 
@@ -4079,19 +4297,39 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun replaceSelectedClipUri(clipIndex: Int, uri: android.net.Uri, onReplaced: () -> Unit = {}) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isImporting = true, importProgressText = "Replacing clip...") }
-            val imported = clipImporter.importUris(
-                uris = listOf(uri),
-                currentTotalMs = 0L,
-                onProgress = { _, _ -> },
-                onError = { message -> showToast(message) }
-            )
-            if (imported.isNotEmpty()) {
-                replaceSelectedClip(clipIndex, imported[0])
-                onReplaced()
+        if (activeImportJob?.isActive == true) return
+        activeImportJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isImporting = true,
+                        importProgressText = "Replacing clip...",
+                        importProgressFraction = 0.05f
+                    )
+                }
+                val imported = clipImporter.importUris(
+                    uris = listOf(uri),
+                    currentTotalMs = 0L,
+                    onProgress = { _, _ -> },
+                    onError = { message -> showToast(message) },
+                    onProgressFraction = { frac ->
+                        _uiState.update {
+                            it.copy(importProgressFraction = frac.coerceIn(0.05f, 0.98f))
+                        }
+                    }
+                )
+                if (imported.isNotEmpty()) {
+                    replaceSelectedClip(clipIndex, imported[0])
+                    onReplaced()
+                }
+            } catch (_: CancellationException) {
+                // User cancelled cleanly
+            } catch (e: Throwable) {
+                showToast(e.message ?: "Failed to replace clip")
+            } finally {
+                activeImportJob = null
+                resetImportUiState()
             }
-            _uiState.update { it.copy(isImporting = false, importProgressText = "") }
         }
     }
 
@@ -4513,10 +4751,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         undoHistory.clear()
         clipNaturalDurations.clear()
         for (clip in loaded.clips) {
-            if (!clipNaturalDurations.containsKey(clip.id)) {
-                clipNaturalDurations[clip.id] = getMediaFileDurationUs(clip)
-            }
+            val cached = pathNaturalDurationsCache[clip.path]
+            clipNaturalDurations[clip.id] = cached ?: msToUs(clip.durationMs)
         }
+        hydrateProjectNaturalDurationsAsync(loaded.clips)
 
         // Restore TimeMaps
         clipTimeMaps.clear()
@@ -4559,8 +4797,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for (itemDraft in draft.layerItems) {
             _layerItems.add(itemDraft.toDomain())
         }
+        val sanitizedLoaded = enforceTransitionEligibility(loaded)
         syncAllRenderAndAudioState(
-            project = loaded,
+            project = sanitizedLoaded,
             aspectRatioMode = restoredAspectMode,
             mainTrackMuted = draft.isMainTrackMuted
         )
@@ -4577,7 +4816,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 activeDraftId = resolvedDraftId,
                 activeProjectTitle = resolvedTitle,
                 savedDrafts = summaries,
-                project = loaded,
+                project = sanitizedLoaded,
                 currentMs = 0L,
                 selectedClipIndex = null,
                 selectedJunctionIndex = null,
@@ -4596,7 +4835,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         previewEngine?.let { engine ->
-            engine.timeline = ProgramTimeline(loaded)
+            engine.timeline = ProgramTimeline(sanitizedLoaded)
             engine.seekTo(0L)
         }
     }
@@ -4636,18 +4875,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun enforceTransitionEligibility(project: Project): Project {
+        val sanitizedTransitions = project.transitions.toMutableList()
+        val modesBefore = HashMap(junctionTransitionModes)
+        val changed = sanitizeTransitionsForClipDurations(
+            clips = project.clips,
+            transitions = sanitizedTransitions,
+            junctionModes = junctionTransitionModes
+        )
+        if (modesBefore != junctionTransitionModes) {
+            PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        }
+        return if (changed) project.copy(transitions = sanitizedTransitions) else project
+    }
+
     private fun updateProject(newProject: Project, recordUndo: Boolean = true) {
         if (recordUndo) {
             pushUndoState(projectSnapshot = _uiState.value.project)
         }
-        val newTimeline = ProgramTimeline(newProject)
+        val sanitizedProject = enforceTransitionEligibility(newProject)
+        val newTimeline = ProgramTimeline(sanitizedProject)
         val clampedMs = _uiState.value.currentMs.coerceIn(0L, maxOf(0L, newTimeline.total))
 
-        _uiState.update {
-            it.copy(
-                project = newProject,
-                projectRevision = it.projectRevision + 1L,
+        _uiState.update { state ->
+            val activeJ = state.selectedJunctionIndex
+            val keepJunction = activeJ != null && isJunctionTransitionEligible(sanitizedProject.clips, activeJ)
+            state.copy(
+                project = sanitizedProject,
+                projectRevision = state.projectRevision + 1L,
                 currentMs = clampedMs,
+                selectedJunctionIndex = if (keepJunction) activeJ else null,
+                durationSheetVisible = if (keepJunction) state.durationSheetVisible else false,
                 canUndo = undoHistory.canUndo,
                 canRedo = undoHistory.canRedo
             )
@@ -5005,153 +5263,205 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private data class ClampedImportResult(
+        val clips: List<Clip>,
+        val hitCap: Boolean
+    )
+
+    private fun clampClipsToRemainingTimeline(
+        imported: List<Clip>,
+        startingAccumulatedUs: Long
+    ): ClampedImportResult {
+        val clampedClips = mutableListOf<Clip>()
+        var accumulatedUs = startingAccumulatedUs
+        var hitCap = false
+
+        for (c in imported) {
+            val clipDurUs = msToUs(c.durationMs)
+            if (accumulatedUs + clipDurUs <= MAX_TIMELINE_DURATION_US) {
+                clampedClips.add(c)
+                clipNaturalDurations[c.id] = clipDurUs
+                pathNaturalDurationsCache[c.path] = clipDurUs
+                accumulatedUs += clipDurUs
+            } else {
+                val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
+                if (remainingUs >= OverlayItem.MIN_DURATION_US) {
+                    val clampedDurMs = usToMs(remainingUs)
+                    val clampedClip = c.copy(durationMs = clampedDurMs)
+                    clampedClips.add(clampedClip)
+                    clipNaturalDurations[c.id] = clipDurUs
+                    pathNaturalDurationsCache[c.path] = clipDurUs
+                    clipTimeMaps[c.id] = TimeMap(0L, remainingUs)
+                    accumulatedUs = MAX_TIMELINE_DURATION_US
+                }
+                hitCap = true
+                break
+            }
+        }
+        return ClampedImportResult(clampedClips, hitCap)
+    }
+
+    private suspend fun commitNewImportedProject(clampedClips: List<Clip>) {
+        val existingSummaries = withContext(Dispatchers.IO) {
+            projectStore.listDrafts()
+        }
+        val newDraftId = UUID.randomUUID().toString()
+        val newTitle = DraftLibraryUtils.generateNextDefaultTitle(existingSummaries.map { it.title })
+        val firstClip = clampedClips.first()
+        val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
+        val newProject = ProgramTimeline.addClips(Project(), clampedClips)
+
+        preSheetAspectRatioMode = autoMode
+        val effective = resolveEffectiveAspect(autoMode)
+        PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
+        PreviewRenderer.setCanvasAspectRatio(effective)
+        updateProject(newProject, recordUndo = false)
+
+        // Atomically dismiss the blocking import dialog and navigate into EditorScreen
+        _uiState.update {
+            it.copy(
+                activeDraftId = newDraftId,
+                activeProjectTitle = newTitle,
+                preEditSession = null,
+                currentScreen = AppScreen.EDITOR,
+                isImporting = false,
+                importProgressText = "",
+                importProgressFraction = null,
+                currentMs = 0L,
+                selectedClipIndex = null,
+                selectedJunctionIndex = null,
+                selectedOverlayId = null,
+                focusMode = TimelineFocusState.S0_NONE,
+                isMainTrackMuted = false,
+                coverTimeUs = 0L,
+                customCoverPath = null,
+                aspectRatioMode = autoMode,
+                canvasBgMode = 0,
+                canvasBlurLevel = 0.5f,
+                canvasColorArgb = 0xFF000000.toInt(),
+                canvasGradientId = -1
+            )
+        }
+        previewEngine?.seekTo(0L)
+        previewEngine?.requestRender()
+        // Persist draft asynchronously off the blocking import dialog path
+        viewModelScope.launch {
+            try {
+                persistActiveDraftNow()
+            } catch (_: Throwable) {}
+        }
+    }
+
     fun createNewProject(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        if (activeImportJob?.isActive == true) return
         isNewerProjectBlocked = false
         val urisToProcess = uris.take(MAX_CLIPS)
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isImporting = true,
-                    importProgressText = "Checking 1/${urisToProcess.size}..."
-                )
-            }
-
-            val candidates = clipImporter.probeUris(
-                uris = urisToProcess,
-                onProgress = { cur, tot ->
-                    _uiState.update { it.copy(importProgressText = "Checking $cur/$tot...") }
-                },
-                onError = { message ->
-                    showToast(message)
-                }
-            )
-
-            if (candidates.isEmpty()) {
-                _uiState.update { it.copy(isImporting = false, importProgressText = "") }
-                return@launch
-            }
-
-            if (PreEditSelectionLogic.needsPreEditCanvas(candidates, existingProjectDurationMs = 0L)) {
-                val session = PreEditSelectionLogic.createInitialSession(
-                    mode = PreEditImportMode.NEW_PROJECT,
-                    candidates = candidates,
-                    existingProjectDurationMs = 0L,
-                    existingClipCount = 0,
-                    maxClipCount = MAX_CLIPS
-                )
+        activeImportJob = viewModelScope.launch {
+            try {
                 _uiState.update {
                     it.copy(
-                        isImporting = false,
-                        importProgressText = "",
-                        preEditSession = session,
-                        currentScreen = AppScreen.PRE_EDIT_IMPORT
+                        isImporting = true,
+                        importProgressText = "Checking 1/${urisToProcess.size}...",
+                        importProgressFraction = 0.02f
                     )
                 }
-                return@launch
-            }
 
-            // All selected clips are <= 15 minutes and fit within the 15-minute timeline limit: direct import
-            if (_uiState.value.project.clips.isNotEmpty()) {
-                autoSaveJob?.cancel()
-                persistActiveDraftNow()
-            }
-
-            _uiState.update {
-                it.copy(importProgressText = "Importing 1/${candidates.size}...")
-            }
-
-            val validUris = candidates.map { Uri.parse(it.uriString) }
-            val imported = clipImporter.importUris(
-                uris = validUris,
-                currentTotalMs = 0L,
-                onProgress = { cur, tot ->
-                    _uiState.update { it.copy(importProgressText = "Importing $cur/$tot...") }
-                },
-                onError = { message ->
-                    showToast(message)
-                }
-            )
-
-            if (imported.isNotEmpty()) {
-                clearInMemoryProjectState()
-                val clampedClips = mutableListOf<Clip>()
-                var accumulatedUs = 0L
-                var hitCap = false
-
-                for (c in imported) {
-                    val clipDurUs = msToUs(c.durationMs)
-                    if (accumulatedUs + clipDurUs <= MAX_TIMELINE_DURATION_US) {
-                        clampedClips.add(c)
-                        clipNaturalDurations[c.id] = clipDurUs
-                        accumulatedUs += clipDurUs
-                    } else {
-                        val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
-                        if (remainingUs >= OverlayItem.MIN_DURATION_US) {
-                            val clampedDurMs = usToMs(remainingUs)
-                            val clampedClip = c.copy(durationMs = clampedDurMs)
-                            clampedClips.add(clampedClip)
-                            clipNaturalDurations[c.id] = clipDurUs
-                            clipTimeMaps[c.id] = TimeMap(0L, remainingUs)
-                            accumulatedUs = MAX_TIMELINE_DURATION_US
+                val candidates = clipImporter.probeUris(
+                    uris = urisToProcess,
+                    onProgress = { cur, tot ->
+                        _uiState.update { it.copy(importProgressText = "Checking $cur/$tot...") }
+                    },
+                    onError = { message ->
+                        showToast(message)
+                    },
+                    onProgressFraction = { frac ->
+                        _uiState.update {
+                            it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.02f, 0.15f, frac))
                         }
-                        hitCap = true
-                        break
                     }
+                )
+
+                if (candidates.isEmpty()) {
+                    return@launch
                 }
 
-                if (hitCap) {
-                    showToast("Maximum timeline duration is 15 minutes")
-                }
-
-                if (clampedClips.isNotEmpty()) {
-                    val existingSummaries = projectStore.listDrafts()
-                    val newDraftId = UUID.randomUUID().toString()
-                    val newTitle = DraftLibraryUtils.generateNextDefaultTitle(existingSummaries.map { it.title })
-                    val firstClip = clampedClips.first()
-                    val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
-                    val newProject = ProgramTimeline.addClips(Project(), clampedClips)
-
+                if (PreEditSelectionLogic.needsPreEditCanvas(candidates, existingProjectDurationMs = 0L)) {
+                    val session = PreEditSelectionLogic.createInitialSession(
+                        mode = PreEditImportMode.NEW_PROJECT,
+                        candidates = candidates,
+                        existingProjectDurationMs = 0L,
+                        existingClipCount = 0,
+                        maxClipCount = MAX_CLIPS
+                    )
                     _uiState.update {
                         it.copy(
-                            activeDraftId = newDraftId,
-                            activeProjectTitle = newTitle,
-                            preEditSession = null,
-                            currentScreen = AppScreen.EDITOR,
-                            currentMs = 0L,
-                            selectedClipIndex = null,
-                            selectedJunctionIndex = null,
-                            selectedOverlayId = null,
-                            focusMode = TimelineFocusState.S0_NONE,
-                            isMainTrackMuted = false,
-                            coverTimeUs = 0L,
-                            customCoverPath = null,
-                            aspectRatioMode = autoMode,
-                            canvasBgMode = 0,
-                            canvasBlurLevel = 0.5f,
-                            canvasColorArgb = 0xFF000000.toInt(),
-                            canvasGradientId = -1
+                            isImporting = false,
+                            importProgressText = "",
+                            importProgressFraction = null,
+                            preEditSession = session,
+                            currentScreen = AppScreen.PRE_EDIT_IMPORT
                         )
                     }
-                    preSheetAspectRatioMode = autoMode
-                    val effective = resolveEffectiveAspect(autoMode)
-                    PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                    PreviewRenderer.setCanvasAspectRatio(effective)
-                    updateProject(newProject, recordUndo = false)
-                    persistActiveDraftNow()
-                    previewEngine?.seekTo(0L)
-                    previewEngine?.requestRender()
+                    return@launch
                 }
-            }
 
-            _uiState.update {
-                it.copy(isImporting = false, importProgressText = "")
+                // All selected clips are <= 15 minutes and fit within the 15-minute timeline limit: direct import
+                if (_uiState.value.project.clips.isNotEmpty()) {
+                    autoSaveJob?.cancel()
+                    try {
+                        persistActiveDraftNow()
+                    } catch (_: Throwable) {}
+                }
+
+                _uiState.update {
+                    it.copy(
+                        importProgressText = "Importing 1/${candidates.size}...",
+                        importProgressFraction = 0.16f
+                    )
+                }
+
+                val imported = clipImporter.importProbedCandidates(
+                    candidates = candidates,
+                    currentTotalMs = 0L,
+                    onProgress = { cur, tot ->
+                        _uiState.update { it.copy(importProgressText = "Importing $cur/$tot...") }
+                    },
+                    onError = { message ->
+                        showToast(message)
+                    },
+                    onProgressFraction = { frac ->
+                        _uiState.update {
+                            it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.16f, 0.96f, frac))
+                        }
+                    }
+                )
+
+                if (imported.isNotEmpty()) {
+                    clearInMemoryProjectState()
+                    val clamped = clampClipsToRemainingTimeline(imported, startingAccumulatedUs = 0L)
+                    if (clamped.hitCap) {
+                        showToast("Maximum timeline duration is 15 minutes")
+                    }
+                    if (clamped.clips.isNotEmpty()) {
+                        commitNewImportedProject(clamped.clips)
+                    }
+                }
+            } catch (_: CancellationException) {
+                // User cancelled import cleanly
+            } catch (e: Throwable) {
+                showToast(e.message ?: "Failed to import clips")
+            } finally {
+                activeImportJob = null
+                resetImportUiState()
             }
         }
     }
 
     fun importClips(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (activeImportJob?.isActive == true) return
         val currentClips = _uiState.value.project.clips
         val wasEmpty = currentClips.isEmpty()
         val currentClipsCount = currentClips.size
@@ -5170,118 +5480,113 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val availableSlots = MAX_CLIPS - currentClipsCount
         val urisToProcess = uris.take(availableSlots)
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isImporting = true,
-                    importProgressText = "Checking 1/${urisToProcess.size}..."
-                )
-            }
-
-            val candidates = clipImporter.probeUris(
-                uris = urisToProcess,
-                onProgress = { cur, tot ->
-                    _uiState.update { it.copy(importProgressText = "Checking $cur/$tot...") }
-                },
-                onError = { message ->
-                    showToast(message)
-                }
-            )
-
-            if (candidates.isEmpty()) {
-                _uiState.update { it.copy(isImporting = false, importProgressText = "") }
-                return@launch
-            }
-
-            if (PreEditSelectionLogic.needsPreEditCanvas(candidates, existingProjectDurationMs = currentTotalMs)) {
-                if (_uiState.value.isPlaying) {
-                    playPause()
-                }
-                val session = PreEditSelectionLogic.createInitialSession(
-                    mode = PreEditImportMode.APPEND_TO_EDITOR,
-                    candidates = candidates,
-                    existingProjectDurationMs = currentTotalMs,
-                    existingClipCount = currentClipsCount,
-                    maxClipCount = MAX_CLIPS
-                )
+        activeImportJob = viewModelScope.launch {
+            try {
                 _uiState.update {
                     it.copy(
-                        isImporting = false,
-                        importProgressText = "",
-                        preEditSession = session,
-                        currentScreen = AppScreen.PRE_EDIT_IMPORT
+                        isImporting = true,
+                        importProgressText = "Checking 1/${urisToProcess.size}...",
+                        importProgressFraction = 0.02f
                     )
                 }
-                return@launch
-            }
 
-            _uiState.update {
-                it.copy(importProgressText = "Importing 1/${candidates.size}...")
-            }
-
-            val validUris = candidates.map { Uri.parse(it.uriString) }
-            val imported = clipImporter.importUris(
-                uris = validUris,
-                currentTotalMs = timeline.total,
-                onProgress = { cur, tot ->
-                    _uiState.update { it.copy(importProgressText = "Importing $cur/$tot...") }
-                },
-                onError = { message ->
-                    showToast(message)
-                }
-            )
-
-            if (imported.isNotEmpty()) {
-                val clampedClips = mutableListOf<Clip>()
-                var accumulatedUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
-                var hitCap = false
-
-                for (c in imported) {
-                    val clipDurUs = msToUs(c.durationMs)
-                    if (accumulatedUs + clipDurUs <= MAX_TIMELINE_DURATION_US) {
-                        clampedClips.add(c)
-                        clipNaturalDurations[c.id] = clipDurUs
-                        accumulatedUs += clipDurUs
-                    } else {
-                        val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
-                        if (remainingUs >= OverlayItem.MIN_DURATION_US) {
-                            val clampedDurMs = usToMs(remainingUs)
-                            val clampedClip = c.copy(durationMs = clampedDurMs)
-                            clampedClips.add(clampedClip)
-                            clipNaturalDurations[c.id] = clipDurUs
-                            clipTimeMaps[c.id] = TimeMap(0L, remainingUs)
-                            accumulatedUs = MAX_TIMELINE_DURATION_US
-                        }
-                        hitCap = true
-                        break
-                    }
-                }
-
-                if (hitCap) {
-                    showToast("Maximum timeline duration is 15 minutes")
-                }
-
-                if (clampedClips.isNotEmpty()) {
-                    val newProject = ProgramTimeline.addClips(_uiState.value.project, clampedClips)
-                    updateProject(newProject, recordUndo = true)
-
-                    if (wasEmpty && !isAspectRatioUserLocked) {
-                        val firstClip = clampedClips.first()
-                        val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
+                val candidates = clipImporter.probeUris(
+                    uris = urisToProcess,
+                    onProgress = { cur, tot ->
+                        _uiState.update { it.copy(importProgressText = "Checking $cur/$tot...") }
+                    },
+                    onError = { message ->
+                        showToast(message)
+                    },
+                    onProgressFraction = { frac ->
                         _uiState.update {
-                            it.copy(aspectRatioMode = autoMode)
+                            it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.02f, 0.15f, frac))
                         }
-                        preSheetAspectRatioMode = autoMode
-                        val effective = resolveEffectiveAspect(autoMode)
-                        PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                        PreviewRenderer.setCanvasAspectRatio(effective)
-                        previewEngine?.requestRender()
+                    }
+                )
+
+                if (candidates.isEmpty()) {
+                    return@launch
+                }
+
+                if (PreEditSelectionLogic.needsPreEditCanvas(candidates, existingProjectDurationMs = currentTotalMs)) {
+                    if (_uiState.value.isPlaying) {
+                        playPause()
+                    }
+                    val session = PreEditSelectionLogic.createInitialSession(
+                        mode = PreEditImportMode.APPEND_TO_EDITOR,
+                        candidates = candidates,
+                        existingProjectDurationMs = currentTotalMs,
+                        existingClipCount = currentClipsCount,
+                        maxClipCount = MAX_CLIPS
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isImporting = false,
+                            importProgressText = "",
+                            importProgressFraction = null,
+                            preEditSession = session,
+                            currentScreen = AppScreen.PRE_EDIT_IMPORT
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        importProgressText = "Importing 1/${candidates.size}...",
+                        importProgressFraction = 0.16f
+                    )
+                }
+
+                val imported = clipImporter.importProbedCandidates(
+                    candidates = candidates,
+                    currentTotalMs = timeline.total,
+                    onProgress = { cur, tot ->
+                        _uiState.update { it.copy(importProgressText = "Importing $cur/$tot...") }
+                    },
+                    onError = { message ->
+                        showToast(message)
+                    },
+                    onProgressFraction = { frac ->
+                        _uiState.update {
+                            it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.16f, 0.96f, frac))
+                        }
+                    }
+                )
+
+                if (imported.isNotEmpty()) {
+                    val startAccUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+                    val clamped = clampClipsToRemainingTimeline(imported, startingAccumulatedUs = startAccUs)
+                    if (clamped.hitCap) {
+                        showToast("Maximum timeline duration is 15 minutes")
+                    }
+
+                    if (clamped.clips.isNotEmpty()) {
+                        val newProject = ProgramTimeline.addClips(_uiState.value.project, clamped.clips)
+                        updateProject(newProject, recordUndo = true)
+
+                        if (wasEmpty && !isAspectRatioUserLocked) {
+                            val firstClip = clamped.clips.first()
+                            val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
+                            _uiState.update {
+                                it.copy(aspectRatioMode = autoMode)
+                            }
+                            preSheetAspectRatioMode = autoMode
+                            val effective = resolveEffectiveAspect(autoMode)
+                            PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
+                            PreviewRenderer.setCanvasAspectRatio(effective)
+                            previewEngine?.requestRender()
+                        }
                     }
                 }
-            }
-
-            _uiState.update {
-                it.copy(isImporting = false, importProgressText = "")
+            } catch (_: CancellationException) {
+                // User cancelled import cleanly
+            } catch (e: Throwable) {
+                showToast(e.message ?: "Failed to import clips")
+            } finally {
+                activeImportJob = null
+                resetImportUiState()
             }
         }
     }
@@ -5378,6 +5683,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun confirmPreEditImport() {
+        if (activeImportJob?.isActive == true) return
         val session = _uiState.value.preEditSession ?: return
         val segments = PreEditSelectionLogic.collectConfirmedSegments(session)
         if (segments.isEmpty()) {
@@ -5385,150 +5691,145 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isImporting = true,
-                    importProgressText = "Preparing 1/${segments.size}..."
-                )
-            }
-
-            if (session.mode == PreEditImportMode.NEW_PROJECT && _uiState.value.project.clips.isNotEmpty()) {
-                autoSaveJob?.cancel()
-                persistActiveDraftNow()
-            }
-
-            val importedResults = clipImporter.importConfirmedSegments(
-                segments = segments,
-                onProgress = { cur, tot ->
-                    _uiState.update { it.copy(importProgressText = "Preparing $cur/$tot...") }
-                },
-                onError = { message ->
-                    showToast(message)
+        activeImportJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isImporting = true,
+                        importProgressText = "Preparing 1/${segments.size}...",
+                        importProgressFraction = 0.04f
+                    )
                 }
-            )
 
-            if (importedResults.isNotEmpty()) {
-                if (session.mode == PreEditImportMode.NEW_PROJECT) {
-                    clearInMemoryProjectState()
-                    val importedClips = mutableListOf<Clip>()
-                    var accumulatedUs = 0L
-
-                    for (res in importedResults) {
-                        val durUs = msToUs(res.clip.durationMs)
-                        if (accumulatedUs + durUs <= MAX_TIMELINE_DURATION_US) {
-                            importedClips.add(res.clip)
-                            clipNaturalDurations[res.clip.id] = res.naturalDurationUs
-                            if (res.timeMap != null) {
-                                clipTimeMaps[res.clip.id] = res.timeMap
-                            }
-                            accumulatedUs += durUs
-                        } else {
-                            val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
-                            if (remainingUs >= OverlayItem.MIN_DURATION_US) {
-                                val baseIn = res.timeMap?.inUs ?: 0L
-                                val clampedClip = res.clip.copy(durationMs = usToMs(remainingUs))
-                                importedClips.add(clampedClip)
-                                clipNaturalDurations[res.clip.id] = res.naturalDurationUs
-                                clipTimeMaps[res.clip.id] = TimeMap(baseIn, baseIn + remainingUs)
-                                accumulatedUs = MAX_TIMELINE_DURATION_US
-                            }
-                            break
-                        }
-                    }
-
-                    if (importedClips.isNotEmpty()) {
-                        val existingSummaries = projectStore.listDrafts()
-                        val newDraftId = UUID.randomUUID().toString()
-                        val newTitle = DraftLibraryUtils.generateNextDefaultTitle(existingSummaries.map { it.title })
-                        val firstClip = importedClips.first()
-                        val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
-                        val newProject = ProgramTimeline.addClips(Project(), importedClips)
-
-                        _uiState.update {
-                            it.copy(
-                                activeDraftId = newDraftId,
-                                activeProjectTitle = newTitle,
-                                preEditSession = null,
-                                currentScreen = AppScreen.EDITOR,
-                                currentMs = 0L,
-                                selectedClipIndex = null,
-                                selectedJunctionIndex = null,
-                                selectedOverlayId = null,
-                                focusMode = TimelineFocusState.S0_NONE,
-                                isMainTrackMuted = false,
-                                coverTimeUs = 0L,
-                                customCoverPath = null,
-                                aspectRatioMode = autoMode,
-                                canvasBgMode = 0,
-                                canvasBlurLevel = 0.5f,
-                                canvasColorArgb = 0xFF000000.toInt(),
-                                canvasGradientId = -1
-                            )
-                        }
-                        preSheetAspectRatioMode = autoMode
-                        val effective = resolveEffectiveAspect(autoMode)
-                        PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                        PreviewRenderer.setCanvasAspectRatio(effective)
-                        updateProject(newProject, recordUndo = false)
+                if (session.mode == PreEditImportMode.NEW_PROJECT && _uiState.value.project.clips.isNotEmpty()) {
+                    autoSaveJob?.cancel()
+                    try {
                         persistActiveDraftNow()
-                        previewEngine?.seekTo(0L)
-                        previewEngine?.requestRender()
-                    }
-                } else {
-                    val wasEmpty = _uiState.value.project.clips.isEmpty()
-                    val importedClips = mutableListOf<Clip>()
-                    var accumulatedUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+                    } catch (_: Throwable) {}
+                }
 
-                    for (res in importedResults) {
-                        val durUs = msToUs(res.clip.durationMs)
-                        if (accumulatedUs + durUs <= MAX_TIMELINE_DURATION_US) {
-                            importedClips.add(res.clip)
-                            clipNaturalDurations[res.clip.id] = res.naturalDurationUs
-                            if (res.timeMap != null) {
-                                clipTimeMaps[res.clip.id] = res.timeMap
-                            }
-                            accumulatedUs += durUs
-                        } else {
-                            val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
-                            if (remainingUs >= OverlayItem.MIN_DURATION_US) {
-                                val baseIn = res.timeMap?.inUs ?: 0L
-                                val clampedClip = res.clip.copy(durationMs = usToMs(remainingUs))
-                                importedClips.add(clampedClip)
-                                clipNaturalDurations[res.clip.id] = res.naturalDurationUs
-                                clipTimeMaps[res.clip.id] = TimeMap(baseIn, baseIn + remainingUs)
-                                accumulatedUs = MAX_TIMELINE_DURATION_US
-                            }
-                            break
-                        }
-                    }
-
-                    if (importedClips.isNotEmpty()) {
-                        val newProject = ProgramTimeline.addClips(_uiState.value.project, importedClips)
+                val importedResults = clipImporter.importConfirmedSegments(
+                    segments = segments,
+                    onProgress = { cur, tot ->
+                        _uiState.update { it.copy(importProgressText = "Preparing $cur/$tot...") }
+                    },
+                    onError = { message ->
+                        showToast(message)
+                    },
+                    onProgressFraction = { frac ->
                         _uiState.update {
-                            it.copy(
-                                preEditSession = null,
-                                currentScreen = AppScreen.EDITOR
-                            )
+                            it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.05f, 0.96f, frac))
                         }
-                        updateProject(newProject, recordUndo = true)
+                    }
+                )
 
-                        if (wasEmpty && !isAspectRatioUserLocked) {
-                            val firstClip = importedClips.first()
-                            val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
-                            _uiState.update { it.copy(aspectRatioMode = autoMode) }
-                            preSheetAspectRatioMode = autoMode
-                            val effective = resolveEffectiveAspect(autoMode)
-                            PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                            PreviewRenderer.setCanvasAspectRatio(effective)
-                            previewEngine?.requestRender()
+                if (importedResults.isNotEmpty()) {
+                    if (session.mode == PreEditImportMode.NEW_PROJECT) {
+                        clearInMemoryProjectState()
+                        val importedClips = mutableListOf<Clip>()
+                        var accumulatedUs = 0L
+
+                        for (res in importedResults) {
+                            val durUs = msToUs(res.clip.durationMs)
+                            if (accumulatedUs + durUs <= MAX_TIMELINE_DURATION_US) {
+                                importedClips.add(res.clip)
+                                clipNaturalDurations[res.clip.id] = res.naturalDurationUs
+                                pathNaturalDurationsCache[res.clip.path] = res.naturalDurationUs
+                                if (res.timeMap != null) {
+                                    clipTimeMaps[res.clip.id] = res.timeMap
+                                }
+                                accumulatedUs += durUs
+                            } else {
+                                val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
+                                if (remainingUs >= OverlayItem.MIN_DURATION_US) {
+                                    val baseIn = res.timeMap?.inUs ?: 0L
+                                    val clampedClip = res.clip.copy(durationMs = usToMs(remainingUs))
+                                    importedClips.add(clampedClip)
+                                    clipNaturalDurations[res.clip.id] = res.naturalDurationUs
+                                    pathNaturalDurationsCache[res.clip.path] = res.naturalDurationUs
+                                    clipTimeMaps[res.clip.id] = TimeMap(baseIn, baseIn + remainingUs)
+                                    accumulatedUs = MAX_TIMELINE_DURATION_US
+                                }
+                                break
+                            }
+                        }
+
+                        if (importedClips.isNotEmpty()) {
+                            commitNewImportedProject(importedClips)
+                        }
+                    } else {
+                        val wasEmpty = _uiState.value.project.clips.isEmpty()
+                        val importedClips = mutableListOf<Clip>()
+                        var accumulatedUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+
+                        for (res in importedResults) {
+                            val durUs = msToUs(res.clip.durationMs)
+                            if (accumulatedUs + durUs <= MAX_TIMELINE_DURATION_US) {
+                                importedClips.add(res.clip)
+                                clipNaturalDurations[res.clip.id] = res.naturalDurationUs
+                                pathNaturalDurationsCache[res.clip.path] = res.naturalDurationUs
+                                if (res.timeMap != null) {
+                                    clipTimeMaps[res.clip.id] = res.timeMap
+                                }
+                                accumulatedUs += durUs
+                            } else {
+                                val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
+                                if (remainingUs >= OverlayItem.MIN_DURATION_US) {
+                                    val baseIn = res.timeMap?.inUs ?: 0L
+                                    val clampedClip = res.clip.copy(durationMs = usToMs(remainingUs))
+                                    importedClips.add(clampedClip)
+                                    clipNaturalDurations[res.clip.id] = res.naturalDurationUs
+                                    pathNaturalDurationsCache[res.clip.path] = res.naturalDurationUs
+                                    clipTimeMaps[res.clip.id] = TimeMap(baseIn, baseIn + remainingUs)
+                                    accumulatedUs = MAX_TIMELINE_DURATION_US
+                                }
+                                break
+                            }
+                        }
+
+                        if (importedClips.isNotEmpty()) {
+                            val newProject = ProgramTimeline.addClips(_uiState.value.project, importedClips)
+                            updateProject(newProject, recordUndo = true)
+
+                            if (wasEmpty && !isAspectRatioUserLocked) {
+                                val firstClip = importedClips.first()
+                                val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
+                                preSheetAspectRatioMode = autoMode
+                                val effective = resolveEffectiveAspect(autoMode)
+                                PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
+                                PreviewRenderer.setCanvasAspectRatio(effective)
+                                _uiState.update {
+                                    it.copy(
+                                        aspectRatioMode = autoMode,
+                                        preEditSession = null,
+                                        currentScreen = AppScreen.EDITOR,
+                                        isImporting = false,
+                                        importProgressText = "",
+                                        importProgressFraction = null
+                                    )
+                                }
+                                previewEngine?.requestRender()
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        preEditSession = null,
+                                        currentScreen = AppScreen.EDITOR,
+                                        isImporting = false,
+                                        importProgressText = "",
+                                        importProgressFraction = null
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-            }
-
-            _uiState.update {
-                it.copy(isImporting = false, importProgressText = "")
+            } catch (_: CancellationException) {
+                // User cancelled cleanly
+            } catch (e: Throwable) {
+                showToast(e.message ?: "Failed to import selected clips")
+            } finally {
+                activeImportJob = null
+                resetImportUiState()
             }
         }
     }
@@ -5537,7 +5838,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var preSheetTransitions: List<Transition>? = null
     private var preSheetJunctionModes: Map<Int, Int>? = null
 
+    fun isJunctionTransitionEligible(junctionIndex: Int): Boolean =
+        isJunctionTransitionEligible(_uiState.value.project.clips, junctionIndex)
+
     fun selectJunction(index: Int) {
+        val clips = _uiState.value.project.clips
+        if (!isJunctionTransitionEligible(clips, index)) return
         preSheetTransitions = _uiState.value.project.transitions
         preSheetJunctionModes = HashMap(junctionTransitionModes)
         _uiState.update {
@@ -5555,13 +5861,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun getMaxTransitionDuration(junctionIndex: Int): Long {
         val clips = _uiState.value.project.clips
-        if (junctionIndex < 0 || junctionIndex >= clips.size - 1) return 1000L
+        if (!isJunctionTransitionEligible(clips, junctionIndex)) return 0L
         val d1 = clips[junctionIndex].durationMs
         val d2 = clips[junctionIndex + 1].durationMs
         return maxOf(200L, minOf(d1, d2) - 100L)
     }
 
     fun getJunctionTransitionMode(junctionIndex: Int): Int {
+        if (!isJunctionTransitionEligible(_uiState.value.project.clips, junctionIndex)) return 0
         val stored = junctionTransitionModes[junctionIndex]
         if (stored != null) return stored
         return inferTransitionModeFromModelType(_uiState.value.project.transitions.getOrNull(junctionIndex)?.type)
@@ -5575,27 +5882,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             newTransitions.add(Transition())
         }
         if (junctionIndex !in newTransitions.indices) return
-        if (mode <= 0) {
+        val eligible = isJunctionTransitionEligible(currentProject.clips, junctionIndex)
+        val effectiveMode = if (eligible) mode else 0
+        if (effectiveMode <= 0) {
             junctionTransitionModes.remove(junctionIndex)
             PreviewRenderer.setJunctionTransitionType(junctionIndex, 0)
+            newTransitions[junctionIndex] = Transition(TransitionType.NONE, 0L)
         } else {
-            junctionTransitionModes[junctionIndex] = mode
-            PreviewRenderer.setJunctionTransitionType(junctionIndex, mode)
+            junctionTransitionModes[junctionIndex] = effectiveMode
+            PreviewRenderer.setJunctionTransitionType(junctionIndex, effectiveMode)
+            val maxDur = getMaxTransitionDuration(junctionIndex)
+            val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
+            val effectiveDur = if (durationMs <= 0L) defaultDur else durationMs
+            val clampedDur = effectiveDur.coerceIn(100L, maxDur)
+            val modelType = mapTransitionModeToModel(effectiveMode)
+            newTransitions[junctionIndex] = Transition(modelType, clampedDur)
         }
-        val maxDur = getMaxTransitionDuration(junctionIndex)
-        val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
-        val effectiveDur = if (durationMs <= 0L) defaultDur else durationMs
-        val clampedDur = if (mode <= 0) 0L else effectiveDur.coerceIn(100L, maxDur)
-        val modelType = if (mode <= 0) TransitionType.NONE else mapTransitionModeToModel(mode)
-        newTransitions[junctionIndex] = Transition(modelType, clampedDur)
         val newProject = currentProject.copy(transitions = newTransitions)
         updateProject(newProject, recordUndo = false)
     }
 
     fun commitTransition(junctionIndex: Int, mode: Int, durationMs: Long) {
+        val currentProject = _uiState.value.project
+        val eligible = isJunctionTransitionEligible(currentProject.clips, junctionIndex)
+        if (mode > 0 && !eligible) {
+            cancelTransition()
+            return
+        }
         val pre = preSheetTransitions
         if (pre != null) {
-            val currentProject = _uiState.value.project
             pushUndoState(
                 projectSnapshot = currentProject.copy(transitions = pre),
                 junctionModesSnapshot = preSheetJunctionModes ?: junctionTransitionModes
@@ -5617,22 +5932,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         val targetSize = maxOf(0, currentProject.clips.size - 1)
         if (targetSize <= 0) return
+        val eligibleCount = (0 until targetSize).count { isJunctionTransitionEligible(currentProject.clips, it) }
+        if (mode > 0 && eligibleCount == 0) {
+            showToast("Both adjacent clips must be at least 1.40s for transitions")
+            return
+        }
         pushUndoState(projectSnapshot = currentProject)
         val newTransitions = currentProject.transitions.toMutableList()
         while (newTransitions.size < targetSize) {
             newTransitions.add(Transition())
         }
         val modelType = if (mode <= 0) TransitionType.NONE else mapTransitionModeToModel(mode)
+        var skippedIneligibleCount = 0
         for (j in newTransitions.indices) {
-            val maxDur = getMaxTransitionDuration(j)
-            val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
-            val effectiveDur = if (durationMs <= 0L) defaultDur else durationMs
-            val clampedDur = if (mode <= 0) 0L else effectiveDur.coerceIn(100L, maxDur)
-            newTransitions[j] = Transition(modelType, clampedDur)
-            if (mode <= 0) {
+            val eligible = isJunctionTransitionEligible(currentProject.clips, j)
+            if (mode <= 0 || !eligible) {
+                if (mode > 0 && !eligible) skippedIneligibleCount++
+                newTransitions[j] = Transition(TransitionType.NONE, 0L)
                 junctionTransitionModes.remove(j)
                 PreviewRenderer.setJunctionTransitionType(j, 0)
             } else {
+                val maxDur = getMaxTransitionDuration(j)
+                val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
+                val effectiveDur = if (durationMs <= 0L) defaultDur else durationMs
+                val clampedDur = effectiveDur.coerceIn(100L, maxDur)
+                newTransitions[j] = Transition(modelType, clampedDur)
                 junctionTransitionModes[j] = mode
                 PreviewRenderer.setJunctionTransitionType(j, mode)
             }
@@ -5640,6 +5964,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newProject = currentProject.copy(transitions = newTransitions)
         reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
+        if (mode > 0 && skippedIneligibleCount > 0) {
+            showToast("Applied to eligible clips ($skippedIneligibleCount skipped under 1.40s)")
+        }
     }
 
     fun cancelTransition() {
@@ -5661,7 +5988,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyTransition(type: TransitionType) {
         val junctionIndex = _uiState.value.selectedJunctionIndex ?: return
-        val currentT = _uiState.value.project.transitions.getOrNull(junctionIndex) ?: return
+        val currentProject = _uiState.value.project
+        if (!isJunctionTransitionEligible(currentProject.clips, junctionIndex)) {
+            _uiState.update { it.copy(selectedJunctionIndex = null, durationSheetVisible = false) }
+            return
+        }
+        val currentT = currentProject.transitions.getOrNull(junctionIndex) ?: return
 
         if (currentT.type == type) {
             // Same type: open Duration sheet
@@ -5681,9 +6013,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             minOf(currentT.durationMs, maxDur)
         }
 
-        val newTransitions = _uiState.value.project.transitions.toMutableList()
+        val newTransitions = currentProject.transitions.toMutableList()
         newTransitions[junctionIndex] = Transition(type, newDuration)
-        val newProject = _uiState.value.project.copy(transitions = newTransitions)
+        val newProject = currentProject.copy(transitions = newTransitions)
 
         updateProject(newProject, recordUndo = true)
         reconcileLayerItemsToProject(newProject)
@@ -5718,16 +6050,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateTransitionDurationLive(durMs: Long) {
         val junctionIndex = _uiState.value.selectedJunctionIndex ?: return
-        val currentT = _uiState.value.project.transitions.getOrNull(junctionIndex) ?: return
-        val newTransitions = _uiState.value.project.transitions.toMutableList()
+        val currentProject = _uiState.value.project
+        if (!isJunctionTransitionEligible(currentProject.clips, junctionIndex)) {
+            _uiState.update { it.copy(selectedJunctionIndex = null, durationSheetVisible = false) }
+            return
+        }
+        val currentT = currentProject.transitions.getOrNull(junctionIndex) ?: return
+        val newTransitions = currentProject.transitions.toMutableList()
         newTransitions[junctionIndex] = currentT.copy(durationMs = durMs)
-        val newProject = _uiState.value.project.copy(transitions = newTransitions)
+        val newProject = currentProject.copy(transitions = newTransitions)
 
         // Live update without undo step
         updateProject(newProject, recordUndo = false)
     }
 
     fun commitTransitionDuration(finalMs: Long) {
+        val junctionIndex = _uiState.value.selectedJunctionIndex ?: return
+        if (!isJunctionTransitionEligible(_uiState.value.project.clips, junctionIndex)) {
+            preDragProjectSnapshot = null
+            _uiState.update { it.copy(selectedJunctionIndex = null, durationSheetVisible = false) }
+            return
+        }
         val snapshot = preDragProjectSnapshot
         if (snapshot != null) {
             pushUndoState(projectSnapshot = snapshot)
@@ -5783,12 +6126,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         preSheetAspectRatioMode = restored.aspectRatioMode
         val isAllMuted = restored.project.clips.isNotEmpty() && restored.project.clips.all { (clipVolumes[it.id] ?: 1.0f) <= 0.0001f }
 
+        val sanitizedRestored = enforceTransitionEligibility(restored.project)
         syncAllRenderAndAudioState(
-            project = restored.project,
+            project = sanitizedRestored,
             aspectRatioMode = restored.aspectRatioMode,
             mainTrackMuted = isAllMuted
         )
-        updateProject(restored.project, recordUndo = false)
+        updateProject(sanitizedRestored, recordUndo = false)
         _uiState.update {
             it.copy(
                 aspectRatioMode = restored.aspectRatioMode,
@@ -5936,12 +6280,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             else -> Quality.LOW
         }
 
+        val preferredCodec = try {
+            ExportCapabilities().selectPreferredCodec(aspect, resolution, fps, quality)
+        } catch (_: Throwable) {
+            OutCodec.AVC
+        }
+
         val spec = OutputSpec(
             aspect = aspect,
             shortSide = resolution,
             fps = fps,
             quality = quality,
-            codec = OutCodec.AVC
+            codec = preferredCodec
         )
 
         val request = ExportRequest(

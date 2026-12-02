@@ -409,11 +409,16 @@ class PreviewRenderer(
 
     private var frameSourceA: FrameSource? = null
     private var frameSourceB: FrameSource? = null
+    private val prewarmGuard = PreviewPrewarmGuard()
 
     val owesFrame: Boolean
-        get() = isWaitingForFrame ||
-                (frameSourceA?.isCatchingUpFromSeek == true) ||
-                (frameSourceB?.isCatchingUpFromSeek == true)
+        get() {
+            val activeSlot = primarySlot
+            if (prewarmGuard.isExhausted(activeSlot)) return false
+            return isWaitingForFrame ||
+                (frameSourceA?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(0)) ||
+                (frameSourceB?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(1))
+        }
 
     private var currentClipIndexA: Int = -1
     private var currentClipIndexB: Int = -1
@@ -1221,12 +1226,18 @@ class PreviewRenderer(
             } else {
                 val activeFs = if (primarySlot == 0) frameSourceA else frameSourceB
                 if (isTransition) {
-                    val readyA = frameSourceA != null && frameSourceA!!.prewarmStage >= 3 &&
-                            !frameSourceA!!.isCatchingUpFromSeek && frameSourceA!!.hasValidFrameNear(frame.clipASourceUs)
-                    val readyB = frameSourceB != null && frameSourceB!!.prewarmStage >= 3 &&
-                            !frameSourceB!!.isCatchingUpFromSeek && frameSourceB!!.hasValidFrameNear(frame.clipBSourceUs)
+                    if (prewarmGuard.isExhausted(0) && prewarmGuard.isExhausted(1)) {
+                        return false
+                    }
+                    val readyA = prewarmGuard.isExhausted(0) || (frameSourceA != null && frameSourceA!!.prewarmStage >= 3 &&
+                            !frameSourceA!!.isCatchingUpFromSeek && frameSourceA!!.hasValidFrameNear(frame.clipASourceUs))
+                    val readyB = prewarmGuard.isExhausted(1) || (frameSourceB != null && frameSourceB!!.prewarmStage >= 3 &&
+                            !frameSourceB!!.isCatchingUpFromSeek && frameSourceB!!.hasValidFrameNear(frame.clipBSourceUs))
                     !(readyA && readyB)
                 } else {
+                    if (prewarmGuard.isExhausted(primarySlot)) {
+                        return false
+                    }
                     val isReady = activeFs != null && activeFs.prewarmStage >= 3 &&
                             !activeFs.isCatchingUpFromSeek && activeFs.hasValidFrameNear(frame.clipASourceUs)
                     !isReady
@@ -1630,7 +1641,13 @@ class PreviewRenderer(
                             false
                         }
                         if (!renderedB && !isPlayingMode && fsIncoming?.isCatchingUpFromSeek == true) {
-                            safeRequestRender()
+                            prewarmGuard.syncSlotKey(1, clipB.id, clipB.path, frame.clipBSourceUs)
+                            val retryNowMs = android.os.SystemClock.uptimeMillis()
+                            if (prewarmGuard.onCatchUpStep(1, renderedFrame = false, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(1)) {
+                                isWaitingForFrame = false
+                            }
                         }
                         val pendingB = pendingSurfaceFramesB.getAndSet(0)
                         if (renderedB || pendingB > 0) {
@@ -2017,23 +2034,48 @@ class PreviewRenderer(
             val fsA = frameSourceA
             if (fsA != null) {
                 fsA.playbackSpeed = speedA
-                if (fsA.prewarmStage < 2) {
-                    fsA.startCodecAndSeek(frame.clipASourceUs)
-                    if (!isPlayingMode) safeRequestRender()
-                }
-                if (fsA.prewarmStage == 2) {
-                    fsA.stepPrewarmTo(frame.clipASourceUs)
-                    if (!isPlayingMode) safeRequestRender()
-                } else if (fsA.prewarmStage >= 3) {
-                    val rendered = try {
-                        fsA.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
-                    } catch (e: Exception) {
-                        PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsA", e)
-                        false
+                prewarmGuard.syncSlotKey(0, clipA.id, clipA.path, frame.clipASourceUs)
+                if (!prewarmGuard.isExhausted(0)) {
+                    val retryNowMs = android.os.SystemClock.uptimeMillis()
+                    if (fsA.prewarmStage < 2) {
+                        val started = fsA.startCodecAndSeek(frame.clipASourceUs)
+                        if (!isPlayingMode) {
+                            if (prewarmGuard.onCodecStartAttempt(0, started, retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(0)) {
+                                isWaitingForFrame = false
+                            }
+                        }
                     }
-                    if ((!rendered || isScrubbing) && !isPlayingMode && fsA.isCatchingUpFromSeek) {
-                        safeRequestRender()
+                    if (fsA.prewarmStage == 2) {
+                        val reachedReady = fsA.stepPrewarmTo(
+                            frame.clipASourceUs,
+                            budgetNs = PreviewPrewarmGuard.PREWARM_STEP_BUDGET_NS
+                        )
+                        if (!isPlayingMode) {
+                            if (prewarmGuard.onPrewarmStep(0, reachedReady || fsA.prewarmStage >= 3, retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(0)) {
+                                isWaitingForFrame = false
+                            }
+                        }
+                    } else if (fsA.prewarmStage >= 3) {
+                        val rendered = try {
+                            fsA.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
+                        } catch (e: Exception) {
+                            PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsA", e)
+                            false
+                        }
+                        if ((!rendered || isScrubbing) && !isPlayingMode && fsA.isCatchingUpFromSeek) {
+                            if (prewarmGuard.onCatchUpStep(0, renderedFrame = rendered, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(0)) {
+                                isWaitingForFrame = false
+                            }
+                        }
                     }
+                } else {
+                    isWaitingForFrame = false
                 }
             }
             if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) {
@@ -2070,6 +2112,7 @@ class PreviewRenderer(
                     stA.getTransformMatrix(rawMatA)
                     isFirstFrameLatched = true
                     isWaitingForFrame = false
+                    prewarmGuard.onFrameLatched(0)
                     if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                         val ts = stA.timestamp
                         if (ts != lastSeenTexTimestampA) {
@@ -2275,23 +2318,48 @@ class PreviewRenderer(
             val fsB = frameSourceB
             if (fsB != null) {
                 fsB.playbackSpeed = speedA
-                if (fsB.prewarmStage < 2) {
-                    fsB.startCodecAndSeek(frame.clipASourceUs)
-                    if (!isPlayingMode) safeRequestRender()
-                }
-                if (fsB.prewarmStage == 2) {
-                    fsB.stepPrewarmTo(frame.clipASourceUs)
-                    if (!isPlayingMode) safeRequestRender()
-                } else if (fsB.prewarmStage >= 3) {
-                    val rendered = try {
-                        fsB.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
-                    } catch (e: Exception) {
-                        PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsB", e)
-                        false
+                prewarmGuard.syncSlotKey(1, clipA.id, clipA.path, frame.clipASourceUs)
+                if (!prewarmGuard.isExhausted(1)) {
+                    val retryNowMs = android.os.SystemClock.uptimeMillis()
+                    if (fsB.prewarmStage < 2) {
+                        val started = fsB.startCodecAndSeek(frame.clipASourceUs)
+                        if (!isPlayingMode) {
+                            if (prewarmGuard.onCodecStartAttempt(1, started, retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(1)) {
+                                isWaitingForFrame = false
+                            }
+                        }
                     }
-                    if ((!rendered || isScrubbing) && !isPlayingMode && fsB.isCatchingUpFromSeek) {
-                        safeRequestRender()
+                    if (fsB.prewarmStage == 2) {
+                        val reachedReady = fsB.stepPrewarmTo(
+                            frame.clipASourceUs,
+                            budgetNs = PreviewPrewarmGuard.PREWARM_STEP_BUDGET_NS
+                        )
+                        if (!isPlayingMode) {
+                            if (prewarmGuard.onPrewarmStep(1, reachedReady || fsB.prewarmStage >= 3, retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(1)) {
+                                isWaitingForFrame = false
+                            }
+                        }
+                    } else if (fsB.prewarmStage >= 3) {
+                        val rendered = try {
+                            fsB.frameAt(frame.clipASourceUs, isScrubbing = isScrubbing, isPaused = isPaused, mode = effectiveMode)
+                        } catch (e: Exception) {
+                            PreviewEventLog.logSwallowedException("PreviewRenderer.onDrawFrame.fsB", e)
+                            false
+                        }
+                        if ((!rendered || isScrubbing) && !isPlayingMode && fsB.isCatchingUpFromSeek) {
+                            if (prewarmGuard.onCatchUpStep(1, renderedFrame = rendered, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(1)) {
+                                isWaitingForFrame = false
+                            }
+                        }
                     }
+                } else {
+                    isWaitingForFrame = false
                 }
             }
             if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) {
@@ -2328,6 +2396,7 @@ class PreviewRenderer(
                     stB.getTransformMatrix(rawMatB)
                     isFirstFrameLatched = true
                     isWaitingForFrame = false
+                    prewarmGuard.onFrameLatched(1)
                     if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                         val ts = stB.timestamp
                         if (ts != lastSeenTexTimestampB) {
@@ -2468,9 +2537,11 @@ class PreviewRenderer(
         } finally {
             PreviewWatchdog.onDrawFrameEnd()
             val finalWaiting = isWaitingForFrame
-            val activelyCatchingUp = (frameSourceA?.isCatchingUpFromSeek == true) || (frameSourceB?.isCatchingUpFromSeek == true)
+            val activelyCatchingUp =
+                (frameSourceA?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(0)) ||
+                (frameSourceB?.isCatchingUpFromSeek == true && !prewarmGuard.isExhausted(1))
             val finalEffectiveMode = resolveEffectivePlayMode()
-            if (finalEffectiveMode != PlayMode.PLAYING) {
+            if (finalEffectiveMode != PlayMode.PLAYING && !prewarmGuard.isExhausted(primarySlot)) {
                 if (wasWaitingInitial && !finalWaiting) {
                     safeRequestRender()
                 } else if (finalWaiting && (finalEffectiveMode != PlayMode.PAUSED || activelyCatchingUp)) {

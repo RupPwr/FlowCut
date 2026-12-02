@@ -1,5 +1,7 @@
 package com.flowcut.app.model
 
+import com.flowcut.app.core.model.TransitionConstraints
+
 data class FrameSpec(
     val aIndex: Int,
     val aLocalMs: Long,
@@ -61,9 +63,18 @@ class ProgramTimeline(
     val durMs: LongArray get() = dur
 
     val d: LongArray = LongArray(maxOf(0, n - 1)) {
-        if (transitions[it].type != TransitionType.NONE) transitions[it].durationMs else 0L
+        if (transitions[it].type != TransitionType.NONE &&
+            TransitionConstraints.isEligible(dur[it], dur[it + 1])
+        ) {
+            transitions[it].durationMs
+        } else {
+            0L
+        }
     }
     val dMs: LongArray get() = d
+
+    fun isTransitionEligible(j: Int): Boolean =
+        j in 0 until (n - 1) && TransitionConstraints.isEligible(dur[j], dur[j + 1])
 
     val start: LongArray = LongArray(n)
     val startMs: LongArray get() = start
@@ -125,8 +136,8 @@ class ProgramTimeline(
             out.aLocalMs = tt - start[k - 1]
             out.bIndex = k
             out.bLocalMs = tt - start[k]
-            out.type = transitions[k - 1].type
             val dVal = d[k - 1]
+            out.type = if (dVal > 0L) transitions[k - 1].type else TransitionType.NONE
             out.linearP = if (dVal > 0L) {
                 ((tt - start[k]).toFloat() / dVal.toFloat()).coerceIn(0f, 1f)
             } else 0f
@@ -166,7 +177,7 @@ class ProgramTimeline(
     }
 
     fun maxDuration(j: Int): Long {
-        if (j < 0 || j >= n - 1) return 0L
+        if (!isTransitionEligible(j)) return 0L
         val dInJ = if (j == 0) 0L else d[j - 1]
         val dOutJ1 = if (j + 1 == n - 1) 0L else d[j + 1]
         val limit1 = 2000L
@@ -188,12 +199,13 @@ class ProgramTimeline(
     fun getJunctionLayout(j: Int): JunctionLayoutInfo {
         val centerX = (start[j + 1] + d[j] / 2f) / 1000f * DP_PER_SECOND
         val bandWidth = d[j] / 1000f * DP_PER_SECOND
+        val eligible = isTransitionEligible(j)
         return JunctionLayoutInfo(
             index = j,
             centerX = centerX,
             bandWidth = bandWidth,
-            type = transitions[j].type,
-            durationMs = transitions[j].durationMs
+            type = if (eligible) transitions[j].type else TransitionType.NONE,
+            durationMs = if (eligible) transitions[j].durationMs else 0L
         )
     }
 

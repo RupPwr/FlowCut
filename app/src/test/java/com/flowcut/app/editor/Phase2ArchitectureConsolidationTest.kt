@@ -139,20 +139,40 @@ class Phase2ArchitectureConsolidationTest {
 
     @Test
     fun testClampAdjacentTransitionDurationsEnforcesHalfMinDurationInvariant() {
-        val clips = listOf(
-            Clip("c1", "/tmp/1.mp4", 1000L, 1080, 1920, 0, 30),
-            Clip("c2", "/tmp/2.mp4", 600L, 1080, 1920, 0, 30),
+        val eligibleClips = listOf(
+            Clip("c1", "/tmp/1.mp4", 2000L, 1080, 1920, 0, 30),
+            Clip("c2", "/tmp/2.mp4", 1600L, 1080, 1920, 0, 30),
             Clip("c3", "/tmp/3.mp4", 4000L, 1080, 1920, 0, 30)
         )
-        val transitions = mutableListOf(
-            Transition(TransitionType.FADE, 800L),
+        val eligibleTransitions = mutableListOf(
+            Transition(TransitionType.FADE, 1200L),
+            Transition(TransitionType.ZOOM, 1000L)
+        )
+
+        clampAdjacentTransitionDurations(eligibleClips, eligibleTransitions)
+
+        assertEquals(TransitionType.FADE, eligibleTransitions[0].type)
+        assertEquals(800L, eligibleTransitions[0].durationMs) // min(2000, 1600) / 2 = 800
+        assertEquals(TransitionType.ZOOM, eligibleTransitions[1].type)
+        assertEquals(800L, eligibleTransitions[1].durationMs) // min(1600, 4000) / 2 = 800
+
+        // Clips below 1.40s (1400ms) must clear adjacent transitions to NONE / 0ms
+        val shortClips = listOf(
+            Clip("s1", "/tmp/1.mp4", 2000L, 1080, 1920, 0, 30),
+            Clip("s2", "/tmp/2.mp4", 1399L, 1080, 1920, 0, 30),
+            Clip("s3", "/tmp/3.mp4", 4000L, 1080, 1920, 0, 30)
+        )
+        val clearedTransitions = mutableListOf(
+            Transition(TransitionType.FADE, 600L),
             Transition(TransitionType.ZOOM, 500L)
         )
 
-        clampAdjacentTransitionDurations(clips, transitions)
+        clampAdjacentTransitionDurations(shortClips, clearedTransitions)
 
-        assertEquals(300L, transitions[0].durationMs) // min(1000, 600) / 2 = 300
-        assertEquals(300L, transitions[1].durationMs) // min(600, 4000) / 2 = 300
+        assertEquals(TransitionType.NONE, clearedTransitions[0].type)
+        assertEquals(0L, clearedTransitions[0].durationMs)
+        assertEquals(TransitionType.NONE, clearedTransitions[1].type)
+        assertEquals(0L, clearedTransitions[1].durationMs)
     }
 
     @Test

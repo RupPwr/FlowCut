@@ -43,6 +43,7 @@ import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportDevicePolicy
 import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.ExportFrameTimeoutException
+import com.flowcut.app.engine.export.ExportRotationFbo
 import com.flowcut.app.engine.export.ExportRuntimeSignals
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.engine.export.OutCodec
@@ -354,6 +355,7 @@ class ExportEngine(private val context: Context) {
         var eglContext: EGLContext? = null
         var eglSurface: EGLSurface? = null
         var renderer: TransitionRenderer? = null
+        var rotationFbo: ExportRotationFbo? = null
         var overlayTextureCache: OverlayTextureCache? = null
         var surfaceTextureA: SurfaceTexture? = null
         var surfaceTextureB: SurfaceTexture? = null
@@ -378,7 +380,6 @@ class ExportEngine(private val context: Context) {
             thermalMonitor = ThermalMonitor(context, thermalExec).also { it.start() }
 
             val mux = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            mux.setOrientationHint(0)
             muxer = mux
 
             // Step 2: Try every viable video encoder candidate in priority order (HW -> SW)
@@ -395,7 +396,7 @@ class ExportEngine(private val context: Context) {
                     throw CancellationException("Export cancelled by user")
                 }
                 val requestedBps = explicitBitrateBps
-                    ?: BitrateTable.videoBps(candidate.width, candidate.height, fps, spec.quality, spec.codec)
+                    ?: BitrateTable.videoBps(candidate.displayWidth, candidate.displayHeight, fps, spec.quality, spec.codec)
                 val safeBps = ExportDevicePolicy.effectiveBitrateBps(profile, spec, candidate, requestedBps, lowMemoryMode = lowMemoryMode)
 
                 val formatsToTry = if (lowMemoryMode) {
@@ -444,10 +445,13 @@ class ExportEngine(private val context: Context) {
             val inputSurface = startedSurface!!
             videoEncoder = vEnc
             encoderInputSurface = inputSurface
-            val width = choice.width
-            val height = choice.height
+            val encodeWidth = choice.width
+            val encodeHeight = choice.height
+            val width = choice.displayWidth
+            val height = choice.displayHeight
             val isHighResExport = minOf(width, height) >= 1440
             val bitrateBps = startedBitrateBps
+            mux.setOrientationHint(choice.encodeRotationDegrees)
             onEncoderSelected(choice)
 
             val initialSignals = readRuntimeSignals(thermalMonitor)
@@ -479,7 +483,7 @@ class ExportEngine(private val context: Context) {
                     val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
                     Log.d(
                         "CODEC",
-                        "Video encoder started: name=${choice.codecName}, isHardwareAccelerated=$isHw, mime=$mime, size=${width}x${height}, fps=$fps, bitrate=$bitrateBps, tier=${runtimePlan.tier}, texBudgetMb=${runtimePlan.overlayTexBudgetMb}, pipMaxDim=$exportPipMaxDim"
+                        "Video encoder started: name=${choice.codecName}, isHardwareAccelerated=$isHw, mime=$mime, encode=${encodeWidth}x${encodeHeight}, display=${width}x${height}, rot=${choice.encodeRotationDegrees}, fps=$fps, bitrate=$bitrateBps, tier=${runtimePlan.tier}, texBudgetMb=${runtimePlan.overlayTexBudgetMb}, pipMaxDim=$exportPipMaxDim"
                     )
                 } catch (_: Throwable) {}
             }
@@ -595,6 +599,11 @@ class ExportEngine(private val context: Context) {
             PreviewRenderer.setCanvasAspectRatio(exportAspect)
             TransitionRenderer.canvasAspect = exportAspect
             GLES30.glViewport(0, 0, width, height)
+            if (choice.encodeRotationDegrees != 0) {
+                rotationFbo = ExportRotationFbo(width, height, choice.encodeRotationDegrees).apply {
+                    init()
+                }
+            }
 
             // Step 5: Setup TransitionRenderer and SurfaceTextures
             val rnd = TransitionRenderer(context.cacheDir)
@@ -1064,6 +1073,7 @@ class ExportEngine(private val context: Context) {
                     }
                 }
 
+                rotationFbo?.bindForSceneRender()
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
@@ -1232,11 +1242,17 @@ class ExportEngine(private val context: Context) {
                         } catch (e: Throwable) {
                             skippedOverlays++
                             GLES30.glDisable(GLES30.GL_BLEND)
-                            GLES30.glViewport(0, 0, width, height)
+                            if (rotationFbo != null) {
+                                rotationFbo.bindForSceneRender()
+                            } else {
+                                GLES30.glViewport(0, 0, width, height)
+                            }
                             Log.w("EXPORT", "Skipped overlay item ${item.id} (${item.type}) at frame $i: ${e.message}")
                         }
                     }
                 }
+
+                rotationFbo?.blitRotatedToDefaultFramebuffer(encodeWidth, encodeHeight)
 
                 // Drain queued output buffers before swapping to prevent Surface BufferQueue
                 // backpressure and memory spikes on slower 4K software encoders.
@@ -1404,6 +1420,7 @@ class ExportEngine(private val context: Context) {
             try { surfaceTextureB?.release() } catch (_: Exception) {}
             try { frameCallbackThread?.quitSafely() } catch (_: Exception) {}
             try { overlayTextureCache?.release() } catch (_: Exception) {}
+            try { rotationFbo?.release() } catch (_: Exception) {}
             try { renderer?.release() } catch (_: Exception) {}
 
             if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
