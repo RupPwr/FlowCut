@@ -56,7 +56,6 @@ import androidx.compose.material.icons.automirrored.filled.LastPage
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.FirstPage
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
@@ -843,14 +842,18 @@ fun EditorScreen(
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        vm.addAudioOverlay(
+                        val createdAudio = vm.addAudioOverlay(
                             mediaPath = cachePath,
                             title = rawName,
                             startUs = playheadUs,
                             durationUs = finalDurUs,
                             audioSubType = 0
                         )
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        if (createdAudio != null) {
+                            vm.selectOverlay(createdAudio.id)
+                        } else {
+                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        }
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     } else {
@@ -903,14 +906,18 @@ fun EditorScreen(
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                         val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        vm.addAudioOverlay(
+                        val createdAudio = vm.addAudioOverlay(
                             mediaPath = cachePath,
                             title = "Extracted Audio",
                             startUs = playheadUs,
                             durationUs = finalDurUs,
                             audioSubType = 0
                         )
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        if (createdAudio != null) {
+                            vm.selectOverlay(createdAudio.id)
+                        } else {
+                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                        }
                         previewRenderer.requestRender()
                         frameDriver.wake()
                     }
@@ -1016,6 +1023,7 @@ fun EditorScreen(
                     frameDriver.wake()
                     onPlaybackStateChange(false)
                 }
+                isStickerReplaceMode = false
                 isVolumeSheetVisible = false
                 isSpeedSheetVisible = false
                 isAdjustSheetVisible = false
@@ -1023,6 +1031,7 @@ fun EditorScreen(
                 isOpacitySheetVisible = false
                 isTrimSheetVisible = false
                 isTextSheetVisible = false
+                filterEffectSheets.dismissAll()
                 isStickerSheetVisible = true
             }
         }
@@ -1285,15 +1294,32 @@ fun EditorScreen(
     }
 
     var showApplyToAll by remember { mutableStateOf(false) }
+    var isAppliedToAll by remember { mutableStateOf(false) }
+    var preApplyAllTransforms by remember { mutableStateOf<Map<String, com.flowcut.app.engine.ClipTransform>>(emptyMap()) }
     var applyToAllJob by remember { mutableStateOf<Job?>(null) }
 
-    val triggerApplyToAllPill: () -> Unit = {
+    LaunchedEffect(selectedClipIndex) {
         applyToAllJob?.cancel()
-        showApplyToAll = true
+        showApplyToAll = false
+        isAppliedToAll = false
+        preApplyAllTransforms = emptyMap()
+    }
+
+    val scheduleApplyToAllAutoHide: () -> Unit = {
+        applyToAllJob?.cancel()
         applyToAllJob = coroutineScope.launch {
-            delay(3000L)
+            delay(4500L)
             showApplyToAll = false
+            isAppliedToAll = false
+            preApplyAllTransforms = emptyMap()
         }
+    }
+
+    val triggerApplyToAllPill: () -> Unit = {
+        isAppliedToAll = false
+        preApplyAllTransforms = emptyMap()
+        showApplyToAll = true
+        scheduleApplyToAllAutoHide()
     }
 
     val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(androidx.compose.ui.platform.LocalDensity.current).toFloat()
@@ -1626,18 +1652,26 @@ fun EditorScreen(
                         )
                     }
 
-                    // Compact cardless "Apply to All" button in the exact bottom-right corner of preview
+                    // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
                     if (hasClips && selectedClipIndex != null && showApplyToAll) {
                         PreviewApplyToAllButton(
+                            isApplied = isAppliedToAll,
                             accentColor = colors.accent,
-                            modifier = Modifier.align(Alignment.BottomEnd),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 4.dp, bottom = 10.dp),
                             onClick = {
-                                applyToAllJob?.cancel()
-                                showApplyToAll = false
                                 val currentProject = resolvedViewModel?.uiState?.value?.project
                                 val clip = currentProject?.clips?.getOrNull(selectedClipIndex)
                                 if (clip != null) {
-                                    resolvedViewModel?.applyTransformToAll(clip.id)
+                                    if (!isAppliedToAll) {
+                                        preApplyAllTransforms = resolvedViewModel?.captureAllClipTransforms().orEmpty()
+                                        resolvedViewModel?.applyTransformToAll(clip.id)
+                                        isAppliedToAll = true
+                                    } else {
+                                        resolvedViewModel?.restoreOtherClipTransforms(clip.id, preApplyAllTransforms)
+                                        isAppliedToAll = false
+                                    }
                                     if (USE_NEW_CORE) {
                                         resolvedViewModel?.let { vm ->
                                             snapshotHolder.current = vm.getSnapshot()
@@ -1645,6 +1679,7 @@ fun EditorScreen(
                                     }
                                     previewRenderer.requestRender()
                                     frameDriver.wake()
+                                    scheduleApplyToAllAutoHide()
                                 }
                             }
                         )
@@ -1825,6 +1860,25 @@ fun EditorScreen(
             val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem || isMosaicOverlay
             val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
 
+            val dismissNonFilterSheets: () -> Unit = {
+                isVolumeSheetVisible = false
+                isSpeedSheetVisible = false
+                isAdjustSheetVisible = false
+                isBackgroundSheetVisible = false
+                isTrimSheetVisible = false
+                isOpacitySheetVisible = false
+                isPipMaskSheetVisible = false
+                isPipCropSheetVisible = false
+                isPipCutoutSheetVisible = false
+                isOverlayAdjustSheetVisible = false
+                isTextAdjustSheetVisible = false
+                isTextSheetVisible = false
+                isStickerSheetVisible = false
+                isAspectRatioSheetVisible = false
+                isAutoCaptionsSheetVisible = false
+                clipCropSheet.dismiss()
+            }
+
             Box(modifier = Modifier.fillMaxWidth()) {
                 BottomToolbar(
                 isClipSelected = selectedClipIndex != null,
@@ -1851,12 +1905,7 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
+                    dismissNonFilterSheets()
                     openMosaicFromToolbar(
                         state = filterEffectSheets,
                         resolvedViewModel = resolvedViewModel,
@@ -1872,6 +1921,7 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
+                    dismissNonFilterSheets()
                     openMosaicFromToolbar(
                         state = filterEffectSheets,
                         resolvedViewModel = resolvedViewModel,
@@ -1887,7 +1937,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicEdit(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openMosaicEdit(target)
+                    }
                 },
                 onAdjustMosaicClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1895,7 +1954,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openMosaicAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openMosaicAdjust(target)
+                    }
                 },
                 onAddStickerClick = {
                     isStickerReplaceMode = false
@@ -1946,8 +2014,38 @@ fun EditorScreen(
                     }
                     isAutoCaptionsSheetVisible = true
                 },
+                onAddFilterOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    openFilterFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = true,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                },
                 onEditFilterOverlayClick = {
-                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterEdit(it) }
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openFilterEdit(target)
+                    }
                 },
                 onAdjustFilterOverlayClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1955,10 +2053,49 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openFilterAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openFilterAdjust(target)
+                    }
+                },
+                onAddEffectOverlayClick = {
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    openEffectFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = true,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 },
                 onEditEffectOverlayClick = {
-                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectEdit(it) }
+                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                        playbackController.pause()
+                        frameDriver.wake()
+                        onPlaybackStateChange(false)
+                    }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openEffectEdit(target)
+                    }
                 },
                 onAdjustEffectOverlayClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -1966,7 +2103,16 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    activeOverlayForToolbar?.let { filterEffectSheets.openEffectAdjust(it) }
+                    dismissNonFilterSheets()
+                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                        ?: resolvedViewModel?.layerItems?.firstOrNull {
+                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        }
+                    if (target != null) {
+                        resolvedViewModel?.selectOverlay(target.id)
+                        filterEffectSheets.openEffectAdjust(target)
+                    }
                 },
                 onPipCutoutClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2000,7 +2146,16 @@ fun EditorScreen(
                 },
                 onAddOverlayClick = openOverlayPicker,
                 onAudioClick = {
-                    resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    val playheadUs = playbackController.playhead.timeUs
+                    val audioAtPlayhead = resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.AUDIO &&
+                            playheadUs in it.startUs..it.endUs
+                    }
+                    if (audioAtPlayhead != null) {
+                        resolvedViewModel?.selectOverlay(audioAtPlayhead.id)
+                    } else {
+                        resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                 },
                 onBackToAudioGroup = {
                     resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
@@ -2062,7 +2217,6 @@ fun EditorScreen(
                         isOpacitySheetVisible = false
                         isAspectRatioSheetVisible = false
                         filterEffectSheets.dismissAll()
-                        resolvedViewModel?.startAspectRatioEditing()
                         clipCropSheet.open()
                     }
                 },
@@ -2379,28 +2533,15 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
-                    val curSelId = vmUiState?.selectedOverlayId
-                    val selItem = curLayers.firstOrNull { it.id == curSelId }
-                    val playheadUs = playbackController.playhead.timeUs
-                    val targetItem = if (selItem?.type == com.flowcut.app.engine.LayerType.FILTER) {
-                        selItem
-                    } else {
-                        curLayers.firstOrNull { it.type == com.flowcut.app.engine.LayerType.FILTER && playheadUs in it.startUs..it.endUs }
-                    }
-                    if (targetItem != null) {
-                        resolvedViewModel?.selectOverlay(targetItem.id)
-                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.FILTER)) {
-                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.FILTER), Toast.LENGTH_SHORT).show()
-                        return@BottomToolbar
-                    }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
-                    filterEffectSheets.openFilterForTarget(targetItem)
+                    dismissNonFilterSheets()
+                    openFilterFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = false,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 },
                 onEffectClick = {
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -2408,28 +2549,15 @@ fun EditorScreen(
                         frameDriver.wake()
                         onPlaybackStateChange(false)
                     }
-                    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
-                    val curSelId = vmUiState?.selectedOverlayId
-                    val selItem = curLayers.firstOrNull { it.id == curSelId }
-                    val playheadUs = playbackController.playhead.timeUs
-                    val targetItem = if (selItem?.type == com.flowcut.app.engine.LayerType.EFFECT) {
-                        selItem
-                    } else {
-                        curLayers.firstOrNull { it.type == com.flowcut.app.engine.LayerType.EFFECT && playheadUs in it.startUs..it.endUs }
-                    }
-                    if (targetItem != null) {
-                        resolvedViewModel?.selectOverlay(targetItem.id)
-                    } else if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.EFFECT)) {
-                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.EFFECT), Toast.LENGTH_SHORT).show()
-                        return@BottomToolbar
-                    }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isBackgroundSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
-                    filterEffectSheets.openEffectForTarget(targetItem)
+                    dismissNonFilterSheets()
+                    openEffectFromToolbar(
+                        state = filterEffectSheets,
+                        resolvedViewModel = resolvedViewModel,
+                        selectedOverlayId = vmUiState?.selectedOverlayId,
+                        playheadUs = playbackController.playhead.timeUs,
+                        forceNewAtPlayhead = false,
+                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 }
             )
             TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
@@ -2507,17 +2635,17 @@ fun EditorScreen(
             onDismiss = { isAspectRatioSheetVisible = false }
         )
 
-        // Main Clip Crop & Rotation Ruler BottomSheet
+        // Main Clip Crop & Rotation Ruler BottomSheet (per-clip crop + rotation)
         ClipCropSheetHost(
             state = clipCropSheet,
             selectedClipIndex = selectedClipIndex,
             timeline = timeline,
-            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             snapshotHolder = snapshotHolder,
             useNewCore = USE_NEW_CORE,
-            onWakeFrameDriver = { frameDriver.wake() }
+            onWakeFrameDriver = { frameDriver.wake() },
+            onCropCommitted = { triggerApplyToAllPill() }
         )
 
         // Text & Sticker BottomSheets (Phase 3 Typography Suite)
@@ -2577,6 +2705,42 @@ fun EditorScreen(
             onDismissAutoCaptions = { isAutoCaptionsSheetVisible = false }
         )
 
+        // Filter, Effect, and Mosaic Picker + Intensity Adjustment BottomSheets
+        FilterAndEffectSheetsHost(
+            state = filterEffectSheets,
+            playheadUs = playbackController.playhead.timeUs,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() }
+        )
+
+        // PIP Advanced GPU Tools BottomSheets (Mask, Crop, Cutout)
+        PipAdvancedSheetsHost(
+            isMaskVisible = isPipMaskSheetVisible,
+            isCropVisible = isPipCropSheetVisible,
+            isCutoutVisible = isPipCutoutSheetVisible,
+            selectedOverlayId = vmUiState?.selectedOverlayId,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onDismissMask = { isPipMaskSheetVisible = false },
+            onDismissCrop = { isPipCropSheetVisible = false },
+            onDismissCutout = { isPipCutoutSheetVisible = false }
+        )
+
+        // Main Clip Reorder BottomSheet (long-press drag & drop)
+        ClipReorderSheetHost(
+            state = clipReorderSheet,
+            clips = timeline.project.clips,
+            resolvedViewModel = resolvedViewModel,
+            snapshotHolder = snapshotHolder,
+            playbackController = playbackController,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            onSeek = onSeekScrub,
+            onSelectClip = onSelectClip
+        )
+
         // Overlapping Layer Conflict Picker Dialog
         OverlappingLayerConflictDialog(
             conflictItemIds = overlappingConflictItemIds,
@@ -2603,14 +2767,18 @@ fun EditorScreen(
                     val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
                     val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
                     val durUs = minOf(5_000_000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = title,
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 0
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioSoundsSheetVisible = false
@@ -2626,14 +2794,18 @@ fun EditorScreen(
                     val vm = resolvedViewModel ?: return@AudioEffectsSheet
                     val playheadUs = playbackController.playhead.timeUs
                     val durUs = (durSec * 1_000_000L).toLong().coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = title,
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 0
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioEffectsSheetVisible = false
@@ -2648,14 +2820,18 @@ fun EditorScreen(
                 onAddRecording = { path, durUs ->
                     val vm = resolvedViewModel ?: return@AudioVoiceRecordSheet
                     val playheadUs = playbackController.playhead.timeUs
-                    vm.addAudioOverlay(
+                    val createdAudio = vm.addAudioOverlay(
                         mediaPath = path,
                         title = "Voiceover",
                         startUs = playheadUs,
                         durationUs = durUs,
                         audioSubType = 1
                     )
-                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    if (createdAudio != null) {
+                        vm.selectOverlay(createdAudio.id)
+                    } else {
+                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                    }
                     previewRenderer.requestRender()
                     frameDriver.wake()
                     isAudioRecordSheetVisible = false
@@ -2737,7 +2913,7 @@ private fun EditorTimelineCanvasHost(
         modifier = modifier
             .fillMaxWidth()
             .height(timelineHeight)
-            .background(colors.surface1, RoundedCornerShape(8.dp))
+            .background(colors.surface1, FlowCutShapes.Control)
             .onGloballyPositioned { coords ->
                 onPositionTimeline(coords.boundsInRoot())
             }
@@ -2916,9 +3092,9 @@ private fun EditorTimelineCanvasHost(
                 properties = PopupProperties(focusable = false, dismissOnClickOutside = true, dismissOnBackPress = true)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xF018181D),
-                    border = BorderStroke(1.dp, Color(0xFF383842)),
+                    shape = FlowCutDialogTokens.Shape,
+                    color = FlowCutDialogTokens.ContainerColor,
+                    border = BorderStroke(1.dp, FlowCutDialogTokens.InputBorderColor),
                     shadowElevation = 8.dp,
                     modifier = Modifier.width(menuW)
                 ) {
@@ -4311,120 +4487,106 @@ private fun OverlappingLayerConflictDialog(
     }
 
     if (conflictItems.isNotEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.55f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { onDismiss() },
-            contentAlignment = Alignment.Center
+        FlowCutCustomDialog(
+            onDismissRequest = onDismiss,
+            title = "Select Layer",
+            confirmAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = onDismiss
+            )
         ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xFF353538),
-                border = BorderStroke(1.dp, Color(0x33FFFFFF)),
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .padding(horizontal = 24.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { /* Prevent dismissing when clicking the card itself */ }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    val rows = conflictItems.chunked(5)
-                    rows.forEach { rowItems ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            rowItems.forEach { item ->
-                                val isSelected = item.id == selectedOverlayId
-                                val isText = item.type == com.flowcut.app.engine.LayerType.TEXT
-                                val isFilter = item.type == com.flowcut.app.engine.LayerType.FILTER
-                                val isEffect = item.type == com.flowcut.app.engine.LayerType.EFFECT
-                                val badgeBg = when (item.type) {
-                                    com.flowcut.app.engine.LayerType.TEXT -> Color(0xFFF59E0B)
-                                    com.flowcut.app.engine.LayerType.FILTER -> Color(0xFF06B6D4)
-                                    com.flowcut.app.engine.LayerType.EFFECT -> Color(0xFFA855F7)
-                                    com.flowcut.app.engine.LayerType.MOSAIC -> Color(0xFFD97706)
-                                    else -> Color(0xFF68C95B)
-                                }
+                val rows = conflictItems.chunked(5)
+                rows.forEach { rowItems ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        rowItems.forEach { item ->
+                            val isSelected = item.id == selectedOverlayId
+                            val isText = item.type == com.flowcut.app.engine.LayerType.TEXT
+                            val isFilter = item.type == com.flowcut.app.engine.LayerType.FILTER
+                            val isEffect = item.type == com.flowcut.app.engine.LayerType.EFFECT
+                            val badgeBg = when (item.type) {
+                                com.flowcut.app.engine.LayerType.TEXT -> Color(0xFFF59E0B)
+                                com.flowcut.app.engine.LayerType.FILTER -> Color(0xFF06B6D4)
+                                com.flowcut.app.engine.LayerType.EFFECT -> Color(0xFFA855F7)
+                                com.flowcut.app.engine.LayerType.MOSAIC -> Color(0xFFD97706)
+                                else -> Color(0xFF68C95B)
+                            }
 
-                                Surface(
-                                    modifier = Modifier
-                                        .size(width = 48.dp, height = 34.dp)
-                                        .clickable {
-                                            onSelectOverlay(item.id)
-                                        },
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = badgeBg,
-                                    border = if (isSelected) BorderStroke(2.dp, Color.White) else null
+                            Surface(
+                                modifier = Modifier
+                                    .size(width = 48.dp, height = 34.dp)
+                                    .clickable {
+                                        onSelectOverlay(item.id)
+                                    },
+                                shape = FlowCutShapes.Control,
+                                color = badgeBg,
+                                border = if (isSelected) BorderStroke(2.dp, Color.White) else null
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    Box(
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isText) {
-                                            val textSnippet = if (item.text.isNotBlank()) {
-                                                item.text.take(5)
-                                            } else "Text"
+                                    if (isText) {
+                                        val textSnippet = if (item.text.isNotBlank()) {
+                                            item.text.take(5)
+                                        } else "Text"
+                                        Text(
+                                            text = textSnippet,
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    } else if (isFilter) {
+                                        Text(
+                                            text = "F",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    } else if (isEffect) {
+                                        Text(
+                                            text = "E",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    } else {
+                                        if (item.type == com.flowcut.app.engine.LayerType.STICKER && item.text.isNotBlank() && item.text.length <= 4) {
                                             Text(
-                                                text = textSnippet,
-                                                color = Color.White,
-                                                fontSize = 11.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1
-                                            )
-                                        } else if (isFilter) {
-                                            Text(
-                                                text = "F",
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        } else if (isEffect) {
-                                            Text(
-                                                text = "E",
-                                                color = Color.White,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold
+                                                text = item.text,
+                                                fontSize = 14.sp
                                             )
                                         } else {
-                                            if (item.type == com.flowcut.app.engine.LayerType.STICKER && item.text.isNotBlank() && item.text.length <= 4) {
-                                                Text(
-                                                    text = item.text,
-                                                    fontSize = 14.sp
+                                            Canvas(modifier = Modifier.size(20.dp, 16.dp)) {
+                                                val strokeW = 1.4.dp.toPx()
+                                                drawRoundRect(
+                                                    color = Color.White,
+                                                    topLeft = Offset.Zero,
+                                                    size = size,
+                                                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                                                    style = Stroke(width = strokeW)
                                                 )
-                                            } else {
-                                                Canvas(modifier = Modifier.size(20.dp, 16.dp)) {
-                                                    val strokeW = 1.4.dp.toPx()
-                                                    drawRoundRect(
-                                                        color = Color.White,
-                                                        topLeft = Offset.Zero,
-                                                        size = size,
-                                                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
-                                                        style = Stroke(width = strokeW)
-                                                    )
-                                                    drawCircle(
-                                                        color = Color.White,
-                                                        radius = 2.dp.toPx(),
-                                                        center = Offset(5.5.dp.toPx(), 5.dp.toPx())
-                                                    )
-                                                    val mountainPath = Path().apply {
-                                                        moveTo(3.dp.toPx(), size.height - 3.dp.toPx())
-                                                        lineTo(9.dp.toPx(), 8.dp.toPx())
-                                                        lineTo(13.dp.toPx(), 11.dp.toPx())
-                                                        lineTo(17.dp.toPx(), size.height - 3.dp.toPx())
-                                                    }
-                                                    drawPath(mountainPath, color = Color.White, style = Stroke(width = strokeW))
+                                                drawCircle(
+                                                    color = Color.White,
+                                                    radius = 2.dp.toPx(),
+                                                    center = Offset(5.5.dp.toPx(), 5.dp.toPx())
+                                                )
+                                                val mountainPath = Path().apply {
+                                                    moveTo(3.dp.toPx(), size.height - 3.dp.toPx())
+                                                    lineTo(9.dp.toPx(), 8.dp.toPx())
+                                                    lineTo(13.dp.toPx(), 11.dp.toPx())
+                                                    lineTo(17.dp.toPx(), size.height - 3.dp.toPx())
                                                 }
+                                                drawPath(mountainPath, color = Color.White, style = Stroke(width = strokeW))
                                             }
                                         }
                                     }
@@ -4680,52 +4842,31 @@ private fun EditorTopBar(
     var renameDraftText by remember(projectTitle) { mutableStateOf(projectTitle) }
 
     if (showRenameDialog) {
-        AlertDialog(
+        FlowCutCustomDialog(
             onDismissRequest = { showRenameDialog = false },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "Rename Project",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                OutlinedTextField(
-                    value = renameDraftText,
-                    onValueChange = { if (it.length <= 40) renameDraftText = it },
-                    singleLine = true,
-                    colors = androidx.compose.material3.TextFieldDefaults.colors(
-                        focusedContainerColor = colors.surface2,
-                        unfocusedContainerColor = colors.surface2,
-                        focusedTextColor = colors.textPrimary,
-                        unfocusedTextColor = colors.textPrimary,
-                        focusedIndicatorColor = colors.accent,
-                        unfocusedIndicatorColor = colors.border,
-                        cursorColor = colors.accent
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val trimmed = renameDraftText.trim()
-                        if (trimmed.isNotEmpty()) onRenameProject(trimmed)
-                        showRenameDialog = false
-                    }
-                ) {
-                    Text("Save", color = colors.accent, fontWeight = FontWeight.Bold)
+            title = "Rename Project",
+            confirmAction = FlowCutDialogAction(
+                label = "Save",
+                role = FlowCutDialogActionRole.PRIMARY,
+                enabled = renameDraftText.trim().isNotEmpty(),
+                onClick = {
+                    val trimmed = renameDraftText.trim()
+                    if (trimmed.isNotEmpty()) onRenameProject(trimmed)
+                    showRenameDialog = false
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) {
-                    Text("Cancel", color = colors.textSecondary)
-                }
-            }
-        )
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { showRenameDialog = false }
+            )
+        ) {
+            FlowCutDialogTextField(
+                value = renameDraftText,
+                onValueChange = { if (it.length <= 40) renameDraftText = it },
+                placeholder = "Project name"
+            )
+        }
     }
 
     Box(
@@ -4777,7 +4918,8 @@ private fun EditorTopBar(
             Box(
                 modifier = Modifier
                     .widthIn(min = 48.dp)
-                    .background(Color(0xFF24242A), RoundedCornerShape(14.dp))
+                    .clip(FlowCutShapes.Control)
+                    .background(Color(0xFF24242A), FlowCutShapes.Control)
                     .clickable { onRatioClick() }
                     .padding(horizontal = 10.dp, vertical = 5.dp),
                 contentAlignment = Alignment.Center
@@ -4801,7 +4943,7 @@ private fun EditorTopBar(
                         onExportButtonClick()
                     }
                 },
-                shape = RoundedCornerShape(8.dp),
+                shape = FlowCutShapes.Control,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                 modifier = Modifier.height(32.dp)
             ) {
@@ -4966,7 +5108,7 @@ private fun PreviewClipTransformOverlay(
                             // 3. Effective Dimensions for Edge Snapping (True FIT-mode matching PreviewRenderer)
                             val dispW = currentClip?.displayWidth ?: 1080
                             val dispH = currentClip?.displayHeight ?: 1920
-                            val aClip = (dispW.toFloat() / dispH.toFloat()).coerceAtLeast(0.01f)
+                            val aClip = PreviewRenderer.computeVideoAspect(dispW, dispH, currentTransform).coerceAtLeast(0.01f)
 
                             val cardinalAngle = ((Math.round(snappedRotationDeg / 90f) * 90) % 360 + 360) % 360
                             val isRot90or270 = (cardinalAngle == 90 || cardinalAngle == 270) && kotlin.math.abs(snappedRotationDeg - cardinalAngle) < 15f
@@ -6037,31 +6179,47 @@ private fun PreviewOverlayTransformBox(
 
 @Composable
 private fun PreviewApplyToAllButton(
+    isApplied: Boolean,
     accentColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
-        contentAlignment = Alignment.BottomEnd,
+        contentAlignment = Alignment.Center,
         modifier = modifier
-            .defaultMinSize(minWidth = 88.dp, minHeight = 40.dp)
+            .defaultMinSize(minWidth = 104.dp, minHeight = 38.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             )
-            .padding(start = 14.dp, top = 12.dp, end = 6.dp, bottom = 4.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.DoneAll,
-                contentDescription = "Apply to All",
-                tint = accentColor,
-                modifier = Modifier.size(13.dp)
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(CircleShape)
+                    .background(if (isApplied) accentColor else Color.Black.copy(alpha = 0.28f))
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isApplied) accentColor else Color.White.copy(alpha = 0.92f),
+                        shape = CircleShape
+                    )
+            ) {
+                if (isApplied) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Applied to All",
+                        tint = Color.White,
+                        modifier = Modifier.size(10.dp)
+                    )
+                }
+            }
             Text(
                 text = "Apply to All",
                 color = Color.White,

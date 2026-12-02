@@ -3,11 +3,14 @@ package com.flowcut.app.ui
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +37,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +59,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -68,6 +74,8 @@ import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.ProgramTimeline
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -82,6 +90,7 @@ object ClipCropMath {
     const val MIN_ANGLE_DEG: Float = -180f
     const val MAX_ANGLE_DEG: Float = 180f
     const val CARDINAL_SNAP_THRESHOLD_DEG: Float = 0.55f
+    const val FLING_VELOCITY_THRESHOLD_PX_PER_SEC: Float = 240f
 
     private val CARDINAL_ANGLES = floatArrayOf(-180f, -90f, 0f, 90f, 180f)
     internal val MAJOR_DEGREE_LABELS: Map<Int, String> = (-180..180 step 15).associateWith { deg ->
@@ -118,6 +127,32 @@ object ClipCropMath {
         val deltaDeg = -dragDeltaPx / safePxPerDeg
         val next = (rawAngleDeg + deltaDeg).coerceIn(MIN_ANGLE_DEG, MAX_ANGLE_DEG)
         return if (abs(next) < 0.0001f) 0f else next
+    }
+
+    /**
+     * Evaluates a smooth continuous drag angle with gentle magnetic cardinal snapping (0°, ±90°, ±180°)
+     * without stair-step quantization, for silky 60/120fps ruler & OpenGL preview tracking.
+     * Returns (effectiveAngleDeg, didSnapCardinal).
+     */
+    fun applySmoothCardinalSnap(
+        rawAngleDeg: Float,
+        enableCardinalSnap: Boolean = true
+    ): Pair<Float, Boolean> {
+        val clamped = if (rawAngleDeg.isFinite()) {
+            rawAngleDeg.coerceIn(MIN_ANGLE_DEG, MAX_ANGLE_DEG)
+        } else {
+            0f
+        }
+        if (enableCardinalSnap) {
+            for (cardinal in CARDINAL_ANGLES) {
+                if (abs(clamped - cardinal) <= CARDINAL_SNAP_THRESHOLD_DEG) {
+                    val cleanCardinal = if (abs(cardinal) < 0.0001f) 0f else cardinal
+                    return cleanCardinal to true
+                }
+            }
+        }
+        val clean = if (abs(clamped) < 0.0001f) 0f else clamped
+        return clean to false
     }
 
     /**
@@ -172,6 +207,20 @@ object ClipCropMath {
     }
 
     /**
+     * Computes centered (cropW, cropH) normalized UV fractions in (0, 1] for cropping a clip of
+     * [displayWidth] x [displayHeight] into [mode] without altering source video dimensions.
+     */
+    fun computeCenteredCropFraction(
+        displayWidth: Int,
+        displayHeight: Int,
+        mode: AspectRatioMode
+    ): Pair<Float, Float> {
+        val out = FloatArray(2)
+        PreviewRenderer.computeCenteredCropUvFraction(displayWidth, displayHeight, mode, out)
+        return out[0] to out[1]
+    }
+
+    /**
      * Human-readable format subtitle for each supported AspectRatioMode.
      */
     fun subtitleForAspectRatio(mode: AspectRatioMode): String = when (mode) {
@@ -213,19 +262,18 @@ object ClipCropMath {
 /**
  * Dedicated Main Clip Crop & Rotation BottomSheet.
  *
- * - Opens from the Main Clip Layer toolbar ("CROP"), styled consistently with [AspectRatioSheet].
+ * - Opens for a specific selected clip and adjusts ONLY that clip's crop area & rotation
+ *   without altering the original video's source dimensions or project canvas aspect ratio.
  * - Provides all 13 supported [AspectRatioMode] crop formats with proportional frame icons.
- * - Includes an interactive, real-time horizontal [RotationRuler] (-180°..+180°, 0.1° precision)
- *   that rotates the selected clip smoothly in-place around its existing position.
- * - Supports Reset, Cancel (full live rollback), and Done (atomic commit).
+ * - Includes an immediate-response, silky-smooth horizontal [RotationRuler] (-180°..+180°).
+ * - Supports Cancel (full live rollback) and Done (atomic commit).
  */
 @Composable
 fun ClipCropSheet(
     clipIndex: Int,
-    activeRatio: AspectRatioMode,
+    initialCropRatio: AspectRatioMode,
     initialTransform: ClipTransform,
-    onRatioLiveChange: (AspectRatioMode) -> Unit,
-    onRotationLiveChange: (Float) -> Unit,
+    onLiveChange: (AspectRatioMode, Float) -> Unit,
     onDone: (AspectRatioMode, Float) -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
@@ -238,11 +286,13 @@ fun ClipCropSheet(
         ClipCropMath.normalizeAngleDeg(initialTransform.rotationDeg)
     }
 
-    var selectedRatio by remember(clipIndex, activeRatio) { mutableStateOf(activeRatio) }
-    var currentRotationDeg by remember(clipIndex, initialAngle) { mutableFloatStateOf(initialAngle) }
+    var selectedRatio by remember(clipIndex, initialCropRatio) { mutableStateOf(initialCropRatio) }
+    val rotationAngleState = remember(clipIndex, initialAngle) { mutableFloatStateOf(initialAngle) }
     var isCommitted by remember(clipIndex) { mutableStateOf(false) }
 
     val latestOnCancel by rememberUpdatedState(onCancel)
+    val latestOnLiveChange by rememberUpdatedState(onLiveChange)
+    val latestSelectedRatio by rememberUpdatedState(selectedRatio)
 
     val handleCancel = {
         if (!isCommitted) {
@@ -254,16 +304,12 @@ fun ClipCropSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            onDone(selectedRatio, currentRotationDeg)
+            val (finalAngle, _) = ClipCropMath.snapAndRoundAngle(
+                rawAngleDeg = rotationAngleState.floatValue,
+                enableCardinalSnap = true
+            )
+            onDone(selectedRatio, finalAngle)
         }
-    }
-
-    val handleReset = {
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        selectedRatio = AspectRatioMode.ORIGINAL
-        currentRotationDeg = 0f
-        onRatioLiveChange(AspectRatioMode.ORIGINAL)
-        onRotationLiveChange(0f)
     }
 
     BackHandler { handleCancel() }
@@ -284,8 +330,6 @@ fun ClipCropSheet(
         }
     }
 
-    val isResetEnabled = ClipCropMath.isModified(selectedRatio, currentRotationDeg)
-
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
@@ -296,7 +340,7 @@ fun ClipCropSheet(
                 .fillMaxSize()
                 .padding(bottom = 8.dp)
         ) {
-            // Header: [✕]   CROP   [Reset] [✓]
+            // Header: [✕]   CROP   [✓]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -325,40 +369,16 @@ fun ClipCropSheet(
                     letterSpacing = 0.8.sp
                 )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                IconButton(
+                    onClick = handleDone,
+                    modifier = Modifier.size(36.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(
-                                enabled = isResetEnabled,
-                                role = Role.Button,
-                                onClick = handleReset
-                            )
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = if (isResetEnabled) colors.accent else colors.textMuted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = colors.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = colors.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 
@@ -369,7 +389,7 @@ fun ClipCropSheet(
                     .background(colors.border)
             )
 
-            // Section 1: Aspect Ratio & Crop Formats
+            // Section 1: Per-Clip Crop Aspect Ratio Formats
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -413,7 +433,7 @@ fun ClipCropSheet(
                                 if (selectedRatio != mode) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     selectedRatio = mode
-                                    onRatioLiveChange(mode)
+                                    latestOnLiveChange(mode, rotationAngleState.floatValue)
                                 }
                             }
                         )
@@ -428,7 +448,7 @@ fun ClipCropSheet(
                     .background(colors.border)
             )
 
-            // Section 2: Real-Time Precision Rotation Ruler
+            // Section 2: Real-Time Precision Rotation Ruler (isolated state reads to avoid sheet recomposition)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -436,89 +456,94 @@ fun ClipCropSheet(
                     .padding(top = 10.dp),
                 verticalArrangement = Arrangement.Center
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Rotation",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AngleNudgeButton(
-                            label = "-1°",
-                            enabled = currentRotationDeg > ClipCropMath.MIN_ANGLE_DEG,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val next = ClipCropMath.nudgeAngle(currentRotationDeg, -1f)
-                                currentRotationDeg = next
-                                onRotationLiveChange(next)
-                            }
-                        )
-
-                        val isNonZero = abs(currentRotationDeg) >= 0.05f
-                        Box(
-                            modifier = Modifier
-                                .widthIn(min = 64.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(
-                                    enabled = isNonZero,
-                                    role = Role.Button
-                                ) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    currentRotationDeg = 0f
-                                    onRotationLiveChange(0f)
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = ClipCropMath.formatAngle(currentRotationDeg),
-                                color = if (isNonZero) colors.accent else colors.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-
-                        AngleNudgeButton(
-                            label = "+1°",
-                            enabled = currentRotationDeg < ClipCropMath.MAX_ANGLE_DEG,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val next = ClipCropMath.nudgeAngle(currentRotationDeg, 1f)
-                                currentRotationDeg = next
-                                onRotationLiveChange(next)
-                            }
-                        )
+                RotationControlRow(
+                    angleState = rotationAngleState,
+                    onNudge = { deltaDeg ->
+                        val next = ClipCropMath.nudgeAngle(rotationAngleState.floatValue, deltaDeg)
+                        rotationAngleState.floatValue = next
+                        latestOnLiveChange(latestSelectedRatio, next)
                     }
-                }
+                )
 
                 Spacer(modifier = Modifier.height(6.dp))
 
                 RotationRuler(
-                    angleDeg = currentRotationDeg,
+                    angleState = rotationAngleState,
                     surfaceColor = colors.surface1,
                     onAngleChange = { nextAngle ->
-                        currentRotationDeg = nextAngle
-                        onRotationLiveChange(nextAngle)
+                        latestOnLiveChange(latestSelectedRatio, nextAngle)
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp)
+                        .height(60.dp)
                         .padding(horizontal = 12.dp)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun RotationControlRow(
+    angleState: MutableFloatState,
+    onNudge: (Float) -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    val haptic = LocalHapticFeedback.current
+    val currentAngle = angleState.floatValue
+    val isNonZero = abs(currentAngle) >= 0.05f
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = "Rotation",
+            color = colors.textSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AngleNudgeButton(
+                label = "-1°",
+                enabled = currentAngle > ClipCropMath.MIN_ANGLE_DEG,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onNudge(-1f)
+                }
+            )
+
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 64.dp)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = ClipCropMath.formatAngle(currentAngle),
+                    color = if (isNonZero) colors.accent else colors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            AngleNudgeButton(
+                label = "+1°",
+                enabled = currentAngle < ClipCropMath.MAX_ANGLE_DEG,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onNudge(1f)
+                }
+            )
         }
     }
 }
@@ -530,7 +555,7 @@ private fun CropAspectRatioCard(
     onClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val cardShape = RoundedCornerShape(8.dp)
+    val cardShape = FlowCutShapes.Control
 
     Column(
         modifier = Modifier
@@ -623,13 +648,15 @@ private fun AngleNudgeButton(
  * High-precision horizontal Rotation Ruler drawn on a single Compose [Canvas].
  *
  * - Range: -180.0° to +180.0° with 1° minor ticks, 5° medium ticks, and 15° labeled major ticks.
- * - Dragging horizontally glides the scale smoothly beneath the fixed center needle, emitting
- *   real-time float angles at 0.1° precision with gentle cardinal snapping at 0°, ±90°, ±180°.
+ * - Zero touch-slop deadzone: responds immediately on the very first pixel of drag with
+ *   continuous float tracking in the Canvas draw phase (no per-frame sheet recomposition).
+ * - Gentle inertia decay on fast flicks, immediate crisp stop on slow precision adjustments,
+ *   and subtle magnetic cardinal snapping at 0°, ±90°, ±180°.
  * - Zero per-frame object allocations inside [Canvas] draw phase.
  */
 @Composable
 fun RotationRuler(
-    angleDeg: Float,
+    angleState: MutableFloatState,
     surfaceColor: Color,
     onAngleChange: (Float) -> Unit,
     modifier: Modifier = Modifier
@@ -637,14 +664,18 @@ fun RotationRuler(
     val colors = FlowCutTheme.colors
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
 
-    val pxPerDegree = with(density) { 7.dp.toPx() }
-    val latestAngle by rememberUpdatedState(angleDeg)
+    val pxPerDegree = with(density) { 6.5.dp.toPx() }
     val latestOnAngleChange by rememberUpdatedState(onAngleChange)
 
-    var rawDragAngle by remember { mutableFloatStateOf(angleDeg) }
-    var lastHapticWholeDeg by remember { mutableIntStateOf(angleDeg.roundToInt()) }
+    var flingJob by remember { mutableStateOf<Job?>(null) }
+    var lastHapticWholeDeg by remember { mutableIntStateOf(angleState.floatValue.roundToInt()) }
     var wasCardinalSnapped by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { flingJob?.cancel() }
+    }
 
     // Pre-allocated native Paint & Path so Canvas onDraw allocates zero objects per frame
     val labelTextSizePx = with(density) { 9.5.sp.toPx() }
@@ -683,48 +714,115 @@ fun RotationRuler(
         }
     }
 
+    fun emitAngleWithHaptics(candidateDeg: Float, isCardinal: Boolean) {
+        val wholeDeg = candidateDeg.roundToInt()
+        if (isCardinal && !wasCardinalSnapped) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            wasCardinalSnapped = true
+            lastHapticWholeDeg = wholeDeg
+        } else {
+            if (!isCardinal) {
+                wasCardinalSnapped = false
+            }
+            if (wholeDeg != lastHapticWholeDeg) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                lastHapticWholeDeg = wholeDeg
+            }
+        }
+        if (abs(candidateDeg - angleState.floatValue) >= 0.002f) {
+            angleState.floatValue = candidateDeg
+            latestOnAngleChange(candidateDeg)
+        }
+    }
+
     Box(
         modifier = modifier
-            .pointerInput(pxPerDegree) {
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        rawDragAngle = latestAngle
-                        lastHapticWholeDeg = latestAngle.roundToInt()
-                        wasCardinalSnapped = false
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        rawDragAngle = ClipCropMath.applyDragDelta(
-                            rawAngleDeg = rawDragAngle,
-                            dragDeltaPx = dragAmount,
-                            pxPerDegree = pxPerDegree
-                        )
-                        val (snapped, isCardinal) = ClipCropMath.snapAndRoundAngle(
-                            rawAngleDeg = rawDragAngle,
-                            enableCardinalSnap = true
-                        )
-                        val wholeDeg = snapped.roundToInt()
-                        if (isCardinal && !wasCardinalSnapped) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            wasCardinalSnapped = true
-                            lastHapticWholeDeg = wholeDeg
-                        } else {
-                            if (!isCardinal) {
-                                wasCardinalSnapped = false
-                            }
-                            if (wholeDeg != lastHapticWholeDeg) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                lastHapticWholeDeg = wholeDeg
-                            }
+            .pointerInput(pxPerDegree, angleState) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    flingJob?.cancel()
+                    flingJob = null
+
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                    var rawDragAngle = angleState.floatValue
+                    lastHapticWholeDeg = rawDragAngle.roundToInt()
+                    wasCardinalSnapped = false
+                    var movedHorizontally = false
+
+                    val pointerId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
                         }
-                        if (abs(snapped - latestAngle) >= 0.01f) {
-                            latestOnAngleChange(snapped)
+                        val dx = change.position.x - change.previousPosition.x
+                        if (abs(dx) > 0.01f) {
+                            movedHorizontally = true
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                            rawDragAngle = ClipCropMath.applyDragDelta(
+                                rawAngleDeg = rawDragAngle,
+                                dragDeltaPx = dx,
+                                pxPerDegree = pxPerDegree
+                            )
+                            val (smoothDeg, isCardinal) = ClipCropMath.applySmoothCardinalSnap(
+                                rawAngleDeg = rawDragAngle,
+                                enableCardinalSnap = true
+                            )
+                            emitAngleWithHaptics(smoothDeg, isCardinal)
                         }
                     }
-                )
+
+                    if (movedHorizontally) {
+                        val vxPxPerSec = velocityTracker.calculateVelocity().x
+                        if (abs(vxPxPerSec) > ClipCropMath.FLING_VELOCITY_THRESHOLD_PX_PER_SEC) {
+                            val degPerSec = (-vxPxPerSec / pxPerDegree).coerceIn(-240f, 240f)
+                            val startDeg = angleState.floatValue
+                            flingJob = coroutineScope.launch {
+                                val anim = Animatable(startDeg)
+                                anim.updateBounds(
+                                    lowerBound = ClipCropMath.MIN_ANGLE_DEG,
+                                    upperBound = ClipCropMath.MAX_ANGLE_DEG
+                                )
+                                anim.animateDecay(
+                                    initialVelocity = degPerSec,
+                                    animationSpec = exponentialDecay(frictionMultiplier = 3.4f)
+                                ) {
+                                    val (smoothDeg, isCardinal) = ClipCropMath.applySmoothCardinalSnap(
+                                        rawAngleDeg = value,
+                                        enableCardinalSnap = true
+                                    )
+                                    emitAngleWithHaptics(smoothDeg, isCardinal)
+                                }
+                                val (settled, isCardinal) = ClipCropMath.snapAndRoundAngle(
+                                    rawAngleDeg = anim.value,
+                                    enableCardinalSnap = true
+                                )
+                                emitAngleWithHaptics(settled, isCardinal)
+                            }
+                        } else {
+                            val (settled, isCardinal) = ClipCropMath.snapAndRoundAngle(
+                                rawAngleDeg = rawDragAngle,
+                                enableCardinalSnap = true
+                            )
+                            angleState.floatValue = settled
+                            latestOnAngleChange(settled)
+                            if (isCardinal && !wasCardinalSnapped) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    }
+                }
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Read angle inside draw phase so drags never trigger Compose recomposition
+            val angleDeg = angleState.floatValue
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
@@ -890,18 +988,19 @@ class ClipCropSheetState {
 
 /**
  * Host composable that connects [ClipCropSheet] to [EditorViewModel], [PreviewRenderer], and [SnapshotHolder].
+ * Adjusts ONLY the selected clip's crop area & rotation without modifying the project canvas aspect ratio.
  */
 @Composable
 fun ClipCropSheetHost(
     state: ClipCropSheetState,
     selectedClipIndex: Int?,
     timeline: ProgramTimeline,
-    activeRatioMode: AspectRatioMode,
     resolvedViewModel: EditorViewModel?,
     previewRenderer: PreviewRenderer,
     snapshotHolder: SnapshotHolder,
     useNewCore: Boolean,
-    onWakeFrameDriver: () -> Unit
+    onWakeFrameDriver: () -> Unit,
+    onCropCommitted: () -> Unit = {}
 ) {
     if (!state.isVisible) return
     val clipIndex = selectedClipIndex ?: run {
@@ -920,42 +1019,36 @@ fun ClipCropSheetHost(
 
     ClipCropSheet(
         clipIndex = clipIndex,
-        activeRatio = activeRatioMode,
+        initialCropRatio = originalTransform.cropAspectMode,
         initialTransform = originalTransform,
-        onRatioLiveChange = { mode ->
-            resolvedViewModel?.setAspectRatioLive(mode)
-            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        },
-        onRotationLiveChange = { deg ->
-            val liveTransform = originalTransform.copy(rotationDeg = deg)
+        onLiveChange = { mode, deg ->
+            val liveTransform = originalTransform.copy(
+                cropAspectMode = mode,
+                rotationDeg = deg
+            )
             PreviewRenderer.setClipTransform(targetClip.id, liveTransform)
             previewRenderer.requestRender()
             onWakeFrameDriver()
         },
         onDone = { mode, deg ->
-            resolvedViewModel?.commitClipCropAndRotation(clipIndex, mode, deg)
+            val changed = resolvedViewModel?.commitClipCropAndRotation(clipIndex, mode, deg) ?: false
             if (useNewCore) {
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                 }
             }
-            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
             previewRenderer.requestRender()
             onWakeFrameDriver()
             state.dismiss()
+            if (changed) {
+                onCropCommitted()
+            }
         },
         onCancel = {
             PreviewRenderer.setClipTransform(targetClip.id, originalTransform)
-            resolvedViewModel?.cancelAspectRatio()
-            val restored = resolvedViewModel?.uiState?.value?.aspectRatioMode
-                ?: PreviewRenderer.currentAspectRatioMode
-            previewRenderer.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
             previewRenderer.requestRender()
             onWakeFrameDriver()
             state.dismiss()
         }
     )
 }
-

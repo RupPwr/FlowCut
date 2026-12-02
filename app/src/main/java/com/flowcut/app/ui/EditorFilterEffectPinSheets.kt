@@ -220,7 +220,7 @@ internal fun FilterSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -313,8 +313,11 @@ internal fun FilterPinLayerSheet(
     }
     var isCommitted by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(targetOverlayId, isNewItem) {
         if (resolvedViewModel != null) {
+            if (!isNewItem && activeId != null && resolvedViewModel.uiState.value.selectedOverlayId != activeId) {
+                resolvedViewModel.selectOverlay(activeId)
+            }
             resolvedViewModel.beginOverlayEditSession()
             if (isNewItem && activeId == null) {
                 val created = resolvedViewModel.addFilterLayer(
@@ -332,7 +335,14 @@ internal fun FilterPinLayerSheet(
     }
 
     fun applyLive(presetId: Int) {
-        resolvedViewModel?.updateSelectedFilterLayer(presetId, preservedIntensity)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            val id = activeId
+            if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                vm.selectOverlay(id)
+            }
+            vm.updateSelectedFilterLayer(presetId, preservedIntensity)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -350,7 +360,14 @@ internal fun FilterPinLayerSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedFilterLayer(selectedPresetId, preservedIntensity)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                val id = activeId
+                if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                    vm.selectOverlay(id)
+                }
+                vm.commitSelectedFilterLayer(selectedPresetId, preservedIntensity)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -489,13 +506,24 @@ internal fun FilterIntensityAdjustSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     LaunchedEffect(targetOverlayId) {
-        resolvedViewModel?.beginOverlayEditSession()
+        if (resolvedViewModel != null) {
+            if (targetOverlayId != null && resolvedViewModel.uiState.value.selectedOverlayId != targetOverlayId) {
+                resolvedViewModel.selectOverlay(targetOverlayId)
+            }
+            resolvedViewModel.beginOverlayEditSession()
+        }
     }
 
     fun applyLiveIntensity(newIntensity: Float) {
         val clamped = FilterSheetUiSpec.sanitizeFilterIntensity(newIntensity)
         currentIntensity = clamped
-        resolvedViewModel?.updateSelectedFilterLayer(safePresetId, clamped)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                vm.selectOverlay(targetOverlayId)
+            }
+            vm.updateSelectedFilterLayer(safePresetId, clamped)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -513,7 +541,13 @@ internal fun FilterIntensityAdjustSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedFilterLayer(safePresetId, currentIntensity)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                    vm.selectOverlay(targetOverlayId)
+                }
+                vm.commitSelectedFilterLayer(safePresetId, currentIntensity)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -694,7 +728,7 @@ internal fun FilterIntensityAdjustSheet(
                     val isActive = abs(currentIntensity - step) < 0.02f
                     Surface(
                         onClick = { applyLiveIntensity(step) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isActive) 1.dp else 0.5.dp,
@@ -729,7 +763,7 @@ internal fun EffectSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -820,8 +854,11 @@ internal fun EffectPinLayerSheet(
     }
     var isCommitted by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(targetOverlayId, isNewItem) {
         if (resolvedViewModel != null) {
+            if (!isNewItem && activeId != null && resolvedViewModel.uiState.value.selectedOverlayId != activeId) {
+                resolvedViewModel.selectOverlay(activeId)
+            }
             resolvedViewModel.beginOverlayEditSession()
             if (isNewItem && activeId == null) {
                 val created = resolvedViewModel.addEffectLayer(
@@ -839,7 +876,14 @@ internal fun EffectPinLayerSheet(
     }
 
     fun applyLive(presetId: Int) {
-        resolvedViewModel?.updateSelectedEffectLayer(presetId, preservedIntensity)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            val id = activeId
+            if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                vm.selectOverlay(id)
+            }
+            vm.updateSelectedEffectLayer(presetId, preservedIntensity)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -857,7 +901,14 @@ internal fun EffectPinLayerSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedEffectLayer(selectedPresetId, preservedIntensity)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                val id = activeId
+                if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                    vm.selectOverlay(id)
+                }
+                vm.commitSelectedEffectLayer(selectedPresetId, preservedIntensity)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -1001,7 +1052,12 @@ internal fun EffectIntensityAdjustSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     LaunchedEffect(targetOverlayId) {
-        resolvedViewModel?.beginOverlayEditSession()
+        if (resolvedViewModel != null) {
+            if (targetOverlayId != null && resolvedViewModel.uiState.value.selectedOverlayId != targetOverlayId) {
+                resolvedViewModel.selectOverlay(targetOverlayId)
+            }
+            resolvedViewModel.beginOverlayEditSession()
+        }
     }
 
     fun applyLiveIntensity(newIntensity: Float) {
@@ -1010,7 +1066,13 @@ internal fun EffectIntensityAdjustSheet(
             defaultValue = FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY
         )
         currentIntensity = clamped
-        resolvedViewModel?.updateSelectedEffectLayer(safePresetId, clamped)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                vm.selectOverlay(targetOverlayId)
+            }
+            vm.updateSelectedEffectLayer(safePresetId, clamped)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -1028,7 +1090,13 @@ internal fun EffectIntensityAdjustSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedEffectLayer(safePresetId, currentIntensity)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                    vm.selectOverlay(targetOverlayId)
+                }
+                vm.commitSelectedEffectLayer(safePresetId, currentIntensity)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -1209,7 +1277,7 @@ internal fun EffectIntensityAdjustSheet(
                     val isActive = abs(currentIntensity - step) < 0.02f
                     Surface(
                         onClick = { applyLiveIntensity(step) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isActive) 1.dp else 0.5.dp,
@@ -1244,7 +1312,7 @@ internal fun MosaicSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1339,8 +1407,11 @@ internal fun MosaicPinLayerSheet(
     }
     var isCommitted by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(targetOverlayId, isNewItem) {
         if (resolvedViewModel != null) {
+            if (!isNewItem && activeId != null && resolvedViewModel.uiState.value.selectedOverlayId != activeId) {
+                resolvedViewModel.selectOverlay(activeId)
+            }
             resolvedViewModel.beginOverlayEditSession()
             if (isNewItem && activeId == null) {
                 val created = resolvedViewModel.addMosaicLayer(
@@ -1359,7 +1430,14 @@ internal fun MosaicPinLayerSheet(
     }
 
     fun applyLive(style: Int) {
-        resolvedViewModel?.updateSelectedMosaicLayer(style, preservedIntensity, preservedFeather)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            val id = activeId
+            if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                vm.selectOverlay(id)
+            }
+            vm.updateSelectedMosaicLayer(style, preservedIntensity, preservedFeather)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -1377,7 +1455,14 @@ internal fun MosaicPinLayerSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                val id = activeId
+                if (id != null && vm.uiState.value.selectedOverlayId != id) {
+                    vm.selectOverlay(id)
+                }
+                vm.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -1521,7 +1606,12 @@ internal fun MosaicIntensityAdjustSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     LaunchedEffect(targetOverlayId) {
-        resolvedViewModel?.beginOverlayEditSession()
+        if (resolvedViewModel != null) {
+            if (targetOverlayId != null && resolvedViewModel.uiState.value.selectedOverlayId != targetOverlayId) {
+                resolvedViewModel.selectOverlay(targetOverlayId)
+            }
+            resolvedViewModel.beginOverlayEditSession()
+        }
     }
 
     fun applyLive(newIntensity: Float, newFeather: Float) {
@@ -1529,7 +1619,13 @@ internal fun MosaicIntensityAdjustSheet(
         val clampedFeather = FilterSheetUiSpec.sanitizeMosaicFeather(newFeather)
         currentIntensity = clampedIntensity
         currentFeather = clampedFeather
-        resolvedViewModel?.updateSelectedMosaicLayer(safeStyleId, clampedIntensity, clampedFeather)
+        val vm = resolvedViewModel
+        if (vm != null) {
+            if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                vm.selectOverlay(targetOverlayId)
+            }
+            vm.updateSelectedMosaicLayer(safeStyleId, clampedIntensity, clampedFeather)
+        }
         previewRenderer.requestRender()
         onWakeFrameDriver()
     }
@@ -1547,7 +1643,13 @@ internal fun MosaicIntensityAdjustSheet(
     val handleDone = {
         if (!isCommitted) {
             isCommitted = true
-            resolvedViewModel?.commitSelectedMosaicLayer(safeStyleId, currentIntensity, currentFeather)
+            val vm = resolvedViewModel
+            if (vm != null) {
+                if (targetOverlayId != null && vm.uiState.value.selectedOverlayId != targetOverlayId) {
+                    vm.selectOverlay(targetOverlayId)
+                }
+                vm.commitSelectedMosaicLayer(safeStyleId, currentIntensity, currentFeather)
+            }
             previewRenderer.requestRender()
             onWakeFrameDriver()
         }
@@ -1724,7 +1826,7 @@ internal fun MosaicIntensityAdjustSheet(
                         val isActive = abs(currentIntensity - step) < 0.02f
                         Surface(
                             onClick = { applyLive(step, currentFeather) },
-                            shape = RoundedCornerShape(8.dp),
+                            shape = FlowCutShapes.Control,
                             color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
                             border = BorderStroke(
                                 width = if (isActive) 1.dp else 0.5.dp,
@@ -1943,6 +2045,72 @@ internal class FilterEffectSheetState {
     fun openNewMosaic() {
         openMosaicForTarget(null)
     }
+}
+
+internal fun openFilterFromToolbar(
+    state: FilterEffectSheetState,
+    resolvedViewModel: EditorViewModel?,
+    selectedOverlayId: String?,
+    playheadUs: Long,
+    forceNewAtPlayhead: Boolean,
+    onCapReached: (String) -> Unit
+): Boolean {
+    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
+    val selItem = curLayers.firstOrNull { it.id == selectedOverlayId }
+    val itemAtPlayhead = curLayers.firstOrNull {
+        it.type == com.flowcut.app.engine.LayerType.FILTER && playheadUs in it.startUs until it.endUs
+    }
+    val targetItem = if (forceNewAtPlayhead) {
+        itemAtPlayhead
+    } else if (selItem?.type == com.flowcut.app.engine.LayerType.FILTER && playheadUs in selItem.startUs..selItem.endUs) {
+        selItem
+    } else {
+        itemAtPlayhead
+    }
+    if (targetItem != null) {
+        resolvedViewModel?.selectOverlay(targetItem.id)
+        state.openFilterForTarget(targetItem)
+        return true
+    }
+    if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.FILTER)) {
+        onCapReached(com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.FILTER))
+        return false
+    }
+    state.openFilterForTarget(null)
+    return true
+}
+
+internal fun openEffectFromToolbar(
+    state: FilterEffectSheetState,
+    resolvedViewModel: EditorViewModel?,
+    selectedOverlayId: String?,
+    playheadUs: Long,
+    forceNewAtPlayhead: Boolean,
+    onCapReached: (String) -> Unit
+): Boolean {
+    val curLayers = resolvedViewModel?.layerItems ?: emptyList()
+    val selItem = curLayers.firstOrNull { it.id == selectedOverlayId }
+    val itemAtPlayhead = curLayers.firstOrNull {
+        it.type == com.flowcut.app.engine.LayerType.EFFECT && playheadUs in it.startUs until it.endUs
+    }
+    val targetItem = if (forceNewAtPlayhead) {
+        itemAtPlayhead
+    } else if (selItem?.type == com.flowcut.app.engine.LayerType.EFFECT && playheadUs in selItem.startUs..selItem.endUs) {
+        selItem
+    } else {
+        itemAtPlayhead
+    }
+    if (targetItem != null) {
+        resolvedViewModel?.selectOverlay(targetItem.id)
+        state.openEffectForTarget(targetItem)
+        return true
+    }
+    if (resolvedViewModel != null && !com.flowcut.app.engine.canAddLayerItem(curLayers, com.flowcut.app.engine.LayerType.EFFECT)) {
+        onCapReached(com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.EFFECT))
+        return false
+    }
+    state.openEffectForTarget(null)
+    return true
 }
 
 internal fun openMosaicFromToolbar(

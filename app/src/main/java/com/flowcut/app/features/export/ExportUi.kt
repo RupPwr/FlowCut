@@ -118,6 +118,11 @@ fun ExportSheetUi(
 
                 is ExportState.Done -> {
                     Text(text = "Saved to Movies/FlowCut", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                    val verifiedSummary = ExportCoordinator.lastVerification?.summaryLabel()
+                    if (verifiedSummary != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(text = verifiedSummary, fontSize = 12.sp, color = Color(0xFF66BB6A), fontWeight = FontWeight.SemiBold)
+                    }
                     val fallbackNotice = ExportCoordinator.fallbackNotice
                     if (fallbackNotice != null) {
                         Spacer(modifier = Modifier.height(6.dp))
@@ -141,7 +146,13 @@ fun ExportSheetUi(
                 }
 
                 is ExportState.Failed -> {
-                    Text(text = "Export failed. Try again.", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.danger)
+                    Text(text = "Export failed", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.danger)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = ExportCoordinator.errorMessage ?: "Export could not be completed with the selected settings.",
+                        fontSize = 12.5.sp,
+                        color = colors.textSecondary
+                    )
                     Spacer(modifier = Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

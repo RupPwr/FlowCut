@@ -733,7 +733,7 @@ private fun ClipReorderSquareCard(
     val durationText = remember(clip.durationMs) {
         ClipReorderLogic.formatClipDurationMs(clip.durationMs)
     }
-    val shape = RoundedCornerShape(10.dp)
+    val shape = FlowCutShapes.Control
 
     Box(
         modifier = modifier

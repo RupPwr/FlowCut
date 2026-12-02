@@ -1,0 +1,195 @@
+package com.flowcut.app.ui
+
+import com.flowcut.app.engine.ActiveLayerSet
+import com.flowcut.app.engine.CompiledLayerPlan
+import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.PreviewRenderer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ToolbarOrderingSpecTest {
+
+    @Test
+    fun mainToolbarOrderMatchesExactSpec() {
+        assertEquals(
+            listOf("Trim", "Audio", "Text", "Sticker", "Overlay", "Filter", "Effect", "Mosaic"),
+            ToolbarOrderingSpec.MAIN_TOOLS
+        )
+    }
+
+    @Test
+    fun textToolOptionsMatchExactSpec() {
+        assertEquals(
+            listOf("Add Text", "Split", "Edit", "Font", "Delete", "Color", "Animation", "Adjust", "Copy"),
+            ToolbarOrderingSpec.TEXT_OPTIONS
+        )
+    }
+
+    @Test
+    fun stickerToolOptionsMatchExactSpec() {
+        assertEquals(
+            listOf("Add", "Split", "Animation", "Adjust", "Delete", "Replace", "Copy"),
+            ToolbarOrderingSpec.STICKER_OPTIONS
+        )
+    }
+
+    @Test
+    fun pipOverlayToolOptionsStartWithExactOrderedPrimaryControls() {
+        assertEquals(
+            listOf("Add", "Split", "Speed", "Volume", "Delete", "Crop", "Animation", "Adjust", "Copy"),
+            ToolbarOrderingSpec.PIP_OPTIONS.take(9)
+        )
+        assertTrue(ToolbarOrderingSpec.PIP_OPTIONS.containsAll(listOf("Mask", "Cutout", "Opacity", "Rotate", "Flip")))
+    }
+
+    @Test
+    fun audioToolOptionsMatchExactSpec() {
+        assertEquals(
+            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Copy", "Caption"),
+            ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS
+        )
+        assertEquals(
+            listOf("Sounds", "Local", "Effects", "Extract", "Record", "Caption"),
+            ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS
+        )
+    }
+
+    @Test
+    fun filterEffectSheetStateTransitionsAreMutuallyExclusiveAndPreserveItemValues() {
+        val state = FilterEffectSheetState()
+        val filterItem = OverlayItem(
+            id = "flt_1",
+            type = LayerType.FILTER,
+            laneIndex = 0,
+            zIndex = 0,
+            startUs = 0L,
+            endUs = 4_000_000L,
+            filterPresetId = 4,
+            filterIntensity = 0.65f
+        )
+        val effectItem = OverlayItem(
+            id = "eff_1",
+            type = LayerType.EFFECT,
+            laneIndex = 1,
+            zIndex = 1,
+            startUs = 0L,
+            endUs = 4_000_000L,
+            effectPresetId = 3,
+            effectIntensity = 0.72f
+        )
+        val mosaicItem = OverlayItem(
+            id = "mos_1",
+            type = LayerType.MOSAIC,
+            laneIndex = 2,
+            zIndex = 2,
+            startUs = 0L,
+            endUs = 4_000_000L,
+            mosaicStyle = 5,
+            mosaicIntensity = 0.8f,
+            mosaicFeather = 0.12f
+        )
+
+        // Filter new -> Filter adjust
+        state.openFilterForTarget(null)
+        assertTrue(state.isFilterSheetVisible)
+        assertTrue(state.filterIsNewItem)
+        assertNull(state.filterTargetOverlayId)
+
+        state.openFilterAdjust(filterItem)
+        assertFalse(state.isFilterSheetVisible)
+        assertTrue(state.isFilterAdjustSheetVisible)
+        assertEquals("flt_1", state.filterTargetOverlayId)
+        assertEquals(4, state.filterInitialPresetId)
+        assertEquals(0.65f, state.filterInitialIntensity, 0.0001f)
+
+        // Effect edit & adjust dismisses filter adjust
+        state.openEffectEdit(effectItem)
+        assertFalse(state.isFilterAdjustSheetVisible)
+        assertTrue(state.isEffectSheetVisible)
+        assertEquals("eff_1", state.effectTargetOverlayId)
+        assertEquals(3, state.effectInitialPresetId)
+
+        state.openEffectAdjust(effectItem)
+        assertFalse(state.isEffectSheetVisible)
+        assertTrue(state.isEffectAdjustSheetVisible)
+        assertEquals(0.72f, state.effectInitialIntensity, 0.0001f)
+
+        // Mosaic edit & adjust dismisses effect adjust
+        state.openMosaicEdit(mosaicItem)
+        assertFalse(state.isEffectAdjustSheetVisible)
+        assertTrue(state.isMosaicSheetVisible)
+        assertEquals("mos_1", state.mosaicTargetOverlayId)
+        assertEquals(5, state.mosaicInitialStyle)
+
+        state.openMosaicAdjust(mosaicItem)
+        assertFalse(state.isMosaicSheetVisible)
+        assertTrue(state.isMosaicAdjustSheetVisible)
+        assertEquals(0.8f, state.mosaicInitialIntensity, 0.0001f)
+        assertEquals(0.12f, state.mosaicInitialFeather, 0.0001f)
+    }
+
+    @Test
+    fun previewAndExportFilterEffectStateResolvesActivePresetsAcrossTimeline() {
+        val layers = listOf(
+            OverlayItem(
+                id = "flt_a",
+                type = LayerType.FILTER,
+                laneIndex = 0,
+                zIndex = 0,
+                startUs = 1_000_000L,
+                endUs = 5_000_000L,
+                filterPresetId = 2,
+                filterIntensity = 0.85f
+            ),
+            OverlayItem(
+                id = "eff_a",
+                type = LayerType.EFFECT,
+                laneIndex = 1,
+                zIndex = 1,
+                startUs = 2_000_000L,
+                endUs = 5_000_000L,
+                effectPresetId = 7,
+                effectIntensity = 0.55f
+            )
+        )
+        val plan = CompiledLayerPlan.compile(layers)
+        val activeSet = ActiveLayerSet()
+
+        val before = PreviewRenderer.resolveFilterAndEffectState(
+            clip = null,
+            liveOverride = null,
+            plan = plan,
+            tUs = 500_000L,
+            activeLayerSet = activeSet
+        )
+        assertEquals(0, before.filterPresetId)
+        assertEquals(0, before.effectPresetId)
+
+        val mid = PreviewRenderer.resolveFilterAndEffectState(
+            clip = null,
+            liveOverride = null,
+            plan = plan,
+            tUs = 3_000_000L,
+            activeLayerSet = activeSet
+        )
+        assertEquals(2, mid.filterPresetId)
+        assertEquals(0.85f, mid.filterIntensity, 0.0001f)
+        assertEquals(7, mid.effectPresetId)
+        assertEquals(0.55f, mid.effectIntensity, 0.0001f)
+
+        // Clamped end-of-timeline frame (totalUs - 1L) still resolves active filter & effect
+        val finalFrameClamped = PreviewRenderer.resolveFilterAndEffectState(
+            clip = null,
+            liveOverride = null,
+            plan = plan,
+            tUs = 4_999_999L,
+            activeLayerSet = activeSet
+        )
+        assertEquals(2, finalFrameClamped.filterPresetId)
+        assertEquals(7, finalFrameClamped.effectPresetId)
+    }
+}

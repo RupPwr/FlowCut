@@ -55,7 +55,7 @@ fun PreviewBox(
                     contentColor = colors.accent
                 ),
                 border = BorderStroke(1.dp, colors.accent),
-                shape = RoundedCornerShape(8.dp),
+                shape = FlowCutShapes.Control,
                 modifier = Modifier.align(Alignment.Center)
             ) {
                 Icon(

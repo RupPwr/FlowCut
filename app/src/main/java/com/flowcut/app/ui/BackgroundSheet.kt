@@ -234,7 +234,7 @@ fun BackgroundSheet(
                         // Apply to All pill toggle
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(FlowCutShapes.Control)
                                 .then(
                                     if (isApplyToAll) Modifier.background(colors.accentGradient)
                                     else Modifier.background(colors.surface2)
@@ -289,14 +289,14 @@ fun BackgroundSheet(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(FlowCutShapes.Control)
                                 .background(if (isSelected) colors.surface2 else Color.Transparent)
                                 .border(
                                     BorderStroke(
                                         1.dp,
                                         if (isSelected) colors.accent else colors.border
                                     ),
-                                    RoundedCornerShape(8.dp)
+                                    FlowCutShapes.Control
                                 )
                                 .clickable {
                                     selectedTab = tab

@@ -100,49 +100,66 @@ class ExportCapabilitiesTest {
     }
 
     @Test
-    fun testCoordinatorAttemptPlanTriesSoftware4K60BeforeStepDown() {
+    fun testCoordinatorAttemptPlanStrictlyPreservesSelectedResolutionAndFps() {
         val req = OutputSpec(Aspect.R16_9, 2160, 60, Quality.HIGH, OutCodec.AVC)
         val plan = ExportCoordinator.buildAttemptPlan(req)
 
-        assertTrue("Plan should have at least 4 full-spec attempts", plan.size >= 4)
+        assertEquals(6, plan.size)
+
+        // Every single attempt must preserve the user-selected 4K 60 FPS settings
+        assertTrue(plan.all { it.spec.shortSide == 2160 && it.spec.fps == 60 && it.spec.aspect == Aspect.R16_9 })
 
         // Pass 1: Hardware AVC then Hardware HEVC at 4K 60 FPS
         assertEquals(req, plan[0].spec)
         assertFalse(plan[0].allowSoftware)
-        assertFalse(plan[0].isStepDown)
+        assertFalse(plan[0].lowMemoryMode)
 
         assertEquals(req.copy(codec = OutCodec.HEVC), plan[1].spec)
         assertFalse(plan[1].allowSoftware)
-        assertFalse(plan[1].isStepDown)
+        assertFalse(plan[1].lowMemoryMode)
 
-        // Pass 2: Software fallback AVC then HEVC at full 4K 60 FPS
+        // Pass 2: Software fallback AVC then HEVC at exact 4K 60 FPS
         assertEquals(req, plan[2].spec)
         assertTrue(plan[2].allowSoftware)
-        assertFalse(plan[2].isStepDown)
+        assertFalse(plan[2].lowMemoryMode)
 
         assertEquals(req.copy(codec = OutCodec.HEVC), plan[3].spec)
         assertTrue(plan[3].allowSoftware)
-        assertFalse(plan[3].isStepDown)
+        assertFalse(plan[3].lowMemoryMode)
 
-        // Pass 3: Remaining entries are step-downs with software enabled
-        for (i in 4 until plan.size) {
-            assertTrue(plan[i].isStepDown)
-            assertTrue(plan[i].allowSoftware)
-        }
+        // Pass 3: Low-memory software fallback AVC then HEVC at exact 4K 60 FPS
+        assertEquals(req, plan[4].spec)
+        assertTrue(plan[4].allowSoftware)
+        assertTrue(plan[4].lowMemoryMode)
+
+        assertEquals(req.copy(codec = OutCodec.HEVC), plan[5].spec)
+        assertTrue(plan[5].allowSoftware)
+        assertTrue(plan[5].lowMemoryMode)
     }
 
     @Test
-    fun testFormatExportErrorMessageUserFriendly() {
-        assertTrue(
-            ExportCoordinator.formatExportErrorMessage(OutOfMemoryError("oom"))
-                .contains("memory", ignoreCase = true)
+    fun testFormatExportErrorMessageUserFriendlyAndPreservesSelectedSettingContext() {
+        val req4k60 = OutputSpec(Aspect.R16_9, 2160, 60, Quality.HIGH, OutCodec.AVC)
+
+        val oomMsg = ExportCoordinator.formatExportErrorMessage(OutOfMemoryError("oom"), req4k60)
+        assertTrue(oomMsg.contains("memory", ignoreCase = true))
+        assertTrue(oomMsg.contains("4K", ignoreCase = true))
+        assertTrue(oomMsg.contains("60 FPS", ignoreCase = true))
+
+        val encoderMsg = ExportCoordinator.formatExportErrorMessage(
+            UnsupportedOperationException("No supported encoder for 16x9_2160_60"),
+            req4k60
         )
+        assertTrue(encoderMsg.contains("4K", ignoreCase = true))
+        assertTrue(encoderMsg.contains("60 FPS", ignoreCase = true))
+        assertTrue(encoderMsg.contains("not changed", ignoreCase = true))
+
         assertTrue(
-            ExportCoordinator.formatExportErrorMessage(IllegalStateException("write failed: ENOSPC"))
+            ExportCoordinator.formatExportErrorMessage(IllegalStateException("write failed: ENOSPC"), req4k60)
                 .contains("storage", ignoreCase = true)
         )
         assertTrue(
-            ExportCoordinator.formatExportErrorMessage(ExportFrameTimeoutException(42))
+            ExportCoordinator.formatExportErrorMessage(ExportFrameTimeoutException(42), req4k60)
                 .contains("timed out", ignoreCase = true)
         )
     }

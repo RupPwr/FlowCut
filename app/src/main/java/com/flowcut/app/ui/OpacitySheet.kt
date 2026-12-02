@@ -191,7 +191,7 @@ fun OpacitySheet(
 
                         // Apply to All toggle pill
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = FlowCutShapes.Control,
                             color = if (isApplyToAll) colors.accent.copy(alpha = 0.2f) else colors.surface2,
                             border = BorderStroke(1.dp, if (isApplyToAll) colors.accent else Color.Transparent),
                             modifier = Modifier

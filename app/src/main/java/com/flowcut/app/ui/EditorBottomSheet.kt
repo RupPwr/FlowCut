@@ -55,8 +55,8 @@ enum class EditorSheetSize {
  * and deterministic Small/Large/Control-Bar heights.
  */
 object EditorBottomSheetTokens {
-    val CornerRadius = 10.dp
-    val Shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)
+    val CornerRadius = FlowCutCorners.SheetTop
+    val Shape = FlowCutShapes.BottomSheet
     val BorderWidth = 0.75.dp
     val ShadowElevation = 12.dp
 

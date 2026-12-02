@@ -199,10 +199,11 @@ data class ClipTransform(
     var scale: Float = 1.0f, // 0.25f to 5.0f
     var panX: Float = 0.0f,  // normalized screen offset
     var panY: Float = 0.0f,  // normalized screen offset
-    var opacity: Float = 1.0f // 0.0f to 1.0f, default 1.0f = 100%
+    var opacity: Float = 1.0f, // 0.0f to 1.0f, default 1.0f = 100%
+    var cropAspectMode: AspectRatioMode = AspectRatioMode.ORIGINAL
 ) {
     companion object {
-        val DEFAULT = ClipTransform(0f, false, 1.0f, 0.0f, 0.0f, 1.0f)
+        val DEFAULT = ClipTransform(0f, false, 1.0f, 0.0f, 0.0f, 1.0f, AspectRatioMode.ORIGINAL)
     }
 }
 
@@ -859,6 +860,7 @@ class PreviewRenderer(
     private val fgNormMatA = FloatArray(16)
     private val fgNormMatB = FloatArray(16)
     private val bgNormMat = FloatArray(16)
+    private val cropUvMat = FloatArray(16)
     private val bgMatA = FloatArray(16)
     private val bgMatB = FloatArray(16)
     private val bgParamsA = FloatArray(4)
@@ -1518,13 +1520,13 @@ class PreviewRenderer(
                         }
 
                         computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, this.canvasAspectRatio)
-                        System.arraycopy(rawMatB, 0, matA, 0, 16)
+                        applyClipCropToTexMatrix(rawMatB, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
                         calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
                         computeBgNormMatrix(bgNormMat, transformA, clipA.displayWidth, clipA.displayHeight, this.canvasAspectRatio)
                         Matrix.multiplyMM(bgMatA, 0, rawMatB, 0, bgNormMat, 0)
 
                         computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, this.canvasAspectRatio)
-                        System.arraycopy(rawMatA, 0, matB, 0, 16)
+                        applyClipCropToTexMatrix(rawMatA, matB, clipB.displayWidth, clipB.displayHeight, transformB, cropUvMat)
                         calculateClipCrop(clipB.displayWidth, clipB.displayHeight, transformB, cropB)
                         computeBgNormMatrix(bgNormMat, transformB, clipB.displayWidth, clipB.displayHeight, this.canvasAspectRatio)
                         Matrix.multiplyMM(bgMatB, 0, rawMatA, 0, bgNormMat, 0)
@@ -1675,13 +1677,13 @@ class PreviewRenderer(
                         }
 
                         computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, this.canvasAspectRatio)
-                        System.arraycopy(rawMatA, 0, matA, 0, 16)
+                        applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
                         calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
                         computeBgNormMatrix(bgNormMat, transformA, clipA.displayWidth, clipA.displayHeight, this.canvasAspectRatio)
                         Matrix.multiplyMM(bgMatA, 0, rawMatA, 0, bgNormMat, 0)
 
                         computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, this.canvasAspectRatio)
-                        System.arraycopy(rawMatB, 0, matB, 0, 16)
+                        applyClipCropToTexMatrix(rawMatB, matB, clipB.displayWidth, clipB.displayHeight, transformB, cropUvMat)
                         calculateClipCrop(clipB.displayWidth, clipB.displayHeight, transformB, cropB)
                         computeBgNormMatrix(bgNormMat, transformB, clipB.displayWidth, clipB.displayHeight, this.canvasAspectRatio)
                         Matrix.multiplyMM(bgMatB, 0, rawMatB, 0, bgNormMat, 0)
@@ -1692,7 +1694,7 @@ class PreviewRenderer(
                     val bgA = getClipBackground(clipA.id)
                     var bgModeA = packBackground(bgA, bgParamsA)
                     val videoAspectA = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
-                    if (bgModeA == 0 && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+                    if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
                         bgModeA = 2
                         bgParamsA[0] = 0f
                         bgParamsA[1] = 0f
@@ -1706,7 +1708,7 @@ class PreviewRenderer(
                     val bgB = getClipBackground(clipB.id)
                     var bgModeB = packBackground(bgB, bgParamsB)
                     val videoAspectB = computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
-                    if (bgModeB == 0 && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+                    if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
                         bgModeB = 2
                         bgParamsB[0] = 0f
                         bgParamsB[1] = 0f
@@ -1789,24 +1791,24 @@ class PreviewRenderer(
                         if (isOutgoingOnSlotB) {
                             if (easedP < 0.5f) {
                                 lastActiveVideoTexId = renderer.textureIdB()
-                                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatB, 0, fgNormMatA, 0)
+                                Matrix.multiplyMM(lastActiveVideoMat, 0, matA, 0, fgNormMatA, 0)
                                 lastActiveCrop[0] = cropA[0]
                                 lastActiveCrop[1] = cropA[1]
                             } else {
                                 lastActiveVideoTexId = renderer.textureIdA()
-                                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatA, 0, fgNormMatB, 0)
+                                Matrix.multiplyMM(lastActiveVideoMat, 0, matB, 0, fgNormMatB, 0)
                                 lastActiveCrop[0] = cropB[0]
                                 lastActiveCrop[1] = cropB[1]
                             }
                         } else {
                             if (easedP < 0.5f) {
                                 lastActiveVideoTexId = renderer.textureIdA()
-                                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatA, 0, fgNormMatA, 0)
+                                Matrix.multiplyMM(lastActiveVideoMat, 0, matA, 0, fgNormMatA, 0)
                                 lastActiveCrop[0] = cropA[0]
                                 lastActiveCrop[1] = cropA[1]
                             } else {
                                 lastActiveVideoTexId = renderer.textureIdB()
-                                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatB, 0, fgNormMatB, 0)
+                                Matrix.multiplyMM(lastActiveVideoMat, 0, matB, 0, fgNormMatB, 0)
                                 lastActiveCrop[0] = cropB[0]
                                 lastActiveCrop[1] = cropB[1]
                             }
@@ -2089,7 +2091,7 @@ class PreviewRenderer(
                 safeRequestRender()
             }
             val transformA = getClipTransform(clipA.id)
-            System.arraycopy(rawMatA, 0, matA, 0, 16)
+            applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
             calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
 
             // Standby Slot B: Off-GL-thread background pre-warm of upcoming clip within 3.0s
@@ -2103,7 +2105,7 @@ class PreviewRenderer(
             var bgModeA = packBackground(bgA, bgParamsA)
             val videoAspectA = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
             val aScreen = if (canvasAspectRatio > 0f) canvasAspectRatio else (9f / 16f)
-            if (bgModeA == 0 && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+            if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
                 bgModeA = 2
                 bgParamsA[0] = 0f
                 bgParamsA[1] = 0f
@@ -2156,7 +2158,7 @@ class PreviewRenderer(
                 drawSpec.bgParamsB = null
                 drawSpec.aspectRatio = if (canvasAspectRatio > 0f) canvasAspectRatio else if (viewportHeight > 0) viewportWidth.toFloat() / viewportHeight.toFloat() else (9.0f / 16.0f)
                 lastActiveVideoTexId = renderer.textureIdA()
-                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatA, 0, fgNormMatA, 0)
+                Matrix.multiplyMM(lastActiveVideoMat, 0, matA, 0, fgNormMatA, 0)
                 lastActiveCrop[0] = cropA[0]
                 lastActiveCrop[1] = cropA[1]
 
@@ -2347,7 +2349,7 @@ class PreviewRenderer(
                 safeRequestRender()
             }
             val transformB = getClipTransform(clipA.id)
-            System.arraycopy(rawMatB, 0, matB, 0, 16)
+            applyClipCropToTexMatrix(rawMatB, matB, clipA.displayWidth, clipA.displayHeight, transformB, cropUvMat)
             calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformB, cropB)
 
             // Standby Slot A: Off-GL-thread background pre-warm of upcoming clip within 3.0s
@@ -2361,7 +2363,7 @@ class PreviewRenderer(
             var bgModeB = packBackground(bgB, bgParamsB)
             val videoAspectB = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformB)
             val aScreen = if (canvasAspectRatio > 0f) canvasAspectRatio else (9f / 16f)
-            if (bgModeB == 0 && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+            if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
                 bgModeB = 2
                 bgParamsB[0] = 0f
                 bgParamsB[1] = 0f
@@ -2414,7 +2416,7 @@ class PreviewRenderer(
                 drawSpec.bgParamsB = bgParamsB
                 drawSpec.aspectRatio = if (canvasAspectRatio > 0f) canvasAspectRatio else if (viewportHeight > 0) viewportWidth.toFloat() / viewportHeight.toFloat() else (9.0f / 16.0f)
                 lastActiveVideoTexId = renderer.textureIdB()
-                Matrix.multiplyMM(lastActiveVideoMat, 0, rawMatB, 0, fgNormMatB, 0)
+                Matrix.multiplyMM(lastActiveVideoMat, 0, matB, 0, fgNormMatB, 0)
                 lastActiveCrop[0] = cropB[0]
                 lastActiveCrop[1] = cropB[1]
 
@@ -3019,6 +3021,94 @@ class PreviewRenderer(
          * Specifically when rotationDeg % 180f == 0f (or 90°/270° aligned) and the transformed clip's
          * normalized half-extents (hw, hh) satisfy panX - hw <= -0.5f && panX + hw >= 0.5f && panY - hh <= -0.5f && panY + hh >= 0.5f.
          */
+        fun resolveTargetCropAspect(mode: AspectRatioMode): Float = when {
+            mode == AspectRatioMode.ORIGINAL -> 0f
+            mode.aspect > 0f -> mode.aspect
+            mode.ratioWidth > 0 && mode.ratioHeight > 0 -> mode.ratioWidth.toFloat() / mode.ratioHeight.toFloat()
+            else -> 0f
+        }
+
+        /**
+         * Computes the centered normalized crop window (cropW, cropH) within the source video frame
+         * for [mode], keeping source dimensions intact and avoiding distortion.
+         */
+        fun computeCenteredCropUvFraction(
+            displayWidth: Int,
+            displayHeight: Int,
+            mode: AspectRatioMode,
+            outWh: FloatArray
+        ) {
+            if (mode == AspectRatioMode.ORIGINAL) {
+                outWh[0] = 1.0f
+                outWh[1] = 1.0f
+                return
+            }
+            val rawW = if (displayWidth > 0) displayWidth.toFloat() else 1080f
+            val rawH = if (displayHeight > 0) displayHeight.toFloat() else 1920f
+            val srcAspect = (rawW / rawH).coerceIn(0.01f, 100f)
+            val targetAspect = resolveTargetCropAspect(mode)
+            if (targetAspect <= 0f) {
+                outWh[0] = 1.0f
+                outWh[1] = 1.0f
+                return
+            }
+            if (srcAspect > targetAspect) {
+                outWh[0] = (targetAspect / srcAspect).coerceIn(0.05f, 1.0f)
+                outWh[1] = 1.0f
+            } else {
+                outWh[0] = 1.0f
+                outWh[1] = (srcAspect / targetAspect).coerceIn(0.05f, 1.0f)
+            }
+        }
+
+        /**
+         * Composes [rawMat] (SurfaceTexture display->OES matrix) with a centered UV crop sub-rect
+         * for [transform.cropAspectMode] into [outMat] with zero allocations.
+         */
+        fun applyClipCropToTexMatrix(
+            rawMat: FloatArray,
+            outMat: FloatArray,
+            displayWidth: Int,
+            displayHeight: Int,
+            transform: ClipTransform,
+            scratchCropMat: FloatArray
+        ) {
+            val mode = transform.cropAspectMode
+            if (mode == AspectRatioMode.ORIGINAL) {
+                System.arraycopy(rawMat, 0, outMat, 0, 16)
+                return
+            }
+            val rawW = if (displayWidth > 0) displayWidth.toFloat() else 1080f
+            val rawH = if (displayHeight > 0) displayHeight.toFloat() else 1920f
+            val srcAspect = (rawW / rawH).coerceIn(0.01f, 100f)
+            val targetAspect = resolveTargetCropAspect(mode)
+            if (targetAspect <= 0f) {
+                System.arraycopy(rawMat, 0, outMat, 0, 16)
+                return
+            }
+            val cw: Float
+            val ch: Float
+            if (srcAspect > targetAspect) {
+                cw = (targetAspect / srcAspect).coerceIn(0.05f, 1.0f)
+                ch = 1.0f
+            } else {
+                cw = 1.0f
+                ch = (srcAspect / targetAspect).coerceIn(0.05f, 1.0f)
+            }
+            if (kotlin.math.abs(cw - 1.0f) < 0.0001f && kotlin.math.abs(ch - 1.0f) < 0.0001f) {
+                System.arraycopy(rawMat, 0, outMat, 0, 16)
+                return
+            }
+            for (i in 0 until 16) scratchCropMat[i] = 0f
+            scratchCropMat[0] = cw
+            scratchCropMat[5] = ch
+            scratchCropMat[10] = 1.0f
+            scratchCropMat[12] = 0.5f * (1.0f - cw)
+            scratchCropMat[13] = 0.5f * (1.0f - ch)
+            scratchCropMat[15] = 1.0f
+            Matrix.multiplyMM(outMat, 0, rawMat, 0, scratchCropMat, 0)
+        }
+
         fun computeVideoAspect(
             displayWidth: Int = 1080,
             displayHeight: Int = 1920,
@@ -3030,8 +3120,23 @@ class PreviewRenderer(
         ): Float {
             val rawW = if (displayWidth > 0) displayWidth.toFloat() else 1080f
             val rawH = if (displayHeight > 0) displayHeight.toFloat() else 1920f
-            val cropW = (cropRight - cropLeft).coerceIn(0.05f, 1.0f)
-            val cropH = (cropBottom - cropTop).coerceIn(0.05f, 1.0f)
+            var cropW = (cropRight - cropLeft).coerceIn(0.05f, 1.0f)
+            var cropH = (cropBottom - cropTop).coerceIn(0.05f, 1.0f)
+            if (transform.cropAspectMode != AspectRatioMode.ORIGINAL &&
+                cropLeft == 0.0f && cropTop == 0.0f && cropRight == 1.0f && cropBottom == 1.0f
+            ) {
+                val srcAspect = (rawW / rawH).coerceIn(0.01f, 100f)
+                val targetAspect = resolveTargetCropAspect(transform.cropAspectMode)
+                if (targetAspect > 0f) {
+                    if (srcAspect > targetAspect) {
+                        cropW = (targetAspect / srcAspect).coerceIn(0.05f, 1.0f)
+                        cropH = 1.0f
+                    } else {
+                        cropW = 1.0f
+                        cropH = (srcAspect / targetAspect).coerceIn(0.05f, 1.0f)
+                    }
+                }
+            }
             return ((rawW * cropW) / (rawH * cropH)).coerceIn(0.01f, 100f)
         }
 
@@ -3127,7 +3232,9 @@ class PreviewRenderer(
             Matrix.setIdentityM(outMat, 0)
             val aScreen = if (canvasAspect > 0f) canvasAspect else (9.0f / 16.0f)
             val rot = (((Math.round(transform.rotationDeg / 90.0).toInt() * 90) % 360 + 360) % 360)
-            val videoAspect = computeVideoAspect(displayWidth, displayHeight, transform)
+            val rawW = if (displayWidth > 0) displayWidth.toFloat() else 1080f
+            val rawH = if (displayHeight > 0) displayHeight.toFloat() else 1920f
+            val videoAspect = (rawW / rawH).coerceIn(0.01f, 100f)
 
             val rad = Math.toRadians(rot.toDouble())
             val cos = Math.abs(Math.cos(rad)).toFloat()

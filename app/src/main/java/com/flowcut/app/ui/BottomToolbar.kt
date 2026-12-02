@@ -81,6 +81,78 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+object ToolbarOrderingSpec {
+    val MAIN_TOOLS: List<String> = listOf(
+        "Trim",
+        "Audio",
+        "Text",
+        "Sticker",
+        "Overlay",
+        "Filter",
+        "Effect",
+        "Mosaic"
+    )
+
+    val TEXT_OPTIONS: List<String> = listOf(
+        "Add Text",
+        "Split",
+        "Edit",
+        "Font",
+        "Delete",
+        "Color",
+        "Animation",
+        "Adjust",
+        "Copy"
+    )
+
+    val STICKER_OPTIONS: List<String> = listOf(
+        "Add",
+        "Split",
+        "Animation",
+        "Adjust",
+        "Delete",
+        "Replace",
+        "Copy"
+    )
+
+    val PIP_OPTIONS: List<String> = listOf(
+        "Add",
+        "Split",
+        "Speed",
+        "Volume",
+        "Delete",
+        "Crop",
+        "Animation",
+        "Adjust",
+        "Copy",
+        "Mask",
+        "Cutout",
+        "Opacity",
+        "Rotate",
+        "Flip"
+    )
+
+    val AUDIO_ITEM_OPTIONS: List<String> = listOf(
+        "Add",
+        "Split",
+        "Speed",
+        "Volume",
+        "Delete",
+        "Fade",
+        "Copy",
+        "Caption"
+    )
+
+    val AUDIO_GROUP_OPTIONS: List<String> = listOf(
+        "Sounds",
+        "Local",
+        "Effects",
+        "Extract",
+        "Record",
+        "Caption"
+    )
+}
+
 enum class ToolbarMode {
     S0_MAIN,
     S1_S2_PIP,
@@ -92,6 +164,45 @@ enum class ToolbarMode {
     S8_MOSAIC,
     MAIN_CLIP,
     SELECTED_OVERLAY
+}
+
+@Composable
+private fun ToolbarActionButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    labelColor: Color = tint,
+    enabled: Boolean = true,
+    minWidth: androidx.compose.ui.unit.Dp = 52.dp,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .widthIn(min = minWidth)
+            .fillMaxHeight()
+            .alpha(if (enabled) 1.0f else 0.35f)
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = label,
+            color = labelColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -124,8 +235,10 @@ fun BottomToolbar(
     onStickerReplaceClick: () -> Unit = {},
     onCaptionsClick: () -> Unit = {},
     onPipAdjustClick: () -> Unit = {},
+    onAddFilterOverlayClick: (() -> Unit)? = null,
     onEditFilterOverlayClick: () -> Unit = {},
     onAdjustFilterOverlayClick: () -> Unit = {},
+    onAddEffectOverlayClick: (() -> Unit)? = null,
     onEditEffectOverlayClick: () -> Unit = {},
     onAdjustEffectOverlayClick: () -> Unit = {},
     onAddOverlayClick: () -> Unit = {},
@@ -249,7 +362,7 @@ fun BottomToolbar(
                             onAnimationClick = onAnimationClick,
                             onSplitClick = onSplitClick,
                             onDeleteClipClick = onDeleteClipClick,
-                            onOpacityClick = onOpacityClick,
+                            onAdjustClick = onAdjustClick,
                             onCopyClick = onCopyClick
                         )
                     }
@@ -281,7 +394,11 @@ fun BottomToolbar(
                         FilterEffectToolbarContent(
                             isFilter = isFilterOverlaySelected,
                             onClearSelection = onClearSelection,
-                            onAddClick = if (isFilterOverlaySelected) onFilterClick else onEffectClick,
+                            onAddClick = if (isFilterOverlaySelected) {
+                                onAddFilterOverlayClick ?: onFilterClick
+                            } else {
+                                onAddEffectOverlayClick ?: onEffectClick
+                            },
                             onEditClick = if (isFilterOverlaySelected) onEditFilterOverlayClick else onEditEffectOverlayClick,
                             onAdjustClick = if (isFilterOverlaySelected) onAdjustFilterOverlayClick else onAdjustEffectOverlayClick,
                             onSplitClick = onSplitClick,
@@ -922,7 +1039,7 @@ private fun StickerToolbarContent(
                 .background(colors.border)
         )
 
-        // Actions: ADD, ANIMATION, ADJUST, SPLIT, DELETE, REPLACE, COPY
+        // Ordered Sticker Tool Actions: Add, Split, Animation, Adjust, Delete, Replace, Copy
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -932,202 +1049,58 @@ private fun StickerToolbarContent(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1. ADD (smiley+ icon + "ADD" -> opens StickerPickerSheet in add mode)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAddStickerClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.SentimentSatisfiedAlt,
-                    contentDescription = "ADD",
-                    tint = colors.accent,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADD",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 2. ANIMATION (opens TextAnimationSheet for sticker)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAnimationClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Animation,
-                    contentDescription = "ANIMATION",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ANIMATION",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 3. ADJUST (opens OverlayAdjustSheet)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAdjustClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Tune,
-                    contentDescription = "ADJUST",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADJUST",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 5. SPLIT (splits sticker, grayed-out alpha = 0.35f when outside [startUs + 200ms, endUs - 200ms])
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .alpha(if (canSplitSticker) 1.0f else 0.35f)
-                    .then(if (canSplitSticker) Modifier.clickable { onSplitClick() } else Modifier)
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                    contentDescription = "SPLIT",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "SPLIT",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 6. DELETE (deletes sticker)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onDeleteClipClick?.invoke() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "DELETE",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "DELETE",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 7. REPLACE (opens StickerPickerSheet in Replace Mode)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onReplaceClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Cached,
-                    contentDescription = "REPLACE",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "REPLACE",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 8. COPY (duplicates selected sticker)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onCopyClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = "COPY",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "COPY",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            // 1. Add
+            ToolbarActionButton(
+                icon = Icons.Default.SentimentSatisfiedAlt,
+                label = "Add",
+                tint = colors.accent,
+                labelColor = colors.textPrimary,
+                onClick = onAddStickerClick
+            )
+            // 2. Split
+            ToolbarActionButton(
+                icon = Icons.AutoMirrored.Filled.CallSplit,
+                label = "Split",
+                tint = colors.textPrimary,
+                enabled = canSplitSticker,
+                onClick = onSplitClick
+            )
+            // 3. Animation
+            ToolbarActionButton(
+                icon = Icons.Default.Animation,
+                label = "Animation",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAnimationClick
+            )
+            // 4. Adjust
+            ToolbarActionButton(
+                icon = Icons.Default.Tune,
+                label = "Adjust",
+                tint = colors.textPrimary,
+                onClick = onAdjustClick
+            )
+            // 5. Delete
+            ToolbarActionButton(
+                icon = Icons.Default.Delete,
+                label = "Delete",
+                tint = colors.danger,
+                onClick = { onDeleteClipClick?.invoke() }
+            )
+            // 6. Replace
+            ToolbarActionButton(
+                icon = Icons.Default.Cached,
+                label = "Replace",
+                tint = colors.textPrimary,
+                onClick = onReplaceClick
+            )
+            // 7. Copy
+            ToolbarActionButton(
+                icon = Icons.Default.ContentCopy,
+                label = "Copy",
+                tint = colors.textPrimary,
+                onClick = onCopyClick
+            )
         }
     }
 }
@@ -1142,304 +1115,118 @@ private fun TextToolbarContent(
     onAnimationClick: () -> Unit,
     onSplitClick: () -> Unit,
     onDeleteClipClick: (() -> Unit)?,
-    onOpacityClick: () -> Unit,
+    onAdjustClick: () -> Unit,
     onCopyClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // 1. Back / Dismiss button on the far left
-                Box(
-                    modifier = Modifier
-                        .width(48.dp)
-                        .fillMaxHeight()
-                        .clickable { onClearSelection() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Dismiss",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Back / Dismiss button on the far left
+        Box(
+            modifier = Modifier
+                .width(48.dp)
+                .fillMaxHeight()
+                .clickable { onClearSelection() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.KeyboardArrowDown,
+                contentDescription = "Dismiss",
+                tint = colors.textPrimary,
+                modifier = Modifier.size(24.dp)
+            )
+        }
 
-                // Vertical separator
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(24.dp)
-                        .background(colors.border)
-                )
+        // Vertical separator
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(24.dp)
+                .background(colors.border)
+        )
 
-                // 9 Exact Text Actions
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // 1. Add text
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onAddTextClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Add text",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Add text",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 2. Edit
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onEditTextOverlayClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit",
-                            tint = colors.accent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Edit",
-                            color = colors.accent,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 3. Font
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onFontClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.TextFields,
-                            contentDescription = "Font",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Font",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 4. Color
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onColorClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Palette,
-                            contentDescription = "Color",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Color",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 5. Animation
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 56.dp)
-                            .fillMaxHeight()
-                            .clickable { onAnimationClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Animation,
-                            contentDescription = "Animation",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Animation",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 6. Split
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onSplitClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                            contentDescription = "Split",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Split",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 7. Delete
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onDeleteClipClick?.invoke() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = colors.danger,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Delete",
-                            color = colors.danger,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 8. Adjust
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onOpacityClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Tune,
-                            contentDescription = "Adjust",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Adjust",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 9. Copy
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onCopyClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = "Copy",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Copy",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-
+        // Ordered Text Tool Actions: Add Text, Split, Edit, Font, Delete, Color, Animation, Adjust, Copy
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 1. Add Text
+            ToolbarActionButton(
+                icon = Icons.Default.Add,
+                label = "Add Text",
+                tint = colors.accent,
+                labelColor = colors.textPrimary,
+                minWidth = 54.dp,
+                onClick = onAddTextClick
+            )
+            // 2. Split
+            ToolbarActionButton(
+                icon = Icons.AutoMirrored.Filled.CallSplit,
+                label = "Split",
+                tint = colors.textPrimary,
+                onClick = onSplitClick
+            )
+            // 3. Edit
+            ToolbarActionButton(
+                icon = Icons.Default.Edit,
+                label = "Edit",
+                tint = colors.accent,
+                onClick = onEditTextOverlayClick
+            )
+            // 4. Font
+            ToolbarActionButton(
+                icon = Icons.Default.TextFields,
+                label = "Font",
+                tint = colors.textPrimary,
+                onClick = onFontClick
+            )
+            // 5. Delete
+            ToolbarActionButton(
+                icon = Icons.Default.Delete,
+                label = "Delete",
+                tint = colors.danger,
+                onClick = { onDeleteClipClick?.invoke() }
+            )
+            // 6. Color
+            ToolbarActionButton(
+                icon = Icons.Default.Palette,
+                label = "Color",
+                tint = colors.textPrimary,
+                onClick = onColorClick
+            )
+            // 7. Animation
+            ToolbarActionButton(
+                icon = Icons.Default.Animation,
+                label = "Animation",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAnimationClick
+            )
+            // 8. Adjust
+            ToolbarActionButton(
+                icon = Icons.Default.Tune,
+                label = "Adjust",
+                tint = colors.textPrimary,
+                onClick = onAdjustClick
+            )
+            // 9. Copy
+            ToolbarActionButton(
+                icon = Icons.Default.ContentCopy,
+                label = "Copy",
+                tint = colors.textPrimary,
+                onClick = onCopyClick
+            )
+        }
+    }
 }
 
 @Composable
@@ -1491,177 +1278,46 @@ private fun FilterEffectToolbarContent(
                 .weight(1f)
                 .fillMaxHeight()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1. Add (Add another Filter / Effect at playhead)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAddClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = "ADD",
-                    tint = accentColor,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADD",
-                    color = accentColor,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 2. Edit (Re-opens Filter grid sheet or Effect grid sheet)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onEditClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = if (isFilter) Icons.Default.Palette else Icons.Default.AutoAwesome,
-                    contentDescription = "EDIT",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "EDIT",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 3. Adjustment (Opens dedicated Filter Intensity or Effect Intensity Adjustment interface)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAdjustClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Tune,
-                    contentDescription = "ADJUST",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADJUST",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 3. Split Action
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onSplitClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                    contentDescription = "SPLIT",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "SPLIT",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 4. Copy Action
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onCopyClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = "COPY",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "COPY",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 5. Delete Action
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onDeleteOverlayClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "DELETE",
-                    tint = colors.danger,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "DELETE",
-                    color = colors.danger,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            ToolbarActionButton(
+                icon = Icons.Default.Add,
+                label = "Add",
+                tint = accentColor,
+                onClick = onAddClick
+            )
+            ToolbarActionButton(
+                icon = if (isFilter) Icons.Default.Palette else Icons.Default.AutoAwesome,
+                label = "Edit",
+                tint = colors.textPrimary,
+                onClick = onEditClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.Tune,
+                label = "Adjust",
+                tint = colors.textPrimary,
+                onClick = onAdjustClick
+            )
+            ToolbarActionButton(
+                icon = Icons.AutoMirrored.Filled.CallSplit,
+                label = "Split",
+                tint = colors.textPrimary,
+                onClick = onSplitClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.ContentCopy,
+                label = "Copy",
+                tint = colors.textPrimary,
+                onClick = onCopyClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.Delete,
+                label = "Delete",
+                tint = colors.danger,
+                onClick = onDeleteOverlayClick
+            )
         }
     }
 }
@@ -1714,177 +1370,46 @@ private fun MosaicToolbarContent(
                 .weight(1f)
                 .fillMaxHeight()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1. ADD
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAddClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = "ADD",
-                    tint = accentColor,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADD",
-                    color = accentColor,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 2. STYLE (Re-opens 4-column Mosaic style grid sheet)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onEditClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.GridOn,
-                    contentDescription = "STYLE",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "STYLE",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 3. ADJUST (Opens dedicated Mosaic Intensity Adjustment interface)
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onAdjustClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Tune,
-                    contentDescription = "ADJUST",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "ADJUST",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 3. SPLIT
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onSplitClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                    contentDescription = "SPLIT",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "SPLIT",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 4. COPY
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onCopyClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = "COPY",
-                    tint = colors.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "COPY",
-                    color = colors.textPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 5. DELETE
-            Column(
-                modifier = Modifier
-                    .widthIn(min = 52.dp)
-                    .fillMaxHeight()
-                    .clickable { onDeleteOverlayClick() }
-                    .padding(horizontal = 2.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
-                    contentDescription = "DELETE",
-                    tint = colors.accent,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "DELETE",
-                    color = colors.accent,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            ToolbarActionButton(
+                icon = Icons.Default.Add,
+                label = "Add",
+                tint = accentColor,
+                onClick = onAddClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Filled.GridOn,
+                label = "Style",
+                tint = colors.textPrimary,
+                onClick = onEditClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.Tune,
+                label = "Adjust",
+                tint = colors.textPrimary,
+                onClick = onAdjustClick
+            )
+            ToolbarActionButton(
+                icon = Icons.AutoMirrored.Filled.CallSplit,
+                label = "Split",
+                tint = colors.textPrimary,
+                onClick = onSplitClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.ContentCopy,
+                label = "Copy",
+                tint = colors.textPrimary,
+                onClick = onCopyClick
+            )
+            ToolbarActionButton(
+                icon = Icons.Default.Delete,
+                label = "Delete",
+                tint = colors.danger,
+                onClick = onDeleteOverlayClick
+            )
         }
     }
 }
@@ -1944,7 +1469,8 @@ private fun PipToolbarContent(
                         .background(colors.border)
                 )
 
-                // Actions: ADD, ANIMATION, CUTOUT, SPLIT, MASK, DELETE, CROP, OPACITY, VOLUME, SPEED, COPY, ROTATE, FLIP
+                // Ordered PIP / Overlay Tool Actions:
+                // Add, Split, Speed, Volume, Delete, Crop, Animation, Adjust, Copy, Mask, Cutout, Opacity, Rotate, Flip
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -1954,413 +1480,120 @@ private fun PipToolbarContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // 1. ADD (ALWAYS enabled in both S1 and S2)
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .clickable { onAddOverlayClick() }
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AddPhotoAlternate,
-                            contentDescription = "ADD",
-                            tint = colors.accent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "ADD",
-                            color = colors.accent,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 2. ANIMATION
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onAnimationClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Animation,
-                            contentDescription = "ANIMATION",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "ANIMATION",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 3. CUTOUT / CHROMA KEY
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onCutoutClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoFixHigh,
-                            contentDescription = "CUTOUT",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "CUTOUT",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 4. SPLIT
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (splitEnabled) 1.0f else 0.35f)
-                            .then(if (splitEnabled) Modifier.clickable { onSplitClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                            contentDescription = "SPLIT",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "SPLIT",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 5. MASK
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onMaskClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CropOriginal,
-                            contentDescription = "MASK",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "MASK",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 6. DELETE
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onDeleteClipClick?.invoke() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "DELETE",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "DELETE",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 7. CROP
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onCropClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Crop,
-                            contentDescription = "CROP",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "CROP",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 7b. ADJUST (Opacity, Brightness, Contrast, Saturation)
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onAdjustClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Tune,
-                            contentDescription = "ADJUST",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "ADJUST",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 8. OPACITY
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onOpacityClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Opacity,
-                            contentDescription = "OPACITY",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "OPACITY",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 9. VOLUME
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (volumeSpeedEnabled) 1.0f else 0.35f)
-                            .then(if (volumeSpeedEnabled) Modifier.clickable { onVolumeClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = "VOLUME",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "VOLUME",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 10. SPEED
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (volumeSpeedEnabled) 1.0f else 0.35f)
-                            .then(if (volumeSpeedEnabled) Modifier.clickable { onSpeedClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Speed,
-                            contentDescription = "SPEED",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "SPEED",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 6. COPY
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onCopyClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ContentCopy,
-                            contentDescription = "COPY",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "COPY",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 7. ROTATE
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onRotateClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.RotateRight,
-                            contentDescription = "ROTATE",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "ROTATE",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    // 8. FLIP
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .fillMaxHeight()
-                            .alpha(if (itemToolsEnabled) 1.0f else 0.35f)
-                            .then(if (itemToolsEnabled) Modifier.clickable { onFlipClick() } else Modifier)
-                            .padding(horizontal = 2.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Flip,
-                            contentDescription = "FLIP",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "FLIP",
-                            color = colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    // 1. Add (ALWAYS enabled in both S1 and S2)
+                    ToolbarActionButton(
+                        icon = Icons.Default.AddPhotoAlternate,
+                        label = "Add",
+                        tint = colors.accent,
+                        onClick = onAddOverlayClick
+                    )
+                    // 2. Split
+                    ToolbarActionButton(
+                        icon = Icons.AutoMirrored.Filled.CallSplit,
+                        label = "Split",
+                        tint = colors.textPrimary,
+                        enabled = splitEnabled,
+                        onClick = onSplitClick
+                    )
+                    // 3. Speed
+                    ToolbarActionButton(
+                        icon = Icons.Default.Speed,
+                        label = "Speed",
+                        tint = colors.textPrimary,
+                        enabled = volumeSpeedEnabled,
+                        onClick = onSpeedClick
+                    )
+                    // 4. Volume
+                    ToolbarActionButton(
+                        icon = Icons.AutoMirrored.Filled.VolumeUp,
+                        label = "Volume",
+                        tint = colors.textPrimary,
+                        enabled = volumeSpeedEnabled,
+                        onClick = onVolumeClick
+                    )
+                    // 5. Delete
+                    ToolbarActionButton(
+                        icon = Icons.Default.Delete,
+                        label = "Delete",
+                        tint = colors.danger,
+                        enabled = itemToolsEnabled,
+                        onClick = { onDeleteClipClick?.invoke() }
+                    )
+                    // 6. Crop
+                    ToolbarActionButton(
+                        icon = Icons.Default.Crop,
+                        label = "Crop",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onCropClick
+                    )
+                    // 7. Animation
+                    ToolbarActionButton(
+                        icon = Icons.Default.Animation,
+                        label = "Animation",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        minWidth = 56.dp,
+                        onClick = onAnimationClick
+                    )
+                    // 8. Adjust
+                    ToolbarActionButton(
+                        icon = Icons.Default.Tune,
+                        label = "Adjust",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onAdjustClick
+                    )
+                    // 9. Copy
+                    ToolbarActionButton(
+                        icon = Icons.Default.ContentCopy,
+                        label = "Copy",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onCopyClick
+                    )
+                    // 10. Mask
+                    ToolbarActionButton(
+                        icon = Icons.Default.CropOriginal,
+                        label = "Mask",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onMaskClick
+                    )
+                    // 11. Cutout
+                    ToolbarActionButton(
+                        icon = Icons.Default.AutoFixHigh,
+                        label = "Cutout",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onCutoutClick
+                    )
+                    // 12. Opacity
+                    ToolbarActionButton(
+                        icon = Icons.Default.Opacity,
+                        label = "Opacity",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onOpacityClick
+                    )
+                    // 13. Rotate
+                    ToolbarActionButton(
+                        icon = Icons.AutoMirrored.Filled.RotateRight,
+                        label = "Rotate",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onRotateClick
+                    )
+                    // 14. Flip
+                    ToolbarActionButton(
+                        icon = Icons.Default.Flip,
+                        label = "Flip",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onFlipClick
+                    )
                 }
             }
-
 }
 
 @Composable
@@ -2383,458 +1616,193 @@ private fun AudioToolbarContent(
     onCaptionsClick: () -> Unit = {}
 ) {
     val colors = FlowCutTheme.colors
-            if (isAudioItemSelected) {
-                // S6 Selected Audio Item Toolbar: VOLUME, FADE, SPEED, SPLIT, COPY, DELETE
-                val splitEnabled = canSplitAudio
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Left ⌄ chevron (steps back to S5_AUDIO_GROUP)
-                    Box(
-                        modifier = Modifier
-                            .width(48.dp)
-                            .fillMaxHeight()
-                            .clickable { onBackToAudioGroup() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Back to Audio",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    // Vertical separator
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(24.dp)
-                            .background(colors.border)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // 0. ADD (switches to S5_AUDIO_GROUP)
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onBackToAudioGroup() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "ADD",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "ADD",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 0b. CAPTIONS
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onCaptionsClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Subtitles,
-                                contentDescription = "CAPTIONS",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "CAPTIONS",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 1. VOLUME
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onVolumeClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = "VOLUME",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "VOLUME",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 2. FADE
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioFadeClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.LinearScale,
-                                contentDescription = "FADE",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "FADE",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 3. SPEED
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onSpeedClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Speed,
-                                contentDescription = "SPEED",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "SPEED",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 4. SPLIT
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .alpha(if (splitEnabled) 1.0f else 0.35f)
-                                .then(if (splitEnabled) Modifier.clickable { onSplitClick() } else Modifier)
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.CallSplit,
-                                contentDescription = "SPLIT",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "SPLIT",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 5. COPY
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onCopyClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.ContentCopy,
-                                contentDescription = "COPY",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "COPY",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 6. DELETE
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onDeleteAudioClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = "DELETE",
-                                tint = colors.danger,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "DELETE",
-                                color = colors.danger,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            } else {
-                // S5 Audio Group Toolbar: SOUNDS, LOCAL, EFFECTS, EXTRACT, RECORD
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Left ⌄ dismiss chevron (returns to S0_NONE)
-                    Box(
-                        modifier = Modifier
-                            .width(48.dp)
-                            .fillMaxHeight()
-                            .clickable { onClearSelection() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Collapse Audio",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    // Vertical separator
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(24.dp)
-                            .background(colors.border)
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // 1. SOUNDS
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioSoundsClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.LibraryMusic,
-                                contentDescription = "SOUNDS",
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "SOUNDS",
-                                color = colors.accent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 2. LOCAL
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioLocalClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.FolderOpen,
-                                contentDescription = "LOCAL",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "LOCAL",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 3. EFFECTS
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioEffectsClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = "EFFECTS",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "EFFECTS",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 4. EXTRACT
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioExtractClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.VideoFile,
-                                contentDescription = "EXTRACT",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "EXTRACT",
-                                color = colors.textPrimary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // 5. RECORD
-                        Column(
-                            modifier = Modifier
-                                .widthIn(min = 52.dp)
-                                .fillMaxHeight()
-                                .clickable { onAudioRecordClick() }
-                                .padding(horizontal = 2.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = "RECORD",
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "RECORD",
-                                color = colors.accent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
+    if (isAudioItemSelected) {
+        // S6 Selected Audio Item Toolbar: Add, Split, Speed, Volume, Delete, Fade, Copy, Caption
+        val splitEnabled = canSplitAudio
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left ⌄ chevron (steps back to S5_AUDIO_GROUP)
+            Box(
+                modifier = Modifier
+                    .width(48.dp)
+                    .fillMaxHeight()
+                    .clickable { onBackToAudioGroup() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Back to Audio",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(24.dp)
+                )
             }
 
+            // Vertical separator
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(24.dp)
+                    .background(colors.border)
+            )
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 1. Add (switches to S5_AUDIO_GROUP to add Sounds/Local/Effects/Extract/Record)
+                ToolbarActionButton(
+                    icon = Icons.Default.Add,
+                    label = "Add",
+                    tint = colors.accent,
+                    onClick = onBackToAudioGroup
+                )
+                // 2. Split
+                ToolbarActionButton(
+                    icon = Icons.AutoMirrored.Filled.CallSplit,
+                    label = "Split",
+                    tint = colors.textPrimary,
+                    enabled = splitEnabled,
+                    onClick = onSplitClick
+                )
+                // 3. Speed
+                ToolbarActionButton(
+                    icon = Icons.Default.Speed,
+                    label = "Speed",
+                    tint = colors.textPrimary,
+                    onClick = onSpeedClick
+                )
+                // 4. Volume
+                ToolbarActionButton(
+                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                    label = "Volume",
+                    tint = colors.textPrimary,
+                    onClick = onVolumeClick
+                )
+                // 5. Delete
+                ToolbarActionButton(
+                    icon = Icons.Default.Delete,
+                    label = "Delete",
+                    tint = colors.danger,
+                    onClick = onDeleteAudioClick
+                )
+                // 6. Fade
+                ToolbarActionButton(
+                    icon = Icons.Default.LinearScale,
+                    label = "Fade",
+                    tint = colors.textPrimary,
+                    onClick = onAudioFadeClick
+                )
+                // 7. Copy
+                ToolbarActionButton(
+                    icon = Icons.Default.ContentCopy,
+                    label = "Copy",
+                    tint = colors.textPrimary,
+                    onClick = onCopyClick
+                )
+                // 8. Caption
+                ToolbarActionButton(
+                    icon = Icons.Default.Subtitles,
+                    label = "Caption",
+                    tint = colors.textPrimary,
+                    onClick = onCaptionsClick
+                )
+            }
+        }
+    } else {
+        // S5 Audio Group Toolbar: Sounds, Local, Effects, Extract, Record, Caption
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Left ⌄ dismiss chevron (returns to S0_NONE)
+            Box(
+                modifier = Modifier
+                    .width(48.dp)
+                    .fillMaxHeight()
+                    .clickable { onClearSelection() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "Collapse Audio",
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+
+            // Vertical separator
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(24.dp)
+                    .background(colors.border)
+            )
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 1. Sounds
+                ToolbarActionButton(
+                    icon = Icons.Default.LibraryMusic,
+                    label = "Sounds",
+                    tint = colors.accent,
+                    onClick = onAudioSoundsClick
+                )
+                // 2. Local
+                ToolbarActionButton(
+                    icon = Icons.Default.FolderOpen,
+                    label = "Local",
+                    tint = colors.textPrimary,
+                    onClick = onAudioLocalClick
+                )
+                // 3. Effects
+                ToolbarActionButton(
+                    icon = Icons.Default.GraphicEq,
+                    label = "Effects",
+                    tint = colors.textPrimary,
+                    onClick = onAudioEffectsClick
+                )
+                // 4. Extract
+                ToolbarActionButton(
+                    icon = Icons.Default.VideoFile,
+                    label = "Extract",
+                    tint = colors.textPrimary,
+                    onClick = onAudioExtractClick
+                )
+                // 5. Record
+                ToolbarActionButton(
+                    icon = Icons.Default.Mic,
+                    label = "Record",
+                    tint = colors.accent,
+                    onClick = onAudioRecordClick
+                )
+                // 6. Caption
+                ToolbarActionButton(
+                    icon = Icons.Default.Subtitles,
+                    label = "Caption",
+                    tint = colors.textPrimary,
+                    onClick = onCaptionsClick
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -3139,236 +2107,77 @@ private fun MainToolbarContent(
     onLockedItemClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // 1. Trim (Active: selects clip under playhead and opens TrimSheet)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onTrimClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ContentCut,
-                        contentDescription = "Trim",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Trim",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 2. Text (Active: opens TextEditorSheet directly if no text, or Text sub-toolbar)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable {
-                            if (!hasTextOverlay) {
-                                onAddTextClick()
-                            } else {
-                                onTextClick()
-                            }
-                        }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.TextFields,
-                        contentDescription = "Text",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Text",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 3. Sticker (Active: opens StickerPickerSheet)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onStickerClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.EmojiEmotions,
-                        contentDescription = "Sticker",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Sticker",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 4. Overlay (Active: launches multi-select media picker up to 6 items)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onOverlayClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Layers,
-                        contentDescription = "Overlay",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Overlay",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 5. Audio
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onAudioClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MusicNote,
-                        contentDescription = "Audio",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Audio",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 6. Filter
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onFilterClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Palette,
-                        contentDescription = "Filter",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Filter",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 7. Effect
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onEffectClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = "Effect",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Effect",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                // 8. Mosaic (Phase 9)
-                Column(
-                    modifier = Modifier
-                        .widthIn(min = 52.dp)
-                        .clickable { onMosaicClick() }
-                        .padding(horizontal = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.GridOn,
-                        contentDescription = "MOSAIC",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "MOSAIC",
-                        color = colors.textPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
+    // Ordered Main Toolbar: Trim, Audio, Text, Sticker, Overlay, Filter, Effect, Mosaic
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // 1. Trim
+        ToolbarActionButton(
+            icon = Icons.Default.ContentCut,
+            label = "Trim",
+            tint = colors.textPrimary,
+            onClick = onTrimClick
+        )
+        // 2. Audio
+        ToolbarActionButton(
+            icon = Icons.Default.MusicNote,
+            label = "Audio",
+            tint = colors.textPrimary,
+            onClick = onAudioClick
+        )
+        // 3. Text
+        ToolbarActionButton(
+            icon = Icons.Default.TextFields,
+            label = "Text",
+            tint = colors.textPrimary,
+            onClick = {
+                if (!hasTextOverlay) {
+                    onAddTextClick()
+                } else {
+                    onTextClick()
                 }
             }
-
+        )
+        // 4. Sticker
+        ToolbarActionButton(
+            icon = Icons.Default.EmojiEmotions,
+            label = "Sticker",
+            tint = colors.textPrimary,
+            onClick = onStickerClick
+        )
+        // 5. Overlay
+        ToolbarActionButton(
+            icon = Icons.Default.Layers,
+            label = "Overlay",
+            tint = colors.textPrimary,
+            onClick = onOverlayClick
+        )
+        // 6. Filter
+        ToolbarActionButton(
+            icon = Icons.Default.Palette,
+            label = "Filter",
+            tint = colors.textPrimary,
+            onClick = onFilterClick
+        )
+        // 7. Effect
+        ToolbarActionButton(
+            icon = Icons.Default.AutoAwesome,
+            label = "Effect",
+            tint = colors.textPrimary,
+            onClick = onEffectClick
+        )
+        // 8. Mosaic
+        ToolbarActionButton(
+            icon = Icons.Filled.GridOn,
+            label = "Mosaic",
+            tint = colors.textPrimary,
+            onClick = onMosaicClick
+        )
+    }
 }

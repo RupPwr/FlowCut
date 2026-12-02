@@ -381,7 +381,7 @@ fun HomeScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 6.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = FlowCutShapes.Control,
                         color = colors.surface1,
                         border = BorderStroke(0.5.dp, colors.border)
                     ) {
@@ -517,9 +517,9 @@ fun HomeScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(44.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(FlowCutShapes.Control)
                                 .background(colors.surface2)
-                                .border(0.75.dp, colors.borderStrong, RoundedCornerShape(10.dp))
+                                .border(0.75.dp, colors.borderStrong, FlowCutShapes.Control)
                                 .clickable(enabled = allDraftIds.isNotEmpty()) {
                                     selectedDraftIds = HomeScreenUtils.toggleSelectAllDrafts(
                                         selectedDraftIds,
@@ -554,7 +554,7 @@ fun HomeScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(44.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(FlowCutShapes.Control)
                                 .background(
                                     if (hasSelection) colors.danger else colors.surface2.copy(alpha = 0.6f)
                                 )
@@ -591,145 +591,99 @@ fun HomeScreen(
 
     // Drafts Info Dialog
     if (showDraftsInfoDialog) {
-        AlertDialog(
+        FlowCutDialog(
             onDismissRequest = { showDraftsInfoDialog = false },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "About Drafts",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                Text(
-                    text = "Projects are auto-saved locally in FlowCut as you edit. Keep original media files in your device gallery so drafts remain playable.",
-                    color = colors.textSecondary,
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showDraftsInfoDialog = false }) {
-                    Text("Got it", color = colors.accent, fontWeight = FontWeight.SemiBold)
-                }
-            }
+            title = "About Drafts",
+            message = "Projects are auto-saved locally in FlowCut as you edit. Keep original media files in your device gallery so drafts remain playable.",
+            confirmAction = FlowCutDialogAction(
+                label = "Got it",
+                role = FlowCutDialogActionRole.PRIMARY,
+                onClick = { showDraftsInfoDialog = false }
+            )
         )
     }
 
     // Settings / Studio Info Dialog
     if (showSettingsDialog) {
-        AlertDialog(
+        FlowCutCustomDialog(
             onDismissRequest = { showSettingsDialog = false },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "FlowCut Settings",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Saved Drafts", color = colors.textSecondary, fontSize = 13.5.sp)
-                        Text(
-                            text = "${effectiveDrafts.size}",
-                            color = colors.textPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Auto-Save", color = colors.textSecondary, fontSize = 13.5.sp)
-                        Text(
-                            text = "Enabled",
-                            color = colors.accent,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Drafts Layout", color = colors.textSecondary, fontSize = 13.5.sp)
-                        Text(
-                            text = if (layoutMode == DraftsLayoutMode.GRID) "3-Column Grid" else "List View",
-                            color = colors.textPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
+            title = "FlowCut Settings",
+            confirmAction = FlowCutDialogAction(
+                label = "Close",
+                role = FlowCutDialogActionRole.PRIMARY,
+                onClick = { showSettingsDialog = false }
+            )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Saved Drafts", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
+                    Text(
+                        text = "${effectiveDrafts.size}",
+                        color = FlowCutDialogTokens.TitleColor,
+                        fontSize = FlowCutDialogTokens.BodyFontSize,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSettingsDialog = false }) {
-                    Text("Close", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Auto-Save", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
+                    Text(
+                        text = "Enabled",
+                        color = colors.accent,
+                        fontSize = FlowCutDialogTokens.BodyFontSize,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Drafts Layout", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
+                    Text(
+                        text = if (layoutMode == DraftsLayoutMode.GRID) "3-Column Grid" else "List View",
+                        color = FlowCutDialogTokens.TitleColor,
+                        fontSize = FlowCutDialogTokens.BodyFontSize,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
-        )
+        }
     }
 
     // Rename Draft Dialog
     renamingDraft?.let { target ->
-        AlertDialog(
+        FlowCutCustomDialog(
             onDismissRequest = { renamingDraft = null },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "Rename Project",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { if (it.length <= 40) renameText = it },
-                    singleLine = true,
-                    placeholder = { Text("Project name", color = colors.textMuted) },
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = colors.surface2,
-                        unfocusedContainerColor = colors.surface2,
-                        focusedTextColor = colors.textPrimary,
-                        unfocusedTextColor = colors.textPrimary,
-                        focusedIndicatorColor = colors.accent,
-                        unfocusedIndicatorColor = colors.border,
-                        cursorColor = colors.accent
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val trimmed = renameText.trim()
-                        if (trimmed.isNotEmpty()) {
-                            onRenameDraft?.invoke(target.id, trimmed)
-                        }
-                        renamingDraft = null
+            title = "Rename Project",
+            confirmAction = FlowCutDialogAction(
+                label = "Save",
+                role = FlowCutDialogActionRole.PRIMARY,
+                enabled = renameText.trim().isNotEmpty(),
+                onClick = {
+                    val trimmed = renameText.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onRenameDraft?.invoke(target.id, trimmed)
                     }
-                ) {
-                    Text("Save", color = colors.accent, fontWeight = FontWeight.Bold)
+                    renamingDraft = null
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { renamingDraft = null }) {
-                    Text("Cancel", color = colors.textSecondary)
-                }
-            }
-        )
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { renamingDraft = null }
+            )
+        ) {
+            FlowCutDialogTextField(
+                value = renameText,
+                onValueChange = { if (it.length <= 40) renameText = it },
+                placeholder = "Project name"
+            )
+        }
     }
 
     // Batch Delete Selected Drafts Confirmation Dialog
@@ -740,100 +694,68 @@ fun HomeScreen(
         } else {
             null
         }
-        AlertDialog(
+        FlowCutDialog(
             onDismissRequest = { showBatchDeleteDialog = false },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = if (singleTarget != null) {
-                        "Delete \"${singleTarget.title}\"?"
-                    } else {
-                        "Delete $count drafts?"
-                    },
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
+            title = if (singleTarget != null) {
+                "Delete \"${singleTarget.title}\"?"
+            } else {
+                "Delete $count drafts?"
             },
-            text = {
-                Text(
-                    text = "This removes the selected saved drafts from FlowCut. Original videos in your gallery stay safe.",
-                    color = colors.textSecondary,
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val idsToDelete = selectedDraftIds
-                        showBatchDeleteDialog = false
-                        isSelectionMode = false
-                        selectedDraftIds = emptySet()
-                        if (onDeleteDrafts != null) {
-                            onDeleteDrafts(idsToDelete)
-                        } else if (onDeleteDraft != null) {
-                            idsToDelete.forEach { id ->
-                                if (id == "__current__") {
-                                    onResetAndNewProjectClick()
-                                } else {
-                                    onDeleteDraft(id)
-                                }
+            message = "This removes the selected saved drafts from FlowCut. Original videos in your gallery stay safe.",
+            confirmAction = FlowCutDialogAction(
+                label = "Delete",
+                role = FlowCutDialogActionRole.DESTRUCTIVE,
+                onClick = {
+                    val idsToDelete = selectedDraftIds
+                    showBatchDeleteDialog = false
+                    isSelectionMode = false
+                    selectedDraftIds = emptySet()
+                    if (onDeleteDrafts != null) {
+                        onDeleteDrafts(idsToDelete)
+                    } else if (onDeleteDraft != null) {
+                        idsToDelete.forEach { id ->
+                            if (id == "__current__") {
+                                onResetAndNewProjectClick()
+                            } else {
+                                onDeleteDraft(id)
                             }
-                        } else if ("__current__" in idsToDelete) {
-                            onResetAndNewProjectClick()
                         }
+                    } else if ("__current__" in idsToDelete) {
+                        onResetAndNewProjectClick()
                     }
-                ) {
-                    Text("Delete", color = colors.danger, fontWeight = FontWeight.Bold)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBatchDeleteDialog = false }) {
-                    Text("Cancel", color = colors.textSecondary)
-                }
-            }
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { showBatchDeleteDialog = false }
+            )
         )
     }
 
     // Delete Draft Confirmation Dialog
     deletingDraft?.let { target ->
-        AlertDialog(
+        FlowCutDialog(
             onDismissRequest = { deletingDraft = null },
-            containerColor = colors.surface1,
-            title = {
-                Text(
-                    text = "Delete \"${target.title}\"?",
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 17.sp
-                )
-            },
-            text = {
-                Text(
-                    text = "This removes the saved draft from FlowCut. Original videos in your gallery stay safe.",
-                    color = colors.textSecondary,
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        deletingDraft = null
-                        if (target.id == "__current__" || onDeleteDraft == null) {
-                            onResetAndNewProjectClick()
-                        } else {
-                            onDeleteDraft(target.id)
-                        }
+            title = "Delete \"${target.title}\"?",
+            message = "This removes the saved draft from FlowCut. Original videos in your gallery stay safe.",
+            confirmAction = FlowCutDialogAction(
+                label = "Delete",
+                role = FlowCutDialogActionRole.DESTRUCTIVE,
+                onClick = {
+                    deletingDraft = null
+                    if (target.id == "__current__" || onDeleteDraft == null) {
+                        onResetAndNewProjectClick()
+                    } else {
+                        onDeleteDraft(target.id)
                     }
-                ) {
-                    Text("Delete", color = colors.danger, fontWeight = FontWeight.Bold)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingDraft = null }) {
-                    Text("Cancel", color = colors.textSecondary)
-                }
-            }
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { deletingDraft = null }
+            )
         )
     }
 }
@@ -1020,12 +942,12 @@ private fun DraftListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(FlowCutShapes.Control)
             .background(colors.surface1)
             .border(
                 if (isSelectionMode && isSelected) 1.5.dp else 0.5.dp,
                 if (isSelectionMode && isSelected) colors.accent else colors.border,
-                RoundedCornerShape(10.dp)
+                FlowCutShapes.Control
             )
             .clickable {
                 if (isSelectionMode) {

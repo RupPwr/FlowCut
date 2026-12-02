@@ -611,6 +611,12 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uniform float uOpacityA;
         uniform float uOpacityB;
 
+        uniform int uFilterPresetId;
+        uniform float uFilterIntensity;
+        uniform int uEffectPresetId;
+        uniform float uEffectIntensity;
+        uniform float uTimeSec;
+
         in vec2 vUV;
         out vec4 outColor;
 
@@ -860,8 +866,119 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             }
         }
 
+        vec2 applyUvEffects(vec2 uv, int effectId, float intensity, float timeSec) {
+            if (effectId == 0 || intensity <= 0.001) return uv;
+            vec2 effUv = uv;
+            if (effectId == 4) {
+                float cycle = mod(timeSec, 0.85);
+                float p = sin(cycle * 3.14159265 / 0.85);
+                float pulse = pow(max(0.0, p), 4.0) * (0.08 * clamp(intensity, 0.0, 1.0));
+                effUv = (effUv - 0.5) / (1.0 + pulse) + 0.5;
+            } else if (effectId == 5) {
+                float sX = sin(timeSec * 11.0) * 0.6 + sin(timeSec * 23.0) * 0.4;
+                float sY = cos(timeSec * 13.0) * 0.6 + cos(timeSec * 29.0) * 0.4;
+                vec2 shake = vec2(sX, sY) * (0.02 * clamp(intensity, 0.0, 1.0));
+                effUv += shake;
+            } else if (effectId == 8) {
+                float minGrid = 20.0;
+                float maxGrid = 180.0;
+                float grid = mix(maxGrid, minGrid, clamp(intensity, 0.0, 1.0));
+                effUv = floor(effUv * grid) / grid;
+            }
+            return effUv;
+        }
+
+        vec3 applyFilter(vec3 inRgb, int presetId, float intensity) {
+            if (presetId == 0 || intensity <= 0.001) return inRgb;
+            float luma = dot(inRgb, vec3(0.2126, 0.7152, 0.0722));
+            vec3 filtered = inRgb;
+
+            if (presetId == 1) {
+                vec3 sat = mix(vec3(luma), inRgb, 1.45);
+                filtered = sat * sat * (3.0 - 2.0 * sat);
+            } else if (presetId == 2) {
+                filtered = inRgb * vec3(1.16, 1.05, 0.88) + vec3(0.06, 0.03, 0.0);
+            } else if (presetId == 3) {
+                vec3 coolTint = inRgb * vec3(0.88, 1.02, 1.20);
+                filtered = coolTint + vec3(0.0, 0.02, 0.08) * (1.0 - luma);
+            } else if (presetId == 4) {
+                vec3 shadowTeal = vec3(-0.05, 0.08, 0.16) * (1.0 - luma);
+                vec3 highlightOrange = vec3(0.18, 0.08, -0.06) * luma;
+                filtered = inRgb + shadowTeal + highlightOrange;
+                filtered = (filtered - 0.5) * 1.15 + 0.5;
+            } else if (presetId == 5) {
+                vec3 lifted = inRgb * 0.88 + vec3(0.08, 0.06, 0.04);
+                vec3 sepia = vec3(luma * 1.15, luma * 0.95, luma * 0.78);
+                filtered = mix(lifted, sepia, 0.55);
+            } else if (presetId == 6) {
+                float noirVal = smoothstep(0.10, 0.90, luma);
+                filtered = vec3(noirVal);
+            } else if (presetId == 7) {
+                vec3 lifted = inRgb * 0.80 + 0.14;
+                float lLuma = dot(lifted, vec3(0.2126, 0.7152, 0.0722));
+                filtered = mix(vec3(lLuma), lifted, 0.70);
+            } else if (presetId == 8) {
+                vec3 neon;
+                neon.r = inRgb.r * 1.30 + 0.12 * (1.0 - inRgb.g);
+                neon.g = inRgb.g * 0.75;
+                neon.b = inRgb.b * 1.40 + 0.15 * (1.0 - inRgb.r);
+                filtered = mix(inRgb, neon, 0.85);
+            } else if (presetId == 9) {
+                vec3 amber = vec3(1.25, 1.04, 0.80);
+                filtered = pow(clamp(inRgb * amber, 0.0, 1.0), vec3(0.90)) + vec3(0.07, 0.04, 0.0) * luma;
+            } else if (presetId == 10) {
+                vec3 crushed = max(vec3(0.0), (inRgb - 0.08) / 0.92);
+                float cLuma = dot(crushed, vec3(0.2126, 0.7152, 0.0722));
+                vec3 desat = mix(vec3(cLuma), crushed, 0.55);
+                filtered = pow(clamp(desat, 0.0, 1.0), vec3(1.25));
+            } else if (presetId == 11) {
+                vec3 soft = (inRgb - 0.5) * 0.72 + 0.55;
+                filtered = soft * vec3(1.06, 1.03, 1.09) + vec3(0.05, 0.05, 0.06);
+            }
+
+            filtered = clamp(filtered, 0.0, 1.0);
+            return mix(inRgb, filtered, clamp(intensity, 0.0, 1.0));
+        }
+
         void main() {
-            outColor = vec4(sampleScene(vUV).rgb, 1.0);
+            vec2 effUv = applyUvEffects(vUV, uEffectPresetId, uEffectIntensity, uTimeSec);
+            vec4 c;
+
+            if (uEffectPresetId == 1 && uEffectIntensity > 0.001) {
+                float splitOffset = 0.025 * clamp(uEffectIntensity, 0.0, 1.0);
+                float r = sampleScene(vec2(effUv.x + splitOffset, effUv.y)).r;
+                vec4 centerCol = sampleScene(effUv);
+                float b = sampleScene(vec2(effUv.x - splitOffset, effUv.y)).b;
+                c = vec4(r, centerCol.g, b, centerCol.a);
+            } else {
+                c = sampleScene(effUv);
+            }
+
+            if (uEffectPresetId > 0 && uEffectIntensity > 0.001) {
+                if (uEffectPresetId == 2) {
+                    float dist = length(effUv - vec2(0.5, 0.5));
+                    float vig = smoothstep(0.25, 0.82, dist);
+                    c.rgb *= mix(1.0, 1.0 - 0.80 * vig, clamp(uEffectIntensity, 0.0, 1.0));
+                } else if (uEffectPresetId == 3) {
+                    float scan = sin((effUv.y + uTimeSec * 0.05) * 650.0) * 0.5 + 0.5;
+                    float lineFactor = clamp(scan * 0.30 + 0.80, 0.0, 1.0);
+                    vec3 vhsCol = c.rgb * lineFactor * vec3(1.06, 1.0, 0.90);
+                    c.rgb = mix(c.rgb, vhsCol, clamp(uEffectIntensity, 0.0, 1.0));
+                } else if (uEffectPresetId == 6) {
+                    float cycle = mod(uTimeSec, 0.50);
+                    float f = sin(cycle * 3.14159265 / 0.50);
+                    float flash = pow(max(0.0, f), 6.0) * clamp(uEffectIntensity, 0.0, 1.0);
+                    c.rgb = mix(c.rgb, vec3(1.0), flash * 0.85);
+                } else if (uEffectPresetId == 7) {
+                    float glowLuma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float glowWeight = smoothstep(0.35, 0.85, glowLuma);
+                    vec3 glowCol = c.rgb + vec3(0.28, 0.22, 0.35) * glowWeight;
+                    c.rgb = mix(c.rgb, glowCol, clamp(uEffectIntensity, 0.0, 1.0));
+                }
+            }
+
+            c.rgb = applyFilter(c.rgb, uFilterPresetId, uFilterIntensity);
+            outColor = vec4(c.rgb, 1.0);
         }
     """.trimIndent()
 

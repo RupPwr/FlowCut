@@ -27,6 +27,58 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Unified FlowCut Corner Radius Design Tokens.
+ * Modeled after the crisp 6.dp corner style of the Export Screen's "Cancel Export" reference dialog.
+ *
+ * Protected exceptions (intentionally retain their own distinct shapes):
+ * - Home Screen "New Project" hero button
+ * - Timeline "Add Clip (+)" button
+ */
+object FlowCutCorners {
+    val Dialog = 6.dp
+    val SheetTop = 6.dp
+    val Control = 6.dp
+    val TimelineLayer = 6.dp
+    val Micro = 3.dp
+}
+
+/**
+ * Reusable Compose [RoundedCornerShape] tokens backed by [FlowCutCorners].
+ */
+object FlowCutShapes {
+    val Dialog = RoundedCornerShape(FlowCutCorners.Dialog)
+    val BottomSheet = RoundedCornerShape(
+        topStart = FlowCutCorners.SheetTop,
+        topEnd = FlowCutCorners.SheetTop
+    )
+    val Control = RoundedCornerShape(FlowCutCorners.Control)
+    val TimelineLayer = RoundedCornerShape(FlowCutCorners.TimelineLayer)
+    val Micro = RoundedCornerShape(FlowCutCorners.Micro)
+}
+
+/**
+ * Canonical visual tokens derived directly from the Export Screen's "Cancel Export" reference dialog.
+ * Every confirmation, warning, info, input, and progress dialog across the app consumes these tokens.
+ */
+object FlowCutDialogTokens {
+    val CornerRadius = FlowCutCorners.Dialog
+    val Shape = FlowCutShapes.Dialog
+    val ContainerColor = Color(0xFF141720)
+    val InputContainerColor = Color(0xFF1C202B)
+    val InputBorderColor = Color(0xFF2B3140)
+    val DividerColor = Color(0xFF242936)
+    val TitleColor = Color(0xFFF3F6FA)
+    val BodyColor = Color(0xFFB4BDCB)
+    val MutedColor = Color(0xFF8C96A8)
+    val DismissTextColor = Color(0xFF9EA8B8)
+    val DestructiveTextColor = Color(0xFFEF5350)
+    val TitleFontSize = 17.sp
+    val BodyFontSize = 13.5.sp
+    val BodyLineHeight = 19.sp
+}
 
 /**
  * Primary FlowCut Blue Accent Gradient (Left to Right / 90°).
@@ -139,7 +191,7 @@ fun FlowCutGradientButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = RoundedCornerShape(8.dp),
+    shape: Shape = FlowCutShapes.Control,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     content: @Composable RowScope.() -> Unit
 ) {

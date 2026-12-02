@@ -202,7 +202,7 @@ fun ExportConfigSheet(
                     },
                     enabled = true,
                     modifier = Modifier.height(32.dp),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = FlowCutShapes.Control,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                 ) {
                     Icon(
@@ -372,12 +372,12 @@ fun ExportConfigSheet(
                 // Calm informational note when device hardware encoder isn't available for this preset
                 if (usesSoftwareFallback) {
                     Text(
-                        text = "Software encoding will be used (may take longer)",
+                        text = "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)",
                         color = Color.White.copy(alpha = 0.56f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Normal,
                         textAlign = TextAlign.Center,
-                        maxLines = 1,
+                        maxLines = 2,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 2.dp)
@@ -498,7 +498,7 @@ fun ExportScreen(
 
     val surfaceObsidian = Color(0xFF0A0B0E)
     val tonalSurface = Color(0xFF151821)
-    val buttonShape = RoundedCornerShape(4.dp)
+    val buttonShape = FlowCutShapes.Control
 
     Box(
         modifier = Modifier
@@ -612,6 +612,17 @@ fun ExportScreen(
                     }
 
                     is ExportState.Done -> {
+                        val verifiedSummary = uiState.exportVerifiedSummary ?: ExportCoordinator.lastVerification?.summaryLabel()
+                        if (verifiedSummary != null) {
+                            Text(
+                                text = verifiedSummary,
+                                color = Color(0xFF66BB6A),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                         Text(
                             text = "Saved to Movies/FlowCut",
                             color = Color(0xFF9EA8B8),
@@ -709,53 +720,24 @@ fun ExportScreen(
         }
 
         if (showCancelConfirmDialog) {
-            AlertDialog(
+            FlowCutDialog(
                 onDismissRequest = { showCancelConfirmDialog = false },
-                shape = RoundedCornerShape(6.dp),
-                title = {
-                    Text(
-                        text = "Cancel Export?",
-                        color = Color(0xFFF3F6FA),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                text = {
-                    Text(
-                        text = "Your video is still exporting. Stop exporting and return to the editor?",
-                        color = Color(0xFFB4BDCB),
-                        fontSize = 13.5.sp
-                    )
-                },
-                containerColor = Color(0xFF141720),
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            showCancelConfirmDialog = false
-                            onCancelExport("Export cancelled by user")
-                            onBackClick()
-                        }
-                    ) {
-                        Text(
-                            text = "Cancel Export",
-                            color = Color(0xFFEF5350),
-                            fontWeight = FontWeight.SemiBold
-                        )
+                title = "Cancel Export?",
+                message = "Your video is still exporting. Stop exporting and return to the editor?",
+                confirmAction = FlowCutDialogAction(
+                    label = "Cancel Export",
+                    role = FlowCutDialogActionRole.DESTRUCTIVE,
+                    onClick = {
+                        showCancelConfirmDialog = false
+                        onCancelExport("Export cancelled by user")
+                        onBackClick()
                     }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = {
-                            showCancelConfirmDialog = false
-                        }
-                    ) {
-                        Text(
-                            text = "Continue",
-                            color = Color(0xFF9EA8B8),
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
+                ),
+                dismissAction = FlowCutDialogAction(
+                    label = "Continue",
+                    role = FlowCutDialogActionRole.NEUTRAL,
+                    onClick = { showCancelConfirmDialog = false }
+                )
             )
         }
     }

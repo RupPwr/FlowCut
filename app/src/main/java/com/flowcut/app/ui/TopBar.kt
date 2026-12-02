@@ -62,7 +62,7 @@ fun TopBar(
         // Right: Export button
         FlowCutGradientButton(
             onClick = onExportClick,
-            shape = RoundedCornerShape(8.dp),
+            shape = FlowCutShapes.Control,
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
             modifier = Modifier
                 .align(Alignment.CenterEnd)

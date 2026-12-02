@@ -131,6 +131,7 @@ data class EditorUiState(
     val exportedUri: Uri? = null,
     val exportErrorMessage: String? = null,
     val exportFallbackNotice: String? = null,
+    val exportVerifiedSummary: String? = null,
     val exportResolution: Int = 1080,
     val exportFps: Int = 30,
     val exportBitratePreset: Int = 1,
@@ -1362,59 +1363,37 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Atomically commits both the selected crop [AspectRatioMode] and clip [rotationDeg] from
-     * ClipCropSheet as a single Undo history step, preserving panX/panY/scale/flip/opacity.
+     * Atomically commits both the selected per-clip crop [AspectRatioMode] and clip [rotationDeg]
+     * from ClipCropSheet as a single Undo history step, preserving panX/panY/scale/flip/opacity
+     * and leaving the project's canvas aspect ratio and source video dimensions untouched.
      */
     fun commitClipCropAndRotation(
         clipIndex: Int,
         mode: AspectRatioMode,
         rotationDeg: Float
-    ) {
+    ): Boolean {
         val currentProject = _uiState.value.project
-        val clip = currentProject.clips.getOrNull(clipIndex)
-        val originalTransform = if (clip != null) {
-            clipTransforms[clip.id] ?: ClipTransform.DEFAULT
-        } else {
-            ClipTransform.DEFAULT
-        }
+        val clip = currentProject.clips.getOrNull(clipIndex) ?: return false
+        val originalTransform = clipTransforms[clip.id] ?: ClipTransform.DEFAULT
         val cleanRotation = if (rotationDeg.isFinite()) rotationDeg else originalTransform.rotationDeg
         var angleDiff = (cleanRotation - originalTransform.rotationDeg) % 360f
         if (angleDiff > 180f) angleDiff -= 360f else if (angleDiff < -180f) angleDiff += 360f
-        val ratioChanged = mode != preSheetAspectRatioMode
-        val rotationChanged = clip != null && kotlin.math.abs(angleDiff) >= 0.001f
+        val cropChanged = mode != originalTransform.cropAspectMode
+        val rotationChanged = kotlin.math.abs(angleDiff) >= 0.001f
 
-        if (ratioChanged || rotationChanged) {
-            pushUndoState(
-                projectSnapshot = currentProject,
-                aspectRatioSnapshot = preSheetAspectRatioMode
+        if (cropChanged || rotationChanged) {
+            pushUndoState(projectSnapshot = currentProject)
+            val updatedTransform = originalTransform.copy(
+                rotationDeg = cleanRotation,
+                cropAspectMode = mode
             )
-            if (ratioChanged) {
-                isAspectRatioUserLocked = true
-                preSheetAspectRatioMode = mode
-            }
-            if (clip != null && rotationChanged) {
-                val updatedTransform = originalTransform.copy(rotationDeg = cleanRotation)
-                clipTransforms[clip.id] = updatedTransform
-                PreviewRenderer.setClipTransform(clip.id, updatedTransform)
-            }
-            _uiState.update {
-                it.copy(
-                    aspectRatioMode = mode,
-                    canUndo = undoHistory.canUndo,
-                    canRedo = undoHistory.canRedo
-                )
-            }
-            val effective = resolveEffectiveAspect(mode)
-            PreviewRenderer.setAspectRatioMode(mode, currentProject.clips.firstOrNull())
-            PreviewRenderer.setCanvasAspectRatio(effective)
+            clipTransforms[clip.id] = updatedTransform
+            PreviewRenderer.setClipTransform(clip.id, updatedTransform)
             updateProject(currentProject, recordUndo = false)
+            return true
         } else {
-            val effective = resolveEffectiveAspect(mode)
-            PreviewRenderer.setAspectRatioMode(mode, currentProject.clips.firstOrNull())
-            PreviewRenderer.setCanvasAspectRatio(effective)
-            if (clip != null) {
-                PreviewRenderer.setClipTransform(clip.id, originalTransform)
-            }
+            PreviewRenderer.setClipTransform(clip.id, originalTransform)
+            return false
         }
     }
 
@@ -3160,6 +3139,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         updateProject(_uiState.value.project, recordUndo = false)
     }
 
+    fun captureAllClipTransforms(): Map<String, ClipTransform> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipTransforms[c.id] ?: ClipTransform.DEFAULT).copy()
+        }
+    }
+
     fun applyTransformToAll(sourceClipId: String) {
         val currentProject = _uiState.value.project
         if (currentProject.clips.isEmpty()) return
@@ -3174,10 +3160,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 panX = sourceTransform.panX,
                 panY = sourceTransform.panY,
                 rotationDeg = sourceTransform.rotationDeg,
-                isFlippedH = sourceTransform.isFlippedH
+                isFlippedH = sourceTransform.isFlippedH,
+                cropAspectMode = sourceTransform.cropAspectMode
             )
             clipTransforms[c.id] = newTransform
             PreviewRenderer.setClipTransform(c.id, newTransform)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun restoreOtherClipTransforms(
+        sourceClipId: String,
+        previousTransforms: Map<String, ClipTransform>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restored = (previousTransforms[c.id] ?: ClipTransform.DEFAULT).copy()
+            clipTransforms[c.id] = restored
+            PreviewRenderer.setClipTransform(c.id, restored)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4332,7 +4338,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 exportState = ExportState.Done,
                                 exportedUri = ExportCoordinator.exportedUri,
-                                exportFallbackNotice = ExportCoordinator.fallbackNotice
+                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
+                                exportVerifiedSummary = ExportCoordinator.lastVerification?.summaryLabel()
                             )
                         }
                     }
@@ -4340,7 +4347,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Failed,
-                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again."
+                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again.",
+                                exportVerifiedSummary = null
                             )
                         }
                     }
@@ -5871,6 +5879,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         bitrateBps: Int = _uiState.value.exportBitrateBps
     ) {
         pause()
+        // Reclaim UI thumbnail & overlay cache memory before export so low-RAM devices have maximum headroom
+        try { ThumbnailService.trimActiveMemory(0) } catch (_: Throwable) {}
+        try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         _uiState.update {
             it.copy(
                 exportResolution = resolution,
@@ -5880,7 +5891,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 currentScreen = AppScreen.EXPORT,
                 exportState = ExportState.Exporting(0f),
                 exportErrorMessage = null,
-                exportFallbackNotice = null
+                exportFallbackNotice = null,
+                exportVerifiedSummary = null
             )
         }
 

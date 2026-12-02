@@ -75,7 +75,8 @@ data class ClipTransformDraft(
     val scale: Float = 1.0f,
     val panX: Float = 0.0f,
     val panY: Float = 0.0f,
-    val opacity: Float = 1.0f
+    val opacity: Float = 1.0f,
+    val cropAspectMode: String = AspectRatioMode.ORIGINAL.name
 )
 
 @Serializable
@@ -352,7 +353,8 @@ fun ClipTransformDraft.toDomain(): ClipTransform = ClipTransform(
     scale = scale,
     panX = panX,
     panY = panY,
-    opacity = opacity
+    opacity = opacity,
+    cropAspectMode = AspectRatioMode.entries.firstOrNull { it.name == cropAspectMode } ?: AspectRatioMode.ORIGINAL
 )
 
 fun ClipTransform.toDraft(): ClipTransformDraft = ClipTransformDraft(
@@ -361,7 +363,8 @@ fun ClipTransform.toDraft(): ClipTransformDraft = ClipTransformDraft(
     scale = scale,
     panX = panX,
     panY = panY,
-    opacity = opacity
+    opacity = opacity,
+    cropAspectMode = cropAspectMode.name
 )
 
 fun ClipColorAdjustDraft.toDomain(): ClipColorAdjust = ClipColorAdjust(

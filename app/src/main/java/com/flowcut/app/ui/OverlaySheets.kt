@@ -668,7 +668,7 @@ fun TextColorSheet(
                                 focusManager.clearFocus()
                                 activeTab = index
                             },
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isTabSelected) 1.5.dp else 0.75.dp,
@@ -720,7 +720,7 @@ fun TextColorSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(38.dp),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = FlowCutShapes.Control,
                     color = DARK_CARD_BG,
                     border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
                 ) {
@@ -1071,7 +1071,7 @@ fun TextFontSheet(
                         modifier = Modifier
                             .height(28.dp)
                             .clickable { onPickCustomFont() },
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = DARK_CARD_BG,
                         border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
                     ) {
@@ -1175,7 +1175,7 @@ private fun FontGridBox(
             .fillMaxWidth()
             .height(62.dp)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
+        shape = FlowCutShapes.Control,
         color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.75.dp,
@@ -1387,7 +1387,7 @@ fun TextAnimationSheet(
                             .weight(1f)
                             .height(32.dp)
                             .clickable { activeTab = idx },
-                        shape = RoundedCornerShape(7.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (isTabSelected) 1.5.dp else 0.75.dp,
@@ -1514,7 +1514,7 @@ private fun AnimationGridBox(
             .fillMaxWidth()
             .aspectRatio(1f)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
+        shape = FlowCutShapes.Control,
         color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.75.dp,
@@ -1707,7 +1707,7 @@ fun TextAdjustSheet(
                                     textAlign = alignVal
                                     notifyChange()
                                 },
-                            shape = RoundedCornerShape(8.dp),
+                            shape = FlowCutShapes.Control,
                             color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                             border = BorderStroke(
                                 width = if (isSelected) 1.5.dp else 0.75.dp,
@@ -1803,7 +1803,7 @@ fun TextAdjustSheet(
                                 }
                                 notifyChange()
                             },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         color = if (active) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
                         border = BorderStroke(
                             width = if (active) 1.5.dp else 0.75.dp,
@@ -2312,9 +2312,9 @@ fun PipMaskSheet(
                 // Invert toggle chip
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(FlowCutShapes.Control)
                         .background(if (invert) PINK_RED_ACCENT else DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, if (invert) PINK_RED_ACCENT else DARK_SURFACE_BORDER), RoundedCornerShape(12.dp))
+                        .border(BorderStroke(1.dp, if (invert) PINK_RED_ACCENT else DARK_SURFACE_BORDER), FlowCutShapes.Control)
                         .clickable {
                             invert = !invert
                             notifyChange()
@@ -2402,13 +2402,13 @@ fun PipMaskSheet(
                             Column(
                                 modifier = Modifier
                                     .size(width = 64.dp, height = 76.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(FlowCutShapes.Control)
                                     .border(
                                         BorderStroke(
                                             if (isSelected) 2.dp else 0.5.dp,
                                             if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
                                         ),
-                                        RoundedCornerShape(8.dp)
+                                        FlowCutShapes.Control
                                     )
                                     .background(DARK_CARD_BG)
                                     .clickable {
@@ -2558,9 +2558,9 @@ fun PipCropSheet(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(FlowCutShapes.Control)
                         .background(DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), RoundedCornerShape(12.dp))
+                        .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), FlowCutShapes.Control)
                         .clickable { applyPreset(null) }
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
@@ -2607,9 +2607,9 @@ fun PipCropSheet(
                         for ((label, aspectVal) in presets) {
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(FlowCutShapes.Control)
                                     .background(DARK_CARD_BG)
-                                    .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), RoundedCornerShape(8.dp))
+                                    .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), FlowCutShapes.Control)
                                     .clickable { applyPreset(aspectVal) }
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                                 contentAlignment = Alignment.Center
@@ -2760,9 +2760,9 @@ fun PipCutoutSheet(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(FlowCutShapes.Control)
                         .background(if (chromaEnabled) PINK_RED_ACCENT else DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, if (chromaEnabled) PINK_RED_ACCENT else DARK_SURFACE_BORDER), RoundedCornerShape(12.dp))
+                        .border(BorderStroke(1.dp, if (chromaEnabled) PINK_RED_ACCENT else DARK_SURFACE_BORDER), FlowCutShapes.Control)
                         .clickable {
                             chromaEnabled = !chromaEnabled
                             notifyChange()
@@ -2953,7 +2953,7 @@ fun OverlayAdjustSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(FlowCutShapes.Control)
                             .background(DARK_CARD_BG)
                             .clickable { resetAll() }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -3233,7 +3233,7 @@ fun AutoCaptionsSheet(
                             unfocusedIndicatorColor = DARK_SURFACE_BORDER,
                             cursorColor = PINK_RED_ACCENT
                         ),
-                        shape = RoundedCornerShape(10.dp)
+                        shape = FlowCutShapes.Control
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -3254,7 +3254,7 @@ fun AutoCaptionsSheet(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = FlowCutShapes.Control,
                             border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.6f)),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = PINK_RED_ACCENT.copy(alpha = 0.12f)
@@ -3289,7 +3289,7 @@ fun AutoCaptionsSheet(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = FlowCutShapes.Control,
                             border = BorderStroke(
                                 1.dp,
                                 if (!isSrt && scriptText.isNotBlank()) Color.White.copy(alpha = 0.35f) else DARK_SURFACE_BORDER
@@ -3333,7 +3333,7 @@ fun AutoCaptionsSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = FlowCutShapes.Control
                     ) {
                         Text(
                             text = when {
@@ -3570,11 +3570,11 @@ fun AspectRatioSheet(
                         modifier = Modifier
                             .width(76.dp)
                             .height(86.dp)
-                            .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
+                            .background(DARK_CARD_BG, FlowCutShapes.Control)
                             .border(
                                 width = if (isSelected) 2.dp else 1.dp,
                                 color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                shape = RoundedCornerShape(10.dp)
+                                shape = FlowCutShapes.Control
                             )
                             .clickable {
                                 selectedRatio = r
@@ -3790,11 +3790,11 @@ fun CanvasRatioSheet(
                             modifier = Modifier
                                 .width(76.dp)
                                 .height(86.dp)
-                                .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
+                                .background(DARK_CARD_BG, FlowCutShapes.Control)
                                 .border(
                                     width = if (isSelected) 2.dp else 1.dp,
                                     color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = RoundedCornerShape(10.dp)
+                                    shape = FlowCutShapes.Control
                                 )
                                 .clickable {
                                     selectedRatio = r
@@ -3879,7 +3879,7 @@ fun CanvasRatioSheet(
                     // 3 Tabs: Blur, Color, Gradient
                     Row(
                         modifier = Modifier
-                            .background(DARK_CARD_BG, RoundedCornerShape(16.dp))
+                            .background(DARK_CARD_BG, FlowCutShapes.Control)
                             .padding(2.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -3887,9 +3887,10 @@ fun CanvasRatioSheet(
                             val isTabSelected = bgTab == tab
                             Box(
                                 modifier = Modifier
+                                    .clip(FlowCutShapes.Control)
                                     .background(
                                         if (isTabSelected) PINK_RED_ACCENT else Color.Transparent,
-                                        RoundedCornerShape(14.dp)
+                                        FlowCutShapes.Control
                                     )
                                     .clickable { bgTab = tab }
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -3921,11 +3922,11 @@ fun CanvasRatioSheet(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(54.dp)
-                                        .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
+                                        .background(DARK_CARD_BG, FlowCutShapes.Control)
                                         .border(
                                             width = if (isSelected) 2.dp else 1.dp,
                                             color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                            shape = RoundedCornerShape(10.dp)
+                                            shape = FlowCutShapes.Control
                                         )
                                         .clickable {
                                             val newBg = ClipBackground(type = BackgroundType.BLUR, blurLevel = lvl, gradientIndex = -1)
@@ -4014,12 +4015,12 @@ fun CanvasRatioSheet(
                                                 brush = androidx.compose.ui.graphics.Brush.verticalGradient(
                                                     listOf(topCol, botCol)
                                                 ),
-                                                shape = RoundedCornerShape(8.dp)
+                                                shape = FlowCutShapes.Control
                                             )
                                             .border(
                                                 width = if (isSelected) 2.5.dp else 1.dp,
                                                 color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                                shape = RoundedCornerShape(8.dp)
+                                                shape = FlowCutShapes.Control
                                             )
                                     )
                                     Spacer(modifier = Modifier.height(4.dp))
@@ -4045,7 +4046,7 @@ fun CanvasRatioSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(42.dp),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = FlowCutShapes.Control,
                     border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.7f)),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = PINK_RED_ACCENT.copy(alpha = 0.12f)
@@ -4186,7 +4187,7 @@ fun TransitionSheet(
 
                     OutlinedButton(
                         onClick = { onApplyToAll(selectedMode, currentDurationMs) },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.8f)),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -4232,11 +4233,11 @@ fun TransitionSheet(
                             modifier = Modifier
                                 .width(74.dp)
                                 .height(82.dp)
-                                .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
+                                .background(DARK_CARD_BG, FlowCutShapes.Control)
                                 .border(
                                     width = if (isSelected) 2.dp else 1.dp,
                                     color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = RoundedCornerShape(10.dp)
+                                    shape = FlowCutShapes.Control
                                 )
                                 .clickable {
                                     val prevMode = selectedMode
@@ -4451,11 +4452,11 @@ fun ClipAdjustSheet(
                             modifier = Modifier
                                 .width(70.dp)
                                 .height(68.dp)
-                                .background(DARK_CARD_BG, RoundedCornerShape(10.dp))
+                                .background(DARK_CARD_BG, FlowCutShapes.Control)
                                 .border(
                                     width = if (isSelected) 2.dp else 1.dp,
                                     color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = RoundedCornerShape(10.dp)
+                                    shape = FlowCutShapes.Control
                                 )
                                 .clickable {
                                     selectedParamIndex = idx
@@ -4506,7 +4507,7 @@ fun ClipAdjustSheet(
                         modifier = Modifier
                             .weight(1f)
                             .height(40.dp),
-                        shape = RoundedCornerShape(8.dp),
+                        shape = FlowCutShapes.Control,
                         border = BorderStroke(1.dp, DARK_SURFACE_BORDER),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = DARK_CARD_BG
@@ -4534,7 +4535,7 @@ fun ClipAdjustSheet(
                         modifier = Modifier
                             .weight(1.3f)
                             .height(40.dp),
-                        shape = RoundedCornerShape(8.dp)
+                        shape = FlowCutShapes.Control
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,
