@@ -1,6 +1,10 @@
 package com.flowcut.app.ui
 
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.ClipTransform
+import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.storage.toDomain
+import com.flowcut.app.storage.toDraft
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -38,6 +42,21 @@ class ClipCropMathTest {
 
         val lower = ClipCropMath.applyDragDelta(-175f, dragDeltaPx = 200f, pxPerDegree = 7f)
         assertEquals(-180f, lower, 0.001f)
+    }
+
+    @Test
+    fun applySmoothCardinalSnap_preservesContinuousPrecisionOutsideCardinalMagnet() {
+        val (smooth, didSnap) = ClipCropMath.applySmoothCardinalSnap(12.347f)
+        assertEquals(12.347f, smooth, 0.0001f)
+        assertFalse(didSnap)
+
+        val (snappedZero, didSnapZero) = ClipCropMath.applySmoothCardinalSnap(-0.42f)
+        assertEquals(0f, snappedZero, 0.0001f)
+        assertTrue(didSnapZero)
+
+        val (snappedNinety, didSnapNinety) = ClipCropMath.applySmoothCardinalSnap(90.4f)
+        assertEquals(90f, snappedNinety, 0.0001f)
+        assertTrue(didSnapNinety)
     }
 
     @Test
@@ -93,5 +112,66 @@ class ClipCropMathTest {
         assertTrue(ClipCropMath.isModified(AspectRatioMode.RATIO_16_9, 0f))
         assertTrue(ClipCropMath.isModified(AspectRatioMode.ORIGINAL, 1.2f))
         assertTrue(ClipCropMath.isModified(AspectRatioMode.RATIO_1_1, -15f))
+    }
+
+    @Test
+    fun computeCenteredCropFraction_cropsHorizontallyOrVerticallyWithoutDistortingSource() {
+        // ORIGINAL never crops source frame
+        val (origW, origH) = ClipCropMath.computeCenteredCropFraction(1920, 1080, AspectRatioMode.ORIGINAL)
+        assertEquals(1.0f, origW, 0.0001f)
+        assertEquals(1.0f, origH, 0.0001f)
+
+        // 16:9 landscape video cropped to 1:1 square trims left/right only (cropW = 9/16, cropH = 1)
+        val (sqFromLandW, sqFromLandH) = ClipCropMath.computeCenteredCropFraction(1920, 1080, AspectRatioMode.RATIO_1_1)
+        assertEquals(9f / 16f, sqFromLandW, 0.0005f)
+        assertEquals(1.0f, sqFromLandH, 0.0001f)
+
+        // 9:16 portrait video cropped to 1:1 square trims top/bottom only (cropW = 1, cropH = 9/16)
+        val (sqFromPortW, sqFromPortH) = ClipCropMath.computeCenteredCropFraction(1080, 1920, AspectRatioMode.RATIO_1_1)
+        assertEquals(1.0f, sqFromPortW, 0.0001f)
+        assertEquals(9f / 16f, sqFromPortH, 0.0005f)
+
+        // 9:16 portrait video cropped to 16:9 trims top/bottom (cropW = 1, cropH = (9/16)/(16/9) = 81/256)
+        val (landFromPortW, landFromPortH) = ClipCropMath.computeCenteredCropFraction(1080, 1920, AspectRatioMode.RATIO_16_9)
+        assertEquals(1.0f, landFromPortW, 0.0001f)
+        assertEquals(81f / 256f, landFromPortH, 0.0005f)
+
+        // 16:9 landscape video cropped to 9:16 trims left/right (cropW = 81/256, cropH = 1)
+        val (portFromLandW, portFromLandH) = ClipCropMath.computeCenteredCropFraction(1920, 1080, AspectRatioMode.RATIO_9_16)
+        assertEquals(81f / 256f, portFromLandW, 0.0005f)
+        assertEquals(1.0f, portFromLandH, 0.0001f)
+    }
+
+    @Test
+    fun computeVideoAspect_matchesSelectedPerClipCropAspectForAllModes() {
+        for (mode in AspectRatioMode.entries) {
+            val transform = ClipTransform(cropAspectMode = mode)
+            val effectiveLandscape = PreviewRenderer.computeVideoAspect(1920, 1080, transform)
+            val effectivePortrait = PreviewRenderer.computeVideoAspect(1080, 1920, transform)
+
+            if (mode == AspectRatioMode.ORIGINAL) {
+                assertEquals(16f / 9f, effectiveLandscape, 0.001f)
+                assertEquals(9f / 16f, effectivePortrait, 0.001f)
+            } else {
+                val expected = PreviewRenderer.resolveTargetCropAspect(mode)
+                assertEquals("Landscape clip cropped to ${mode.label}", expected, effectiveLandscape, 0.002f)
+                assertEquals("Portrait clip cropped to ${mode.label}", expected, effectivePortrait, 0.002f)
+            }
+        }
+    }
+
+    @Test
+    fun clipTransformDraft_roundTripsPerClipCropAspectMode() {
+        val original = ClipTransform(
+            rotationDeg = -14.5f,
+            isFlippedH = true,
+            scale = 1.25f,
+            panX = 0.1f,
+            panY = -0.05f,
+            opacity = 0.9f,
+            cropAspectMode = AspectRatioMode.RATIO_4_5
+        )
+        val restored = original.toDraft().toDomain()
+        assertEquals(original, restored)
     }
 }

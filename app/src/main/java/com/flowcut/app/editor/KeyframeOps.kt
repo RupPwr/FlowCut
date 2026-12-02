@@ -1,0 +1,266 @@
+package com.flowcut.app.editor
+
+import com.flowcut.app.engine.AnimatedTransformEvaluator
+import com.flowcut.app.engine.ClipTransform
+import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.OverlayKeyframe
+import com.flowcut.app.ui.timeline.TimelineFocusState
+import kotlin.math.abs
+
+/**
+ * Pure, deterministic keyframe operations shared by EditorViewModel, EditorScreen, and TimelineCanvas.
+ */
+object KeyframeOps {
+    const val MATCH_TOLERANCE_US: Long = 50_000L
+
+    private fun isVisualKeyframeable(type: LayerType): Boolean =
+        type == LayerType.VIDEO ||
+            type == LayerType.IMAGE ||
+            type == LayerType.TEXT ||
+            type == LayerType.STICKER ||
+            type == LayerType.MOSAIC
+
+    fun findClosestIndex(
+        keyframes: List<OverlayKeyframe>,
+        localOffsetUs: Long,
+        toleranceUs: Long = MATCH_TOLERANCE_US
+    ): Int {
+        if (keyframes.isEmpty()) return -1
+        var bestIdx = -1
+        var bestDist = Long.MAX_VALUE
+        for (i in keyframes.indices) {
+            val dist = abs(keyframes[i].offsetUs - localOffsetUs)
+            if (dist <= toleranceUs && dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    fun computeVisibleSeekUs(item: OverlayItem, localOffsetUs: Long): Long {
+        val clampedOff = localOffsetUs.coerceIn(0L, item.durationUs)
+        val rawUs = item.startUs + clampedOff
+        val maxVisibleUs = (item.endUs - 1_000L).coerceAtLeast(item.startUs)
+        return rawUs.coerceIn(item.startUs, maxVisibleUs)
+    }
+
+    fun resolveTargetOverlayIndex(
+        items: List<OverlayItem>,
+        explicitId: String?,
+        playheadUs: Long
+    ): Int {
+        if (explicitId != null) {
+            val idx = items.indexOfFirst { it.id == explicitId && isVisualKeyframeable(it.type) }
+            if (idx >= 0) return idx
+        }
+        var bestIdx = -1
+        var bestZ = Int.MIN_VALUE
+        for (i in items.indices) {
+            val it = items[i]
+            if (isVisualKeyframeable(it.type) && playheadUs in it.startUs..it.endUs && it.zIndex >= bestZ) {
+                bestZ = it.zIndex
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    fun focusModeForVisualOverlay(
+        item: OverlayItem,
+        fallback: TimelineFocusState
+    ): TimelineFocusState = when (item.type) {
+        LayerType.VIDEO, LayerType.IMAGE -> TimelineFocusState.S2_PIP_ITEM(item.id)
+        LayerType.STICKER, LayerType.MOSAIC -> TimelineFocusState.S3_STICKER_ITEM(item.id)
+        LayerType.TEXT -> TimelineFocusState.S4_TEXT_ITEM(item.id)
+        else -> fallback
+    }
+
+    fun evaluateWithoutTransientAnimations(
+        animEvaluator: AnimatedTransformEvaluator,
+        item: OverlayItem,
+        timeUs: Long
+    ): ClipTransform {
+        val stripped = if (item.animInType == 0 && item.animOutType == 0 && item.animLoopType == 0) {
+            item
+        } else {
+            item.copy(animInType = 0, animOutType = 0, animLoopType = 0)
+        }
+        return animEvaluator.evaluate(stripped, timeUs).copy()
+    }
+
+    fun addOrUpdateAtPlayhead(
+        item: OverlayItem,
+        playheadUs: Long,
+        animEvaluator: AnimatedTransformEvaluator
+    ): OverlayItem {
+        val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
+        val evaluated = evaluateWithoutTransientAnimations(animEvaluator, item, item.startUs + localUs)
+        val newKf = OverlayKeyframe(
+            offsetUs = localUs,
+            panX = evaluated.panX,
+            panY = evaluated.panY,
+            scale = evaluated.scale,
+            rotationDeg = evaluated.rotationDeg,
+            opacity = evaluated.opacity
+        )
+        val list = item.keyframes.toMutableList()
+        val matchIdx = findClosestIndex(list, localUs)
+        if (matchIdx >= 0) {
+            list[matchIdx] = newKf
+        } else {
+            list.add(newKf)
+        }
+        list.sortBy { it.offsetUs }
+        return item.copy(keyframes = list)
+    }
+
+    fun removeAtPlayhead(item: OverlayItem, playheadUs: Long): OverlayItem? {
+        if (item.keyframes.isEmpty()) return null
+        val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
+        val matchIdx = findClosestIndex(item.keyframes, localUs)
+        if (matchIdx < 0) return null
+        val next = item.keyframes.toMutableList().apply { removeAt(matchIdx) }
+        return item.copy(keyframes = next)
+    }
+
+    fun buildMovedList(
+        anchorList: List<OverlayKeyframe>,
+        anchorIndex: Int,
+        newOffsetUs: Long,
+        durationUs: Long
+    ): List<OverlayKeyframe> {
+        if (anchorIndex !in anchorList.indices) return anchorList
+        val clamped = newOffsetUs.coerceIn(0L, durationUs.coerceAtLeast(0L))
+        val updated = anchorList.toMutableList()
+        updated[anchorIndex] = updated[anchorIndex].copy(offsetUs = clamped)
+        updated.sortBy { it.offsetUs }
+        return updated
+    }
+
+    fun applyTransformForEdit(
+        item: OverlayItem,
+        transform: ClipTransform,
+        playheadUs: Long?
+    ): OverlayItem {
+        if (item.keyframes.isEmpty() || playheadUs == null) {
+            return item.copy(transform = transform)
+        }
+        val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
+        val updatedKf = OverlayKeyframe(
+            offsetUs = localUs,
+            panX = transform.panX,
+            panY = transform.panY,
+            scale = transform.scale,
+            rotationDeg = transform.rotationDeg,
+            opacity = transform.opacity
+        )
+        val list = item.keyframes.toMutableList()
+        val matchIdx = findClosestIndex(list, localUs)
+        if (matchIdx >= 0) {
+            list[matchIdx] = updatedKf
+        } else {
+            list.add(updatedKf)
+            list.sortBy { it.offsetUs }
+        }
+        return item.copy(
+            transform = item.transform.copy(
+                isFlippedH = transform.isFlippedH,
+                cropAspectMode = transform.cropAspectMode
+            ),
+            keyframes = list
+        )
+    }
+
+    fun withUpdatedOpacity(
+        item: OverlayItem,
+        opacity: Float,
+        playheadUs: Long?,
+        animEvaluator: AnimatedTransformEvaluator
+    ): OverlayItem {
+        val clamped = opacity.coerceIn(0f, 1f)
+        if (item.keyframes.isEmpty() || playheadUs == null) {
+            return item.copy(transform = item.transform.copy(opacity = clamped))
+        }
+        val localUs = (playheadUs - item.startUs).coerceIn(0L, item.durationUs)
+        val eval = evaluateWithoutTransientAnimations(animEvaluator, item, item.startUs + localUs)
+        return applyTransformForEdit(item, eval.copy(opacity = clamped), playheadUs)
+    }
+
+    fun computeNextRotation(
+        item: OverlayItem,
+        playheadUs: Long?,
+        animEvaluator: AnimatedTransformEvaluator
+    ): Pair<OverlayItem, ClipTransform> {
+        val currentTransform = if (item.keyframes.isNotEmpty() && playheadUs != null) {
+            val clampedUs = playheadUs.coerceIn(item.startUs, item.endUs)
+            evaluateWithoutTransientAnimations(animEvaluator, item, clampedUs)
+        } else {
+            item.transform
+        }
+        val nextDeg = (((Math.round(currentTransform.rotationDeg / 90.0) * 90 + 90) % 360 + 360) % 360).toFloat()
+        val nextTransform = currentTransform.copy(rotationDeg = nextDeg)
+        val updatedItem = applyTransformForEdit(item, nextTransform, playheadUs)
+        return updatedItem to nextTransform
+    }
+
+    fun shiftForTrim(
+        baseKeyframes: List<OverlayKeyframe>,
+        deltaStartUs: Long,
+        newDurationUs: Long,
+        @Suppress("UNUSED_PARAMETER") animEvaluator: AnimatedTransformEvaluator
+    ): List<OverlayKeyframe> {
+        if (baseKeyframes.isEmpty()) return emptyList()
+        val safeDur = newDurationUs.coerceAtLeast(0L)
+        return baseKeyframes
+            .map { kf -> kf.copy(offsetUs = kf.offsetUs - deltaStartUs) }
+            .filter { it.offsetUs in 0L..safeDur }
+            .sortedBy { it.offsetUs }
+    }
+
+    fun splitKeyframes(
+        item: OverlayItem,
+        splitOffsetUs: Long,
+        playheadUs: Long,
+        animEvaluator: AnimatedTransformEvaluator
+    ): Pair<List<OverlayKeyframe>, List<OverlayKeyframe>> {
+        if (item.keyframes.isEmpty()) return emptyList<OverlayKeyframe>() to emptyList()
+        val splitEval = evaluateWithoutTransientAnimations(animEvaluator, item, playheadUs)
+        val left = item.keyframes
+            .filter { it.offsetUs <= splitOffsetUs }
+            .toMutableList()
+        val right = item.keyframes
+            .filter { it.offsetUs >= splitOffsetUs }
+            .map { it.copy(offsetUs = (it.offsetUs - splitOffsetUs).coerceAtLeast(0L)) }
+            .toMutableList()
+
+        if (left.isNotEmpty() && findClosestIndex(left, splitOffsetUs, 1_000L) < 0) {
+            left.add(
+                OverlayKeyframe(
+                    offsetUs = splitOffsetUs,
+                    panX = splitEval.panX,
+                    panY = splitEval.panY,
+                    scale = splitEval.scale,
+                    rotationDeg = splitEval.rotationDeg,
+                    opacity = splitEval.opacity
+                )
+            )
+            left.sortBy { it.offsetUs }
+        }
+        if (right.isNotEmpty() && findClosestIndex(right, 0L, 1_000L) < 0) {
+            right.add(
+                0,
+                OverlayKeyframe(
+                    offsetUs = 0L,
+                    panX = splitEval.panX,
+                    panY = splitEval.panY,
+                    scale = splitEval.scale,
+                    rotationDeg = splitEval.rotationDeg,
+                    opacity = splitEval.opacity
+                )
+            )
+        }
+        return left to right
+    }
+}

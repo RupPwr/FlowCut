@@ -56,7 +56,6 @@ import androidx.compose.material.icons.automirrored.filled.LastPage
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.FirstPage
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
@@ -1285,15 +1284,32 @@ fun EditorScreen(
     }
 
     var showApplyToAll by remember { mutableStateOf(false) }
+    var isAppliedToAll by remember { mutableStateOf(false) }
+    var preApplyAllTransforms by remember { mutableStateOf<Map<String, com.flowcut.app.engine.ClipTransform>>(emptyMap()) }
     var applyToAllJob by remember { mutableStateOf<Job?>(null) }
 
-    val triggerApplyToAllPill: () -> Unit = {
+    LaunchedEffect(selectedClipIndex) {
         applyToAllJob?.cancel()
-        showApplyToAll = true
+        showApplyToAll = false
+        isAppliedToAll = false
+        preApplyAllTransforms = emptyMap()
+    }
+
+    val scheduleApplyToAllAutoHide: () -> Unit = {
+        applyToAllJob?.cancel()
         applyToAllJob = coroutineScope.launch {
-            delay(3000L)
+            delay(4500L)
             showApplyToAll = false
+            isAppliedToAll = false
+            preApplyAllTransforms = emptyMap()
         }
+    }
+
+    val triggerApplyToAllPill: () -> Unit = {
+        isAppliedToAll = false
+        preApplyAllTransforms = emptyMap()
+        showApplyToAll = true
+        scheduleApplyToAllAutoHide()
     }
 
     val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(androidx.compose.ui.platform.LocalDensity.current).toFloat()
@@ -1626,18 +1642,26 @@ fun EditorScreen(
                         )
                     }
 
-                    // Compact cardless "Apply to All" button in the exact bottom-right corner of preview
+                    // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
                     if (hasClips && selectedClipIndex != null && showApplyToAll) {
                         PreviewApplyToAllButton(
+                            isApplied = isAppliedToAll,
                             accentColor = colors.accent,
-                            modifier = Modifier.align(Alignment.BottomEnd),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 4.dp, bottom = 10.dp),
                             onClick = {
-                                applyToAllJob?.cancel()
-                                showApplyToAll = false
                                 val currentProject = resolvedViewModel?.uiState?.value?.project
                                 val clip = currentProject?.clips?.getOrNull(selectedClipIndex)
                                 if (clip != null) {
-                                    resolvedViewModel?.applyTransformToAll(clip.id)
+                                    if (!isAppliedToAll) {
+                                        preApplyAllTransforms = resolvedViewModel?.captureAllClipTransforms().orEmpty()
+                                        resolvedViewModel?.applyTransformToAll(clip.id)
+                                        isAppliedToAll = true
+                                    } else {
+                                        resolvedViewModel?.restoreOtherClipTransforms(clip.id, preApplyAllTransforms)
+                                        isAppliedToAll = false
+                                    }
                                     if (USE_NEW_CORE) {
                                         resolvedViewModel?.let { vm ->
                                             snapshotHolder.current = vm.getSnapshot()
@@ -1645,6 +1669,7 @@ fun EditorScreen(
                                     }
                                     previewRenderer.requestRender()
                                     frameDriver.wake()
+                                    scheduleApplyToAllAutoHide()
                                 }
                             }
                         )
@@ -2062,7 +2087,6 @@ fun EditorScreen(
                         isOpacitySheetVisible = false
                         isAspectRatioSheetVisible = false
                         filterEffectSheets.dismissAll()
-                        resolvedViewModel?.startAspectRatioEditing()
                         clipCropSheet.open()
                     }
                 },
@@ -2507,17 +2531,17 @@ fun EditorScreen(
             onDismiss = { isAspectRatioSheetVisible = false }
         )
 
-        // Main Clip Crop & Rotation Ruler BottomSheet
+        // Main Clip Crop & Rotation Ruler BottomSheet (per-clip crop + rotation)
         ClipCropSheetHost(
             state = clipCropSheet,
             selectedClipIndex = selectedClipIndex,
             timeline = timeline,
-            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             snapshotHolder = snapshotHolder,
             useNewCore = USE_NEW_CORE,
-            onWakeFrameDriver = { frameDriver.wake() }
+            onWakeFrameDriver = { frameDriver.wake() },
+            onCropCommitted = { triggerApplyToAllPill() }
         )
 
         // Text & Sticker BottomSheets (Phase 3 Typography Suite)
@@ -4966,7 +4990,7 @@ private fun PreviewClipTransformOverlay(
                             // 3. Effective Dimensions for Edge Snapping (True FIT-mode matching PreviewRenderer)
                             val dispW = currentClip?.displayWidth ?: 1080
                             val dispH = currentClip?.displayHeight ?: 1920
-                            val aClip = (dispW.toFloat() / dispH.toFloat()).coerceAtLeast(0.01f)
+                            val aClip = PreviewRenderer.computeVideoAspect(dispW, dispH, currentTransform).coerceAtLeast(0.01f)
 
                             val cardinalAngle = ((Math.round(snappedRotationDeg / 90f) * 90) % 360 + 360) % 360
                             val isRot90or270 = (cardinalAngle == 90 || cardinalAngle == 270) && kotlin.math.abs(snappedRotationDeg - cardinalAngle) < 15f
@@ -6037,31 +6061,47 @@ private fun PreviewOverlayTransformBox(
 
 @Composable
 private fun PreviewApplyToAllButton(
+    isApplied: Boolean,
     accentColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
-        contentAlignment = Alignment.BottomEnd,
+        contentAlignment = Alignment.Center,
         modifier = modifier
-            .defaultMinSize(minWidth = 88.dp, minHeight = 40.dp)
+            .defaultMinSize(minWidth = 104.dp, minHeight = 38.dp)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             )
-            .padding(start = 14.dp, top = 12.dp, end = 6.dp, bottom = 4.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.DoneAll,
-                contentDescription = "Apply to All",
-                tint = accentColor,
-                modifier = Modifier.size(13.dp)
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(CircleShape)
+                    .background(if (isApplied) accentColor else Color.Black.copy(alpha = 0.28f))
+                    .border(
+                        width = 1.5.dp,
+                        color = if (isApplied) accentColor else Color.White.copy(alpha = 0.92f),
+                        shape = CircleShape
+                    )
+            ) {
+                if (isApplied) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Applied to All",
+                        tint = Color.White,
+                        modifier = Modifier.size(10.dp)
+                    )
+                }
+            }
             Text(
                 text = "Apply to All",
                 color = Color.White,

@@ -642,6 +642,8 @@ class ExportEngine(private val context: Context) {
             val fgNormMatA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val fgNormMatB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val bgNormMat = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val cropUvMat = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val mosaicVideoMat = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val bgMatA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val bgMatB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val bgParamsA = FloatArray(4)
@@ -952,14 +954,14 @@ class ExportEngine(private val context: Context) {
                 val aScreen = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
                 val transformA = renderState.getClipTransform(clipA.id)
                 PreviewRenderer.computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
-                System.arraycopy(rawMatA, 0, matA, 0, 16)
+                PreviewRenderer.applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
                 PreviewRenderer.calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
                 PreviewRenderer.computeBgNormMatrix(bgNormMat, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 Matrix.multiplyMM(bgMatA, 0, rawMatA, 0, bgNormMat, 0)
                 val bgA = renderState.getClipBackground(clipA.id)
                 var bgModeA = PreviewRenderer.packBackground(bgA, bgParamsA)
                 val videoAspectA = PreviewRenderer.computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
-                if (bgModeA == 0 && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+                if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
                     bgModeA = 2
                     bgParamsA[0] = 0f
                     bgParamsA[1] = 0f
@@ -1024,14 +1026,14 @@ class ExportEngine(private val context: Context) {
                     val transformB = renderState.getClipTransform(clipB.id)
                     opacityB = transformB.opacity
                     PreviewRenderer.computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
-                    System.arraycopy(rawMatB, 0, matB, 0, 16)
+                    PreviewRenderer.applyClipCropToTexMatrix(rawMatB, matB, clipB.displayWidth, clipB.displayHeight, transformB, cropUvMat)
                     PreviewRenderer.calculateClipCrop(clipB.displayWidth, clipB.displayHeight, transformB, cropB)
                     PreviewRenderer.computeBgNormMatrix(bgNormMat, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     Matrix.multiplyMM(bgMatB, 0, rawMatB, 0, bgNormMat, 0)
                     bgB = renderState.getClipBackground(clipB.id)
                     bgModeB = PreviewRenderer.packBackground(bgB, bgParamsB)
                     val videoAspectB = PreviewRenderer.computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
-                    if (bgModeB == 0 && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+                    if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
                         bgModeB = 2
                         bgParamsB[0] = 0f
                         bgParamsB[1] = 0f
@@ -1134,9 +1136,9 @@ class ExportEngine(private val context: Context) {
                 }
                 val mosaicUseClipB = isTransition && res.easedP >= 0.5f
                 if (mosaicUseClipB) {
-                    Matrix.multiplyMM(matB, 0, rawMatB, 0, fgNormMatB, 0)
+                    Matrix.multiplyMM(mosaicVideoMat, 0, matB, 0, fgNormMatB, 0)
                 } else {
-                    Matrix.multiplyMM(matA, 0, rawMatA, 0, fgNormMatA, 0)
+                    Matrix.multiplyMM(mosaicVideoMat, 0, matA, 0, fgNormMatA, 0)
                 }
 
                 // Overlay compositor hook: explicitly resolve active overlay layers and isolate per-layer failures
@@ -1157,7 +1159,7 @@ class ExportEngine(private val context: Context) {
                             if (item.type == LayerType.MOSAIC) {
                                 rnd.drawMosaicRegion(
                                     videoTexId = if (mosaicUseClipB) rnd.textureIdB() else rnd.textureIdA(),
-                                    videoMat = if (mosaicUseClipB) matB else matA,
+                                    videoMat = mosaicVideoMat,
                                     crop = if (mosaicUseClipB) cropB else cropA,
                                     transform = effTransform,
                                     mosaicStyle = item.mosaicStyle,
