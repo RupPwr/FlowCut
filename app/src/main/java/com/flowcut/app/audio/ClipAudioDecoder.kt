@@ -227,7 +227,12 @@ class ClipAudioDecoder(val filePath: String) {
         }
     }
 
-    private fun internalSeekToFrame(targetFrame: Long, maxIterations: Int = 40, targetMinFrames: Int = PREFILL_FRAMES) {
+    private fun internalSeekToFrame(
+        targetFrame: Long,
+        maxIterations: Int = 40,
+        targetMinFrames: Int = PREFILL_FRAMES,
+        timeoutUs: Long = DECODE_TIMEOUT_US
+    ) {
         if (!hasAudio || !isPrepared) return
 
         // Streaming large-WAV seek path (O(1) file seek, zero codec flush overhead)
@@ -258,7 +263,7 @@ class ClipAudioDecoder(val filePath: String) {
 
                 var iterations = 0
                 while (bufferedFrames < targetMinFrames && !outputEos && iterations < maxIterations) {
-                    if (!internalDecodeChunk()) break
+                    if (!internalDecodeChunk(timeoutUs)) break
                     iterations++
                 }
             } catch (_: Throwable) {
@@ -291,9 +296,20 @@ class ClipAudioDecoder(val filePath: String) {
             // Fill buffer forward past target + prefill (accounting for SEEK_TO_PREVIOUS_SYNC preroll)
             val desiredEndFrame = clampedTargetFrame + targetMinFrames
             var iterations = 0
-            while ((writeFrame < desiredEndFrame || bufferedFrames < targetMinFrames) && !outputEos && iterations < maxIterations) {
-                val decoded = internalDecodeChunk()
-                if (!decoded && inputEos) break
+            var noProgressRetries = 0
+            val maxNoProgress = if (timeoutUs > 0L) 60 else maxIterations
+            while ((writeFrame < desiredEndFrame || bufferedFrames < targetMinFrames) &&
+                !outputEos &&
+                iterations < maxIterations &&
+                noProgressRetries < maxNoProgress
+            ) {
+                val decoded = internalDecodeChunk(timeoutUs)
+                if (decoded) {
+                    noProgressRetries = 0
+                } else {
+                    noProgressRetries++
+                    if (inputEos && noProgressRetries >= 25) break
+                }
                 iterations++
             }
         } catch (_: Throwable) {
@@ -538,16 +554,24 @@ class ClipAudioDecoder(val filePath: String) {
             val totalNeededSrcFrames = (count * speed).toInt() + 2
             val targetEnd = actualStartFrame + totalNeededSrcFrames
             if (actualStartFrame < bufferStartFrame || actualStartFrame >= bufferStartFrame + bufferedFrames) {
-                internalSeekToFrame(actualStartFrame)
+                internalSeekToFrame(
+                    targetFrame = actualStartFrame,
+                    maxIterations = 400,
+                    targetMinFrames = maxOf(totalNeededSrcFrames, PREFILL_FRAMES),
+                    timeoutUs = 5_000L
+                )
             }
 
-            var retries = 0
-            while (bufferStartFrame + bufferedFrames < targetEnd && !outputEos && retries < 60) {
+            var noProgressRetries = 0
+            var totalLoops = 0
+            while (bufferStartFrame + bufferedFrames < targetEnd && !outputEos && noProgressRetries < 120 && totalLoops < 1000) {
                 val decoded = internalDecodeChunk(timeoutUs = 5_000L)
-                if (!decoded && inputEos) {
-                    retries++
-                } else if (!decoded) {
-                    retries++
+                totalLoops++
+                if (decoded) {
+                    noProgressRetries = 0
+                } else {
+                    noProgressRetries++
+                    if (inputEos && noProgressRetries >= 25) break
                 }
             }
 
@@ -611,16 +635,24 @@ class ClipAudioDecoder(val filePath: String) {
             }
             val targetEnd = actualSourceFrame + count
             if (actualSourceFrame < bufferStartFrame || actualSourceFrame >= bufferStartFrame + bufferedFrames) {
-                internalSeekToFrame(actualSourceFrame)
+                internalSeekToFrame(
+                    targetFrame = actualSourceFrame,
+                    maxIterations = 400,
+                    targetMinFrames = maxOf(count, PREFILL_FRAMES),
+                    timeoutUs = 5_000L
+                )
             }
 
-            var retries = 0
-            while (bufferStartFrame + bufferedFrames < targetEnd && !outputEos && retries < 60) {
+            var noProgressRetries = 0
+            var totalLoops = 0
+            while (bufferStartFrame + bufferedFrames < targetEnd && !outputEos && noProgressRetries < 120 && totalLoops < 1000) {
                 val decoded = internalDecodeChunk(timeoutUs = 5_000L)
-                if (!decoded && inputEos) {
-                    retries++
-                } else if (!decoded) {
-                    retries++
+                totalLoops++
+                if (decoded) {
+                    noProgressRetries = 0
+                } else {
+                    noProgressRetries++
+                    if (inputEos && noProgressRetries >= 25) break
                 }
             }
 

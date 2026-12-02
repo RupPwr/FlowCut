@@ -7,6 +7,7 @@ import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToAudioFrames
 import com.flowcut.app.core.timeline.ActiveSet
 import com.flowcut.app.core.timeline.SnapshotHolder
+import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.PreviewRenderer
@@ -29,7 +30,9 @@ import java.util.concurrent.Executors
  * - Failure isolation: Never throws or crashes the audio thread.
  */
 class ClipAudioContributor(
-    private val snapshotHolder: SnapshotHolder
+    private val snapshotHolder: SnapshotHolder,
+    private val exportRenderState: ExportRenderState? = null,
+    private val exportMaxOverlayDecoders: Int? = null
 ) : AudioContributor {
 
     override val kinds: Set<String> = emptySet()
@@ -39,6 +42,10 @@ class ClipAudioContributor(
 
     // Cached decoders by clip path (ConcurrentHashMap for thread-safe access from pre-warm thread)
     private val decoders = ConcurrentHashMap<String, ClipAudioDecoder>()
+
+    // Per-clip-ID decoders for offline export so split/duplicate clips sharing the same media file
+    // never seek-thrash each other during crossfade transitions
+    private val exportClipDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
 
     // Per-instance overlay decoders keyed by overlay item ID (prevents preview/export cross-release and same-file seek thrash)
     private val overlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
@@ -391,8 +398,9 @@ class ClipAudioContributor(
             val startTimelineUs = ClipAudioDecoder.framesToUs(startFrame)
             val snapshot = snapshotHolder.current
             val clips = snapshot.project.clips
+            val mainMuted = exportRenderState?.isMainTrackMuted ?: isMainTrackMuted
 
-            if (isMainTrackMuted || clips.isEmpty()) {
+            if (mainMuted || clips.isEmpty()) {
                 out.fill(0f, 0, frames * 2)
                 lastAIndex = -1
                 lastBIndex = -1
@@ -408,6 +416,9 @@ class ClipAudioContributor(
                 } else {
                     val nextIndex = aIndex + 1
                     val clipA = clips[aIndex]
+                    val clipBId = if (bIndex in clips.indices) clips[bIndex].id else null
+                    val nextClipId = if (nextIndex in clips.indices) clips[nextIndex].id else null
+                    pruneExportDecoders(clipA.id, clipBId, nextClipId)
 
                     var handledCutSplit = false
                     // Sub-Block Cut Splitting: If 10ms block straddles a hard cut boundary (TransitionType.NONE)
@@ -430,24 +441,30 @@ class ClipAudioContributor(
                                 if (framesBeforeCut > 0) {
                                     val mapA = clipA.map()
                                     if (mapA.speedNum > 0) {
-                                        val decoderA = getOrCreateDecoder(clipA)
-                                        val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
-                                        val srcFrameA = usToAudioFrames(srcUsA)
-                                        val volA = computeEffectiveGain(getClipVolume(clipA.id))
                                         val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
-                                        decoderA.readResampledSynchronous(srcFrameA, framesBeforeCut, speedA, out, 0, volA)
+                                        if (speedA > 0f && speedA <= 10.0f) {
+                                            val decoderA = getOrCreateExportDecoder(clipA)
+                                            val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                            val srcFrameA = usToAudioFrames(srcUsA)
+                                            val rawVolA = exportRenderState?.getClipVolume(clipA.id) ?: getClipVolume(clipA.id)
+                                            val volA = computeEffectiveGain(rawVolA)
+                                            decoderA.readResampledSynchronous(srcFrameA, framesBeforeCut, speedA, out, 0, volA)
+                                        }
                                     }
                                 }
 
                                 if (framesAfterCut > 0) {
                                     val mapNext = nextClip.map()
                                     if (mapNext.speedNum > 0) {
-                                        val decoderNext = getOrCreateDecoder(nextClip)
-                                        val srcUsNext = mapNext.sourceUs(0L)
-                                        val srcFrameNext = usToAudioFrames(srcUsNext)
-                                        val volNext = computeEffectiveGain(getClipVolume(nextClip.id))
                                         val speedNext = if (mapNext.speedDen > 0) mapNext.speedNum.toFloat() / mapNext.speedDen.toFloat() else 1.0f
-                                        decoderNext.readResampledSynchronous(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)
+                                        if (speedNext > 0f && speedNext <= 10.0f) {
+                                            val decoderNext = getOrCreateExportDecoder(nextClip)
+                                            val srcUsNext = mapNext.sourceUs(0L)
+                                            val srcFrameNext = usToAudioFrames(srcUsNext)
+                                            val rawVolNext = exportRenderState?.getClipVolume(nextClip.id) ?: getClipVolume(nextClip.id)
+                                            val volNext = computeEffectiveGain(rawVolNext)
+                                            decoderNext.readResampledSynchronous(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)
+                                        }
                                     }
                                 }
 
@@ -471,41 +488,50 @@ class ClipAudioContributor(
                         if (bIndex == -1) {
                             val mapA = clipA.map()
                             if (mapA.speedNum > 0) {
-                                val decoderA = getOrCreateDecoder(clipA)
-                                val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
-                                val srcFrameA = usToAudioFrames(srcUsA)
-                                val volA = computeEffectiveGain(getClipVolume(clipA.id))
                                 val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                                if (speedA > 0f && speedA <= 10.0f) {
+                                    val decoderA = getOrCreateExportDecoder(clipA)
+                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcFrameA = usToAudioFrames(srcUsA)
+                                    val rawVolA = exportRenderState?.getClipVolume(clipA.id) ?: getClipVolume(clipA.id)
+                                    val volA = computeEffectiveGain(rawVolA)
 
-                                decoderA.readResampledSynchronous(srcFrameA, frames, speedA, out, 0, volA)
+                                    decoderA.readResampledSynchronous(srcFrameA, frames, speedA, out, 0, volA)
 
-                                if (needsDeclick) {
-                                    applyDeclickRamp(out, 0, frames)
+                                    if (needsDeclick) {
+                                        applyDeclickRamp(out, 0, frames)
+                                    }
                                 }
                             }
                         } else if (bIndex in clips.indices) {
                             val clipB = clips[bIndex]
-                            val volA = computeEffectiveGain(getClipVolume(clipA.id))
-                            val volB = computeEffectiveGain(getClipVolume(clipB.id))
+                            val rawVolA = exportRenderState?.getClipVolume(clipA.id) ?: getClipVolume(clipA.id)
+                            val rawVolB = exportRenderState?.getClipVolume(clipB.id) ?: getClipVolume(clipB.id)
+                            val volA = computeEffectiveGain(rawVolA)
+                            val volB = computeEffectiveGain(rawVolB)
                             val gainA = equalPowerGainA(activeSet.linearP) * volA
                             val gainB = equalPowerGainB(activeSet.linearP) * volB
 
                             val mapA = clipA.map()
                             if (mapA.speedNum > 0) {
-                                val decoderA = getOrCreateDecoder(clipA)
-                                val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
-                                val srcFrameA = usToAudioFrames(srcUsA)
                                 val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
-                                decoderA.readResampledSynchronous(srcFrameA, frames, speedA, out, 0, gainA)
+                                if (speedA > 0f && speedA <= 10.0f) {
+                                    val decoderA = getOrCreateExportDecoder(clipA)
+                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcFrameA = usToAudioFrames(srcUsA)
+                                    decoderA.readResampledSynchronous(srcFrameA, frames, speedA, out, 0, gainA)
+                                }
                             }
 
                             val mapB = clipB.map()
                             if (mapB.speedNum > 0) {
-                                val decoderB = getOrCreateDecoder(clipB)
-                                val srcUsB = mapB.sourceUs(activeSet.bLocalUs)
-                                val srcFrameB = usToAudioFrames(srcUsB)
                                 val speedB = if (mapB.speedDen > 0) mapB.speedNum.toFloat() / mapB.speedDen.toFloat() else 1.0f
-                                decoderB.readResampledSynchronous(srcFrameB, frames, speedB, out, 0, gainB)
+                                if (speedB > 0f && speedB <= 10.0f) {
+                                    val decoderB = getOrCreateExportDecoder(clipB)
+                                    val srcUsB = mapB.sourceUs(activeSet.bLocalUs)
+                                    val srcFrameB = usToAudioFrames(srcUsB)
+                                    decoderB.readResampledSynchronous(srcFrameB, frames, speedB, out, 0, gainB)
+                                }
                             }
 
                             if (isFirstBlockAfterStop) {
@@ -520,7 +546,7 @@ class ClipAudioContributor(
                 }
             }
 
-            // Mix active LayerType.AUDIO overlay items across rows 0..3
+            // Mix active LayerType.AUDIO and PIP LayerType.VIDEO overlay items across rows 0..3
             mixAudioOverlays(startTimelineUs, frames, out, isSynchronous = true)
 
             // Soft limit boosted/mixed audio cleanly (Rule R10: zero allocations)
@@ -543,7 +569,9 @@ class ClipAudioContributor(
         isSynchronous: Boolean
     ) {
         renderBlockSeq++
-        val overlays = if (hasSyncedAudioOverlays) {
+        val overlays = if (isSynchronous && exportRenderState != null) {
+            exportRenderState.audioOverlays
+        } else if (hasSyncedAudioOverlays) {
             activeAudioOverlays
         } else {
             PreviewRenderer.currentLayerPlan.items
@@ -691,7 +719,7 @@ class ClipAudioContributor(
             overlayDecoderLastUsedBlock[key] = currentSeq
             return existing
         }
-        val cap = maxOverlayDecoders.coerceAtLeast(2)
+        val cap = (exportMaxOverlayDecoders ?: maxOverlayDecoders).coerceAtLeast(2)
         if (overlayDecoders.size >= cap) {
             // Evict the least-recently-used decoder that was NOT used in the current audio block (Fix H10).
             var victimKey: String? = null
@@ -772,6 +800,28 @@ class ClipAudioContributor(
         }
     }
 
+    private fun getOrCreateExportDecoder(clip: Clip): ClipAudioDecoder {
+        val key = if (clip.id.isNotEmpty()) clip.id else clip.path
+        return exportClipDecoders.computeIfAbsent(key) {
+            ClipAudioDecoder(clip)
+        }
+    }
+
+    private fun pruneExportDecoders(idA: String, idB: String?, idNext: String?) {
+        if (exportClipDecoders.size > 3) {
+            val iterator = exportClipDecoders.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val k = entry.key
+                if (k != idA && (idB == null || k != idB) && (idNext == null || k != idNext)) {
+                    val oldDec = entry.value
+                    iterator.remove()
+                    try { oldDec.release() } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
+
     fun release() {
         try {
             prewarmExecutor.shutdownNow()
@@ -781,6 +831,11 @@ class ClipAudioContributor(
             try { d.release() } catch (_: Throwable) {}
         }
         decoders.clear()
+
+        for (d in exportClipDecoders.values) {
+            try { d.release() } catch (_: Throwable) {}
+        }
+        exportClipDecoders.clear()
 
         for (d in overlayDecoders.values) {
             try { d.release() } catch (_: Throwable) {}

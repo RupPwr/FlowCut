@@ -61,9 +61,13 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var texAId = 0
     private var texBId = 0
 
-    // Strict rule: compile at most ONE lazy program per frame call
+    // Strict rule for live preview: compile at most ONE lazy program per frame call.
+    // Offline export enables unlimitedLazyCompile via precompileAllPrograms().
     @Volatile
     private var lazyCompileBudgetRemaining = 1
+
+    @Volatile
+    private var unlimitedLazyCompile = false
 
     private var glRenderer: String = ""
     private var glVersion: String = ""
@@ -1154,6 +1158,20 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         setupExternalTexture(texBId)
     }
 
+    /**
+     * Eagerly compiles all shader programs (GradeEffect, Transition, Overlay, Mosaic) and
+     * disables the per-frame lazy-compile budget. Intended for offline export so frame 0
+     * never drops filters, transitions, text, stickers, PIP, or mosaic layers.
+     */
+    fun precompileAllPrograms() {
+        unlimitedLazyCompile = true
+        lazyCompileBudgetRemaining = Int.MAX_VALUE
+        try { getOrCompileGradeEffectProgram() } catch (_: Throwable) {}
+        try { getOrCompileTransitionProgram(forceCompile = true) } catch (_: Throwable) {}
+        try { getOrCompileOverlayProgram() } catch (_: Throwable) {}
+        try { getOrCompileMosaicProgram() } catch (_: Throwable) {}
+    }
+
     private fun initBaseUniforms() {
         val p = baseUniforms.programId
         baseUniforms.uTexALoc = GLES30.glGetUniformLocation(p, "uTexA")
@@ -1331,7 +1349,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     }
 
     fun draw(spec: DrawSpec) {
-        lazyCompileBudgetRemaining = 1
+        lazyCompileBudgetRemaining = if (unlimitedLazyCompile) Int.MAX_VALUE else 1
 
         val isSlotBPrimary = (spec.opacityA <= 0.001f && spec.opacityB > 0.001f)
         val isRealTransition = (spec.transitionType > 0 || spec.type != TransitionType.NONE)

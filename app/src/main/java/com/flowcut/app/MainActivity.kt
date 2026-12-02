@@ -57,6 +57,7 @@ import com.flowcut.app.engine.perf.PreviewWatchdog
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.ui.FlowCutTheme
 import com.flowcut.app.ui.HomeScreen
+import com.flowcut.app.ui.PreEditCanvasScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -127,6 +128,10 @@ class MainActivity : ComponentActivity() {
                 // Show exit & save-to-drafts confirmation dialog before leaving EditorScreen
                 BackHandler(enabled = uiState.currentScreen == AppScreen.EDITOR) {
                     handleEditorBackPress()
+                }
+
+                BackHandler(enabled = uiState.currentScreen == AppScreen.PRE_EDIT_IMPORT) {
+                    viewModel.cancelPreEditImport()
                 }
 
                 // Safe photo picker max limit (must be <= MediaStore.getPickImagesMaxLimit())
@@ -278,6 +283,29 @@ class MainActivity : ComponentActivity() {
                             onDeleteDraft = { draftId -> viewModel.deleteDraft(draftId) },
                             onDeleteDrafts = { draftIds -> viewModel.deleteDrafts(draftIds) }
                         )
+                    }
+
+                    AppScreen.PRE_EDIT_IMPORT -> {
+                        val session = uiState.preEditSession
+                        if (session != null) {
+                            PreEditCanvasScreen(
+                                session = session,
+                                onBackClick = { viewModel.cancelPreEditImport() },
+                                onConfirmImport = { viewModel.confirmPreEditImport() },
+                                onSelectVideo = { idx -> viewModel.preEditSelectVideo(idx) },
+                                onSelectSlot = { slot -> viewModel.preEditSelectSlot(slot) },
+                                onUpdateRange = { videoIdx, slot, startMs, endMs, anchorIsLeft ->
+                                    viewModel.preEditUpdateRange(videoIdx, slot, startMs, endMs, anchorIsLeft)
+                                },
+                                onSlideRange = { videoIdx, slot, deltaMs ->
+                                    viewModel.preEditSlideRange(videoIdx, slot, deltaMs)
+                                },
+                                onEnableSecondaryTrim = { videoIdx -> viewModel.preEditEnableSecondaryTrim(videoIdx) },
+                                onDisableSecondaryTrim = { videoIdx -> viewModel.preEditDisableSecondaryTrim(videoIdx) },
+                                onToggleIncludeVideo = { videoIdx -> viewModel.preEditToggleIncludeVideo(videoIdx) },
+                                onClearNotice = { viewModel.preEditClearNotice() }
+                            )
+                        }
                     }
 
                     AppScreen.EDITOR -> {

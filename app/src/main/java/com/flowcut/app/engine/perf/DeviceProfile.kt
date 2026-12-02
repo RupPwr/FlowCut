@@ -10,7 +10,11 @@ data class DeviceProfile(
     val isLowRam: Boolean,
     val mediaPerfClass: Int,        // API 31+; 0 when lower or unknown
     val hwAvcEnc1080p60: Boolean,   // ExportCapabilities 1080p60 hardware encode capability
-    val hwAvcDecInstances: Int      // CodecCapabilities.maxSupportedInstances upper-bound hint
+    val hwAvcDecInstances: Int,     // CodecCapabilities.maxSupportedInstances upper-bound hint
+    val cpuCores: Int = 8,
+    val is64Bit: Boolean = true,
+    val hwHevcEnc1080p: Boolean = false,
+    val hw4kEnc: Boolean = false
 )
 
 enum class Tier { LOW, MID, HIGH }

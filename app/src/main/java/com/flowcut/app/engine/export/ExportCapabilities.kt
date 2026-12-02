@@ -21,7 +21,9 @@ class ExportCapabilities(
         val maxBps: Int,
         val supportsVbr: Boolean = true,
         val supportedProfile: Int = 0,
-        val supportedLevel: Int = 0
+        val supportedLevel: Int = 0,
+        val supportsCbr: Boolean = true,
+        val isCanonicalCodec2: Boolean = false
     )
 
     data class EncoderCandidateInfo(
@@ -82,6 +84,9 @@ class ExportCapabilities(
          * 3. Software + size supported (offline SW)
          * 4. Software best-effort (when allowSoftware = true, even if conservative
          *    VideoCapabilities under-reports 4K60 offline encoding)
+         *
+         * Within the same tier, canonical Codec2 (c2.*, non-alias) encoders are preferred
+         * over legacy OMX.* wrappers on Android 11+.
          */
         fun rankCandidates(
             candidates: List<EncoderCandidateInfo>,
@@ -101,7 +106,12 @@ class ExportCapabilities(
                 }
                 tiered.add(tier to item.choice)
             }
-            return tiered.sortedBy { it.first }.map { it.second }
+            return tiered
+                .sortedWith(
+                    compareBy<Pair<Int, Choice>> { it.first }
+                        .thenBy { if (it.second.isCanonicalCodec2) 0 else 1 }
+                )
+                .map { it.second }
         }
 
         fun buildVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
@@ -112,11 +122,14 @@ class ExportCapabilities(
                 setInteger(MediaFormat.KEY_BIT_RATE, safeBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 1) // Offline non-realtime scheduling
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 if (c.supportsVbr) {
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                } else if (c.supportsCbr) {
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
@@ -130,6 +143,29 @@ class ExportCapabilities(
             }
         }
 
+        /**
+         * Middle-tier Android 11+ compatible format: keeps BT.709 color tags, zero B-frames, and
+         * offline priority, while omitting explicit profile/level and bitrate mode so picky vendor
+         * encoders (Qualcomm/MediaTek/Exynos/Unisoc) can auto-negotiate cleanly.
+         */
+        fun buildCompatibleVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
+            val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
+            val safeBps = effectiveBitrateBps(spec, c, bps)
+            return MediaFormat.createVideoFormat(mime, c.width, c.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, safeBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+            }
+        }
+
         fun buildMinimalVideoFormat(spec: OutputSpec, c: Choice, bps: Int): MediaFormat {
             val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
             val safeBps = effectiveBitrateBps(spec, c, bps)
@@ -139,6 +175,24 @@ class ExportCapabilities(
                 setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
+        }
+
+        /**
+         * Builds ordered AAC-LC audio encoder formats (48 kHz stereo) with a stripped 128 kbps
+         * fallback so Android 11+ OEM audio encoders never fail export initialization.
+         */
+        fun buildAudioFormats(preferredBitrateBps: Int = 192_000): List<MediaFormat> {
+            val targetBps = preferredBitrateBps.coerceIn(96_000, 256_000)
+            val primary = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48000, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBps)
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            val fallback = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48000, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, minOf(targetBps, 128_000))
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            }
+            return listOf(primary, fallback)
         }
     }
 
@@ -162,7 +216,13 @@ class ExportCapabilities(
      */
     fun findAll(spec: OutputSpec, allowSoftware: Boolean = true): List<Choice> {
         val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
-        val desiredProfile = if (spec.codec == OutCodec.AVC) {
+        val preferHighAvcProfile = spec.codec == OutCodec.AVC && (spec.shortSide >= 1440 || spec.fps > 30)
+        val primaryProfile = when {
+            spec.codec == OutCodec.HEVC -> MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+            preferHighAvcProfile -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+            else -> MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+        }
+        val fallbackProfile = if (spec.codec == OutCodec.AVC) {
             MediaCodecInfo.CodecProfileLevel.AVCProfileMain
         } else {
             MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
@@ -179,6 +239,12 @@ class ExportCapabilities(
                         !info.name.startsWith("c2.android.", ignoreCase = true)
             }
             if (!hw && !allowSoftware) continue
+
+            val isCanonicalCodec2 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                !info.isAlias && info.name.startsWith("c2.", ignoreCase = true)
+            } else {
+                info.name.startsWith("c2.", ignoreCase = true)
+            }
 
             val caps = try {
                 info.getCapabilitiesForType(mime)
@@ -223,16 +289,32 @@ class ExportCapabilities(
             } catch (_: Throwable) {
                 false
             }
+            val supportsCbr = try {
+                caps.encoderCapabilities?.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                ) ?: true
+            } catch (_: Throwable) {
+                true
+            }
             var matchedProfile = 0
             var maxLevelForProfile = 0
+            var fallbackMatchedProfile = 0
+            var fallbackMaxLevel = 0
             try {
                 for (pl in caps.profileLevels.orEmpty()) {
-                    if (pl.profile == desiredProfile && pl.level > maxLevelForProfile) {
+                    if (pl.profile == primaryProfile && pl.level > maxLevelForProfile) {
                         matchedProfile = pl.profile
                         maxLevelForProfile = pl.level
+                    } else if (pl.profile == fallbackProfile && pl.level > fallbackMaxLevel) {
+                        fallbackMatchedProfile = pl.profile
+                        fallbackMaxLevel = pl.level
                     }
                 }
             } catch (_: Throwable) {}
+            if (matchedProfile == 0 && fallbackMatchedProfile != 0) {
+                matchedProfile = fallbackMatchedProfile
+                maxLevelForProfile = fallbackMaxLevel
+            }
 
             val choice = Choice(
                 codecName = info.name,
@@ -243,7 +325,9 @@ class ExportCapabilities(
                 maxBps = maxBps,
                 supportsVbr = supportsVbr,
                 supportedProfile = matchedProfile,
-                supportedLevel = maxLevelForProfile
+                supportedLevel = maxLevelForProfile,
+                supportsCbr = supportsCbr,
+                isCanonicalCodec2 = isCanonicalCodec2
             )
             candidates.add(
                 EncoderCandidateInfo(

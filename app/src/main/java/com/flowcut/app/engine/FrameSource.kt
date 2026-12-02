@@ -748,13 +748,16 @@ class FrameSource(
                     decoder = null
 
                     // Pass 3: Fallback to Software Codec (c2.android.* / OMX.google.*)
+                    // Use a clean track format without vendor real-time/low-latency keys that SW codecs may reject on Android 11+
                     val swCodecName = findSoftwareDecoderName(targetMime)
                     if (swCodecName != null) {
                         try {
+                            val swFormat = ext.getTrackFormat(videoTrackIndex)
+                            swFormat.setString(MediaFormat.KEY_MIME, targetMime)
                             val swDec = MediaCodec.createByCodecName(swCodecName)
                             decoder = swDec
                             ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                            swDec.configure(format, surface, null, 0)
+                            swDec.configure(swFormat, surface, null, 0)
                             swDec.start()
                         } catch (e3: Exception) {
                             PreviewEventLog.logSwallowedException("FrameSource.startCodec_swPass3", e3)
@@ -1134,10 +1137,15 @@ class FrameSource(
 
     val currentPath: String get() = clip.path
 
-    fun seekTo(localUs: Long, fastKeyframeOnly: Boolean = false, isExport: Boolean = false): Boolean {
+    fun seekTo(
+        localUs: Long,
+        fastKeyframeOnly: Boolean = false,
+        isExport: Boolean = false,
+        exportFps: Int = 30
+    ): Boolean {
         acceptedTargetUs = -1L
         if (BuildConfig.DEBUG) {
-            android.util.Log.w("SEEKTRACE", "ENTER target=$localUs fast=$fastKeyframeOnly lastVideoPts=$lastVideoPtsUs lastRendered=$lastRenderedPtsUs eos=$outputEos")
+            android.util.Log.w("SEEKTRACE", "ENTER target=$localUs fast=$fastKeyframeOnly export=$isExport lastVideoPts=$lastVideoPtsUs lastRendered=$lastRenderedPtsUs eos=$outputEos")
         }
         checkCatchUpTimeout()
         stopFast()
@@ -1148,7 +1156,7 @@ class FrameSource(
         val clipDurationUs = effectiveMediaDurationUs
         val endTolUs = maxOf(250_000L, frameDurationUs * 15)
         val isNearClipEnd = clipDurationUs > 0L && localUs >= clipDurationUs - endTolUs
-        if (isPrepared && lastRenderedPtsUs != -1L && !fastKeyframeOnly) {
+        if (!isExport && isPrepared && lastRenderedPtsUs != -1L && !fastKeyframeOnly) {
             val inTargetWindow = lastRenderedPtsUs >= localUs - 25_000L && lastRenderedPtsUs <= localUs + 45_000L
             val nearEnd = (outputEos || lastRenderedPtsUs >= clipDurationUs - endTolUs) &&
                 localUs >= clipDurationUs - 500_000L
@@ -1246,8 +1254,9 @@ class FrameSource(
             val bufferInfo = reusableBufferInfo
             var rendered = false
             var attempts = 0
-            val maxAttempts = if (isExport) 150 else 100
+            val maxAttempts = if (isExport) 2000 else 100
             val deadlineNs = System.nanoTime() + (if (isExport) 60_000_000L else 28_000_000L) // 28ms max per tick
+            val exportTolUs = if (isExport) ExportDecodePolicy.prerollToleranceUs(frameDurationUs, exportFps) else 25_000L
             var pendingPts = -1L
 
             var eosTryAgain = 0
@@ -1277,7 +1286,11 @@ class FrameSource(
                     }
                 }
 
-                val timeoutUs = if ((attempts == 1 && fed > 0) || inputEos) 2_000L else 500L
+                val timeoutUs = when {
+                    isExport -> 5_000L
+                    (attempts == 1 && fed > 0) || inputEos -> 2_000L
+                    else -> 500L
+                }
                 val outIndex = dec.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 if (outIndex >= 0) {
                     eosTryAgain = 0
@@ -1292,8 +1305,11 @@ class FrameSource(
                         break
                     }
 
-                    val atClipEnd = outputEos ||
-                        (clipDurationUs > 0L && pts >= clipDurationUs - endTolUs)
+                    val atClipEnd = if (isExport) {
+                        outputEos
+                    } else {
+                        outputEos || (clipDurationUs > 0L && pts >= clipDurationUs - endTolUs)
+                    }
 
                     if (fastKeyframeOnly) {
                         if (pendingIndex >= 0) {
@@ -1320,8 +1336,8 @@ class FrameSource(
                         notifyFirstFrame()
                         break
                     } else {
-                        // Exact Silent Preroll: silently discard all frames before localUs - 25_000L
-                        if (pts >= localUs - 25_000L || atClipEnd) {
+                        // Exact Silent Preroll: silently discard all frames before localUs - exportTolUs
+                        if (pts >= localUs - exportTolUs || atClipEnd) {
                             if (pendingIndex >= 0) {
                                 dec.releaseOutputBuffer(pendingIndex, false)
                                 pendingIndex = -1
@@ -1356,7 +1372,8 @@ class FrameSource(
                     }
                 } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
                     eosTryAgain++
-                    if (eosTryAgain >= 15) {
+                    val eosLimit = if (isExport) 40 else 15
+                    if (eosTryAgain >= eosLimit) {
                         recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
                         break
                     }
@@ -1368,7 +1385,7 @@ class FrameSource(
             }
 
             if (!rendered && pendingIndex >= 0) {
-                if (fastKeyframeOnly || outputEos) {
+                if (fastKeyframeOnly || outputEos || isExport) {
                     didReleaseOutputBuffer = true
                     dec.releaseOutputBuffer(pendingIndex, true)
                     currentPtsUs = pendingPts
@@ -2454,33 +2471,54 @@ class FrameSource(
 
     /**
      * Dedicated 100% frame-accurate offline export decoder.
-     * Never skips to visual burst, silently discards frames until targetUs, and returns true only when
-     * the exact target frame is released to the Surface.
+     * Never skips to visual burst, silently discards frames until targetUs, never renders empty
+     * EOS buffers to the SurfaceTexture, and returns true ONLY when a real video frame is released
+     * with render=true (guaranteeing FrameGate receives onFrameAvailable).
      */
-    fun frameAtExport(localUs: Long): Boolean {
+    fun frameAtExport(localUs: Long, exportFps: Int = 30): Boolean {
         val ext = extractor ?: return false
         val dec = codec ?: return false
 
+        var pendingIndex = -1
+        var pendingPts = -1L
         try {
-            // Case C: If already at target frame (within 12ms), or freeze frame repeating identical localUs
-            if (currentPtsUs != -1L && (localUs == lastRenderedLocalUs || kotlin.math.abs(localUs - currentPtsUs) < 12_000L || (currentPtsUs >= localUs - 10_000L && currentPtsUs <= localUs + 15_000L))) {
+            if (ExportDecodePolicy.shouldReuseLatchedFrame(
+                    localUs = localUs,
+                    lastRenderedPtsUs = lastRenderedPtsUs,
+                    lastRenderedLocalUs = lastRenderedLocalUs,
+                    frameDurationUs = frameDurationUs,
+                    exportFps = exportFps,
+                    outputEos = outputEos
+                )
+            ) {
                 return false
             }
 
-            // If discontinuous or far behind/ahead, seek with silent preroll
-            if (currentPtsUs == -1L || currentPtsUs > localUs + 200_000L || localUs > currentPtsUs + 800_000L) {
-                return seekTo(localUs, fastKeyframeOnly = false, isExport = true)
+            if (ExportDecodePolicy.shouldSeekBeforeForwardDecode(
+                    localUs = localUs,
+                    lastRenderedPtsUs = lastRenderedPtsUs,
+                    currentPtsUs = currentPtsUs,
+                    frameDurationUs = frameDurationUs,
+                    exportFps = exportFps,
+                    outputEos = outputEos
+                )
+            ) {
+                return seekTo(localUs, fastKeyframeOnly = false, isExport = true, exportFps = exportFps)
             }
 
             val bufferInfo = reusableBufferInfo
+            val tolUs = ExportDecodePolicy.prerollToleranceUs(frameDurationUs, exportFps)
+            val maxAttempts = ExportDecodePolicy.exportMaxDecodeAttempts(frameDurationUs, exportFps)
             var attempts = 0
-            val maxAttempts = 60
+            var eosTryAgain = 0
 
             while (attempts < maxAttempts && !outputEos) {
                 attempts++
 
-                if (!inputEos) {
-                    val inIndex = dec.dequeueInputBuffer(10_000L)
+                // Burst-feed up to 4 input packets so high-speed / B-frame streams never starve
+                var fed = 0
+                while (!inputEos && fed < 4) {
+                    val inIndex = dec.dequeueInputBuffer(if (fed == 0) 2_000L else 0L)
                     if (inIndex >= 0) {
                         val inBuf = dec.getInputBuffer(inIndex)
                         if (inBuf != null) {
@@ -2490,35 +2528,83 @@ class FrameSource(
                                 dec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputEos = true
                             } else {
-                                dec.queueInputBuffer(inIndex, 0, sampleSize, ext.sampleTime.coerceAtLeast(0L), mapExtractorFlagsToCodecFlags(ext.sampleFlags))
+                                dec.queueInputBuffer(
+                                    inIndex,
+                                    0,
+                                    sampleSize,
+                                    ext.sampleTime.coerceAtLeast(0L),
+                                    mapExtractorFlagsToCodecFlags(ext.sampleFlags)
+                                )
                                 ext.advance()
                             }
                         }
+                        fed++
+                    } else {
+                        break
                     }
                 }
 
-                val outIndex = dec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                val outIndex = dec.dequeueOutputBuffer(bufferInfo, 5_000L)
                 if (outIndex >= 0) {
+                    eosTryAgain = 0
                     val pts = bufferInfo.presentationTimeUs
-                    if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                        outputEos = true
-                        if (lastRenderedPtsUs > lastVideoPtsUs) lastVideoPtsUs = lastRenderedPtsUs
+                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    if (isEos) {
+                        recordOutputEos(pts, hasPayload = bufferInfo.size > 0, pendingPtsUs = pendingPts)
                     }
 
-                    if (pts >= localUs - 18_000L || outputEos) {
+                    // Critical: NEVER call releaseOutputBuffer(outIndex, true) on a 0-byte EOS buffer —
+                    // SurfaceTexture will never fire onFrameAvailable and FrameGate would time out!
+                    if (isEos && bufferInfo.size == 0) {
+                        dec.releaseOutputBuffer(outIndex, false)
+                        break
+                    }
+
+                    if (pts >= localUs - tolUs || outputEos) {
+                        if (pendingIndex >= 0) {
+                            dec.releaseOutputBuffer(pendingIndex, false)
+                            pendingIndex = -1
+                        }
+                        didReleaseOutputBuffer = true
                         dec.releaseOutputBuffer(outIndex, true)
                         currentPtsUs = pts
+                        lastRenderedPtsUs = pts
                         lastRenderedLocalUs = localUs
+                        markDecodeProgress(pts)
                         return true
                     } else {
-                        dec.releaseOutputBuffer(outIndex, false)
+                        if (pendingIndex >= 0) {
+                            dec.releaseOutputBuffer(pendingIndex, false)
+                        }
+                        pendingIndex = outIndex
+                        pendingPts = pts
                         currentPtsUs = pts
+                        markDecodeProgress(pts)
                     }
                 } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
-                    break
+                    eosTryAgain++
+                    if (eosTryAgain >= 40) {
+                        recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
+                        break
+                    }
                 }
             }
+
+            // If we hit EOS or attempt cap while holding a valid decoded frame, render it now
+            // so the clip tail always shows its final valid frame rather than freezing earlier.
+            if (pendingIndex >= 0) {
+                didReleaseOutputBuffer = true
+                dec.releaseOutputBuffer(pendingIndex, true)
+                pendingIndex = -1
+                currentPtsUs = pendingPts
+                lastRenderedPtsUs = pendingPts
+                lastRenderedLocalUs = localUs
+                return true
+            }
         } catch (_: Exception) {
+            if (pendingIndex >= 0) {
+                try { dec.releaseOutputBuffer(pendingIndex, false) } catch (_: Throwable) {}
+            }
             return false
         }
         return false

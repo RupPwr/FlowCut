@@ -19,7 +19,7 @@ class DeviceProfileProbe(private val context: Context) {
 
     companion object {
         private const val PREFS_NAME = "flowcut_device_profile"
-        private const val PROBE_SCHEMA_VERSION = 2
+        private const val PROBE_SCHEMA_VERSION = 3
         private const val KEY_PROBE_VERSION = "probe_version"
         private const val KEY_FINGERPRINT = "fingerprint"
         private const val KEY_SDK = "sdk"
@@ -28,6 +28,10 @@ class DeviceProfileProbe(private val context: Context) {
         private const val KEY_MEDIA_PERF_CLASS = "media_perf_class"
         private const val KEY_HW_AVC_ENC_1080P60 = "hw_avc_enc_1080p60"
         private const val KEY_HW_AVC_DEC_INSTANCES = "hw_avc_dec_instances"
+        private const val KEY_CPU_CORES = "cpu_cores"
+        private const val KEY_IS_64_BIT = "is_64_bit"
+        private const val KEY_HW_HEVC_ENC_1080P = "hw_hevc_enc_1080p"
+        private const val KEY_HW_4K_ENC = "hw_4k_enc"
     }
 
     /**
@@ -50,7 +54,11 @@ class DeviceProfileProbe(private val context: Context) {
                 isLowRam = prefs.getBoolean(KEY_IS_LOW_RAM, false),
                 mediaPerfClass = prefs.getInt(KEY_MEDIA_PERF_CLASS, 0),
                 hwAvcEnc1080p60 = prefs.getBoolean(KEY_HW_AVC_ENC_1080P60, false),
-                hwAvcDecInstances = prefs.getInt(KEY_HW_AVC_DEC_INSTANCES, 1)
+                hwAvcDecInstances = prefs.getInt(KEY_HW_AVC_DEC_INSTANCES, 1),
+                cpuCores = prefs.getInt(KEY_CPU_CORES, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
+                is64Bit = prefs.getBoolean(KEY_IS_64_BIT, Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()),
+                hwHevcEnc1080p = prefs.getBoolean(KEY_HW_HEVC_ENC_1080P, false),
+                hw4kEnc = prefs.getBoolean(KEY_HW_4K_ENC, false)
             )
         }
 
@@ -65,6 +73,10 @@ class DeviceProfileProbe(private val context: Context) {
             .putInt(KEY_MEDIA_PERF_CLASS, probed.mediaPerfClass)
             .putBoolean(KEY_HW_AVC_ENC_1080P60, probed.hwAvcEnc1080p60)
             .putInt(KEY_HW_AVC_DEC_INSTANCES, probed.hwAvcDecInstances)
+            .putInt(KEY_CPU_CORES, probed.cpuCores)
+            .putBoolean(KEY_IS_64_BIT, probed.is64Bit)
+            .putBoolean(KEY_HW_HEVC_ENC_1080P, probed.hwHevcEnc1080p)
+            .putBoolean(KEY_HW_4K_ENC, probed.hw4kEnc)
             .apply()
 
         return probed
@@ -95,8 +107,9 @@ class DeviceProfileProbe(private val context: Context) {
             0
         }
 
+        val capabilities = ExportCapabilities()
         val hwAvcEnc1080p60 = try {
-            val choice = ExportCapabilities().find(
+            val choice = capabilities.find(
                 OutputSpec(Aspect.R16_9, shortSide = 1080, fps = 60, quality = Quality.HIGH, codec = OutCodec.AVC),
                 allowSoftware = false
             )
@@ -105,7 +118,35 @@ class DeviceProfileProbe(private val context: Context) {
             false
         }
 
+        val hwHevcEnc1080p = try {
+            val choice = capabilities.find(
+                OutputSpec(Aspect.R16_9, shortSide = 1080, fps = 30, quality = Quality.HIGH, codec = OutCodec.HEVC),
+                allowSoftware = false
+            )
+            choice != null && choice.hardware
+        } catch (_: Throwable) {
+            false
+        }
+
+        val hw4kEnc = try {
+            capabilities.hasHardwareEncoder(
+                OutputSpec(Aspect.R16_9, shortSide = 2160, fps = 30, quality = Quality.HIGH, codec = OutCodec.AVC)
+            )
+        } catch (_: Throwable) {
+            false
+        }
+
         val hwAvcDecInstances = queryHwAvcDecInstances()
+        val cpuCores = try {
+            Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        } catch (_: Throwable) {
+            4
+        }
+        val is64Bit = try {
+            Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+        } catch (_: Throwable) {
+            true
+        }
 
         return DeviceProfile(
             sdk = sdk,
@@ -113,7 +154,11 @@ class DeviceProfileProbe(private val context: Context) {
             isLowRam = isLowRam,
             mediaPerfClass = mediaPerfClass,
             hwAvcEnc1080p60 = hwAvcEnc1080p60,
-            hwAvcDecInstances = hwAvcDecInstances
+            hwAvcDecInstances = hwAvcDecInstances,
+            cpuCores = cpuCores,
+            is64Bit = is64Bit,
+            hwHevcEnc1080p = hwHevcEnc1080p,
+            hw4kEnc = hw4kEnc
         )
     }
 

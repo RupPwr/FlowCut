@@ -21,7 +21,11 @@ import android.opengl.GLES20
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.provider.OpenableColumns
 import android.view.Surface
+import com.flowcut.app.core.time.TimeMap
+import com.flowcut.app.core.time.msToUs
+import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.engine.media.ColorInfoCheck
 import com.flowcut.app.model.Clip
@@ -50,6 +54,17 @@ sealed class ImportValidationResult {
     data class Success(val clip: Clip) : ImportValidationResult()
     data class Error(val message: String) : ImportValidationResult()
 }
+
+sealed class ProbeVideoResult {
+    data class Success(val candidate: PreEditVideoCandidate) : ProbeVideoResult()
+    data class Error(val message: String) : ProbeVideoResult()
+}
+
+data class ImportedSegmentResult(
+    val clip: Clip,
+    val timeMap: TimeMap?,
+    val naturalDurationUs: Long
+)
 
 class ClipImporter(private val context: Context) {
 
@@ -87,6 +102,519 @@ class ClipImporter(private val context: Context) {
             }
         }
         importedClips
+    }
+
+    /**
+     * Fast metadata & codec probe directly on ContentResolver URIs (zero file copy).
+     * Never rejects videos solely for exceeding 15 minutes so they can be trimmed in Pre-Editing Canvas.
+     */
+    suspend fun probeUris(
+        uris: List<Uri>,
+        onProgress: (current: Int, total: Int) -> Unit,
+        onError: (message: String) -> Unit
+    ): List<PreEditVideoCandidate> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<PreEditVideoCandidate>()
+        val total = uris.size
+        for ((index, uri) in uris.withIndex()) {
+            onProgress(index + 1, total)
+            when (val res = probeSingleUri(uri, index)) {
+                is ProbeVideoResult.Success -> results.add(res.candidate)
+                is ProbeVideoResult.Error -> {
+                    withContext(Dispatchers.Main) {
+                        onError(res.message)
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    private fun queryDisplayName(uri: Uri, fallbackIndex: Int): String {
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return "Video ${fallbackIndex + 1}"
+    }
+
+    private fun probeSingleUri(uri: Uri, index: Int): ProbeVideoResult {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+            ?: return ProbeVideoResult.Error("Unsupported video format")
+
+        var durationMs = 0L
+        var retrW = 0
+        var retrH = 0
+        var retrRot = 0
+        var frameRate = 30
+        val fileSize: Long
+        var videoTrackFormat: MediaFormat? = null
+        var videoMime: String? = null
+
+        try {
+            fileSize = pfd.statSize
+
+            val extractor = MediaExtractor()
+            var videoTrackIndex = -1
+            try {
+                extractor.setDataSource(pfd.fileDescriptor)
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("video/")) {
+                        videoTrackIndex = i
+                        videoMime = mime
+                        videoTrackFormat = format
+                        break
+                    }
+                }
+            } catch (_: Exception) {
+                return ProbeVideoResult.Error("Unsupported video format")
+            } finally {
+                try { extractor.release() } catch (_: Exception) {}
+            }
+
+            if (videoTrackIndex == -1 || videoMime == null) {
+                return ProbeVideoResult.Error("Unsupported video format")
+            }
+
+            val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+            val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            if (videoMime.contains("dolby-vision", ignoreCase = true)) {
+                return ProbeVideoResult.Error("HDR / 10-bit videos abhi support nahi hain.")
+            }
+            if (!isAvc && !isHevc) {
+                return ProbeVideoResult.Error("Unsupported video format")
+            }
+            if (videoTrackFormat != null && ColorInfoCheck.check(videoTrackFormat) != ColorInfoCheck.Verdict.OK) {
+                return ProbeVideoResult.Error("HDR / 10-bit videos abhi support nahi hain.")
+            }
+
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(pfd.fileDescriptor)
+                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+
+                try {
+                    if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        frameRate = videoTrackFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                    }
+                } catch (_: Exception) {
+                    try {
+                        frameRate = videoTrackFormat?.getFloat(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
+                    } catch (_: Exception) {}
+                }
+                if (frameRate <= 0) {
+                    frameRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                        ?.toFloatOrNull()?.toInt() ?: 30
+                }
+                if (frameRate <= 0) frameRate = 30
+            } catch (_: Exception) {
+                return ProbeVideoResult.Error("Unsupported video format")
+            } finally {
+                try { retriever.release() } catch (_: Exception) {}
+            }
+        } finally {
+            try { pfd.close() } catch (_: Exception) {}
+        }
+
+        val formatW = if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+            videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH)
+        } else 0
+        val formatH = if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+            videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT)
+        } else 0
+        val formatRot = if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+            videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION)
+        } else -1
+
+        val canonicalRotation = when {
+            formatRot in listOf(0, 90, 180, 270) -> formatRot
+            retrRot in listOf(0, 90, 180, 270) -> retrRot
+            else -> 0
+        }
+
+        val rawWidth: Int
+        val rawHeight: Int
+        if (formatW > 0 && formatH > 0) {
+            rawWidth = formatW
+            rawHeight = formatH
+        } else if (retrW > 0 && retrH > 0) {
+            if ((canonicalRotation == 90 || canonicalRotation == 270) && retrW < retrH) {
+                rawWidth = retrH
+                rawHeight = retrW
+            } else {
+                rawWidth = retrW
+                rawHeight = retrH
+            }
+        } else {
+            rawWidth = maxOf(formatW, retrW)
+            rawHeight = maxOf(formatH, retrH)
+        }
+
+        val displayWidth = if (canonicalRotation == 90 || canonicalRotation == 270) rawHeight else rawWidth
+        val displayHeight = if (canonicalRotation == 90 || canonicalRotation == 270) rawWidth else rawHeight
+        val shortSide = minOf(displayWidth, displayHeight)
+        val longSide = maxOf(displayWidth, displayHeight)
+
+        if (durationMs < MIN_CLIP_MS) {
+            return ProbeVideoResult.Error("Clip must be at least 1 second")
+        }
+        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+            return ProbeVideoResult.Error(
+                "Video resolution (${displayWidth}x${displayHeight}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+            )
+        }
+
+        return ProbeVideoResult.Success(
+            PreEditVideoCandidate(
+                id = UUID.randomUUID().toString(),
+                uriString = uri.toString(),
+                displayName = queryDisplayName(uri, index),
+                durationMs = durationMs,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight,
+                rotation = canonicalRotation,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                frameRate = frameRate,
+                videoMime = videoMime ?: MediaFormat.MIMETYPE_VIDEO_AVC,
+                fileSizeBytes = fileSize
+            )
+        )
+    }
+
+    /**
+     * Imports user-confirmed segments from Pre-Editing Canvas.
+     * Uses fast lossless MediaExtractor+MediaMuxer range remuxing for trimmed/long videos so
+     * selecting 2-minute clips from a 1-hour video never copies gigabytes of unused data, while
+     * preserving exact millisecond trim accuracy via [TimeMap].
+     */
+    suspend fun importConfirmedSegments(
+        segments: List<ConfirmedImportSegment>,
+        onProgress: (current: Int, total: Int) -> Unit,
+        onError: (message: String) -> Unit
+    ): List<ImportedSegmentResult> = withContext(Dispatchers.IO) {
+        val imported = mutableListOf<ImportedSegmentResult>()
+        val total = segments.size
+        for ((index, seg) in segments.withIndex()) {
+            onProgress(index + 1, total)
+            val res = importSingleConfirmedSegment(seg)
+            if (res != null) {
+                imported.add(res)
+            } else {
+                withContext(Dispatchers.Main) {
+                    onError("Failed to import ${seg.candidate.displayName}")
+                }
+            }
+        }
+        imported
+    }
+
+    private data class RemuxOutcome(
+        val success: Boolean,
+        val syncOffsetUs: Long = 0L,
+        val muxedDurationUs: Long = 0L
+    )
+
+    private fun importSingleConfirmedSegment(seg: ConfirmedImportSegment): ImportedSegmentResult? {
+        val c = seg.candidate
+        val uri = Uri.parse(c.uriString)
+        val isUntrimmedShort = seg.startMs <= 50L &&
+            seg.endMs >= (c.durationMs - 50L) &&
+            c.durationMs <= MAX_CLIP_MS
+
+        if (isUntrimmedShort) {
+            return when (val direct = validateAndImport(uri, 0L)) {
+                is ImportValidationResult.Success -> ImportedSegmentResult(
+                    clip = direct.clip,
+                    timeMap = null,
+                    naturalDurationUs = msToUs(direct.clip.durationMs)
+                )
+                is ImportValidationResult.Error -> null
+            }
+        }
+
+        val startUs = msToUs(seg.startMs.coerceIn(0L, c.durationMs))
+        val endUs = msToUs(seg.endMs.coerceIn(seg.startMs + MIN_CLIP_MS, c.durationMs))
+        val targetDurationUs = (endUs - startUs).coerceAtLeast(msToUs(MIN_CLIP_MS))
+
+        val tempId = UUID.randomUUID().toString()
+        val tempFile = File(clipsDir, "trim_temp_$tempId.mp4")
+        val clipId = UUID.randomUUID().toString()
+        val destFile = File(clipsDir, "$clipId.mp4")
+
+        try {
+            val remux = extractTrimmedSegmentToFile(
+                uri = uri,
+                outputFile = tempFile,
+                startUs = startUs,
+                endUs = endUs,
+                orientationHint = c.rotation
+            )
+
+            var clipTimeMap: TimeMap?
+            var naturalDurationUs: Long
+
+            if (remux.success && tempFile.exists() && tempFile.length() > 1024L) {
+                val trimInUs = (startUs - remux.syncOffsetUs).coerceAtLeast(0L)
+                val maxNatural = maxOf(remux.muxedDurationUs, trimInUs + targetDurationUs)
+                val trimOutUs = (trimInUs + targetDurationUs).coerceIn(trimInUs + msToUs(MIN_CLIP_MS), maxNatural)
+                clipTimeMap = TimeMap(trimInUs, trimOutUs)
+                naturalDurationUs = maxNatural
+            } else {
+                // Graceful fallback: copy full source if storage allows and apply exact TimeMap
+                tempFile.delete()
+                val requiredBytes = if (c.fileSizeBytes > 0L) (c.fileSizeBytes * 1.15).toLong() else 50L * 1024L * 1024L
+                if (clipsDir.usableSpace < requiredBytes) {
+                    return null
+                }
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                } ?: return null
+                clipTimeMap = TimeMap(startUs, endUs)
+                naturalDurationUs = msToUs(c.durationMs)
+            }
+
+            val shortSide = minOf(c.displayWidth, c.displayHeight)
+            val longSide = maxOf(c.displayWidth, c.displayHeight)
+            val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
+            val canHwDecode = isWithin1080p || isHardwareDecoderSupported(c.videoMime, c.rawWidth, c.rawHeight)
+
+            var finalWidth = c.rawWidth
+            var finalHeight = c.rawHeight
+            var finalRotation = c.rotation
+
+            if (canHwDecode) {
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.copyTo(destFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } else {
+                val (targetW, targetH) = computeTarget1080pDimensions(c.displayWidth, c.displayHeight)
+                val ok = downscaleTo1080p(tempFile, destFile, c.videoMime, targetW, targetH)
+                tempFile.delete()
+                if (!ok || !destFile.exists() || destFile.length() <= 0L) {
+                    destFile.delete()
+                    return null
+                }
+                finalWidth = targetW
+                finalHeight = targetH
+                finalRotation = 0
+            }
+
+            importerScope.launch {
+                KeyframeIndex.build(destFile.absolutePath, destFile.absolutePath.replace(".mp4", ".idx"))
+            }
+
+            val finalDurationMs = usToMs(clipTimeMap.outUs - clipTimeMap.inUs).coerceAtLeast(MIN_CLIP_MS)
+            val clip = Clip(
+                id = clipId,
+                path = destFile.absolutePath,
+                durationMs = finalDurationMs,
+                width = finalWidth,
+                height = finalHeight,
+                rotation = finalRotation,
+                frameRate = c.frameRate
+            )
+            return ImportedSegmentResult(
+                clip = clip,
+                timeMap = clipTimeMap,
+                naturalDurationUs = naturalDurationUs
+            )
+        } catch (_: Throwable) {
+            try { tempFile.delete() } catch (_: Throwable) {}
+            try { destFile.delete() } catch (_: Throwable) {}
+            return null
+        }
+    }
+
+    /**
+     * Losslessly extracts [startUs..endUs] (keyframe-aligned at start) from [uri] into [outputFile]
+     * with zero video/audio re-encoding and bounded direct ByteBuffer memory.
+     */
+    private fun extractTrimmedSegmentToFile(
+        uri: Uri,
+        outputFile: File,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int
+    ): RemuxOutcome {
+        var pfdVideo: android.os.ParcelFileDescriptor? = null
+        var pfdAudio: android.os.ParcelFileDescriptor? = null
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        try {
+            pfdVideo = context.contentResolver.openFileDescriptor(uri, "r") ?: return RemuxOutcome(false)
+            val vExt = MediaExtractor()
+            videoExtractor = vExt
+            vExt.setDataSource(pfdVideo.fileDescriptor)
+
+            var vTrack = -1
+            var aTrack = -1
+            var vFormat: MediaFormat? = null
+            var aFormat: MediaFormat? = null
+
+            for (i in 0 until vExt.trackCount) {
+                val fmt = vExt.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("video/") && vTrack == -1) {
+                    vTrack = i
+                    vFormat = fmt
+                } else if (mime.startsWith("audio/") && aTrack == -1) {
+                    aTrack = i
+                    aFormat = fmt
+                }
+            }
+            if (vTrack < 0 || vFormat == null) return RemuxOutcome(false)
+
+            vExt.selectTrack(vTrack)
+            vExt.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val firstVideoPts = vExt.sampleTime
+            if (firstVideoPts < 0L) return RemuxOutcome(false)
+            val syncOffsetUs = minOf(firstVideoPts, startUs).coerceAtLeast(0L)
+
+            val mux = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mux
+            if (orientationHint in listOf(0, 90, 180, 270)) {
+                mux.setOrientationHint(orientationHint)
+            }
+
+            val muxVideoTrack = mux.addTrack(vFormat)
+            var muxAudioTrack = -1
+            if (aTrack >= 0 && aFormat != null) {
+                try {
+                    muxAudioTrack = mux.addTrack(aFormat)
+                } catch (_: Throwable) {
+                    muxAudioTrack = -1
+                }
+            }
+
+            if (muxAudioTrack >= 0) {
+                pfdAudio = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfdAudio != null) {
+                    val aExt = MediaExtractor()
+                    audioExtractor = aExt
+                    aExt.setDataSource(pfdAudio.fileDescriptor)
+                    aExt.selectTrack(aTrack)
+                    aExt.seekTo(syncOffsetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                } else {
+                    muxAudioTrack = -1
+                }
+            }
+
+            mux.start()
+            muxerStarted = true
+
+            val maxInputBytes = try {
+                if (vFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    vFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                } else {
+                    1024 * 1024
+                }
+            } catch (_: Throwable) {
+                1024 * 1024
+            }.coerceIn(256 * 1024, 4 * 1024 * 1024)
+            val sampleBuf = ByteBuffer.allocateDirect(maxInputBytes)
+            val info = MediaCodec.BufferInfo()
+
+            // Margin of +250ms past endUs ensures full final GOP/B-frame decode coverage
+            val videoStopUs = endUs + 250_000L
+            var lastVideoOutPtsUs = -1L
+            var videoSamplesWritten = 0
+
+            while (true) {
+                val rawPts = vExt.sampleTime
+                if (rawPts < 0L) break
+                if (rawPts > videoStopUs && videoSamplesWritten > 0) break
+
+                sampleBuf.clear()
+                val size = vExt.readSampleData(sampleBuf, 0)
+                if (size < 0) break
+
+                val shiftedPts = (rawPts - syncOffsetUs).coerceAtLeast(0L)
+                val flags = mapExtractorFlagsToCodecFlags(vExt.sampleFlags)
+                sampleBuf.position(0)
+                sampleBuf.limit(size)
+                info.set(0, size, shiftedPts, flags)
+                mux.writeSampleData(muxVideoTrack, sampleBuf, info)
+                if (shiftedPts > lastVideoOutPtsUs) lastVideoOutPtsUs = shiftedPts
+                videoSamplesWritten++
+                if (!vExt.advance()) break
+            }
+
+            if (videoSamplesWritten == 0) return RemuxOutcome(false)
+
+            val aExt = audioExtractor
+            if (muxAudioTrack >= 0 && aExt != null) {
+                val audioStopUs = endUs + 250_000L
+                var lastAudioOutPtsUs = -1L
+                while (true) {
+                    val rawPts = aExt.sampleTime
+                    if (rawPts < 0L || rawPts > audioStopUs) break
+                    if (rawPts < syncOffsetUs) {
+                        if (!aExt.advance()) break
+                        continue
+                    }
+                    sampleBuf.clear()
+                    val size = aExt.readSampleData(sampleBuf, 0)
+                    if (size < 0) break
+                    var shiftedPts = (rawPts - syncOffsetUs).coerceAtLeast(0L)
+                    if (shiftedPts <= lastAudioOutPtsUs) {
+                        shiftedPts = lastAudioOutPtsUs + 1L
+                    }
+                    lastAudioOutPtsUs = shiftedPts
+                    sampleBuf.position(0)
+                    sampleBuf.limit(size)
+                    info.set(0, size, shiftedPts, mapExtractorFlagsToCodecFlags(aExt.sampleFlags))
+                    mux.writeSampleData(muxAudioTrack, sampleBuf, info)
+                    if (!aExt.advance()) break
+                }
+            }
+
+            mux.stop()
+            muxerStarted = false
+            mux.release()
+            muxer = null
+
+            val muxedDurUs = (lastVideoOutPtsUs + 40_000L).coerceAtLeast(endUs - syncOffsetUs)
+            return RemuxOutcome(
+                success = true,
+                syncOffsetUs = syncOffsetUs,
+                muxedDurationUs = muxedDurUs
+            )
+        } catch (_: Throwable) {
+            return RemuxOutcome(false)
+        } finally {
+            try { videoExtractor?.release() } catch (_: Throwable) {}
+            try { audioExtractor?.release() } catch (_: Throwable) {}
+            try { pfdVideo?.close() } catch (_: Throwable) {}
+            try { pfdAudio?.close() } catch (_: Throwable) {}
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Throwable) {}
+            }
+            try { muxer?.release() } catch (_: Throwable) {}
+        }
     }
 
     private fun validateAndImport(uri: Uri, currentTotalMs: Long): ImportValidationResult {

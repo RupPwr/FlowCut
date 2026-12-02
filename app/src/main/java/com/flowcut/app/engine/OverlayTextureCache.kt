@@ -296,84 +296,101 @@ class OverlayTextureCache(
         val rawText = if (item.isUppercase) displayText.uppercase() else displayText
         if (rawText.isEmpty()) return null
 
-        val effScale = bakeScale.coerceIn(1.0f, 2.5f)
+        val requestedScale = bakeScale.coerceIn(1.0f, 2.5f)
         val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
-        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = fillColor
-            textSize = 68f * effScale
-            this.typeface = typeface
-            letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
-            isUnderlineText = item.isUnderline
-            isFakeBoldText = item.isBold
-        }
-
         val alignment = when (item.textAlign) {
             0 -> Layout.Alignment.ALIGN_NORMAL
             2 -> Layout.Alignment.ALIGN_OPPOSITE
             else -> Layout.Alignment.ALIGN_CENTER
         }
         val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
+        val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
 
-        val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
-        val maxTextW = (1920 * effScale).toInt().coerceIn(512, maxTexDim)
-        val maxWrapScaledW = desiredWidth.coerceIn(1, maxTextW)
+        fun buildAtScale(scale: Float): BuiltTextLayout {
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = fillColor
+                textSize = 68f * scale
+                this.typeface = typeface
+                letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
+                isUnderlineText = item.isUnderline
+                isFakeBoldText = item.isBold
+            }
 
-        val widestWordScaledW = measureWidestWordWidthPx(rawText, textPaint)
-        val minCharScaledW = ceil(textPaint.textSize * 1.15f).toInt().coerceAtLeast(1)
-        val widestWordCapScaledW = (480f * effScale).toInt().coerceAtLeast(minCharScaledW)
-        val minWrapScaledW = widestWordScaledW
-            .coerceAtMost(widestWordCapScaledW)
-            .coerceAtLeast(minCharScaledW)
-            .coerceAtMost(maxWrapScaledW)
+            val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
+            val maxTextW = (1920f * scale).roundToInt().coerceIn(512, maxTexDim)
+            val maxWrapScaledW = desiredWidth.coerceIn(1, maxTextW)
 
-        val requestedWrapPx = overrideWrapWidthPx ?: item.intrinsicWidth
-        val textW = if (requestedWrapPx > 0) {
-            (requestedWrapPx * effScale).roundToInt().coerceIn(minWrapScaledW, maxWrapScaledW)
-        } else {
-            maxWrapScaledW
+            val widestWordScaledW = measureWidestWordWidthPx(rawText, textPaint)
+            val minCharScaledW = ceil(textPaint.textSize * 1.15f).toInt().coerceAtLeast(1)
+            val widestWordCapScaledW = (480f * scale).toInt().coerceAtLeast(minCharScaledW)
+            val minWrapScaledW = widestWordScaledW
+                .coerceAtMost(widestWordCapScaledW)
+                .coerceAtLeast(minCharScaledW)
+                .coerceAtMost(maxWrapScaledW)
+
+            val requestedWrapPx = overrideWrapWidthPx ?: item.intrinsicWidth
+            val textW = if (requestedWrapPx > 0) {
+                (requestedWrapPx * scale).roundToInt().coerceIn(minWrapScaledW, maxWrapScaledW)
+            } else {
+                maxWrapScaledW
+            }
+
+            val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
+                .setAlignment(alignment)
+                .setLineSpacing(0f, lineSpacingMultiplier)
+                .setIncludePad(true)
+                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .build()
+
+            val textH = layout.height.coerceAtLeast(1)
+            val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * scale
+            val padX = if (hasLabel) (64f * scale).toInt() else (40f * scale + strokeOffset).toInt()
+            val padY = if (hasLabel) (44f * scale).toInt() else (28f * scale + strokeOffset).toInt()
+
+            val bmpW = (textW + padX * 2).coerceIn(1, maxTexDim)
+            val bmpH = (textH + padY * 2).coerceIn(1, maxTexDim)
+
+            val minWrapUnscaled = ceil(minWrapScaledW / scale).toInt().coerceAtLeast(1)
+            val maxWrapUnscaled = ceil(maxWrapScaledW / scale).toInt().coerceAtLeast(minWrapUnscaled)
+            val effWrapUnscaled = (textW / scale).roundToInt().coerceIn(minWrapUnscaled, maxWrapUnscaled)
+
+            return BuiltTextLayout(
+                rawText = rawText,
+                textPaint = textPaint,
+                alignment = alignment,
+                lineSpacingMultiplier = lineSpacingMultiplier,
+                layout = layout,
+                metrics = TextLayoutMetrics(
+                    textW = textW,
+                    textH = textH,
+                    padX = padX,
+                    padY = padY,
+                    bmpW = bmpW,
+                    bmpH = bmpH,
+                    effScale = scale,
+                    minWrapWidthPx = minWrapUnscaled,
+                    maxWrapWidthPx = maxWrapUnscaled,
+                    effectiveWrapWidthPx = effWrapUnscaled,
+                    lineCount = layout.lineCount.coerceAtLeast(1)
+                )
+            )
         }
 
-        val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
-            .setAlignment(alignment)
-            .setLineSpacing(0f, lineSpacingMultiplier)
-            .setIncludePad(true)
-            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
-            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-            .build()
+        if (requestedScale <= 1.0f) {
+            return buildAtScale(1.0f)
+        }
 
-        val textH = layout.height.coerceAtLeast(1)
-        val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
-        val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * effScale
-        val padX = if (hasLabel) (64f * effScale).toInt() else (40f * effScale + strokeOffset).toInt()
-        val padY = if (hasLabel) (44f * effScale).toInt() else (28f * effScale + strokeOffset).toInt()
-
-        val bmpW = (textW + padX * 2).coerceIn(1, maxTexDim)
-        val bmpH = (textH + padY * 2).coerceIn(1, maxTexDim)
-
-        val minWrapUnscaled = ceil(minWrapScaledW / effScale).toInt().coerceAtLeast(1)
-        val maxWrapUnscaled = ceil(maxWrapScaledW / effScale).toInt().coerceAtLeast(minWrapUnscaled)
-        val effWrapUnscaled = (textW / effScale).roundToInt().coerceIn(minWrapUnscaled, maxWrapUnscaled)
-
-        return BuiltTextLayout(
-            rawText = rawText,
-            textPaint = textPaint,
-            alignment = alignment,
-            lineSpacingMultiplier = lineSpacingMultiplier,
-            layout = layout,
-            metrics = TextLayoutMetrics(
-                textW = textW,
-                textH = textH,
-                padX = padX,
-                padY = padY,
-                bmpW = bmpW,
-                bmpH = bmpH,
-                effScale = effScale,
-                minWrapWidthPx = minWrapUnscaled,
-                maxWrapWidthPx = maxWrapUnscaled,
-                effectiveWrapWidthPx = effWrapUnscaled,
-                lineCount = layout.lineCount.coerceAtLeast(1)
-            )
+        // Measure unscaled dimensions first so high-resolution exports (2K/4K) never clamp
+        // width or height asymmetrically against maxTexDim (which would alter line-wrapping or aspect ratio).
+        val baseLayout = buildAtScale(1.0f)
+        val safeScale = ExportDecodePolicy.resolveSafeTextBakeScale(
+            requestedBakeScale = requestedScale,
+            unscaledBmpW = baseLayout.metrics.bmpW,
+            unscaledBmpH = baseLayout.metrics.bmpH,
+            maxTexDim = maxTexDim
         )
+        return if (safeScale <= 1.01f) baseLayout else buildAtScale(safeScale)
     }
 
     /**
@@ -685,10 +702,13 @@ class OverlayTextureCache(
         android.graphics.BitmapFactory.decodeFile(path, boundsOpts)
         if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
 
-        // Cap max dimension to 1024px using power-of-two inSampleSize
+        // Scale max dimension cleanly with bakeScale (1024px in live preview, up to 2048px in 4K export)
+        val maxImageDim = (1024f * bakeScale.coerceIn(1.0f, 2.0f))
+            .roundToInt()
+            .coerceIn(1024, minOf(2048, maxSupportedTextureSize()))
         var sampleSize = 1
         val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
-        while (maxDim / (sampleSize * 2) >= 1024) {
+        while (maxDim / (sampleSize * 2) >= maxImageDim) {
             sampleSize *= 2
         }
 
@@ -725,10 +745,10 @@ class OverlayTextureCache(
             rawBitmap
         }
 
-        // Clamp final dimension <= 1024px if still slightly over
+        // Clamp final dimension <= maxImageDim if still slightly over
         val curMax = maxOf(oriented.width, oriented.height)
-        if (curMax > 1024) {
-            val scale = 1024f / curMax.toFloat()
+        if (curMax > maxImageDim) {
+            val scale = maxImageDim.toFloat() / curMax.toFloat()
             val finalW = (oriented.width * scale).roundToInt().coerceAtLeast(1)
             val finalH = (oriented.height * scale).roundToInt().coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(oriented, finalW, finalH, true)
@@ -791,13 +811,25 @@ class OverlayTextureCache(
             MediaMetadataRetriever.OPTION_CLOSEST
         }
 
+        val safeUs = targetSourceUs.coerceAtLeast(0L)
         var bmp = retrieverPool.decodeFrame(
             path = primaryPath,
-            targetSourceUs = targetSourceUs.coerceAtLeast(0L),
+            targetSourceUs = safeUs,
             option = effectiveOption,
             targetW = targetW,
             targetH = targetH
         )
+        // On some codecs / near clip tails, OPTION_CLOSEST returns null; retry with OPTION_CLOSEST_SYNC
+        // so Video PIP layers never silently vanish during offline export.
+        if (bmp == null && effectiveOption != MediaMetadataRetriever.OPTION_CLOSEST_SYNC) {
+            bmp = retrieverPool.decodeFrame(
+                path = primaryPath,
+                targetSourceUs = safeUs,
+                option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                targetW = targetW,
+                targetH = targetH
+            )
+        }
         if (bmp == null && secondaryPath != null && secondaryPath != primaryPath) {
             val fallbackOption = if (preferKeyframeFastPath && !preferOriginalSource) {
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
@@ -806,11 +838,20 @@ class OverlayTextureCache(
             }
             bmp = retrieverPool.decodeFrame(
                 path = secondaryPath,
-                targetSourceUs = targetSourceUs.coerceAtLeast(0L),
+                targetSourceUs = safeUs,
                 option = fallbackOption,
                 targetW = targetW,
                 targetH = targetH
             )
+            if (bmp == null && fallbackOption != MediaMetadataRetriever.OPTION_CLOSEST_SYNC) {
+                bmp = retrieverPool.decodeFrame(
+                    path = secondaryPath,
+                    targetSourceUs = safeUs,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetW = targetW,
+                    targetH = targetH
+                )
+            }
         }
         return bmp
     }

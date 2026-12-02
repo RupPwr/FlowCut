@@ -1,7 +1,10 @@
 package com.flowcut.app.engine
 
+import android.app.ActivityManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -17,22 +20,30 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.Matrix
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import com.flowcut.app.BuildConfig
 import com.flowcut.app.audio.ClipAudioContributor
+import com.flowcut.app.engine.perf.DeviceProfile
+import com.flowcut.app.engine.perf.DeviceProfileProbe
+import com.flowcut.app.engine.perf.ThermalMonitor
 import com.flowcut.app.engine.proxy.ProxyStore
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
 import com.flowcut.app.engine.export.ExportCapabilities
+import com.flowcut.app.engine.export.ExportDevicePolicy
 import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.ExportFrameTimeoutException
+import com.flowcut.app.engine.export.ExportRuntimeSignals
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
@@ -49,12 +60,15 @@ import com.flowcut.app.model.ProgramTimeline
 import com.flowcut.app.model.TransitionType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 
@@ -82,6 +96,7 @@ data class ExportStats(
     val timeoutsB: Int = 0,
     val duplicatesA: Int = 0,
     val duplicatesB: Int = 0,
+    val skippedOverlays: Int = 0,
     val elapsedMs: Long = 0L,
     val avgFps: Double = 0.0
 )
@@ -93,6 +108,55 @@ class ExportEngine(private val context: Context) {
 
     fun cancel() {
         isCancelled.set(true)
+    }
+
+    private fun readRuntimeSignals(thermalMonitor: ThermalMonitor?): ExportRuntimeSignals {
+        var availRamMb = 2048L
+        var isLowMem = false
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                availRamMb = (mi.availMem / (1024L * 1024L)).coerceAtLeast(1L)
+                isLowMem = mi.lowMemory
+            }
+        } catch (_: Throwable) {}
+
+        val thermalLevel = ExportDevicePolicy.mapAndroidThermalStatus(thermalMonitor?.status ?: 0)
+        val headroom = thermalMonitor?.headroom ?: Float.NaN
+
+        var isPowerSave = false
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            isPowerSave = pm?.isPowerSaveMode == true
+        } catch (_: Throwable) {}
+
+        var batteryPct = 100
+        var isCharging = false
+        try {
+            val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (batteryIntent != null) {
+                val level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                if (level >= 0 && scale > 0) {
+                    batteryPct = ((level * 100) / scale).coerceIn(0, 100)
+                }
+                val status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+            }
+        } catch (_: Throwable) {}
+
+        return ExportRuntimeSignals(
+            availableRamMb = availRamMb,
+            isLowMemory = isLowMem,
+            thermalLevel = thermalLevel,
+            thermalHeadroom = headroom,
+            batteryPercent = batteryPct,
+            isPowerSaveMode = isPowerSave,
+            isCharging = isCharging
+        )
     }
 
     /**
@@ -234,6 +298,8 @@ class ExportEngine(private val context: Context) {
         spec: OutputSpec,
         explicitBitrateBps: Int?,
         allowSoftware: Boolean = true,
+        renderState: ExportRenderState = ExportRenderState.captureFromRenderStateStore(),
+        deviceProfile: DeviceProfile? = null,
         onEncoderSelected: (ExportCapabilities.Choice) -> Unit = {},
         onProgress: (Float) -> Unit
     ): Uri = withContext(Dispatchers.IO) {
@@ -241,6 +307,21 @@ class ExportEngine(private val context: Context) {
 
         if (snapshot.project.clips.isEmpty()) {
             error("No clips to export")
+        }
+
+        val profile = deviceProfile ?: try {
+            DeviceProfileProbe(context).probe()
+        } catch (_: Throwable) {
+            DeviceProfile(
+                sdk = Build.VERSION.SDK_INT,
+                totalRamMb = 4096L,
+                isLowRam = false,
+                mediaPerfClass = 0,
+                hwAvcEnc1080p60 = true,
+                hwAvcDecInstances = 4,
+                cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+                is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+            )
         }
 
         val capabilities = ExportCapabilities()
@@ -276,27 +357,31 @@ class ExportEngine(private val context: Context) {
         var surfaceTextureB: SurfaceTexture? = null
         var frameSourceA: FrameSource? = null
         var frameSourceB: FrameSource? = null
+        var audioContributor: ClipAudioContributor? = null
+        var thermalExec: ScheduledExecutorService? = null
+        var thermalMonitor: ThermalMonitor? = null
         val snapshotHolder = SnapshotHolder(snapshot)
-        val audioContributor = ClipAudioContributor(snapshotHolder)
         val activeLayerSet = ActiveLayerSet()
-
-        val exportPlan = PreviewRenderer.currentLayerPlan
-        val previousAudioOverlays = ClipAudioContributor.activeAudioOverlays
-        val audioOverlays = exportPlan.items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
-        ClipAudioContributor.syncAudioOverlays(audioOverlays)
+        val exportPlan = renderState.layerPlan
 
         var muxerStarted = false
         var muxerReleased = false
+        var previousThreadPriority: Int? = null
 
         val prevCanvasAspect = PreviewRenderer.canvasAspectRatio
         try {
+            thermalExec = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "FlowCut-ExportThermal").apply { isDaemon = true }
+            }
+            thermalMonitor = ThermalMonitor(context, thermalExec).also { it.start() }
+
             val mux = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             mux.setOrientationHint(0)
             muxer = mux
 
             // Step 2: Try every viable video encoder candidate in priority order (HW -> SW)
-            // with full-format + minimal-format fallback per encoder so 4K 60 FPS seamlessly
-            // falls back to software encoding whenever hardware encoding rejects it.
+            // with 3-tier format fallback (full -> Android 11+ compatible -> minimal) per encoder
+            // so 720p/1080p/2K/4K at 30/60 FPS work reliably across Qualcomm, Exynos, MediaTek, and Unisoc.
             var startedChoice: ExportCapabilities.Choice? = null
             var startedEncoder: MediaCodec? = null
             var startedSurface: Surface? = null
@@ -309,10 +394,11 @@ class ExportEngine(private val context: Context) {
                 }
                 val requestedBps = explicitBitrateBps
                     ?: BitrateTable.videoBps(candidate.width, candidate.height, fps, spec.quality, spec.codec)
-                val safeBps = ExportCapabilities.effectiveBitrateBps(spec, candidate, requestedBps)
+                val safeBps = ExportDevicePolicy.effectiveBitrateBps(profile, spec, candidate, requestedBps)
 
                 val formatsToTry = listOf(
                     ExportCapabilities.buildVideoFormat(spec, candidate, safeBps),
+                    ExportCapabilities.buildCompatibleVideoFormat(spec, candidate, safeBps),
                     ExportCapabilities.buildMinimalVideoFormat(spec, candidate, safeBps)
                 )
 
@@ -352,8 +438,27 @@ class ExportEngine(private val context: Context) {
             val bitrateBps = startedBitrateBps
             onEncoderSelected(choice)
 
-            val pipDimCap = if (choice.hardware) OverlayTextureCache.defaultExportPipMaxDim else 1080
-            val exportPipMaxDim = minOf(maxOf(width, height), pipDimCap).coerceIn(640, pipDimCap)
+            val initialSignals = readRuntimeSignals(thermalMonitor)
+            val runtimePlan = ExportDevicePolicy.buildRuntimePlan(
+                profile = profile,
+                spec = spec,
+                signals = initialSignals,
+                isHardwareEncoder = choice.hardware
+            )
+            if (runtimePlan.useLowCpuPriority) {
+                try {
+                    previousThreadPriority = Process.getThreadPriority(Process.myTid())
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Throwable) {}
+            }
+
+            val exportPipMaxDim = runtimePlan.pipMaxDim
+            val audioContrib = ClipAudioContributor(
+                snapshotHolder = snapshotHolder,
+                exportRenderState = renderState,
+                exportMaxOverlayDecoders = runtimePlan.maxAudioOverlayDecoders
+            )
+            audioContributor = audioContrib
 
             if (BuildConfig.DEBUG) {
                 try {
@@ -361,28 +466,40 @@ class ExportEngine(private val context: Context) {
                     val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
                     Log.d(
                         "CODEC",
-                        "Video encoder started: name=${choice.codecName}, isHardwareAccelerated=$isHw, mime=$mime, size=${width}x${height}, fps=$fps, bitrate=$bitrateBps"
+                        "Video encoder started: name=${choice.codecName}, isHardwareAccelerated=$isHw, mime=$mime, size=${width}x${height}, fps=$fps, bitrate=$bitrateBps, tier=${runtimePlan.tier}, texBudgetMb=${runtimePlan.overlayTexBudgetMb}, pipMaxDim=$exportPipMaxDim"
                     )
                 } catch (_: Throwable) {}
             }
 
-            // Step 3: Configure AAC audio encoder (48kHz, stereo, 192kbps)
-            val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48000, 2).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            // Step 3: Configure AAC audio encoder (48kHz, stereo) with Android 11+ format fallback
+            var startedAudioEncoder: MediaCodec? = null
+            var lastAudioError: Throwable? = null
+            for (audioFormat in ExportCapabilities.buildAudioFormats(runtimePlan.audioBitrateBps)) {
+                var codec: MediaCodec? = null
+                try {
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                    codec.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    codec.start()
+                    startedAudioEncoder = codec
+                    break
+                } catch (e: Throwable) {
+                    lastAudioError = e
+                    try { codec?.release() } catch (_: Throwable) {}
+                }
             }
-            val aEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            val aEnc = startedAudioEncoder
+                ?: throw IllegalStateException(
+                    "Unable to initialize AAC audio encoder: ${lastAudioError?.message ?: "unknown error"}",
+                    lastAudioError
+                )
             audioEncoder = aEnc
-            aEnc.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            aEnc.start()
 
             if (BuildConfig.DEBUG) {
                 try {
                     val isHw = aEnc.codecInfo.isHardwareAccelerated
                     Log.d(
                         "CODEC",
-                        "Audio encoder started: name=${aEnc.name}, isHardwareAccelerated=$isHw, sampleRate=48000, channels=2, bitrate=192000"
+                        "Audio encoder started: name=${aEnc.name}, isHardwareAccelerated=$isHw, sampleRate=48000, channels=2, bitrate=${runtimePlan.audioBitrateBps}"
                     )
                 } catch (_: Throwable) {}
             }
@@ -470,8 +587,15 @@ class ExportEngine(private val context: Context) {
             val rnd = TransitionRenderer(context.cacheDir)
             renderer = rnd
             rnd.init()
-            val otc = OverlayTextureCache(proxyStore = OverlayTextureCache.defaultProxyStore ?: ProxyStore(context)).apply {
-                bakeScale = (minOf(width, height).toFloat() / 1080f).coerceIn(1.0f, 2.0f)
+            // Precompile all shaders (GradeEffect, Transition, Overlay, Mosaic) and lift the
+            // per-frame lazy-compile budget so Frame 0 never drops filters, text, stickers, PIP, or mosaic.
+            rnd.precompileAllPrograms()
+            val otc = OverlayTextureCache(
+                proxyStore = OverlayTextureCache.defaultProxyStore ?: ProxyStore(context),
+                pipDecodeThreads = 1
+            ).apply {
+                maxByteBudget = runtimePlan.overlayTexBudgetMb * 1024L * 1024L
+                bakeScale = runtimePlan.textBakeScale
             }
             overlayTextureCache = otc
             val animEvaluator = AnimatedTransformEvaluator()
@@ -498,10 +622,10 @@ class ExportEngine(private val context: Context) {
             surfaceTextureA = stA
             surfaceTextureB = stB
 
-            val matA = FloatArray(16)
-            val matB = FloatArray(16)
-            val rawMatA = FloatArray(16)
-            val rawMatB = FloatArray(16)
+            val matA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val matB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val rawMatA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val rawMatB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val cropA = FloatArray(2) { 1f }
             val cropB = FloatArray(2) { 1f }
             val scissorRect = IntArray(4)
@@ -515,11 +639,11 @@ class ExportEngine(private val context: Context) {
             val adjB2 = FloatArray(4)
             val texelSize = floatArrayOf(1.0f / width.toFloat(), 1.0f / height.toFloat())
 
-            val fgNormMatA = FloatArray(16)
-            val fgNormMatB = FloatArray(16)
-            val bgNormMat = FloatArray(16)
-            val bgMatA = FloatArray(16)
-            val bgMatB = FloatArray(16)
+            val fgNormMatA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val fgNormMatB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val bgNormMat = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val bgMatA = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+            val bgMatB = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
             val bgParamsA = FloatArray(4)
             val bgParamsB = FloatArray(4)
 
@@ -532,11 +656,13 @@ class ExportEngine(private val context: Context) {
             var timeoutsB = 0
             var duplicatesA = 0
             var duplicatesB = 0
+            var skippedOverlays = 0
             val exportStartTimeMs = SystemClock.uptimeMillis()
 
             var videoTrackIndex = -1
             var audioTrackIndex = -1
             val pendingSamples = mutableListOf<PendingSample>()
+            var pendingSamplesBytes = 0L
             var lastVideoPtsUs = -1L
             var lastAudioPtsUs = -1L
 
@@ -557,6 +683,7 @@ class ExportEngine(private val context: Context) {
                             mux.writeSampleData(trackIdx, sampleBuf, sampleInfo)
                         }
                         pendingSamples.clear()
+                        pendingSamplesBytes = 0L
                     }
                 }
             }
@@ -604,6 +731,7 @@ class ExportEngine(private val context: Context) {
                             presentationTimeUs = info.presentationTimeUs
                         )
                     )
+                    pendingSamplesBytes += data.size.toLong()
                 }
             }
 
@@ -686,6 +814,7 @@ class ExportEngine(private val context: Context) {
                         val inBuf = aEnc.getInputBuffer(inIndex)
                         if (inBuf != null) {
                             inBuf.clear()
+                            val chunkPtsUs = ptsUs + ((offset / 4).toLong() * 1_000_000L) / 48000L
                             val toWrite = minOf(remaining, inBuf.capacity())
                             if (toWrite > 0) {
                                 inBuf.put(data, offset, toWrite)
@@ -694,13 +823,14 @@ class ExportEngine(private val context: Context) {
                             }
                             val sendEos = isEos && remaining == 0
                             val flags = if (sendEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                            aEnc.queueInputBuffer(inIndex, 0, toWrite, ptsUs, flags)
+                            aEnc.queueInputBuffer(inIndex, 0, toWrite, chunkPtsUs, flags)
                             if (sendEos) eosQueued = true
                         } else {
                             // Defensive fallback: return buffer to codec and avoid spinning forever
+                            val chunkPtsUs = ptsUs + ((offset / 4).toLong() * 1_000_000L) / 48000L
                             val sendEos = isEos && remaining == 0
                             val flags = if (sendEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                            aEnc.queueInputBuffer(inIndex, 0, 0, ptsUs, flags)
+                            aEnc.queueInputBuffer(inIndex, 0, 0, chunkPtsUs, flags)
                             if (sendEos) eosQueued = true
                             break
                         }
@@ -716,10 +846,31 @@ class ExportEngine(private val context: Context) {
                 }
             }
 
-            // Step 6: Render frame-by-frame loop with lockstep audio blocks
+            // Step 6: Render frame-by-frame loop with lockstep audio blocks and adaptive thermal/RAM pacing
+            val isHighResExport = minOf(width, height) >= 1440
+            var lastPacingCheckMs = SystemClock.uptimeMillis()
+            var currentPacing = ExportDevicePolicy.evaluatePacing(
+                profile = profile,
+                signals = initialSignals,
+                isHardwareEncoder = choice.hardware,
+                isHighRes = isHighResExport
+            )
+
             for (i in 0 until totalFrames) {
                 if (isCancelled.get()) {
                     throw CancellationException("Export cancelled by user")
+                }
+
+                val nowUptimeMs = SystemClock.uptimeMillis()
+                if (i > 0 && nowUptimeMs - lastPacingCheckMs >= 2500L) {
+                    lastPacingCheckMs = nowUptimeMs
+                    val signals = readRuntimeSignals(thermalMonitor)
+                    currentPacing = ExportDevicePolicy.evaluatePacing(
+                        profile = profile,
+                        signals = signals,
+                        isHardwareEncoder = choice.hardware,
+                        isHighRes = isHighResExport
+                    )
                 }
 
                 // 6a. Render corresponding synchronous audio block (reusing buffers to avoid GC churn)
@@ -737,7 +888,7 @@ class ExportEngine(private val context: Context) {
                     if (reusablePcmBytes.size < neededBytes) {
                         reusablePcmBytes = ByteArray(neededBytes)
                     }
-                    audioContributor.renderSynchronous(startAudioFrame, audioFramesCount, reusablePcmFloats)
+                    audioContrib.renderSynchronous(startAudioFrame, audioFramesCount, reusablePcmFloats)
 
                     var bIdx = 0
                     for (f in 0 until neededFloats) {
@@ -756,23 +907,28 @@ class ExportEngine(private val context: Context) {
                 val legacyClipA = PreviewRenderer.toLegacyClip(clipA)
 
                 gateA.arm()
-                val renderedA: Boolean
+                var renderedA: Boolean
                 if (currentAIndex != res.clipAIndex || frameSourceA == null) {
                     frameSourceA?.release(synchronous = true)
                     frameSourceA = FrameSource(legacyClipA, stA).apply {
                         prepare()
                     }
                     currentAIndex = res.clipAIndex
-                    renderedA = frameSourceA!!.seekTo(res.sourceUsA, fastKeyframeOnly = false, isExport = true)
+                    renderedA = frameSourceA!!.seekTo(res.sourceUsA, fastKeyframeOnly = false, isExport = true, exportFps = fps)
+                    if (!renderedA && frameSourceA?.currentPtsUs == -1L && res.sourceUsA > 0L) {
+                        gateA.arm()
+                        renderedA = frameSourceA!!.seekTo(0L, fastKeyframeOnly = false, isExport = true, exportFps = fps)
+                    }
                 } else {
-                    renderedA = frameSourceA!!.frameAtExport(res.sourceUsA)
+                    renderedA = frameSourceA!!.frameAtExport(res.sourceUsA, exportFps = fps)
                 }
 
                 if (renderedA) {
-                    var ok = gateA.await(2500L)
+                    val gateTimeoutMs = currentPacing.frameGateTimeoutMs
+                    var ok = gateA.await(gateTimeoutMs)
                     if (!ok && !isCancelled.get()) {
                         timeoutsA++
-                        ok = gateA.await(2500L)
+                        ok = gateA.await(gateTimeoutMs)
                     }
                     if (isCancelled.get()) {
                         throw CancellationException("Export cancelled by user")
@@ -794,13 +950,13 @@ class ExportEngine(private val context: Context) {
                 }
 
                 val aScreen = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
-                val transformA = PreviewRenderer.getClipTransform(clipA.id)
+                val transformA = renderState.getClipTransform(clipA.id)
                 PreviewRenderer.computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 System.arraycopy(rawMatA, 0, matA, 0, 16)
                 PreviewRenderer.calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
                 PreviewRenderer.computeBgNormMatrix(bgNormMat, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 Matrix.multiplyMM(bgMatA, 0, rawMatA, 0, bgNormMat, 0)
-                val bgA = PreviewRenderer.getClipBackground(clipA.id)
+                val bgA = renderState.getClipBackground(clipA.id)
                 var bgModeA = PreviewRenderer.packBackground(bgA, bgParamsA)
                 val videoAspectA = PreviewRenderer.computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
                 if (bgModeA == 0 && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
@@ -817,29 +973,34 @@ class ExportEngine(private val context: Context) {
                 val isTransition = res.isTransition && res.clipBIndex >= 0
                 var bgB = ClipBackground.DEFAULT
                 var bgModeB = 0
-                var opacityB = 1.0f
+                var opacityB = 0.0f
 
                 if (isTransition) {
                     val clipB = snapshot.project.clips[res.clipBIndex]
                     val legacyClipB = PreviewRenderer.toLegacyClip(clipB)
                     gateB.arm()
-                    val renderedB: Boolean
+                    var renderedB: Boolean
                     if (currentBIndex != res.clipBIndex || frameSourceB == null) {
                         frameSourceB?.release(synchronous = true)
                         frameSourceB = FrameSource(legacyClipB, stB).apply {
                             prepare()
                         }
                         currentBIndex = res.clipBIndex
-                        renderedB = frameSourceB!!.seekTo(res.sourceUsB, fastKeyframeOnly = false, isExport = true)
+                        renderedB = frameSourceB!!.seekTo(res.sourceUsB, fastKeyframeOnly = false, isExport = true, exportFps = fps)
+                        if (!renderedB && frameSourceB?.currentPtsUs == -1L && res.sourceUsB > 0L) {
+                            gateB.arm()
+                            renderedB = frameSourceB!!.seekTo(0L, fastKeyframeOnly = false, isExport = true, exportFps = fps)
+                        }
                     } else {
-                        renderedB = frameSourceB!!.frameAtExport(res.sourceUsB)
+                        renderedB = frameSourceB!!.frameAtExport(res.sourceUsB, exportFps = fps)
                     }
 
                     if (renderedB) {
-                        var ok = gateB.await(2500L)
+                        val gateTimeoutMs = currentPacing.frameGateTimeoutMs
+                        var ok = gateB.await(gateTimeoutMs)
                         if (!ok && !isCancelled.get()) {
                             timeoutsB++
-                            ok = gateB.await(2500L)
+                            ok = gateB.await(gateTimeoutMs)
                         }
                         if (isCancelled.get()) {
                             throw CancellationException("Export cancelled by user")
@@ -860,14 +1021,14 @@ class ExportEngine(private val context: Context) {
                         duplicatesB++
                     }
 
-                    val transformB = PreviewRenderer.getClipTransform(clipB.id)
+                    val transformB = renderState.getClipTransform(clipB.id)
                     opacityB = transformB.opacity
                     PreviewRenderer.computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     System.arraycopy(rawMatB, 0, matB, 0, 16)
                     PreviewRenderer.calculateClipCrop(clipB.displayWidth, clipB.displayHeight, transformB, cropB)
                     PreviewRenderer.computeBgNormMatrix(bgNormMat, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     Matrix.multiplyMM(bgMatB, 0, rawMatB, 0, bgNormMat, 0)
-                    bgB = PreviewRenderer.getClipBackground(clipB.id)
+                    bgB = renderState.getClipBackground(clipB.id)
                     bgModeB = PreviewRenderer.packBackground(bgB, bgParamsB)
                     val videoAspectB = PreviewRenderer.computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
                     if (bgModeB == 0 && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
@@ -891,29 +1052,29 @@ class ExportEngine(private val context: Context) {
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-                val adjustA = PreviewRenderer.getClipColorAdjust(clipA.id)
+                val adjustA = renderState.getClipColorAdjust(clipA.id)
                 PreviewRenderer.packAdjust(adjustA, adjA0, adjA1, adjA2)
 
                 if (isTransition) {
                     val clipB = snapshot.project.clips[res.clipBIndex]
-                    val adjustB = PreviewRenderer.getClipColorAdjust(clipB.id)
+                    val adjustB = renderState.getClipColorAdjust(clipB.id)
                     PreviewRenderer.packAdjust(adjustB, adjB0, adjB1, adjB2)
                 } else {
                     PreviewRenderer.packAdjust(ClipColorAdjust.DEFAULT, adjB0, adjB1, adjB2)
                 }
 
-                val jt = if (isTransition) PreviewRenderer.getJunctionTransitionType(res.clipAIndex) else 0
-                val glTransType = if (jt > 0) jt else when (res.transitionType) {
+                val jt = if (isTransition) renderState.getJunctionTransitionType(res.clipAIndex) else 0
+                val glTransType = if (!isTransition) 0 else if (jt > 0) jt else when (res.transitionType) {
                     TransitionType.SLIDE -> 4
                     TransitionType.CIRCLE -> 8
                     TransitionType.ZOOM -> 6
                     TransitionType.FADE -> 1
                     else -> 0
                 }
-                drawSpec.type = res.transitionType
+                drawSpec.type = if (isTransition) res.transitionType else TransitionType.NONE
                 drawSpec.swapTextures = false
                 drawSpec.transitionType = glTransType
-                drawSpec.easedP = res.easedP
+                drawSpec.easedP = if (isTransition) res.easedP else 0.0f
                 drawSpec.matA = matA
                 drawSpec.matB = matB
                 drawSpec.cropA = cropA
@@ -940,9 +1101,7 @@ class ExportEngine(private val context: Context) {
                 val timeSec = (res.tUs.toDouble() / 1_000_000.0).toFloat()
                 val resolvedFilter = PreviewRenderer.resolveFilterAndEffectState(
                     clip = clipA,
-                    liveOverride = if (PreviewRenderer.liveFilterOverrides.isNotEmpty()) {
-                        PreviewRenderer.liveFilterOverrides[clipA.id]
-                    } else null,
+                    liveOverride = renderState.getLiveFilterOverride(clipA.id),
                     plan = exportPlan,
                     tUs = res.tUs,
                     activeLayerSet = activeLayerSet
@@ -980,12 +1139,18 @@ class ExportEngine(private val context: Context) {
                     Matrix.multiplyMM(matA, 0, rawMatA, 0, fgNormMatA, 0)
                 }
 
-                // Overlay compositor hook: render active overlay layers for this timestamp
+                // Overlay compositor hook: explicitly resolve active overlay layers and isolate per-layer failures
+                if (exportPlan.segments.isNotEmpty()) {
+                    exportPlan.resolveAt(res.tUs, activeLayerSet)
+                } else {
+                    activeLayerSet.reset()
+                }
                 if (exportPlan.segments.isNotEmpty() && activeLayerSet.visualCount > 0) {
                     val safeVisualCount = activeLayerSet.visualCount.coerceAtMost(activeLayerSet.activeVisualIndices.size)
                     for (v in 0 until safeVisualCount) {
-                            val itemIndex = activeLayerSet.activeVisualIndices[v]
-                            val item = exportPlan.items.getOrNull(itemIndex) ?: continue
+                        val itemIndex = activeLayerSet.activeVisualIndices[v]
+                        val item = exportPlan.items.getOrNull(itemIndex) ?: continue
+                        try {
                             val effTransform = animEvaluator.evaluate(item, res.tUs)
                             if (effTransform.opacity <= 0.001f) continue
 
@@ -1015,32 +1180,40 @@ class ExportEngine(private val context: Context) {
                                 )
                             } else {
                                 otc.getOrBakeTexture(item)
-                            } ?: continue
-                            if (cached.texId > 0) {
-                                rnd.drawOverlayQuad(
-                                    texId = cached.texId,
-                                    texWidth = cached.width,
-                                    texHeight = cached.height,
-                                    transform = effTransform,
-                                    opacity = effTransform.opacity,
-                                    displayWidth = width,
-                                    displayHeight = height,
-                                    cropLeft = item.cropLeft,
-                                    cropTop = item.cropTop,
-                                    cropRight = item.cropRight,
-                                    cropBottom = item.cropBottom,
-                                    maskType = item.maskType,
-                                    maskFeather = item.maskFeather,
-                                    maskInvert = item.maskInvert,
-                                    chromaEnabled = item.chromaEnabled,
-                                    chromaColorArgb = item.chromaColorArgb,
-                                    chromaThreshold = item.chromaThreshold,
-                                    chromaBlend = item.chromaBlend,
-                                    adjustBrightness = item.adjustBrightness,
-                                    adjustContrast = item.adjustContrast,
-                                    adjustSaturation = item.adjustSaturation
-                                )
                             }
+                            if (cached == null || cached.texId <= 0) {
+                                skippedOverlays++
+                                continue
+                            }
+                            rnd.drawOverlayQuad(
+                                texId = cached.texId,
+                                texWidth = cached.width,
+                                texHeight = cached.height,
+                                transform = effTransform,
+                                opacity = effTransform.opacity,
+                                displayWidth = width,
+                                displayHeight = height,
+                                cropLeft = item.cropLeft,
+                                cropTop = item.cropTop,
+                                cropRight = item.cropRight,
+                                cropBottom = item.cropBottom,
+                                maskType = item.maskType,
+                                maskFeather = item.maskFeather,
+                                maskInvert = item.maskInvert,
+                                chromaEnabled = item.chromaEnabled,
+                                chromaColorArgb = item.chromaColorArgb,
+                                chromaThreshold = item.chromaThreshold,
+                                chromaBlend = item.chromaBlend,
+                                adjustBrightness = item.adjustBrightness,
+                                adjustContrast = item.adjustContrast,
+                                adjustSaturation = item.adjustSaturation
+                            )
+                        } catch (e: Throwable) {
+                            skippedOverlays++
+                            GLES30.glDisable(GLES30.GL_BLEND)
+                            GLES30.glViewport(0, 0, width, height)
+                            Log.w("EXPORT", "Skipped overlay item ${item.id} (${item.type}) at frame $i: ${e.message}")
+                        }
                     }
                 }
 
@@ -1054,6 +1227,28 @@ class ExportEngine(private val context: Context) {
                 EGL14.eglSwapBuffers(display, surf)
 
                 drainVideo(false)
+
+                if (!muxerStarted && pendingSamplesBytes > runtimePlan.maxPendingMuxerBytes) {
+                    drainAudio(false)
+                    drainVideo(false)
+                }
+
+                if (currentPacing.shouldTrimCaches ||
+                    (i > 0 && i % runtimePlan.periodicTrimIntervalFrames == 0)
+                ) {
+                    try {
+                        otc.pruneToBudget()
+                    } catch (_: Throwable) {}
+                }
+                if (currentPacing.shouldFlushGpu) {
+                    try {
+                        GLES30.glFinish()
+                    } catch (_: Throwable) {}
+                }
+                if (currentPacing.delayMs > 0L) {
+                    delay(currentPacing.delayMs)
+                }
+
                 onProgress((i + 1).toFloat() / totalFrames.toFloat())
             }
 
@@ -1081,6 +1276,7 @@ class ExportEngine(private val context: Context) {
                 timeoutsB = timeoutsB,
                 duplicatesA = duplicatesA,
                 duplicatesB = duplicatesB,
+                skippedOverlays = skippedOverlays,
                 elapsedMs = elapsedMs,
                 avgFps = avgFps
             )
@@ -1090,7 +1286,7 @@ class ExportEngine(private val context: Context) {
                 try {
                     Log.d(
                         "EXPORTSTAT",
-                        "Export completed: totalFrames=$totalFrames, timeoutsA=$timeoutsA, timeoutsB=$timeoutsB, duplicatesA=$duplicatesA, duplicatesB=$duplicatesB, elapsedMs=${elapsedMs}ms, avgFps=${String.format(Locale.US, "%.2f", avgFps)}"
+                        "Export completed: totalFrames=$totalFrames, timeoutsA=$timeoutsA, timeoutsB=$timeoutsB, duplicatesA=$duplicatesA, duplicatesB=$duplicatesB, skippedOverlays=$skippedOverlays, elapsedMs=${elapsedMs}ms, avgFps=${String.format(Locale.US, "%.2f", avgFps)}"
                     )
                 } catch (_: Throwable) {}
             }
@@ -1105,7 +1301,7 @@ class ExportEngine(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/FlowCut")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/FlowCut")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
                 put(MediaStore.Video.Media.DURATION, totalDurationMs)
                 put(MediaStore.Video.Media.WIDTH, width)
@@ -1119,7 +1315,7 @@ class ExportEngine(private val context: Context) {
             try {
                 contentResolver.openOutputStream(uri, "w")?.use { out ->
                     tempFile.inputStream().use { input ->
-                        input.copyTo(out, bufferSize = 65536)
+                        input.copyTo(out, bufferSize = runtimePlan.copyBufferSizeBytes)
                     }
                     out.flush()
                 } ?: error("Failed to open output stream to MediaStore URI")
@@ -1153,14 +1349,18 @@ class ExportEngine(private val context: Context) {
             }
 
         } finally {
-            try {
-                ClipAudioContributor.syncAudioOverlays(previousAudioOverlays)
-            } catch (_: Exception) {}
+            previousThreadPriority?.let { prevPrio ->
+                try {
+                    Process.setThreadPriority(prevPrio)
+                } catch (_: Throwable) {}
+            }
+            try { thermalMonitor?.stop() } catch (_: Exception) {}
+            try { thermalExec?.shutdownNow() } catch (_: Exception) {}
             try {
                 PreviewRenderer.setCanvasAspectRatio(prevCanvasAspect)
                 TransitionRenderer.canvasAspect = prevCanvasAspect
             } catch (_: Exception) {}
-            try { audioContributor.release() } catch (_: Exception) {}
+            try { audioContributor?.release() } catch (_: Exception) {}
             try { frameSourceA?.release(synchronous = true) } catch (_: Exception) {}
             try { frameSourceB?.release(synchronous = true) } catch (_: Exception) {}
             try { surfaceTextureA?.setOnFrameAvailableListener(null) } catch (_: Exception) {}

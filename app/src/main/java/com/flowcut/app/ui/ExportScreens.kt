@@ -1,9 +1,7 @@
 package com.flowcut.app.ui
 
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,24 +21,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,8 +46,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -69,9 +63,11 @@ import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
 import com.flowcut.app.engine.export.Quality
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.ui.exportanim.LithographyExportBridge
+import com.flowcut.app.ui.exportanim.LithographyExportCanvas
+import com.flowcut.app.ui.exportanim.LithographyStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -434,33 +430,60 @@ fun ExportScreen(
         handleBackOrCancel()
     }
 
-    // Cover Thumbnail from first video clip
-    var coverBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    // Load the user's real edited video preview frame off the main thread
+    var editedPreviewBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(uiState.project.clips) {
-        val firstClipPath = uiState.project.clips.firstOrNull()?.path
-        if (firstClipPath != null) {
-            withContext(Dispatchers.IO) {
-                try {
-                    val file = File(firstClipPath)
-                    val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        android.media.ThumbnailUtils.createVideoThumbnail(file, android.util.Size(540, 960), null)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        android.media.ThumbnailUtils.createVideoThumbnail(firstClipPath, android.provider.MediaStore.Video.Thumbnails.MINI_KIND)
-                    }
-                    coverBitmap = bmp
-                } catch (_: Exception) {}
+        val firstClip = uiState.project.clips.firstOrNull()
+        if (firstClip != null) {
+            val loaded = withContext(Dispatchers.IO) {
+                LithographyExportBridge.loadEditedPreviewFrame(firstClip, targetMaxDim = 360)
             }
+            val previous = editedPreviewBitmap
+            editedPreviewBitmap = loaded
+            if (previous != null && previous !== loaded && !previous.isRecycled) {
+                previous.recycle()
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            editedPreviewBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            editedPreviewBitmap = null
         }
     }
 
     val state = uiState.exportState
-    val progress = if (state is ExportState.Exporting) state.progress.coerceIn(0f, 1f) else 0f
-    val titleText = when (state) {
-        is ExportState.Exporting -> "Exporting Video"
-        is ExportState.Done -> "Export Complete"
-        is ExportState.Failed -> if (uiState.exportErrorMessage?.contains("background", ignoreCase = true) == true) "Export Cancelled" else "Export Failed"
-        else -> "Export"
+    val lithographyStatus = remember(state, uiState.exportErrorMessage) {
+        LithographyExportBridge.mapExportStateToStatus(state, uiState.exportErrorMessage)
+    }
+
+    // Preserve the exact real progress reached if export is cancelled or fails midway
+    var lastRealProgress by remember { mutableFloatStateOf(0f) }
+    val realProgress = when (state) {
+        is ExportState.Exporting -> {
+            val p = state.progress.coerceIn(0f, 1f)
+            lastRealProgress = p
+            p
+        }
+        is ExportState.Done -> {
+            lastRealProgress = 1f
+            1f
+        }
+        is ExportState.Failed -> lastRealProgress
+        is ExportState.Ready -> {
+            lastRealProgress = 0f
+            0f
+        }
+    }
+
+    val titleText = when (lithographyStatus) {
+        LithographyStatus.SCANNING -> "Exporting Video"
+        LithographyStatus.COMPLETED -> "Export Complete"
+        LithographyStatus.CANCELLED -> "Export Cancelled"
+        LithographyStatus.ERROR -> "Export Failed"
+        LithographyStatus.IDLE -> "Export"
     }
 
     val targetBitrate = if (uiState.exportBitrateBps > 0) {
@@ -484,7 +507,7 @@ fun ExportScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 16.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -516,109 +539,24 @@ fun ExportScreen(
                 )
             }
 
-            // 2. Center Visual Section: Thumbnail Card + Progress Indicator + Settings Badge
+            // 2. Center Hero Stage: Custom Futuristic Photolithography Wafer Export Animation
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
             ) {
-                val frameAspect = if (aspectRatioMode.aspect > 0f) aspectRatioMode.aspect else (9f / 16f)
-                val cardHeight = 260.dp
-                val cardWidth = (cardHeight * frameAspect).coerceIn(150.dp, 300.dp)
-
-                Box(
+                LithographyExportCanvas(
+                    progress = realProgress,
+                    status = lithographyStatus,
+                    sourceFrame = editedPreviewBitmap,
                     modifier = Modifier
-                        .size(width = cardWidth, height = cardHeight)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF161822))
-                        .border(
-                            BorderStroke(1.5.dp, if (state is ExportState.Exporting) PINK_RED_ACCENT else Color(0xFF262833)),
-                            RoundedCornerShape(16.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (coverBitmap != null) {
-                        Image(
-                            bitmap = coverBitmap!!.asImageBitmap(),
-                            contentDescription = "Project Cover",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                        .fillMaxWidth()
+                        .aspectRatio(1.06f)
+                )
 
-                    // Overlay based on state
-                    when (state) {
-                        is ExportState.Exporting -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.55f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.size(88.dp),
-                                    color = PINK_RED_ACCENT,
-                                    trackColor = PINK_RED_ACCENT.copy(alpha = 0.25f),
-                                    strokeWidth = 6.dp
-                                )
-                                Text(
-                                    text = "${(progress * 100f).toInt()}%",
-                                    color = Color.White,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                        is ExportState.Done -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.45f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .background(Color(0xFF34C759).copy(alpha = 0.2f), CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CheckCircle,
-                                        contentDescription = "Export Complete",
-                                        tint = Color(0xFF34C759),
-                                        modifier = Modifier.size(52.dp)
-                                    )
-                                }
-                            }
-                        }
-                        is ExportState.Failed -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.60f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .background(Color(0xFFFF453A).copy(alpha = 0.2f), CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = "Export Failed",
-                                        tint = Color(0xFFFF453A),
-                                        modifier = Modifier.size(48.dp)
-                                    )
-                                }
-                            }
-                        }
-                        else -> {}
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
                 // Settings badge
                 Box(
@@ -664,23 +602,14 @@ fun ExportScreen(
             ) {
                 when (state) {
                     is ExportState.Exporting -> {
-                        FlowCutGradientProgressBar(
-                            progress = progress,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp),
-                            trackColor = Color(0xFF262833),
-                            shape = RoundedCornerShape(3.dp)
-                        )
-
                         Text(
                             text = "Please don't lock the screen or switch apps",
-                            color = Color.White.copy(alpha = 0.55f),
+                            color = Color.White.copy(alpha = 0.58f),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
 
                         OutlinedButton(
                             onClick = { handleBackOrCancel() },
@@ -755,7 +684,7 @@ fun ExportScreen(
 
                     is ExportState.Failed -> {
                         Text(
-                            text = if (uiState.exportErrorMessage?.contains("background", ignoreCase = true) == true) "Export Cancelled" else "Export Failed",
+                            text = if (lithographyStatus == LithographyStatus.CANCELLED) "Export Cancelled" else "Export Failed",
                             color = Color.White,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold

@@ -7,7 +7,9 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.engine.ExportEngine
+import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.perf.DeviceProfileProbe
 import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.shared.ExportState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +35,8 @@ private fun buildLegacySpec(width: Int, height: Int, fps: Int): OutputSpec {
 data class ExportRequest(
     val snapshot: TimelineSnapshot,
     val spec: OutputSpec,
-    val explicitBitrateBps: Int? = null
+    val explicitBitrateBps: Int? = null,
+    val renderState: ExportRenderState = ExportRenderState.captureFromRenderStateStore()
 ) {
     val width: Int get() = spec.size().w
     val height: Int get() = spec.size().h
@@ -213,6 +216,11 @@ object ExportCoordinator {
         guard.resetFailures(request.spec.key())
         guard.resetFailures(request.spec.copy(codec = altCodec).key())
 
+        val deviceProfile = try {
+            DeviceProfileProbe(context).probe()
+        } catch (_: Throwable) {
+            null
+        }
         val attempts = buildAttemptPlan(request.spec) { specKey -> guard.isExcluded(specKey) }
 
         PreviewRenderer.releaseActiveDecoders()
@@ -220,6 +228,7 @@ object ExportCoordinator {
         activeEngine.set(engine)
 
         var lastError: Throwable? = null
+        var oomPixelAreaCeiling = Long.MAX_VALUE
         try {
             for ((attemptIndex, attempt) in attempts.withIndex()) {
                 if (isCancelRequested) {
@@ -227,6 +236,16 @@ object ExportCoordinator {
                 }
 
                 val candidateSpec = attempt.spec
+                val candidateSize = candidateSpec.size()
+                val candidatePixelArea = candidateSize.w.toLong() * candidateSize.h.toLong()
+                if (candidatePixelArea >= oomPixelAreaCeiling) {
+                    Log.w(
+                        "EXPORT",
+                        "Skipping attempt $attemptIndex (${candidateSpec.key()}): pixel area $candidatePixelArea >= OOM ceiling $oomPixelAreaCeiling"
+                    )
+                    continue
+                }
+
                 if (attempt.isStepDown) {
                     val notice = "Export adjusted to ${candidateSpec.shortSide}p ${candidateSpec.fps}fps (${candidateSpec.codec})"
                     fallbackNotice = notice
@@ -243,6 +262,8 @@ object ExportCoordinator {
                         spec = candidateSpec,
                         explicitBitrateBps = if (candidateSpec == request.spec) request.explicitBitrateBps else null,
                         allowSoftware = attempt.allowSoftware,
+                        renderState = request.renderState,
+                        deviceProfile = deviceProfile,
                         onEncoderSelected = { choice ->
                             if (!attempt.isStepDown && !choice.hardware) {
                                 fallbackNotice = "Using software encoder (may take longer)"
@@ -268,10 +289,27 @@ object ExportCoordinator {
                     if (isCancelled) {
                         throw e
                     }
-                    Log.w(
-                        "EXPORT",
-                        "Attempt $attemptIndex (${candidateSpec.key()}, allowSoftware=${attempt.allowSoftware}) failed: ${e.message}. Trying next option."
-                    )
+                    when (ExportDevicePolicy.classifyFailureAction(e)) {
+                        FailureRecoveryAction.ABORT_IMMEDIATELY -> {
+                            Log.w("EXPORT", "Attempt $attemptIndex failed with non-recoverable error: ${e.message}. Aborting.")
+                            throw e
+                        }
+                        FailureRecoveryAction.OOM_STEP_DOWN -> {
+                            oomPixelAreaCeiling = minOf(oomPixelAreaCeiling, candidatePixelArea)
+                            fallbackNotice = "Low memory detected — stepping down resolution"
+                            Log.w(
+                                "EXPORT",
+                                "Attempt $attemptIndex (${candidateSpec.key()}) hit OutOfMemoryError; lowering pixel area ceiling to <$oomPixelAreaCeiling"
+                            )
+                            try { System.gc() } catch (_: Throwable) {}
+                        }
+                        FailureRecoveryAction.TRY_NEXT_CANDIDATE -> {
+                            Log.w(
+                                "EXPORT",
+                                "Attempt $attemptIndex (${candidateSpec.key()}, allowSoftware=${attempt.allowSoftware}) failed: ${e.message}. Trying next option."
+                            )
+                        }
+                    }
                     lastError = e
                 }
             }
