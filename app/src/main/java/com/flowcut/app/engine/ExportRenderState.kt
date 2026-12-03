@@ -210,8 +210,28 @@ object ExportDecodePolicy {
     }
 
     /**
+     * Computes a quantized high-resolution bake scale for TEXT overlays so corners, strokes,
+     * and glyphs stay razor-sharp even at maximum zoom in Preview without per-frame re-baking.
+     */
+    fun resolveTextZoomBakeScale(
+        baseBakeScale: Float,
+        displayScale: Float
+    ): Float {
+        val safeBase = baseBakeScale.coerceIn(1.0f, 6.0f)
+        val clampedZoom = displayScale.coerceIn(0.1f, 10.0f)
+        val zoomTier = when {
+            clampedZoom <= 1.0f -> 2.0f
+            clampedZoom <= 1.75f -> 3.0f
+            clampedZoom <= 2.75f -> 4.0f
+            clampedZoom <= 4.0f -> 5.0f
+            else -> 6.0f
+        }
+        return maxOf(safeBase, zoomTier).coerceIn(1.0f, 6.0f)
+    }
+
+    /**
      * Computes a safe effective bake scale for text textures so that high-resolution exports
-     * (e.g. 2K / 4K with bakeScale = 2.0f) NEVER clamp bmpW or bmpH asymmetrically against
+     * and max-zoom text previews NEVER clamp bmpW or bmpH asymmetrically against
      * [maxTexDim], guaranteeing identical line wrapping and aspect ratio between Preview and Export.
      */
     fun resolveSafeTextBakeScale(
@@ -220,7 +240,7 @@ object ExportDecodePolicy {
         unscaledBmpH: Int,
         maxTexDim: Int
     ): Float {
-        val clampedReq = requestedBakeScale.coerceIn(1.0f, 2.5f)
+        val clampedReq = requestedBakeScale.coerceIn(1.0f, 6.0f)
         if (clampedReq <= 1.0f || maxTexDim <= 0) return 1.0f
         val safeMaxDim = (maxTexDim - 4).coerceAtLeast(256).toFloat()
         val maxUnscaledDim = maxOf(unscaledBmpW, unscaledBmpH).coerceAtLeast(1).toFloat()

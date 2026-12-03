@@ -133,10 +133,25 @@ class OverlayTextureCache(
      */
     var onFrameReady: (() -> Unit)? = null
 
+    private fun resolveEffectiveRequestedTextScale(item: OverlayItem): Float {
+        var maxDisplayScale = item.transform.scale
+        val kfs = item.keyframes
+        for (i in kfs.indices) {
+            val s = kfs[i].scale
+            if (s > maxDisplayScale) maxDisplayScale = s
+        }
+        return ExportDecodePolicy.resolveTextZoomBakeScale(
+            baseBakeScale = bakeScale,
+            displayScale = maxDisplayScale
+        )
+    }
+
     /**
      * Computes deterministic content hash for an overlay item.
-     * Scale, Pan, Rotation, and Opacity transforms are strictly excluded so dynamic
-     * 60fps animations and preview drags never trigger unnecessary texture re-baking!
+     * Pan, Rotation, and Opacity transforms are excluded so dynamic 60fps animations and
+     * preview drags never trigger unnecessary texture re-baking.
+     * For TEXT layers, a quantized display-scale tier is included so zooming text up to
+     * maximum zoom automatically re-bakes a razor-sharp high-resolution texture.
      */
     fun computeContentHash(item: OverlayItem): Int {
         var h = item.type.ordinal
@@ -162,7 +177,12 @@ class OverlayTextureCache(
         h = 31 * h + if (item.isUnderline) 1 else 0
         h = 31 * h + if (item.isUppercase) 1 else 0
         h = 31 * h + if (item.type == LayerType.TEXT) item.intrinsicWidth else 0
-        h = 31 * h + (bakeScale.coerceIn(1.0f, 2.5f) * 100).toInt()
+        val effectiveScaleKey = if (item.type == LayerType.TEXT) {
+            (resolveEffectiveRequestedTextScale(item) * 100f).toInt()
+        } else {
+            (bakeScale.coerceIn(1.0f, 2.5f) * 100f).toInt()
+        }
+        h = 31 * h + effectiveScaleKey
         return h
     }
 
@@ -207,12 +227,20 @@ class OverlayTextureCache(
         }
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        val useMipmaps = item.type == LayerType.TEXT
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            if (useMipmaps) GLES20.GL_LINEAR_MIPMAP_LINEAR else GLES20.GL_LINEAR
+        )
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        if (useMipmaps) {
+            GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+        }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
         // Immediately recycle the temporary CPU bitmap after GPU upload
@@ -296,7 +324,7 @@ class OverlayTextureCache(
         val rawText = if (item.isUppercase) displayText.uppercase() else displayText
         if (rawText.isEmpty()) return null
 
-        val requestedScale = bakeScale.coerceIn(1.0f, 2.5f)
+        val requestedScale = resolveEffectiveRequestedTextScale(item)
         val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
         val alignment = when (item.textAlign) {
             0 -> Layout.Alignment.ALIGN_NORMAL
@@ -307,7 +335,7 @@ class OverlayTextureCache(
         val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
 
         fun buildAtScale(scale: Float): BuiltTextLayout {
-            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG).apply {
                 color = fillColor
                 textSize = 68f * scale
                 this.typeface = typeface
@@ -593,7 +621,7 @@ class OverlayTextureCache(
             val borderA = (item.borderAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
             val borderColor = (item.borderColorArgb and 0x00FFFFFF) or (borderA shl 24)
             val dynamicStrokeWidth = (item.borderAlpha.coerceIn(0f, 1f) * 20f).coerceAtLeast(1.5f) * effScale
-            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG).apply {
                 color = borderColor
                 textSize = textPaint.textSize
                 this.typeface = textPaint.typeface
@@ -617,7 +645,7 @@ class OverlayTextureCache(
             strokeLayout.draw(canvas)
             canvas.restore()
         } else if (item.bgStyle == 0 && item.labelAlpha <= 0.01f && item.shadowAlpha <= 0.01f) {
-            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG).apply {
                 color = 0xEE000000.toInt()
                 textSize = textPaint.textSize
                 this.typeface = textPaint.typeface

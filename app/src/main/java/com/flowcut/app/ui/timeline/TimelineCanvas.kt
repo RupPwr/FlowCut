@@ -463,7 +463,13 @@ fun TimelineCanvas(
     val draggedOverlayId = remember { mutableStateOf<String?>(null) }
     val draggedKeyframeItemId = remember { mutableStateOf<String?>(null) }
     val draggedKeyframeOffsetUs = remember { mutableStateOf<Long?>(null) }
-    val draggedGlowStroke = remember(density) { Stroke(width = 2.5f * density) }
+    val activeSnapGuideUs = remember { mutableLongStateOf(Long.MIN_VALUE) }
+    val dragDimScrimColor = remember { Color(0x99141414) }
+    val dragMainTrackDimScrimColor = remember { Color(0x8A141414) }
+    val dragHighlightSheenColor = remember { Color(0x28FFFFFF) }
+    val snapGuideColor = remember { Color(0xB8FFFFFF) }
+    val snapGuideStrokeWidth = remember(density) { 1f * density }
+    val pipDragDimAlpha = 0.36f
 
     // Pre-allocated styling constants (Rule R10)
     val rulerHeightPx = remember(density) { TimelineHitTester.RULER_TOP_HEIGHT_DP * density }
@@ -1162,10 +1168,19 @@ fun TimelineCanvas(
                     var currentPinEndUs = initialPinEndUs
                     var isPinDragging = false
 
-                    // Mode B: Long-Press Drag-and-Drop candidate on PIP / Audio bars
+                    // Mode B: Long-Press Drag-and-Drop candidate on PIP / Audio bars (Row D) or active upper overlay bar (Row B)
                     val isPipGroup = focus is TimelineFocusState.S1_PIP_GROUP || focus is TimelineFocusState.S2_PIP_ITEM
                     val isAudioGroup = focus is TimelineFocusState.S5_AUDIO_GROUP || focus is TimelineFocusState.S6_AUDIO_ITEM
+                    val rowBBarCandidateItem: OverlayItem? = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate && !isKeyframeCandidate && !isPinCandidate &&
+                        isUpperPinSelOnDown && selectedOverlayId != null && down.position.y in rowBTopPx..rowBBottomPx) {
+                        val selItem = currentOverlayItems.firstOrNull { it.id == selectedOverlayId }
+                        if (selItem != null) {
+                            val downTimeUs = zoomState.xToTimeUs(down.position.x, playhead.timeUs, halfWidthPxOnDown, density)
+                            if (downTimeUs in selItem.startUs..selItem.endUs) selItem else null
+                        } else null
+                    } else null
                     val barCandidateItem: OverlayItem? = if (!currentIsLoaderActive && !isTrimCandidate && !isOverlayTrimCandidate && !isKeyframeCandidate && !isPinCandidate &&
+                        rowBBarCandidateItem == null &&
                         (isPipGroup || isAudioGroup) && down.position.y in rowDTopPx..lower4RowsBottomPx) {
                         val lane = ((down.position.y - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                         val downTimeUs = zoomState.xToTimeUs(down.position.x, playhead.timeUs, halfWidthPxOnDown, density)
@@ -1174,6 +1189,16 @@ fun TimelineCanvas(
                             it.trackGroup() == groupType && it.laneIndex.coerceIn(0, 3) == lane && downTimeUs in it.startUs..it.endUs
                         }
                     } else null
+
+                    val isRowBBarCandidate = rowBBarCandidateItem != null
+                    val initialRowBStartUs = rowBBarCandidateItem?.startUs ?: 0L
+                    val initialRowBEndUs = rowBBarCandidateItem?.endUs ?: 0L
+                    val initialRowBLane = rowBBarCandidateItem?.laneIndex ?: 0
+                    val rowBDurationUs = rowBBarCandidateItem?.durationUs ?: 0L
+                    val rowBMaxStartUs = (totalTimelineUsOnDown - rowBDurationUs).coerceAtLeast(0L)
+                    var currentRowBStartUs = initialRowBStartUs
+                    var currentRowBEndUs = initialRowBEndUs
+                    var isRowBBarDragging = false
 
                     val isBarCandidate = barCandidateItem != null
                     val initialBarStartUs = barCandidateItem?.startUs ?: 0L
@@ -1265,12 +1290,99 @@ fun TimelineCanvas(
                     var scrollRemainderUs = 0.0
                     var hasShownDurationToast = false
 
+                    val snapThresholdUs = TimelineSnapMath.computeThresholdUs(pxPerUsAtStart, density)
+                    val initialMainClipStartUs = if (isTrimCandidate && selectedClipIndex in 0 until snapshotOnDown.main.n) {
+                        msToUs(snapshotOnDown.main.startMs[selectedClipIndex])
+                    } else 0L
+                    val initialMainClipEndUs = if (isTrimCandidate && selectedClipIndex in 0 until snapshotOnDown.main.n) {
+                        msToUs(snapshotOnDown.main.endMs[selectedClipIndex])
+                    } else 0L
+                    val mainTrimSnapTargets = if (isTrimCandidate) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeMainClipEdgeIndex = selectedClipIndex,
+                            excludeMainClipIsLeft = isLeftHandle,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    val overlayTrimSnapTargets = if (isOverlayTrimCandidate && curOverlayItem != null) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeOverlayId = curOverlayItem.id,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    val keyframeSnapTargets = if (isKeyframeCandidate && curKfItem != null) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeOverlayId = curKfItem.id,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    val pinSnapTargets = if (isPinCandidate && curPinItem != null) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeOverlayId = curPinItem.id,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    val rowBSnapTargets = if (isRowBBarCandidate && rowBBarCandidateItem != null) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeOverlayId = rowBBarCandidateItem.id,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    val barSnapTargets = if (isBarCandidate && barCandidateItem != null) {
+                        TimelineSnapMath.collectSnapTargets(
+                            snapshot = snapshotOnDown,
+                            overlayItems = currentOverlayItems,
+                            playheadUs = initialPlayheadUs,
+                            excludeOverlayId = barCandidateItem.id,
+                            includePlayhead = true
+                        )
+                    } else LongArray(0)
+                    var lastSnapGuideUs = Long.MIN_VALUE
+                    fun updateSnapGuide(guideUs: Long) {
+                        if (guideUs != Long.MIN_VALUE && guideUs != lastSnapGuideUs) {
+                            try {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } catch (_: Throwable) {}
+                        }
+                        lastSnapGuideUs = guideUs
+                        activeSnapGuideUs.longValue = guideUs
+                    }
+
                     fun updateTrim(fingerX: Float) {
                         val bounds = trimBounds ?: return
                         if (pxPerUsAtStart <= 0.0) return
                         val totalDxPx = fingerX - startTouchX
                         val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong()
-                        val effectiveDeltaUs = dragDeltaUs + accumulatedAutoScrollUs
+                        val rawEffectiveDeltaUs = dragDeltaUs + accumulatedAutoScrollUs
+
+                        val anchorEdgeUs = if (isLeftHandle) initialMainClipStartUs else initialMainClipEndUs
+                        val candidateEdgeUs = anchorEdgeUs + rawEffectiveDeltaUs
+                        val snapRes = TimelineSnapMath.snapEdge(
+                            candidateUs = candidateEdgeUs,
+                            targets = mainTrimSnapTargets,
+                            thresholdUs = snapThresholdUs
+                        )
+                        val effectiveDeltaUs = if (snapRes.snapped) {
+                            snapRes.timeUs - anchorEdgeUs
+                        } else {
+                            rawEffectiveDeltaUs
+                        }
+                        updateSnapGuide(snapRes.guideUs)
 
                         val step = TimelineTrimMath.evaluateClipTrimDrag(
                             initialMap = initialMap,
@@ -1383,8 +1495,17 @@ fun TimelineCanvas(
                         val rawStartUs: Long
                         val rawEndUs: Long
                         if (isOverlayLeftHandle) {
-                            rawStartUs = initialOverlayStartUs + effectiveDeltaUs
+                            val unsnappedStart = initialOverlayStartUs + effectiveDeltaUs
+                            val snapRes = TimelineSnapMath.snapEdge(
+                                candidateUs = unsnappedStart,
+                                targets = overlayTrimSnapTargets,
+                                thresholdUs = snapThresholdUs,
+                                minUs = 0L,
+                                maxUs = initialOverlayEndUs
+                            )
+                            rawStartUs = if (snapRes.snapped) snapRes.timeUs else unsnappedStart
                             rawEndUs = initialOverlayEndUs
+                            updateSnapGuide(snapRes.guideUs)
                             if (curOverlayItem.naturalDurationUs > 0L) {
                                 val speedVal = if (curOverlayItem.speed > 0f) curOverlayItem.speed.toDouble() else 1.0
                                 val minAllowedStartUs = initialOverlayStartUs - (curOverlayItem.sourceInUs.toDouble() / speedVal).toLong()
@@ -1394,8 +1515,17 @@ fun TimelineCanvas(
                                 }
                             }
                         } else {
+                            val unsnappedEnd = initialOverlayEndUs + effectiveDeltaUs
+                            val snapRes = TimelineSnapMath.snapEdge(
+                                candidateUs = unsnappedEnd,
+                                targets = overlayTrimSnapTargets,
+                                thresholdUs = snapThresholdUs,
+                                minUs = initialOverlayStartUs,
+                                maxUs = totalTimelineUs.coerceAtLeast(initialOverlayStartUs)
+                            )
                             rawStartUs = initialOverlayStartUs
-                            rawEndUs = initialOverlayEndUs + effectiveDeltaUs
+                            rawEndUs = if (snapRes.snapped) snapRes.timeUs else unsnappedEnd
+                            updateSnapGuide(snapRes.guideUs)
                             if (curOverlayItem.naturalDurationUs > 0L) {
                                 val speedVal = if (curOverlayItem.speed > 0f) curOverlayItem.speed.toDouble() else 1.0
                                 val remainingMediaUs = (curOverlayItem.naturalDurationUs - curOverlayItem.sourceInUs).coerceAtLeast(0L)
@@ -1496,6 +1626,30 @@ fun TimelineCanvas(
                                 wasLongPressed = true
                                 draggedOverlayId.value = barCandidateItem.id
                                 currentOnSelect(TimelineSelection.OverlaySelected(barCandidateItem.id))
+                                currentOnWakeFrameDriver()
+                            }
+                        }
+                    } else if (!currentIsLoaderActive && rowBBarCandidateItem != null) {
+                        coroutineScope.launch {
+                            delay(250L) // 250ms press hold for Row B (Text / Sticker / Filter / Effect / Mosaic) bar drag
+                            if (!isDragging && !isZooming && !wasMovingOnDown) {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                isRowBBarDragging = true
+                                wasLongPressed = true
+                                draggedOverlayId.value = rowBBarCandidateItem.id
+                                currentOnSelect(TimelineSelection.OverlaySelected(rowBBarCandidateItem.id))
+                                currentOnWakeFrameDriver()
+                            }
+                        }
+                    } else if (!currentIsLoaderActive && isPinCandidate && curPinItem != null) {
+                        coroutineScope.launch {
+                            delay(220L) // Hold Row A pin to highlight it & dim other timeline elements immediately
+                            if (!isDragging && !isZooming && !wasMovingOnDown && !isPinDragging) {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                isPinDragging = true
+                                wasLongPressed = true
+                                draggedOverlayId.value = curPinItem.id
+                                currentOnSelect(TimelineSelection.OverlaySelected(curPinItem.id))
                                 currentOnWakeFrameDriver()
                             }
                         }
@@ -1742,7 +1896,16 @@ fun TimelineCanvas(
                                         currentFingerY = change.position.y
                                         if (pxPerUsAtStart > 0.0) {
                                             val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
-                                            val newOffsetUs = (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            val rawAbsUs = curKfItem.startUs + (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            val snapRes = TimelineSnapMath.snapEdge(
+                                                candidateUs = rawAbsUs,
+                                                targets = keyframeSnapTargets,
+                                                thresholdUs = snapThresholdUs,
+                                                minUs = curKfItem.startUs,
+                                                maxUs = curKfItem.startUs + kfMaxOffsetUs
+                                            )
+                                            updateSnapGuide(snapRes.guideUs)
+                                            val newOffsetUs = (snapRes.timeUs - curKfItem.startUs).coerceIn(0L, kfMaxOffsetUs)
                                             if (newOffsetUs != currentKfOffsetUs) {
                                                 currentKfOffsetUs = newOffsetUs
                                                 draggedKeyframeOffsetUs.value = newOffsetUs
@@ -1753,7 +1916,16 @@ fun TimelineCanvas(
                                         updateTimelineEdgeAutoScroll { accUs ->
                                             val totalDx = currentFingerX - startTouchX
                                             val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accUs
-                                            val nOffsetUs = (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            val rawAbsUs = curKfItem.startUs + (initialKfOffsetUs + dragDeltaUs).coerceIn(0L, kfMaxOffsetUs)
+                                            val snapRes = TimelineSnapMath.snapEdge(
+                                                candidateUs = rawAbsUs,
+                                                targets = keyframeSnapTargets,
+                                                thresholdUs = snapThresholdUs,
+                                                minUs = curKfItem.startUs,
+                                                maxUs = curKfItem.startUs + kfMaxOffsetUs
+                                            )
+                                            updateSnapGuide(snapRes.guideUs)
+                                            val nOffsetUs = (snapRes.timeUs - curKfItem.startUs).coerceIn(0L, kfMaxOffsetUs)
                                             if (nOffsetUs != currentKfOffsetUs) {
                                                 currentKfOffsetUs = nOffsetUs
                                                 draggedKeyframeOffsetUs.value = nOffsetUs
@@ -1768,32 +1940,90 @@ fun TimelineCanvas(
                                     if (!isPinDragging && dragDist > dragSlop) {
                                         isPinDragging = true
                                         longPressJob?.cancel()
+                                        draggedOverlayId.value = curPinItem.id
                                         currentOnSelect(TimelineSelection.OverlaySelected(curPinItem.id))
+                                        currentOnWakeFrameDriver()
                                     }
                                     if (isPinDragging) {
                                         currentFingerX = change.position.x
                                         currentFingerY = change.position.y
                                         if (pxPerUsAtStart > 0.0) {
                                             val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
-                                            val newStartUs = (initialPinStartUs + dragDeltaUs).coerceIn(pinMinStartUs, pinMaxStartUs)
-                                            val newEndUs = newStartUs + pinDurationUs
-                                            if (newStartUs != currentPinStartUs) {
-                                                currentPinStartUs = newStartUs
-                                                currentPinEndUs = newEndUs
-                                                currentOnLiveOverlayMove(curPinItem.id, initialPinLane, newStartUs, newEndUs)
+                                            val snapRes = TimelineSnapMath.snapSpan(
+                                                candidateStartUs = initialPinStartUs + dragDeltaUs,
+                                                durationUs = pinDurationUs,
+                                                minStartUs = pinMinStartUs,
+                                                maxStartUs = pinMaxStartUs,
+                                                targets = pinSnapTargets,
+                                                thresholdUs = snapThresholdUs
+                                            )
+                                            updateSnapGuide(snapRes.guideUs)
+                                            if (snapRes.startUs != currentPinStartUs) {
+                                                currentPinStartUs = snapRes.startUs
+                                                currentPinEndUs = snapRes.endUs
+                                                currentOnLiveOverlayMove(curPinItem.id, initialPinLane, snapRes.startUs, snapRes.endUs)
                                                 currentOnWakeFrameDriver()
                                             }
                                         }
                                         updateTimelineEdgeAutoScroll { accUs ->
                                             val totalDx = currentFingerX - startTouchX
                                             val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accUs
-                                            val nStartUs = (initialPinStartUs + dragDeltaUs).coerceIn(pinMinStartUs, pinMaxStartUs)
-                                            val nEndUs = nStartUs + pinDurationUs
-                                            if (nStartUs != currentPinStartUs) {
-                                                currentPinStartUs = nStartUs
-                                                currentPinEndUs = nEndUs
-                                                currentOnLiveOverlayMove(curPinItem.id, initialPinLane, nStartUs, nEndUs)
+                                            val snapRes = TimelineSnapMath.snapSpan(
+                                                candidateStartUs = initialPinStartUs + dragDeltaUs,
+                                                durationUs = pinDurationUs,
+                                                minStartUs = pinMinStartUs,
+                                                maxStartUs = pinMaxStartUs,
+                                                targets = pinSnapTargets,
+                                                thresholdUs = snapThresholdUs
+                                            )
+                                            updateSnapGuide(snapRes.guideUs)
+                                            if (snapRes.startUs != currentPinStartUs) {
+                                                currentPinStartUs = snapRes.startUs
+                                                currentPinEndUs = snapRes.endUs
+                                                currentOnLiveOverlayMove(curPinItem.id, initialPinLane, snapRes.startUs, snapRes.endUs)
                                             }
+                                        }
+                                    }
+                                    change.consume()
+                                } else if (isRowBBarDragging && rowBBarCandidateItem != null) {
+                                    longPressJob?.cancel()
+                                    currentFingerX = change.position.x
+                                    currentFingerY = change.position.y
+                                    val totalDxPx = change.position.x - startTouchX
+                                    if (pxPerUsAtStart > 0.0) {
+                                        val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
+                                        val snapRes = TimelineSnapMath.snapSpan(
+                                            candidateStartUs = initialRowBStartUs + dragDeltaUs,
+                                            durationUs = rowBDurationUs,
+                                            minStartUs = 0L,
+                                            maxStartUs = rowBMaxStartUs,
+                                            targets = rowBSnapTargets,
+                                            thresholdUs = snapThresholdUs
+                                        )
+                                        updateSnapGuide(snapRes.guideUs)
+                                        if (snapRes.startUs != currentRowBStartUs) {
+                                            currentRowBStartUs = snapRes.startUs
+                                            currentRowBEndUs = snapRes.endUs
+                                            currentOnLiveOverlayMove(rowBBarCandidateItem.id, initialRowBLane, snapRes.startUs, snapRes.endUs)
+                                            currentOnWakeFrameDriver()
+                                        }
+                                    }
+                                    updateTimelineEdgeAutoScroll { accUs ->
+                                        val totalDx = currentFingerX - startTouchX
+                                        val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accUs
+                                        val snapRes = TimelineSnapMath.snapSpan(
+                                            candidateStartUs = initialRowBStartUs + dragDeltaUs,
+                                            durationUs = rowBDurationUs,
+                                            minStartUs = 0L,
+                                            maxStartUs = rowBMaxStartUs,
+                                            targets = rowBSnapTargets,
+                                            thresholdUs = snapThresholdUs
+                                        )
+                                        updateSnapGuide(snapRes.guideUs)
+                                        if (snapRes.startUs != currentRowBStartUs) {
+                                            currentRowBStartUs = snapRes.startUs
+                                            currentRowBEndUs = snapRes.endUs
+                                            currentOnLiveOverlayMove(rowBBarCandidateItem.id, initialRowBLane, snapRes.startUs, snapRes.endUs)
                                         }
                                     }
                                     change.consume()
@@ -1804,9 +2034,18 @@ fun TimelineCanvas(
                                     val totalDxPx = change.position.x - startTouchX
                                     if (pxPerUsAtStart > 0.0) {
                                         val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
-                                        val desiredStartUs = initialBarStartUs + dragDeltaUs
-                                        val targetLane = ((currentFingerY - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                                         val totalTimelineUs = msToUs(holder.current.totalMs)
+                                        val barMaxStartUs = (totalTimelineUs - barDurationUs).coerceAtLeast(0L)
+                                        val snapRes = TimelineSnapMath.snapSpan(
+                                            candidateStartUs = initialBarStartUs + dragDeltaUs,
+                                            durationUs = barDurationUs,
+                                            minStartUs = 0L,
+                                            maxStartUs = barMaxStartUs,
+                                            targets = barSnapTargets,
+                                            thresholdUs = snapThresholdUs
+                                        )
+                                        val desiredStartUs = snapRes.startUs
+                                        val targetLane = ((currentFingerY - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                                         val validPos = com.flowcut.app.engine.findValidDropPositionOnRows(
                                             items = currentOverlayItems,
                                             itemId = barCandidateItem.id,
@@ -1814,12 +2053,18 @@ fun TimelineCanvas(
                                             desiredStartUs = desiredStartUs,
                                             totalProjectDurationUs = totalTimelineUs
                                         )
-                                        if (validPos != null && (validPos.startUs != currentBarStartUs || validPos.laneIndex != currentBarLane)) {
-                                            currentBarStartUs = validPos.startUs
-                                            currentBarEndUs = validPos.endUs
-                                            currentBarLane = validPos.laneIndex
-                                            currentOnLiveOverlayMove(barCandidateItem.id, validPos.laneIndex, validPos.startUs, validPos.endUs)
-                                            currentOnWakeFrameDriver()
+                                        if (validPos != null) {
+                                            val snappedMatched = snapRes.snapped && validPos.startUs == snapRes.startUs
+                                            updateSnapGuide(if (snappedMatched) snapRes.guideUs else Long.MIN_VALUE)
+                                            if (validPos.startUs != currentBarStartUs || validPos.laneIndex != currentBarLane) {
+                                                currentBarStartUs = validPos.startUs
+                                                currentBarEndUs = validPos.endUs
+                                                currentBarLane = validPos.laneIndex
+                                                currentOnLiveOverlayMove(barCandidateItem.id, validPos.laneIndex, validPos.startUs, validPos.endUs)
+                                                currentOnWakeFrameDriver()
+                                            }
+                                        } else {
+                                            updateSnapGuide(Long.MIN_VALUE)
                                         }
                                     }
 
@@ -1862,7 +2107,16 @@ fun TimelineCanvas(
                                                             accumulatedAutoScrollUs += actualScrollDeltaUs
                                                             val totalDx = currentFingerX - startTouchX
                                                             val dragDeltaUs = (totalDx / pxPerUsAtStart).roundToLong() + accumulatedAutoScrollUs
-                                                            val desiredStart = initialBarStartUs + dragDeltaUs
+                                                            val barMaxStartUs = (totalTimelineUs - barDurationUs).coerceAtLeast(0L)
+                                                            val snapRes = TimelineSnapMath.snapSpan(
+                                                                candidateStartUs = initialBarStartUs + dragDeltaUs,
+                                                                durationUs = barDurationUs,
+                                                                minStartUs = 0L,
+                                                                maxStartUs = barMaxStartUs,
+                                                                targets = barSnapTargets,
+                                                                thresholdUs = snapThresholdUs
+                                                            )
+                                                            val desiredStart = snapRes.startUs
                                                             val targetL = ((currentFingerY - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                                                             val validPos = com.flowcut.app.engine.findValidDropPositionOnRows(
                                                                 items = currentOverlayItems,
@@ -1871,11 +2125,15 @@ fun TimelineCanvas(
                                                                 desiredStartUs = desiredStart,
                                                                 totalProjectDurationUs = totalTimelineUs
                                                             )
-                                                            if (validPos != null && (validPos.startUs != currentBarStartUs || validPos.laneIndex != currentBarLane)) {
-                                                                currentBarStartUs = validPos.startUs
-                                                                currentBarEndUs = validPos.endUs
-                                                                currentBarLane = validPos.laneIndex
-                                                                currentOnLiveOverlayMove(barCandidateItem.id, validPos.laneIndex, validPos.startUs, validPos.endUs)
+                                                            if (validPos != null) {
+                                                                val snappedMatched = snapRes.snapped && validPos.startUs == snapRes.startUs
+                                                                updateSnapGuide(if (snappedMatched) snapRes.guideUs else Long.MIN_VALUE)
+                                                                if (validPos.startUs != currentBarStartUs || validPos.laneIndex != currentBarLane) {
+                                                                    currentBarStartUs = validPos.startUs
+                                                                    currentBarEndUs = validPos.endUs
+                                                                    currentBarLane = validPos.laneIndex
+                                                                    currentOnLiveOverlayMove(barCandidateItem.id, validPos.laneIndex, validPos.startUs, validPos.endUs)
+                                                                }
                                                             }
                                                             currentOnWakeFrameDriver()
                                                         }
@@ -1933,6 +2191,7 @@ fun TimelineCanvas(
                         longPressJob?.cancel()
                         autoScrollJob?.cancel()
                         activeTrimPlayheadUs.longValue = Long.MIN_VALUE
+                        activeSnapGuideUs.longValue = Long.MIN_VALUE
                         draggedOverlayId.value = null
                         draggedKeyframeItemId.value = null
                         draggedKeyframeOffsetUs.value = null
@@ -1952,7 +2211,14 @@ fun TimelineCanvas(
                         currentOnKeyframeSeek(targetSeekUs)
                         currentOnWakeFrameDriver()
                     } else if (isPinCandidate && isPinDragging && curPinItem != null) {
-                        currentOnCommitOverlayMove(curPinItem.id, initialPinLane, currentPinStartUs, currentPinEndUs)
+                        if (currentPinStartUs != initialPinStartUs || currentPinEndUs != initialPinEndUs) {
+                            currentOnCommitOverlayMove(curPinItem.id, initialPinLane, currentPinStartUs, currentPinEndUs)
+                        }
+                        currentOnWakeFrameDriver()
+                    } else if (isRowBBarDragging && rowBBarCandidateItem != null) {
+                        if (currentRowBStartUs != initialRowBStartUs || currentRowBEndUs != initialRowBEndUs) {
+                            currentOnCommitOverlayMove(rowBBarCandidateItem.id, initialRowBLane, currentRowBStartUs, currentRowBEndUs)
+                        }
                         currentOnWakeFrameDriver()
                     } else if (isBarDragging && barCandidateItem != null) {
                         currentOnCommitOverlayMove(barCandidateItem.id, currentBarLane, currentBarStartUs, currentBarEndUs)
@@ -1985,7 +2251,7 @@ fun TimelineCanvas(
                         controller.endScrub(velocityUsPerSec, pxPerUsAtEnd)
                         currentOnScrollingStateChanged(playhead.mode == PlayMode.FLINGING)
                         currentOnWakeFrameDriver()
-                    } else if (!currentIsLoaderActive && !wasLongPressed && !isZooming && !isTrimming && !isPinDragging && !isBarDragging && !isKeyframeDragging) {
+                    } else if (!currentIsLoaderActive && !wasLongPressed && !isZooming && !isTrimming && !isPinDragging && !isRowBBarDragging && !isBarDragging && !isKeyframeDragging) {
                         if (isKeyframeCandidate) {
                             if (wasMovingOnDown) {
                                 controller.pause()
@@ -2111,6 +2377,8 @@ fun TimelineCanvas(
         val soundBarBottom = normalSoundBarBottom + (targetSoundBarBottomB - normalSoundBarBottom) * currentPush
 
         val selectedOverlayId = (currentSelection as? TimelineSelection.OverlaySelected)?.itemId ?: focus.currentSelectedItemId
+        val activeDraggedId = draggedOverlayId.value
+        val isElementDragActive = activeDraggedId != null
 
         // 1. Draw Background
         drawRect(color = bgColor, topLeft = Offset.Zero, size = size)
@@ -2208,10 +2476,15 @@ fun TimelineCanvas(
                 else -> colorStickerTeal
             }
 
-            // Duration underline along bottom of Row A
+            // Duration underline along bottom of Row A (dimmed when another element is held)
             if (endX > startX && endX >= -50f && startX <= size.width + 50f) {
+                val underlineColor = if (isElementDragActive && item.id != activeDraggedId) {
+                    pinColor.copy(alpha = pipDragDimAlpha)
+                } else {
+                    pinColor
+                }
                 drawLine(
-                    color = pinColor,
+                    color = underlineColor,
                     start = Offset(startX, rowABottom - (pinUnderlineStrokePx / 2f)),
                     end = Offset(endX, rowABottom - (pinUnderlineStrokePx / 2f)),
                     strokeWidth = pinUnderlineStrokePx,
@@ -2272,9 +2545,15 @@ fun TimelineCanvas(
             }
 
             val pinAnchorX = pinScratchAnchors[frontPos]
-            val elevationY = if (frontIsSelected) -2f * density else 0f
+            val frontIsDragged = (activeDraggedId != null && frontItem.id == activeDraggedId)
+            val isPinDimmed = isElementDragActive && !frontIsDragged
+            val elevationY = when {
+                frontIsDragged -> -2.5f * density
+                frontIsSelected -> -2f * density
+                else -> 0f
+            }
             val pinTopY = rowATop + (2f * density) + elevationY
-            val pinColor = when (frontItem.type) {
+            val rawPinColor = when (frontItem.type) {
                 LayerType.TEXT -> colorTextWarmOrange
                 LayerType.FILTER -> colorFilterCyan
                 LayerType.EFFECT -> colorEffectPurple
@@ -2282,6 +2561,8 @@ fun TimelineCanvas(
                 LayerType.STICKER -> if (frontItem.mediaPath.isNotEmpty()) colorStickerGreen else colorStickerTeal
                 else -> colorStickerTeal
             }
+            val pinColor = if (isPinDimmed) rawPinColor.copy(alpha = pipDragDimAlpha) else rawPinColor
+            val pinIconColor = if (isPinDimmed) whiteColor.copy(alpha = pipDragDimAlpha) else whiteColor
 
             // Draw up to 3 stacked rounded cap layers using each underlying pin's actual color,
             // clamped strictly to >= rowATop so caps never bleed upward into the Time Ruler.
@@ -2295,7 +2576,7 @@ fun TimelineCanvas(
                     if (p == frontPos) continue
                     if (capSlot <= 0) break
                     val underItem = overlayItems[pinScratchIndices[p]]
-                    val underColor = when (underItem.type) {
+                    val rawUnderColor = when (underItem.type) {
                         LayerType.TEXT -> colorTextWarmOrange
                         LayerType.FILTER -> colorFilterCyan
                         LayerType.EFFECT -> colorEffectPurple
@@ -2303,6 +2584,7 @@ fun TimelineCanvas(
                         LayerType.STICKER -> if (underItem.mediaPath.isNotEmpty()) colorStickerGreen else colorStickerTeal
                         else -> colorStickerTeal
                     }
+                    val underColor = if (isElementDragActive) rawUnderColor.copy(alpha = pipDragDimAlpha) else rawUnderColor
                     val capTop = maxOf(rowATop, pinTopY - (capSlot * stepUpPx))
                     buildStackedCapPath(
                         path = stackedCapPath,
@@ -2328,8 +2610,11 @@ fun TimelineCanvas(
                 cornerRadius = pinCornerRadiusPx
             )
 
-            // Fill pin body
+            // Fill pin body (with clean luminous inner sheen when held — zero outer outline)
             drawPath(path = pinPath, color = pinColor)
+            if (frontIsDragged) {
+                drawPath(path = pinPath, color = dragHighlightSheenColor)
+            }
 
             val pinCenterY = pinTopY + pinBodyHeightPx / 2f
 
@@ -2343,7 +2628,7 @@ fun TimelineCanvas(
                 pinTPath.lineTo(pinAnchorX + tHalfBar, tTop)
                 pinTPath.moveTo(pinAnchorX, tTop)
                 pinTPath.lineTo(pinAnchorX, tStemBottom)
-                drawPath(path = pinTPath, color = whiteColor, style = pinIconStroke)
+                drawPath(path = pinTPath, color = pinIconColor, style = pinIconStroke)
             } else if (frontItem.type == LayerType.FILTER) {
                 val fTop = pinCenterY - (4.5f * density)
                 val fStemBottom = pinCenterY + (4.5f * density)
@@ -2355,7 +2640,7 @@ fun TimelineCanvas(
                 pinTPath.lineTo(pinAnchorX + (3.5f * density), fTop)
                 pinTPath.moveTo(fStemX, pinCenterY)
                 pinTPath.lineTo(pinAnchorX + (2f * density), pinCenterY)
-                drawPath(path = pinTPath, color = whiteColor, style = pinIconStroke)
+                drawPath(path = pinTPath, color = pinIconColor, style = pinIconStroke)
             } else if (frontItem.type == LayerType.EFFECT) {
                 val eTop = pinCenterY - (4.5f * density)
                 val eStemBottom = pinCenterY + (4.5f * density)
@@ -2369,7 +2654,7 @@ fun TimelineCanvas(
                 pinTPath.lineTo(pinAnchorX + (2f * density), pinCenterY)
                 pinTPath.moveTo(eStemX, eStemBottom)
                 pinTPath.lineTo(pinAnchorX + (3.5f * density), eStemBottom)
-                drawPath(path = pinTPath, color = whiteColor, style = pinIconStroke)
+                drawPath(path = pinTPath, color = pinIconColor, style = pinIconStroke)
             } else if (frontItem.type == LayerType.MOSAIC) {
                 val mTop = pinCenterY - (4.5f * density)
                 val mBottom = pinCenterY + (4.5f * density)
@@ -2382,36 +2667,34 @@ fun TimelineCanvas(
                 pinTPath.lineTo(pinAnchorX, mMidY)
                 pinTPath.lineTo(mRight, mTop)
                 pinTPath.lineTo(mRight, mBottom)
-                drawPath(path = pinTPath, color = whiteColor, style = pinMosaicStroke)
+                drawPath(path = pinTPath, color = pinIconColor, style = pinMosaicStroke)
             } else {
                 if (frontItem.mediaPath.isNotEmpty()) {
                     drawRect(
-                        color = whiteColor,
+                        color = pinIconColor,
                         topLeft = Offset(pinAnchorX - (4.5f * density), pinCenterY - (4f * density)),
                         size = Size(9f * density, 8f * density),
                         style = pinStickerBorderStroke
                     )
                 } else {
                     val eyeY = pinCenterY - (2.5f * density)
-                    drawCircle(color = whiteColor, radius = 1.1f * density, center = Offset(pinAnchorX - (3.2f * density), eyeY))
-                    drawCircle(color = whiteColor, radius = 1.1f * density, center = Offset(pinAnchorX + (3.2f * density), eyeY))
+                    drawCircle(color = pinIconColor, radius = 1.1f * density, center = Offset(pinAnchorX - (3.2f * density), eyeY))
+                    drawCircle(color = pinIconColor, radius = 1.1f * density, center = Offset(pinAnchorX + (3.2f * density), eyeY))
 
                     pinSmilePath.reset()
                     pinSmilePath.moveTo(pinAnchorX - (4f * density), pinCenterY + (1.5f * density))
                     pinSmilePath.quadraticTo(pinAnchorX, pinCenterY + (4f * density), pinAnchorX + (4f * density), pinCenterY + (1.5f * density))
-                    drawPath(path = pinSmilePath, color = whiteColor, style = pinSmileStroke)
+                    drawPath(path = pinSmilePath, color = pinIconColor, style = pinSmileStroke)
                 }
             }
 
-            // If selected: 1.5.dp crisp white outline stroke and vertical white connector tick pointing down toward Row B
-            if (frontIsSelected) {
-                drawPath(path = pinPath, color = whiteColor, style = whitePinSelectionStroke)
-
+            // Clean connector tick pointing down toward Row B when selected (no extra outer outline around pin)
+            if (frontIsSelected && isRowBOpen && !isPinDimmed) {
                 val pinTipY = pinTopY + pinBodyHeightPx + pinTipHeightPx
                 connectorTickPath.reset()
                 connectorTickPath.moveTo(pinAnchorX, pinTipY)
                 connectorTickPath.lineTo(pinAnchorX, rowBTop)
-                drawPath(path = connectorTickPath, color = whiteColor, style = connectorTickStroke)
+                drawPath(path = connectorTickPath, color = pinIconColor, style = connectorTickStroke)
             }
 
             cStart = cEnd
@@ -2428,7 +2711,9 @@ fun TimelineCanvas(
                 val barW = endX - startX
 
                 if (barW > 0f && (endX + handleWidthPx) >= -50f && (startX - handleWidthPx) <= size.width + 50f) {
-                    val alpha = currentPush.coerceIn(0f, 1f)
+                    val isRowBDragged = (activeDraggedId != null && selItem.id == activeDraggedId)
+                    val isRowBDimmed = isElementDragActive && !isRowBDragged
+                    val alpha = (currentPush.coerceIn(0f, 1f)) * (if (isRowBDimmed) pipDragDimAlpha else 1f)
                     val barH = rowBBarHeightPx * currentPush
                     val barTop = rowBTop
                     val barBottom = barTop + barH
@@ -2458,6 +2743,9 @@ fun TimelineCanvas(
                         radius = 0f
                     )
                     drawPath(path = rowBBarPath, color = fillColor)
+                    if (isRowBDragged) {
+                        drawPath(path = rowBBarPath, color = dragHighlightSheenColor)
+                    }
 
                     // 2. Left Handle (<) attached outside the left edge: [startX - handleWidthPx, startX]
                     buildClipCornerPath(
@@ -3043,6 +3331,15 @@ fun TimelineCanvas(
             }
         }
 
+        // Dim Main Track subtly while any non-main-clip element (PIP, Text, Sticker, Audio, etc.) is held/dragged
+        if (isElementDragActive) {
+            drawRect(
+                color = dragMainTrackDimScrimColor,
+                topLeft = Offset(0f, rowCTop - (2f * density)),
+                size = Size(size.width, mainTrackHeightPx + (4f * density))
+            )
+        }
+
         // =========================================================================================
         // ROW D: Fixed 4-Row Area Below Main Track (PIP / Audio / Collapsed)
         // =========================================================================================
@@ -3052,7 +3349,7 @@ fun TimelineCanvas(
             var selPipSX = 0f
             var selPipEX = 0f
             var selPipLaneTop = rowDTop
-            val draggedId = draggedOverlayId.value
+            val draggedId = activeDraggedId
 
             // PASS 1: Draw all visible PIP bars across lanes 0..3 in a single pass
             for (itemIdx in overlayItems.indices) {
@@ -3068,21 +3365,13 @@ fun TimelineCanvas(
                 if (itemW <= 0f || eX < -handleWidthPx || sX > size.width + handleWidthPx) continue
 
                 val isSelectedPip = (focus is TimelineFocusState.S2_PIP_ITEM && focus.itemId == item.id)
+                val isDraggedPip = (draggedId != null && item.id == draggedId)
+                val isDimmedPip = isElementDragActive && !isDraggedPip
                 if (isSelectedPip) {
                     selPipItem = item
                     selPipSX = sX
                     selPipEX = eX
                     selPipLaneTop = laneTop
-                }
-
-                if (item.id == draggedId) {
-                    drawRoundRect(
-                        color = whiteColor,
-                        topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
-                        size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
-                        style = draggedGlowStroke
-                    )
                 }
 
                 buildClipCornerPath(
@@ -3142,33 +3431,91 @@ fun TimelineCanvas(
                             alt = !alt
                         }
                     }
+
+                    // Dim non-held PIP layers cleanly; subtly highlight held PIP layer without any extra outline
+                    if (isDimmedPip) {
+                        drawPath(path = pipLaneCardPath, color = dragDimScrimColor)
+                    } else if (isDraggedPip) {
+                        drawPath(path = pipLaneCardPath, color = dragHighlightSheenColor)
+                    }
                 }
 
-                // Draw dark split boundary line
-                drawPath(path = pipLaneCardPath, color = muteBtnBorderColor, style = unselectedStroke)
+                // Draw subtle divider stroke ONLY on unselected, non-dragged PIP items (no stacking borders)
+                if (!isSelectedPip && !isDraggedPip) {
+                    drawPath(path = pipLaneCardPath, color = muteBtnBorderColor, style = unselectedStroke)
+                }
             }
 
-            // PASS 2: Draw the selected PIP item's Yellow Handle, selection border, and badges LAST on top of all bars
+            // PASS 2: Draw the selected PIP item's Main-Clip-style White Trim Handles & badges LAST on top of all bars
             if (selPipItem != null) {
                 val sX = selPipSX
                 val eX = selPipEX
                 val laneTop = selPipLaneTop
                 val laneBottom = laneTop + lowerRowHeightPx
-                buildClipCornerPath(
-                    path = pipLaneCardPath,
-                    left = sX,
-                    top = laneTop,
-                    right = eX,
-                    bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
-                )
+                val isSelPipDragged = (draggedId != null && selPipItem.id == draggedId)
+                val isSelPipDimmed = isElementDragActive && !isSelPipDragged
 
-                drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionStroke)
+                if (!isSelPipDragged && !isSelPipDimmed) {
+                    val halfStroke = whiteSelectionStroke.width / 2f
+                    buildClipCornerPath(
+                        path = pipSelectionPath,
+                        left = sX + halfStroke,
+                        top = laneTop + halfStroke,
+                        right = maxOf(sX + halfStroke, eX - halfStroke),
+                        bottom = laneBottom - halfStroke,
+                        roundLeft = true,
+                        roundRight = true,
+                        radius = maxOf(0f, cornerRadiusPx - halfStroke)
+                    )
+                    drawPath(path = pipSelectionPath, color = whiteColor, style = whiteSelectionStroke)
+
+                    val pipCenterY = (laneTop + laneBottom) / 2f
+                    val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, lowerRowHeightPx / 2f)
+                    val pipChevHalfH = minOf(chevronHalfHPx, lowerRowHeightPx * 0.24f)
+
+                    // Left White Handle Tab (<) matching Main Clip Layer
+                    val leftHandleLeft = sX - handleWidthPx
+                    val leftHandleRight = sX + 1f
+                    pipLeftHandlePath.reset()
+                    pipLeftHandlePath.moveTo(leftHandleRight, laneTop)
+                    pipLeftHandlePath.lineTo(leftHandleLeft + r, laneTop)
+                    pipLeftHandlePath.quadraticTo(leftHandleLeft, laneTop, leftHandleLeft, laneTop + r)
+                    pipLeftHandlePath.lineTo(leftHandleLeft, laneBottom - r)
+                    pipLeftHandlePath.quadraticTo(leftHandleLeft, laneBottom, leftHandleLeft + r, laneBottom)
+                    pipLeftHandlePath.lineTo(leftHandleRight, laneBottom)
+                    pipLeftHandlePath.close()
+                    drawPath(path = pipLeftHandlePath, color = whiteColor)
+
+                    // Right White Handle Tab (>) matching Main Clip Layer
+                    val rightHandleLeft = eX - 1f
+                    val rightHandleRight = eX + handleWidthPx
+                    pipRightHandlePath.reset()
+                    pipRightHandlePath.moveTo(rightHandleLeft, laneTop)
+                    pipRightHandlePath.lineTo(rightHandleRight - r, laneTop)
+                    pipRightHandlePath.quadraticTo(rightHandleRight, laneTop, rightHandleRight, laneTop + r)
+                    pipRightHandlePath.lineTo(rightHandleRight, laneBottom - r)
+                    pipRightHandlePath.quadraticTo(rightHandleRight, laneBottom, rightHandleRight - r, laneBottom)
+                    pipRightHandlePath.lineTo(rightHandleLeft, laneBottom)
+                    pipRightHandlePath.close()
+                    drawPath(path = pipRightHandlePath, color = whiteColor)
+
+                    val leftCenterX = sX - (handleWidthPx / 2f)
+                    leftChevronPath.reset()
+                    leftChevronPath.moveTo(leftCenterX + chevronHalfWPx, pipCenterY - pipChevHalfH)
+                    leftChevronPath.lineTo(leftCenterX - chevronHalfWPx, pipCenterY)
+                    leftChevronPath.lineTo(leftCenterX + chevronHalfWPx, pipCenterY + pipChevHalfH)
+                    drawPath(path = leftChevronPath, color = chevronColor, style = chevronStroke)
+
+                    val rightCenterX = eX + (handleWidthPx / 2f)
+                    rightChevronPath.reset()
+                    rightChevronPath.moveTo(rightCenterX - chevronHalfWPx, pipCenterY - pipChevHalfH)
+                    rightChevronPath.lineTo(rightCenterX + chevronHalfWPx, pipCenterY)
+                    rightChevronPath.lineTo(rightCenterX - chevronHalfWPx, pipCenterY + pipChevHalfH)
+                    drawPath(path = rightChevronPath, color = chevronColor, style = chevronStroke)
+                }
 
                 // Volume badge: VIDEO PIP only (hidden for IMAGE PIP), reflecting live volume/mute state (M4, Rule R10)
-                val showVolBadge = selPipItem.type == LayerType.VIDEO && (eX - sX > 56f * density)
+                val showVolBadge = !isSelPipDimmed && selPipItem.type == LayerType.VIDEO && (eX - sX > 56f * density)
                 if (showVolBadge) {
                     val volPct = (selPipItem.volume * 100f).let { kotlin.math.round(it).toInt() }.coerceIn(0, 200)
                     val volLabel = pipVolumeBadgeLabels[volPct]
@@ -3192,76 +3539,35 @@ fun TimelineCanvas(
                 }
 
                 // Duration badge on right
-                val durBadgeStr = durationBadgeCache.get(selPipItem.durationUs)
-                val badgeW = 42f * density
-                val badgeH = 15f * density
-                val badgeLeft = eX - badgeW - (6f * density)
-                val badgeTop = laneTop + (lowerRowHeightPx - badgeH) / 2f
-                val minBadgeLeft = sX + (if (showVolBadge) 66f else 6f) * density
-                if (badgeLeft > minBadgeLeft) {
-                    drawRoundRect(
-                        color = Color(0x99000000),
-                        topLeft = Offset(badgeLeft, badgeTop),
-                        size = Size(badgeW, badgeH),
-                        cornerRadius = CornerRadius(3f * density, 3f * density)
-                    )
-                    drawTextSafe(
-                        textMeasurer = textMeasurer,
-                        text = durBadgeStr,
-                        x = badgeLeft + (4f * density),
-                        y = badgeTop + (1.5f * density),
-                        style = durationBadgeStyle
-                    )
+                if (!isSelPipDimmed) {
+                    val durBadgeStr = durationBadgeCache.get(selPipItem.durationUs)
+                    val badgeW = 42f * density
+                    val badgeH = 15f * density
+                    val badgeLeft = eX - badgeW - (6f * density)
+                    val badgeTop = laneTop + (lowerRowHeightPx - badgeH) / 2f
+                    val minBadgeLeft = sX + (if (showVolBadge) 66f else 6f) * density
+                    if (badgeLeft > minBadgeLeft) {
+                        drawRoundRect(
+                            color = Color(0x99000000),
+                            topLeft = Offset(badgeLeft, badgeTop),
+                            size = Size(badgeW, badgeH),
+                            cornerRadius = CornerRadius(3f * density, 3f * density)
+                        )
+                        drawTextSafe(
+                            textMeasurer = textMeasurer,
+                            text = durBadgeStr,
+                            x = badgeLeft + (4f * density),
+                            y = badgeTop + (1.5f * density),
+                            style = durationBadgeStyle
+                        )
+                    }
                 }
-
-                val r = minOf(cornerRadiusPx, pipHandleWidthPx / 2f, lowerRowHeightPx / 2f)
-                val leftHandleLeft = sX - pipHandleWidthPx
-                val leftHandleRight = sX
-                pipLeftHandlePath.reset()
-                pipLeftHandlePath.moveTo(leftHandleRight, laneTop)
-                pipLeftHandlePath.lineTo(leftHandleLeft + r, laneTop)
-                pipLeftHandlePath.quadraticTo(leftHandleLeft, laneTop, leftHandleLeft, laneTop + r)
-                pipLeftHandlePath.lineTo(leftHandleLeft, laneBottom - r)
-                pipLeftHandlePath.quadraticTo(leftHandleLeft, laneBottom, leftHandleLeft + r, laneBottom)
-                pipLeftHandlePath.lineTo(leftHandleRight, laneBottom)
-                pipLeftHandlePath.close()
-                drawPath(path = pipLeftHandlePath, color = colorYellowHandle)
-
-                val leftGripX = sX - (pipHandleWidthPx / 2f)
-                drawLine(
-                    color = pipGripColor,
-                    start = Offset(leftGripX, laneTop + 5f * density),
-                    end = Offset(leftGripX, laneBottom - 5f * density),
-                    strokeWidth = 1.5f * density,
-                    cap = StrokeCap.Round
-                )
-
-                val rightHandleLeft = eX
-                val rightHandleRight = eX + pipHandleWidthPx
-                pipRightHandlePath.reset()
-                pipRightHandlePath.moveTo(rightHandleLeft, laneTop)
-                pipRightHandlePath.lineTo(rightHandleRight - r, laneTop)
-                pipRightHandlePath.quadraticTo(rightHandleRight, laneTop, rightHandleRight, laneTop + r)
-                pipRightHandlePath.lineTo(rightHandleRight, laneBottom - r)
-                pipRightHandlePath.quadraticTo(rightHandleRight, laneBottom, rightHandleRight - r, laneBottom)
-                pipRightHandlePath.lineTo(rightHandleLeft, laneBottom)
-                pipRightHandlePath.close()
-                drawPath(path = pipRightHandlePath, color = colorYellowHandle)
-
-                val rightGripX = eX + (pipHandleWidthPx / 2f)
-                drawLine(
-                    color = pipGripColor,
-                    start = Offset(rightGripX, laneTop + 5f * density),
-                    end = Offset(rightGripX, laneBottom - 5f * density),
-                    strokeWidth = 1.5f * density,
-                    cap = StrokeCap.Round
-                )
 
                 // Keyframe Diamonds (◆) centered vertically inside PIP bar
                 drawKeyframeDiamonds(
                     item = selPipItem,
                     barCenterY = laneTop + lowerRowHeightPx / 2f,
-                    alpha = 1f,
+                    alpha = if (isSelPipDimmed) pipDragDimAlpha else 1f,
                     offsetPx = offsetPx,
                     halfWidthInt = halfWidthInt,
                     pxPerUs = pxPerUs,
@@ -3276,7 +3582,7 @@ fun TimelineCanvas(
             var selAudioSX = 0f
             var selAudioEX = 0f
             var selAudioLaneTop = audioRowsTop
-            val draggedId = draggedOverlayId.value
+            val draggedId = activeDraggedId
 
             // PASS 1: Draw all visible Audio bars across lanes 0..3 in a single pass
             for (itemIdx in overlayItems.indices) {
@@ -3292,21 +3598,13 @@ fun TimelineCanvas(
                 if (itemW <= 0f || eX < -handleWidthPx || sX > size.width + handleWidthPx) continue
 
                 val isSelectedAudio = (focus is TimelineFocusState.S6_AUDIO_ITEM && focus.itemId == item.id)
+                val isDraggedAudio = (draggedId != null && item.id == draggedId)
+                val isDimmedAudio = isElementDragActive && !isDraggedAudio
                 if (isSelectedAudio) {
                     selAudioItem = item
                     selAudioSX = sX
                     selAudioEX = eX
                     selAudioLaneTop = laneTop
-                }
-
-                if (item.id == draggedId) {
-                    drawRoundRect(
-                        color = whiteColor,
-                        topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
-                        size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
-                        style = draggedGlowStroke
-                    )
                 }
 
                 buildClipCornerPath(
@@ -3320,8 +3618,12 @@ fun TimelineCanvas(
                     radius = cornerRadiusPx
                 )
 
-                val cardBgColor = if (isSelectedAudio) colorAudioCardSelectedBg else colorAudioCardBg
+                val rawCardBgColor = if (isSelectedAudio || isDraggedAudio) colorAudioCardSelectedBg else colorAudioCardBg
+                val cardBgColor = if (isDimmedAudio) rawCardBgColor.copy(alpha = pipDragDimAlpha) else rawCardBgColor
                 drawPath(path = audioCardPath, color = cardBgColor)
+                if (isDraggedAudio) {
+                    drawPath(path = audioCardPath, color = dragHighlightSheenColor)
+                }
 
                 // Diagonal fade curve / shading if fadeInUs > 0 or fadeOutUs > 0
                 val durUs = (item.endUs - item.startUs).coerceAtLeast(1L)
@@ -3366,8 +3668,12 @@ fun TimelineCanvas(
                     )
                 }
 
-                // Crisp dark divider stroke at clip boundaries
-                drawPath(path = audioCardPath, color = junctionBoxBorderColor, style = unselectedStroke)
+                if (isDimmedAudio) {
+                    drawPath(path = audioCardPath, color = dragDimScrimColor)
+                } else if (!isSelectedAudio && !isDraggedAudio) {
+                    // Crisp dark divider stroke ONLY on unselected, non-dragged clip boundaries
+                    drawPath(path = audioCardPath, color = junctionBoxBorderColor, style = unselectedStroke)
+                }
             }
 
             // PASS 2: Draw the selected audio item's border, duration badge, and trim handles LAST on top of all bars
@@ -3376,78 +3682,86 @@ fun TimelineCanvas(
                 val eX = selAudioEX
                 val laneTop = selAudioLaneTop
                 val laneBottom = laneTop + lowerRowHeightPx
-                buildClipCornerPath(
-                    path = audioCardPath,
-                    left = sX,
-                    top = laneTop,
-                    right = eX,
-                    bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
-                )
+                val isSelAudioDragged = (draggedId != null && selAudioItem.id == draggedId)
+                val isSelAudioDimmed = isElementDragActive && !isSelAudioDragged
 
-                drawPath(path = audioCardPath, color = whiteColor, style = audioWhiteSelectionStroke)
-
-                val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, lowerRowHeightPx / 2f)
-                val leftHandleLeft = sX - handleWidthPx
-                val leftHandleRight = sX
-                audioLeftHandlePath.reset()
-                audioLeftHandlePath.moveTo(leftHandleRight, laneTop)
-                audioLeftHandlePath.lineTo(leftHandleLeft + r, laneTop)
-                audioLeftHandlePath.quadraticTo(leftHandleLeft, laneTop, leftHandleLeft, laneTop + r)
-                audioLeftHandlePath.lineTo(leftHandleLeft, laneBottom - r)
-                audioLeftHandlePath.quadraticTo(leftHandleLeft, laneBottom, leftHandleLeft + r, laneBottom)
-                audioLeftHandlePath.lineTo(leftHandleRight, laneBottom)
-                audioLeftHandlePath.close()
-                drawPath(path = audioLeftHandlePath, color = colorAudioHandle)
-
-                val rightHandleLeft = eX
-                val rightHandleRight = eX + handleWidthPx
-                audioRightHandlePath.reset()
-                audioRightHandlePath.moveTo(rightHandleLeft, laneTop)
-                audioRightHandlePath.lineTo(rightHandleRight - r, laneTop)
-                audioRightHandlePath.quadraticTo(rightHandleRight, laneTop, rightHandleRight, laneTop + r)
-                audioRightHandlePath.lineTo(rightHandleRight, laneBottom - r)
-                audioRightHandlePath.quadraticTo(rightHandleRight, laneBottom, rightHandleRight - r, laneBottom)
-                audioRightHandlePath.lineTo(rightHandleLeft, laneBottom)
-                audioRightHandlePath.close()
-                drawPath(path = audioRightHandlePath, color = colorAudioHandle)
-
-                val centerY = (laneTop + laneBottom) / 2f
-                val leftCenterX = sX - (handleWidthPx / 2f)
-                leftChevronPath.reset()
-                leftChevronPath.moveTo(leftCenterX + chevronHalfWPx, centerY - chevronHalfHPx)
-                leftChevronPath.lineTo(leftCenterX - chevronHalfWPx, centerY)
-                leftChevronPath.lineTo(leftCenterX + chevronHalfWPx, centerY + chevronHalfHPx)
-                drawPath(path = leftChevronPath, color = chevronColor, style = chevronStroke)
-
-                val rightCenterX = eX + (handleWidthPx / 2f)
-                rightChevronPath.reset()
-                rightChevronPath.moveTo(rightCenterX - chevronHalfWPx, centerY - chevronHalfHPx)
-                rightChevronPath.lineTo(rightCenterX + chevronHalfWPx, centerY)
-                rightChevronPath.lineTo(rightCenterX - chevronHalfWPx, centerY + chevronHalfHPx)
-                drawPath(path = rightChevronPath, color = chevronColor, style = chevronStroke)
-
-                val durBadgeStr = durationBadgeCache.get(selAudioItem.durationUs)
-                val badgeW = 42f * density
-                val badgeH = 15f * density
-                val badgeLeft = eX - badgeW - (6f * density)
-                val badgeTop = laneTop + (lowerRowHeightPx - badgeH) / 2f
-                if (badgeLeft > sX + (60f * density)) {
-                    drawRoundRect(
-                        color = Color(0xCC000000),
-                        topLeft = Offset(badgeLeft, badgeTop),
-                        size = Size(badgeW, badgeH),
-                        cornerRadius = CornerRadius(3f * density, 3f * density)
+                if (!isSelAudioDragged && !isSelAudioDimmed) {
+                    val halfStroke = audioWhiteSelectionStroke.width / 2f
+                    buildClipCornerPath(
+                        path = audioCardPath,
+                        left = sX + halfStroke,
+                        top = laneTop + halfStroke,
+                        right = maxOf(sX + halfStroke, eX - halfStroke),
+                        bottom = laneBottom - halfStroke,
+                        roundLeft = true,
+                        roundRight = true,
+                        radius = maxOf(0f, cornerRadiusPx - halfStroke)
                     )
-                    drawTextSafe(
-                        textMeasurer = textMeasurer,
-                        text = durBadgeStr,
-                        x = badgeLeft + (4f * density),
-                        y = badgeTop + (1.5f * density),
-                        style = durationBadgeStyle
-                    )
+
+                    drawPath(path = audioCardPath, color = whiteColor, style = audioWhiteSelectionStroke)
+
+                    val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, lowerRowHeightPx / 2f)
+                    val leftHandleLeft = sX - handleWidthPx
+                    val leftHandleRight = sX + 1f
+                    audioLeftHandlePath.reset()
+                    audioLeftHandlePath.moveTo(leftHandleRight, laneTop)
+                    audioLeftHandlePath.lineTo(leftHandleLeft + r, laneTop)
+                    audioLeftHandlePath.quadraticTo(leftHandleLeft, laneTop, leftHandleLeft, laneTop + r)
+                    audioLeftHandlePath.lineTo(leftHandleLeft, laneBottom - r)
+                    audioLeftHandlePath.quadraticTo(leftHandleLeft, laneBottom, leftHandleLeft + r, laneBottom)
+                    audioLeftHandlePath.lineTo(leftHandleRight, laneBottom)
+                    audioLeftHandlePath.close()
+                    drawPath(path = audioLeftHandlePath, color = colorAudioHandle)
+
+                    val rightHandleLeft = eX - 1f
+                    val rightHandleRight = eX + handleWidthPx
+                    audioRightHandlePath.reset()
+                    audioRightHandlePath.moveTo(rightHandleLeft, laneTop)
+                    audioRightHandlePath.lineTo(rightHandleRight - r, laneTop)
+                    audioRightHandlePath.quadraticTo(rightHandleRight, laneTop, rightHandleRight, laneTop + r)
+                    audioRightHandlePath.lineTo(rightHandleRight, laneBottom - r)
+                    audioRightHandlePath.quadraticTo(rightHandleRight, laneBottom, rightHandleRight - r, laneBottom)
+                    audioRightHandlePath.lineTo(rightHandleLeft, laneBottom)
+                    audioRightHandlePath.close()
+                    drawPath(path = audioRightHandlePath, color = colorAudioHandle)
+
+                    val centerY = (laneTop + laneBottom) / 2f
+                    val leftCenterX = sX - (handleWidthPx / 2f)
+                    leftChevronPath.reset()
+                    leftChevronPath.moveTo(leftCenterX + chevronHalfWPx, centerY - chevronHalfHPx)
+                    leftChevronPath.lineTo(leftCenterX - chevronHalfWPx, centerY)
+                    leftChevronPath.lineTo(leftCenterX + chevronHalfWPx, centerY + chevronHalfHPx)
+                    drawPath(path = leftChevronPath, color = chevronColor, style = chevronStroke)
+
+                    val rightCenterX = eX + (handleWidthPx / 2f)
+                    rightChevronPath.reset()
+                    rightChevronPath.moveTo(rightCenterX - chevronHalfWPx, centerY - chevronHalfHPx)
+                    rightChevronPath.lineTo(rightCenterX + chevronHalfWPx, centerY)
+                    rightChevronPath.lineTo(rightCenterX - chevronHalfWPx, centerY + chevronHalfHPx)
+                    drawPath(path = rightChevronPath, color = chevronColor, style = chevronStroke)
+                }
+
+                if (!isSelAudioDimmed) {
+                    val durBadgeStr = durationBadgeCache.get(selAudioItem.durationUs)
+                    val badgeW = 42f * density
+                    val badgeH = 15f * density
+                    val badgeLeft = eX - badgeW - (6f * density)
+                    val badgeTop = laneTop + (lowerRowHeightPx - badgeH) / 2f
+                    if (badgeLeft > sX + (60f * density)) {
+                        drawRoundRect(
+                            color = Color(0xCC000000),
+                            topLeft = Offset(badgeLeft, badgeTop),
+                            size = Size(badgeW, badgeH),
+                            cornerRadius = CornerRadius(3f * density, 3f * density)
+                        )
+                        drawTextSafe(
+                            textMeasurer = textMeasurer,
+                            text = durBadgeStr,
+                            x = badgeLeft + (4f * density),
+                            y = badgeTop + (1.5f * density),
+                            style = durationBadgeStyle
+                        )
+                    }
                 }
             }
         } else {
@@ -3473,7 +3787,10 @@ fun TimelineCanvas(
                             roundRight = true,
                             radius = pipLineRadiusPx
                         )
-                        drawPath(path = pipThinLinePath, color = colorPipAmberGold)
+                        drawPath(
+                            path = pipThinLinePath,
+                            color = if (isElementDragActive) colorPipAmberGold.copy(alpha = pipDragDimAlpha) else colorPipAmberGold
+                        )
                     }
                 }
             }
@@ -3572,6 +3889,9 @@ fun TimelineCanvas(
                             }
                         }
                     }
+                    if (isElementDragActive) {
+                        drawPath(path = soundBarPath, color = dragDimScrimColor)
+                    }
                 }
             }
         }
@@ -3632,6 +3952,21 @@ fun TimelineCanvas(
         addPlusPath.moveTo(plusCenterX, plusCenterY - plusHalfSize)
         addPlusPath.lineTo(plusCenterX, plusCenterY + plusHalfSize)
         drawPath(path = addPlusPath, color = whiteColor, style = addPlusStroke)
+
+        // Subtle Magnetic Snap Alignment Hairline (shown only while actively snapped during drag/trim)
+        val snapUs = activeSnapGuideUs.longValue
+        if (snapUs != Long.MIN_VALUE) {
+            val snapX = zoomState.timeUsToX(snapUs, offsetPx, halfWidthInt, pxPerUs)
+            if (snapX in 0f..size.width) {
+                drawLine(
+                    color = snapGuideColor,
+                    start = Offset(snapX, rulerHeightPx),
+                    end = Offset(snapX, size.height - 4f * density),
+                    strokeWidth = snapGuideStrokeWidth,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
 
         // Center Fixed Playhead Line (Rule R2: Always at size.width / 2)
         drawLine(

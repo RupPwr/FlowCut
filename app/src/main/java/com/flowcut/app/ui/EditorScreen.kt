@@ -4253,11 +4253,42 @@ private fun TextAndStickerSheetsHost(
 
     // Sticker Picker BottomSheet (Control-Bar extended, full standard emojis & custom stickers)
     if (isStickerSheetVisible) {
+        DisposableEffect(Unit) {
+            onDispose {
+                resolvedViewModel?.clearStickerPreview(resync = true)
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            }
+        }
+
         StickerPickerSheet(
+            onPreviewSticker = { glyph ->
+                resolvedViewModel?.previewStickerOverlay(
+                    stickerGlyph = glyph,
+                    mediaPath = "",
+                    startUs = playheadUs,
+                    durationUs = 3_000_000L,
+                    isReplaceMode = isStickerReplaceMode
+                )
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            },
+            onPreviewImageSticker = { filePath ->
+                resolvedViewModel?.previewStickerOverlay(
+                    stickerGlyph = "",
+                    mediaPath = filePath,
+                    startUs = playheadUs,
+                    durationUs = 3_000_000L,
+                    isReplaceMode = isStickerReplaceMode
+                )
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            },
             onSelectSticker = { glyph ->
                 val updated = StickerCatalogLogic.addRecentEmoji(recentEmojiStickers, glyph)
                 recentEmojiStickers = updated
                 CustomStickerStorage.saveRecentEmojis(context, updated)
+                resolvedViewModel?.clearStickerPreview(resync = false)
                 if (isStickerReplaceMode) {
                     resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = glyph, newMediaPath = "")
                 } else {
@@ -4280,7 +4311,12 @@ private fun TextAndStickerSheetsHost(
                     }
                 }
             },
-            onDismiss = onCloseStickerPicker,
+            onDismiss = {
+                resolvedViewModel?.clearStickerPreview(resync = true)
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+                onCloseStickerPicker()
+            },
             isReplaceMode = isStickerReplaceMode,
             customImageStickers = customImageStickerPaths,
             customEmojiStickers = customEmojiStickers,
@@ -4288,6 +4324,7 @@ private fun TextAndStickerSheetsHost(
             newlyImportedStickerPath = newlyImportedStickerPath,
             onConsumeNewlyImportedSticker = { newlyImportedStickerPath = null },
             onSelectImageSticker = { filePath ->
+                resolvedViewModel?.clearStickerPreview(resync = false)
                 if (isStickerReplaceMode) {
                     resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = "", newMediaPath = filePath)
                 } else {
