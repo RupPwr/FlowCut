@@ -511,7 +511,8 @@ fun EditorScreen(
                         onPlaybackStateChangeState.value.invoke(false)
                     }
                     frameDriver.stop()
-                    val isExportingNow = com.flowcut.app.engine.export.ExportCoordinator.state.value is ExportState.Exporting
+                    val exportStateNow = com.flowcut.app.engine.export.ExportCoordinator.state.value
+                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
                     if (!isExportingNow && !suspendedByLifecycle) {
                         previewRenderer.suspendForExport()
                         suspendedByLifecycle = true
@@ -526,7 +527,8 @@ fun EditorScreen(
                         previewRenderer.glSurfaceView?.onResume()
                         glPausedByLifecycle = false
                     }
-                    val isExportingNow = com.flowcut.app.engine.export.ExportCoordinator.state.value is ExportState.Exporting
+                    val exportStateNow = com.flowcut.app.engine.export.ExportCoordinator.state.value
+                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
                     if (suspendedByLifecycle && !isExportingNow) {
                         suspendedByLifecycle = false
                         previewRenderer.resumeFromExport()

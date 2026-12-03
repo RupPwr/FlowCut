@@ -10,6 +10,7 @@ import kotlin.math.min
 enum class LithographyStatus {
     IDLE,
     SCANNING,
+    PAUSED,
     COMPLETED,
     CANCELLED,
     ERROR
@@ -74,6 +75,7 @@ class ExportProgressController {
             LithographyStatus.COMPLETED -> {
                 realProgress = 1f
             }
+            LithographyStatus.PAUSED,
             LithographyStatus.CANCELLED,
             LithographyStatus.ERROR -> {
                 // Freeze at exact real progress reached; never advance further
@@ -115,6 +117,7 @@ class ExportProgressController {
                     displayProgress = 1f
                 }
             }
+            LithographyStatus.PAUSED,
             LithographyStatus.CANCELLED,
             LithographyStatus.ERROR -> {
                 // Freeze immediately where export stopped; do not fake additional printing
@@ -157,7 +160,8 @@ class AnimationStateManager(
      */
     fun syncExternalState(newStatus: LithographyStatus, realProgress: Float): Boolean {
         val startedNewSession = newStatus == LithographyStatus.SCANNING &&
-            (status != LithographyStatus.SCANNING || (realProgress <= 0.001f && progressController.realProgress > 0.1f))
+            ((status != LithographyStatus.SCANNING && status != LithographyStatus.PAUSED) ||
+                (realProgress <= 0.001f && progressController.realProgress > 0.1f))
 
         if (startedNewSession) {
             progressController.reset()
@@ -193,6 +197,7 @@ class AnimationStateManager(
             LithographyStatus.SCANNING -> 1f
             LithographyStatus.COMPLETED -> if (displayProgress < 0.999f) 0.85f else 0f
             LithographyStatus.IDLE,
+            LithographyStatus.PAUSED,
             LithographyStatus.CANCELLED,
             LithographyStatus.ERROR -> 0f
         }
@@ -220,6 +225,7 @@ class AnimationStateManager(
             LithographyStatus.COMPLETED -> displayProgress < 1f || beamPower > 0.005f || completionSweepProgress < 1f || completionSettleTimer < 0.7f
             LithographyStatus.CANCELLED,
             LithographyStatus.ERROR -> true // Keep subtle status beacon alive while on screen
+            LithographyStatus.PAUSED,
             LithographyStatus.IDLE -> beamPower > 0.005f
         }
 

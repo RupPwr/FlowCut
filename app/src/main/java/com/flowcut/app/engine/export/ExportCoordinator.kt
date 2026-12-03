@@ -13,9 +13,13 @@ import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.perf.DeviceProfileProbe
 import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.shared.ExportState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -63,6 +67,9 @@ object ExportCoordinator {
     private val _state = MutableStateFlow<ExportState>(ExportState.Ready)
     val state: StateFlow<ExportState> = _state.asStateFlow()
 
+    private val _progressSnapshot = MutableStateFlow<ExportProgressSnapshot?>(null)
+    val progressSnapshot: StateFlow<ExportProgressSnapshot?> = _progressSnapshot.asStateFlow()
+
     @Volatile
     var exportedUri: Uri? = null
         private set
@@ -89,6 +96,7 @@ object ExportCoordinator {
     private val isExportInProgress = AtomicBoolean(false)
     private val pendingRequest = AtomicReference<ExportRequest?>()
     private val activeEngine = AtomicReference<ExportEngine?>()
+    private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun takePendingRequest(): ExportRequest? = pendingRequest.getAndSet(null)
 
@@ -111,16 +119,67 @@ object ExportCoordinator {
         lastCompletedSpec = null
         lastVerification = null
         fallbackNotice = null
+        _progressSnapshot.value = ExportProgressSnapshot(progress = 0f, phase = ExportPhase.PREPARING)
         pendingRequest.set(request)
         _state.value = ExportState.Exporting(0f)
 
-        val intent = Intent(context, ExportService::class.java)
+        val appContext = context.applicationContext
+        val intent = Intent(appContext, ExportService::class.java)
         try {
-            ContextCompat.startForegroundService(context, intent)
-        } catch (e: Exception) {
-            pendingRequest.set(null)
-            isExportInProgress.set(false)
-            fail(e.message ?: "Failed to start export foreground service")
+            ContextCompat.startForegroundService(appContext, intent)
+        } catch (e: Throwable) {
+            // Android 15/16 can throw ForegroundServiceStartNotAllowedException or SecurityException
+            // under strict OEM background/FGS policies. Fall back to running the export directly
+            // in-process while the user is in the app instead of aborting.
+            Log.w(
+                "EXPORT",
+                "Foreground service start rejected (${e.javaClass.simpleName}: ${e.message}); falling back to direct in-process export"
+            )
+            val fallbackRequest = takePendingRequest() ?: request
+            fallbackScope.launch {
+                try {
+                    run(appContext, fallbackRequest) {}
+                } catch (_: Throwable) {
+                    // ExportCoordinator.run already updated state & errorMessage cleanly.
+                }
+            }
+        }
+    }
+
+    fun pause() {
+        val engine = activeEngine.get() ?: return
+        if (engine.pause()) {
+            val currentProgress = when (val st = _state.value) {
+                is ExportState.Exporting -> st.progress
+                is ExportState.Paused -> st.progress
+                else -> _progressSnapshot.value?.progress ?: 0f
+            }
+            _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
+                progress = currentProgress,
+                phase = ExportPhase.PAUSED,
+                phaseLabel = ExportPhase.PAUSED.defaultLabel,
+                etaSeconds = null,
+                isPaused = true
+            )
+            _state.value = ExportState.Paused(currentProgress)
+        }
+    }
+
+    fun resume() {
+        val engine = activeEngine.get() ?: return
+        if (engine.resume()) {
+            val currentProgress = when (val st = _state.value) {
+                is ExportState.Paused -> st.progress
+                is ExportState.Exporting -> st.progress
+                else -> _progressSnapshot.value?.progress ?: 0f
+            }
+            _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
+                progress = currentProgress,
+                phase = ExportPhase.RENDERING,
+                phaseLabel = ExportPhase.RENDERING.defaultLabel,
+                isPaused = false
+            )
+            _state.value = ExportState.Exporting(currentProgress)
         }
     }
 
@@ -133,6 +192,12 @@ object ExportCoordinator {
             isExportInProgress.set(false)
         }
         errorMessage = reason
+        _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot()).copy(
+            phase = ExportPhase.FAILED,
+            phaseLabel = ExportPhase.FAILED.defaultLabel,
+            etaSeconds = null,
+            isPaused = false
+        )
         _state.value = ExportState.Failed
     }
 
@@ -142,21 +207,28 @@ object ExportCoordinator {
             isExportInProgress.set(false)
         }
         errorMessage = message
+        _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot()).copy(
+            phase = ExportPhase.FAILED,
+            phaseLabel = ExportPhase.FAILED.defaultLabel,
+            etaSeconds = null,
+            isPaused = false
+        )
         _state.value = ExportState.Failed
     }
 
     data class ExportAttempt(
         val spec: OutputSpec,
         val allowSoftware: Boolean,
-        val lowMemoryMode: Boolean = false
+        val lowMemoryMode: Boolean = false,
+        val softwareOnly: Boolean = allowSoftware
     )
 
     /**
      * Builds the ordered export attempt plan while STRICTLY preserving the user-selected
      * resolution and FPS on every single attempt:
      * 1. Hardware encoder pass (requested codec, then alternate codec) at exact requested resolution & FPS.
-     * 2. Software encoder pass (requested codec, then alternate codec) at exact requested resolution & FPS.
-     * 3. Low-memory software encoder pass (tightened texture/buffer/bitrate budgets) at exact requested resolution & FPS.
+     * 2. Software-only encoder pass (requested codec, then alternate codec) at exact requested resolution & FPS.
+     * 3. Low-memory software-only encoder pass (tightened texture/buffer/bitrate budgets) at exact requested resolution & FPS.
      *
      * Resolution and FPS are NEVER silently reduced.
      */
@@ -168,17 +240,17 @@ object ExportCoordinator {
 
         // Pass 1: Hardware acceleration at exact requested resolution & FPS
         for (spec in codecSpecs) {
-            plan.add(ExportAttempt(spec = spec, allowSoftware = false, lowMemoryMode = false))
+            plan.add(ExportAttempt(spec = spec, allowSoftware = false, lowMemoryMode = false, softwareOnly = false))
         }
 
-        // Pass 2: Software encoder fallback at exact requested resolution & FPS
+        // Pass 2: Guaranteed software encoder fallback at exact requested resolution & FPS
         for (spec in codecSpecs) {
-            plan.add(ExportAttempt(spec = spec, allowSoftware = true, lowMemoryMode = false))
+            plan.add(ExportAttempt(spec = spec, allowSoftware = true, lowMemoryMode = false, softwareOnly = true))
         }
 
         // Pass 3: Low-memory software encoder fallback at exact requested resolution & FPS
         for (spec in codecSpecs) {
-            plan.add(ExportAttempt(spec = spec, allowSoftware = true, lowMemoryMode = true))
+            plan.add(ExportAttempt(spec = spec, allowSoftware = true, lowMemoryMode = true, softwareOnly = true))
         }
 
         return plan
@@ -267,6 +339,7 @@ object ExportCoordinator {
 
         var lastError: Throwable? = null
         var forceLowMemory = false
+        val failedCodecNames = LinkedHashSet<String>()
         try {
             for ((attemptIndex, attempt) in attempts.withIndex()) {
                 if (isCancelRequested) {
@@ -288,6 +361,7 @@ object ExportCoordinator {
 
                 guard.markExportStart(candidateSpec.key())
                 var lastNotifiedPct = -1
+                var selectedCodecName: String? = null
                 try {
                     var verifiedResult: ExportVerificationResult? = null
                     val uri = engine.export(
@@ -295,10 +369,13 @@ object ExportCoordinator {
                         spec = candidateSpec,
                         explicitBitrateBps = if (candidateSpec == requestedSpec && !attempt.lowMemoryMode) request.explicitBitrateBps else null,
                         allowSoftware = attempt.allowSoftware,
+                        softwareOnly = attempt.softwareOnly,
+                        excludedCodecNames = if (attempt.lowMemoryMode) emptySet() else failedCodecNames.toSet(),
                         lowMemoryMode = attempt.lowMemoryMode,
                         renderState = request.renderState,
                         deviceProfile = deviceProfile,
                         onEncoderSelected = { choice ->
+                            selectedCodecName = choice.codecName
                             fallbackNotice = when {
                                 !choice.hardware && attempt.lowMemoryMode ->
                                     "Low-memory software encoding at $settingShortLabel (may take longer)"
@@ -311,9 +388,17 @@ object ExportCoordinator {
                         },
                         onVerified = { verification ->
                             verifiedResult = verification
+                        },
+                        onProgressSnapshot = { snap ->
+                            _progressSnapshot.value = snap
+                            if (snap.isPaused) {
+                                _state.value = ExportState.Paused(snap.progress)
+                            }
                         }
                     ) { progress ->
-                        _state.value = ExportState.Exporting(progress)
+                        if (!engine.isPaused()) {
+                            _state.value = ExportState.Exporting(progress)
+                        }
                         val pct = (progress * 100).toInt().coerceIn(0, 100)
                         if (pct != lastNotifiedPct) {
                             lastNotifiedPct = pct
@@ -324,6 +409,11 @@ object ExportCoordinator {
                     lastCompletedSpec = candidateSpec
                     lastVerification = verifiedResult
                     exportedUri = uri
+                    _progressSnapshot.value = ExportProgressSnapshot(
+                        progress = 1f,
+                        phase = ExportPhase.COMPLETED,
+                        phaseLabel = ExportPhase.COMPLETED.defaultLabel
+                    )
                     _state.value = ExportState.Done
                     return
                 } catch (e: Throwable) {
@@ -349,9 +439,10 @@ object ExportCoordinator {
                             try { System.gc() } catch (_: Throwable) {}
                         }
                         FailureRecoveryAction.TRY_NEXT_CANDIDATE -> {
+                            selectedCodecName?.let { failedCodecNames.add(it) }
                             Log.w(
                                 "EXPORT",
-                                "Attempt $attemptIndex (${candidateSpec.key()}, allowSoftware=${attempt.allowSoftware}, lowMemory=${attempt.lowMemoryMode}) failed: ${e.message}. Trying next encoder at same resolution & FPS."
+                                "Attempt $attemptIndex (${candidateSpec.key()}, codec=$selectedCodecName, allowSoftware=${attempt.allowSoftware}, softwareOnly=${attempt.softwareOnly}, lowMemory=${attempt.lowMemoryMode}) failed: ${e.message}. Trying next encoder at same resolution & FPS."
                             )
                             try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
                         }

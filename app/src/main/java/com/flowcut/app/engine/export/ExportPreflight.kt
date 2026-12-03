@@ -101,38 +101,46 @@ object ExportPreflight {
     }
 
     private fun resolveExistingMoviesVolumeDir(context: Context): File {
-        val publicMovies = try {
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        } catch (_: Throwable) {
-            null
+        val candidates = mutableListOf<File>()
+        try {
+            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)?.let { dir ->
+                if (dir.exists() || dir.mkdirs()) candidates.add(dir)
+            }
+        } catch (_: Throwable) {}
+        try {
+            context.externalCacheDir?.let { dir ->
+                if (dir.exists() || dir.mkdirs()) candidates.add(dir)
+            }
+        } catch (_: Throwable) {}
+        try {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)?.let { dir ->
+                if (dir.exists()) candidates.add(dir)
+            }
+        } catch (_: Throwable) {}
+        try {
+            Environment.getExternalStorageDirectory()?.let { dir ->
+                if (dir.exists()) candidates.add(dir)
+            }
+        } catch (_: Throwable) {}
+
+        for (dir in candidates) {
+            if (queryFreeBytes(dir) > 0L) {
+                return dir
+            }
         }
-        if (publicMovies != null && publicMovies.exists()) {
-            return publicMovies
-        }
-        val appExternalMovies = try {
-            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
-        } catch (_: Throwable) {
-            null
-        }
-        if (appExternalMovies != null && (appExternalMovies.exists() || appExternalMovies.mkdirs())) {
-            return appExternalMovies
-        }
-        val externalRoot = try {
-            Environment.getExternalStorageDirectory()
-        } catch (_: Throwable) {
-            null
-        }
-        if (externalRoot != null && externalRoot.exists()) {
-            return externalRoot
-        }
-        return context.filesDir
+        return candidates.firstOrNull() ?: context.filesDir
     }
 
     private fun queryFreeBytes(dir: File): Long {
         return try {
-            StatFs(dir.absolutePath).availableBytes
+            val avail = StatFs(dir.absolutePath).availableBytes
+            if (avail > 0L) avail else dir.usableSpace
         } catch (_: Throwable) {
-            dir.usableSpace
+            try {
+                dir.usableSpace
+            } catch (_: Throwable) {
+                0L
+            }
         }
     }
 

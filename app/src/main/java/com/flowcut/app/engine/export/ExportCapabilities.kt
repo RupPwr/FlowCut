@@ -1,5 +1,6 @@
 package com.flowcut.app.engine.export
 
+import android.media.AudioFormat
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -243,12 +244,16 @@ class ExportCapabilities(
          */
         fun rankCandidates(
             candidates: List<EncoderCandidateInfo>,
-            allowSoftware: Boolean
+            allowSoftware: Boolean,
+            softwareOnly: Boolean = false,
+            excludedCodecNames: Set<String> = emptySet()
         ): List<Choice> {
             val tiered = mutableListOf<Pair<Int, Choice>>()
             for (item in candidates) {
+                if (item.choice.codecName in excludedCodecNames) continue
                 val hw = item.choice.hardware
-                if (!hw && !allowSoftware) continue
+                if (softwareOnly && hw) continue
+                if (!hw && !allowSoftware && !softwareOnly) continue
                 val tier = when {
                     hw && item.sizeSupported && item.sizeAndRateSupported -> 0
                     hw && item.sizeSupported -> 1
@@ -349,8 +354,8 @@ class ExportCapabilities(
         }
 
         /**
-         * Builds ordered AAC-LC audio encoder formats (48 kHz stereo) with a stripped 128 kbps
-         * fallback so Android 11+ OEM audio encoders never fail export initialization.
+         * Builds ordered AAC-LC audio encoder formats (48 kHz stereo) with stripped and explicit
+         * channel-mask fallbacks so Android 11-16 OEM/Codec2 audio encoders never fail initialization.
          */
         fun buildAudioFormats(preferredBitrateBps: Int = 192_000): List<MediaFormat> {
             val targetBps = preferredBitrateBps.coerceIn(96_000, 256_000)
@@ -363,7 +368,12 @@ class ExportCapabilities(
                 setInteger(MediaFormat.KEY_BIT_RATE, minOf(targetBps, 128_000))
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             }
-            return listOf(primary, fallback)
+            val explicitChannelMask = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48000, 2).apply {
+                setInteger(MediaFormat.KEY_BIT_RATE, minOf(targetBps, 128_000))
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_IN_STEREO)
+            }
+            return listOf(primary, fallback, explicitChannelMask)
         }
     }
 
@@ -402,9 +412,39 @@ class ExportCapabilities(
 
     /**
      * Returns all viable encoders for [spec] in priority order (Hardware first, then Software).
+     * When [softwareOnly] is true, hardware encoders are excluded so fallback passes genuinely
+     * use software encoders instead of repeating a broken hardware encoder.
      */
-    fun findAll(spec: OutputSpec, allowSoftware: Boolean = true): List<Choice> =
-        rankCandidates(collectCandidates(spec, allowSoftware), allowSoftware)
+    fun findAll(
+        spec: OutputSpec,
+        allowSoftware: Boolean = true,
+        softwareOnly: Boolean = false,
+        excludedCodecNames: Set<String> = emptySet()
+    ): List<Choice> = rankCandidates(
+        candidates = collectCandidates(spec, allowSoftware = allowSoftware || softwareOnly),
+        allowSoftware = allowSoftware || softwareOnly,
+        softwareOnly = softwareOnly,
+        excludedCodecNames = excludedCodecNames
+    )
+
+    /**
+     * Returns non-secure AAC audio encoder names in priority order, always appending the canonical
+     * AOSP Codec2 AAC software encoder (`c2.android.aac.encoder`) as a guaranteed fallback.
+     */
+    fun discoverAacEncoderNames(): List<String> {
+        val names = LinkedHashSet<String>()
+        for (info in encoders) {
+            if (Android16ExportCompat.isSecureOrUnsupportedEncoderName(info.name)) continue
+            if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true) }) {
+                names.add(info.name)
+            }
+        }
+        names.add("c2.android.aac.encoder")
+        return names.toList()
+    }
+
+    internal fun inspectCandidates(spec: OutputSpec, allowSoftware: Boolean): List<EncoderCandidateInfo> =
+        collectCandidates(spec, allowSoftware)
 
     private fun collectCandidates(spec: OutputSpec, allowSoftware: Boolean): List<EncoderCandidateInfo> {
         val mime = if (spec.codec == OutCodec.AVC) MediaFormat.MIMETYPE_VIDEO_AVC else MediaFormat.MIMETYPE_VIDEO_HEVC
@@ -423,6 +463,7 @@ class ExportCapabilities(
         val candidates = mutableListOf<EncoderCandidateInfo>()
 
         for (info in encoders) {
+            if (Android16ExportCompat.isSecureOrUnsupportedEncoderName(info.name)) continue
             if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
             val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 info.isHardwareAccelerated

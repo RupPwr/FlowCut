@@ -49,7 +49,7 @@ fun ExportSheetUi(
     onDismiss: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val isExporting = state is ExportState.Exporting
+    val isExporting = state is ExportState.Exporting || state is ExportState.Paused
 
     BackHandler(enabled = !isExporting) { onDismiss() }
 
@@ -113,6 +113,34 @@ fun ExportSheetUi(
                         modifier = Modifier.align(Alignment.End)
                     ) {
                         Text(text = "Cancel export", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                is ExportState.Paused -> {
+                    Text(text = "Export paused", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    val percent = ExportLogic.progressToPercent(state.progress)
+                    FlowCutGradientProgressBar(
+                        progress = state.progress,
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        trackColor = colors.borderStrong
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(text = "$percent%", fontSize = 13.sp, color = colors.textSecondary, modifier = Modifier.align(Alignment.End))
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onCancelExport) {
+                            Text(text = "Cancel", color = colors.danger, fontSize = 14.sp)
+                        }
+                        FlowCutGradientButton(
+                            onClick = { ExportCoordinator.resume() }
+                        ) {
+                            Text(text = "Resume", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                 }
 

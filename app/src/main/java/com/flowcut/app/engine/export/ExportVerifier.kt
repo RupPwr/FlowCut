@@ -21,12 +21,18 @@ data class ExportVerificationResult(
     val codecName: String,
     val isHardwareEncoded: Boolean,
     val passed: Boolean,
-    val failureReason: String? = null
+    val failureReason: String? = null,
+    val hasAudioTrack: Boolean = true,
+    val audioSampleCount: Int = 0,
+    val videoDurationMs: Long = 0L,
+    val audioDurationMs: Long = 0L,
+    val avSyncDriftMs: Long = 0L
 ) {
     fun summaryLabel(): String {
         val fpsRounded = if (actualFps > 0.0) actualFps.roundToInt() else requestedSpec.fps
         val mode = if (isHardwareEncoded) "HW" else "SW"
-        return "Verified ${actualWidth}×${actualHeight} · ${fpsRounded} FPS ($mode)"
+        val syncTag = if (hasAudioTrack && audioSampleCount > 0) " · A/V Sync OK" else ""
+        return "Verified ${actualWidth}×${actualHeight} · ${fpsRounded} FPS ($mode)$syncTag"
     }
 }
 
@@ -38,18 +44,20 @@ class ExportVerificationException(
 )
 
 /**
- * Verifies that a finalized exported MP4 strictly matches the user-selected Resolution and FPS.
+ * Verifies that a finalized exported MP4 strictly matches the user-selected Resolution, FPS,
+ * audio track integrity, and Audio/Video duration synchronization.
  * Pure metric verification logic is isolated in [verifyMetrics] for deterministic JVM unit testing.
  */
 object ExportVerifier {
 
     private const val MIN_VALID_FILE_BYTES = 1024L
     private const val MAX_ALIGNMENT_DELTA_PX = 16
+    private const val MIN_AV_SYNC_TOLERANCE_MS = 350L
 
     /**
-     * Pure-Kotlin verification check against expected resolution and FPS.
+     * Pure-Kotlin verification check against expected resolution, FPS, audio integrity, and A/V sync.
      * Allows standard codec macroblock alignment (<= 16 px) while strictly rejecting any
-     * resolution or frame-rate downgrade (e.g. 4K -> 1440p or 60 FPS -> 30 FPS).
+     * resolution downgrade, frame-rate downgrade, missing expected audio, or severe A/V drift.
      */
     fun verifyMetrics(
         requestedSpec: OutputSpec,
@@ -61,42 +69,46 @@ object ExportVerifier {
         videoSampleCount: Int,
         fileSizeBytes: Long,
         codecName: String = "",
-        isHardwareEncoded: Boolean = true
+        isHardwareEncoded: Boolean = true,
+        expectAudioTrack: Boolean = false,
+        hasAudioTrack: Boolean = true,
+        audioSampleCount: Int = 0,
+        videoDurationMs: Long = 0L,
+        audioDurationMs: Long = 0L
     ): ExportVerificationResult {
         val reqLabel = "${Resolutions.label(requestedSpec.shortSide)} (${expectedWidth}×${expectedHeight}) @ ${requestedSpec.fps} FPS"
+        val avDriftMs = if (hasAudioTrack && videoDurationMs > 0L && audioDurationMs > 0L) {
+            abs(videoDurationMs - audioDurationMs)
+        } else {
+            0L
+        }
+
+        fun fail(reason: String) = ExportVerificationResult(
+            requestedSpec = requestedSpec,
+            expectedWidth = expectedWidth,
+            expectedHeight = expectedHeight,
+            actualWidth = actualWidth,
+            actualHeight = actualHeight,
+            actualFps = actualFps,
+            videoSampleCount = videoSampleCount,
+            fileSizeBytes = fileSizeBytes,
+            codecName = codecName,
+            isHardwareEncoded = isHardwareEncoded,
+            passed = false,
+            failureReason = reason,
+            hasAudioTrack = hasAudioTrack,
+            audioSampleCount = audioSampleCount,
+            videoDurationMs = videoDurationMs,
+            audioDurationMs = audioDurationMs,
+            avSyncDriftMs = avDriftMs
+        )
 
         if (fileSizeBytes < MIN_VALID_FILE_BYTES) {
-            return ExportVerificationResult(
-                requestedSpec = requestedSpec,
-                expectedWidth = expectedWidth,
-                expectedHeight = expectedHeight,
-                actualWidth = actualWidth,
-                actualHeight = actualHeight,
-                actualFps = actualFps,
-                videoSampleCount = videoSampleCount,
-                fileSizeBytes = fileSizeBytes,
-                codecName = codecName,
-                isHardwareEncoded = isHardwareEncoded,
-                passed = false,
-                failureReason = "Export verification failed for $reqLabel: output file is empty or incomplete ($fileSizeBytes bytes)."
-            )
+            return fail("Export verification failed for $reqLabel: output file is empty or incomplete ($fileSizeBytes bytes).")
         }
 
         if (actualWidth <= 0 || actualHeight <= 0) {
-            return ExportVerificationResult(
-                requestedSpec = requestedSpec,
-                expectedWidth = expectedWidth,
-                expectedHeight = expectedHeight,
-                actualWidth = actualWidth,
-                actualHeight = actualHeight,
-                actualFps = actualFps,
-                videoSampleCount = videoSampleCount,
-                fileSizeBytes = fileSizeBytes,
-                codecName = codecName,
-                isHardwareEncoded = isHardwareEncoded,
-                passed = false,
-                failureReason = "Export verification failed for $reqLabel: no valid video track found in output file."
-            )
+            return fail("Export verification failed for $reqLabel: no valid video track found in output file.")
         }
 
         val reqBase = requestedSpec.size()
@@ -111,19 +123,8 @@ object ExportVerifier {
             abs(actualLong - expectedLong) <= MAX_ALIGNMENT_DELTA_PX
 
         if (!directMatch || !tierMatch) {
-            return ExportVerificationResult(
-                requestedSpec = requestedSpec,
-                expectedWidth = expectedWidth,
-                expectedHeight = expectedHeight,
-                actualWidth = actualWidth,
-                actualHeight = actualHeight,
-                actualFps = actualFps,
-                videoSampleCount = videoSampleCount,
-                fileSizeBytes = fileSizeBytes,
-                codecName = codecName,
-                isHardwareEncoded = isHardwareEncoded,
-                passed = false,
-                failureReason = "Export verification failed: selected ${expectedWidth}×${expectedHeight} " +
+            return fail(
+                "Export verification failed: selected ${expectedWidth}×${expectedHeight} " +
                     "(${Resolutions.label(requestedSpec.shortSide)}), but encoder produced ${actualWidth}×${actualHeight}."
             )
         }
@@ -134,39 +135,35 @@ object ExportVerifier {
         if (videoSampleCount >= 4 && actualFps > 0.0) {
             if (abs(actualFps - expectedFps) > fpsTolerance) {
                 val actualFpsStr = String.format(Locale.US, "%.1f", actualFps)
-                return ExportVerificationResult(
-                    requestedSpec = requestedSpec,
-                    expectedWidth = expectedWidth,
-                    expectedHeight = expectedHeight,
-                    actualWidth = actualWidth,
-                    actualHeight = actualHeight,
-                    actualFps = actualFps,
-                    videoSampleCount = videoSampleCount,
-                    fileSizeBytes = fileSizeBytes,
-                    codecName = codecName,
-                    isHardwareEncoded = isHardwareEncoded,
-                    passed = false,
-                    failureReason = "Export verification failed: selected ${requestedSpec.fps} FPS, " +
+                return fail(
+                    "Export verification failed: selected ${requestedSpec.fps} FPS, " +
                         "but output video was encoded at $actualFpsStr FPS."
                 )
             }
         } else if (actualFps > 0.0 && abs(actualFps - expectedFps) > fpsTolerance) {
             val actualFpsStr = String.format(Locale.US, "%.1f", actualFps)
-            return ExportVerificationResult(
-                requestedSpec = requestedSpec,
-                expectedWidth = expectedWidth,
-                expectedHeight = expectedHeight,
-                actualWidth = actualWidth,
-                actualHeight = actualHeight,
-                actualFps = actualFps,
-                videoSampleCount = videoSampleCount,
-                fileSizeBytes = fileSizeBytes,
-                codecName = codecName,
-                isHardwareEncoded = isHardwareEncoded,
-                passed = false,
-                failureReason = "Export verification failed: selected ${requestedSpec.fps} FPS, " +
+            return fail(
+                "Export verification failed: selected ${requestedSpec.fps} FPS, " +
                     "but output video metadata reported $actualFpsStr FPS."
             )
+        }
+
+        // Verify Audio track presence and A/V duration synchronization when audio was muxed
+        if (expectAudioTrack) {
+            if (!hasAudioTrack || audioSampleCount <= 0) {
+                return fail(
+                    "Export verification failed for $reqLabel: audio track is missing or contains no encoded samples."
+                )
+            }
+            if (videoDurationMs >= 1000L && audioDurationMs > 0L) {
+                val syncToleranceMs = maxOf(MIN_AV_SYNC_TOLERANCE_MS, (videoDurationMs * 0.06).toLong())
+                if (avDriftMs > syncToleranceMs) {
+                    return fail(
+                        "Export verification failed: audio/video duration mismatch detected " +
+                            "(video=${videoDurationMs}ms, audio=${audioDurationMs}ms, drift=${avDriftMs}ms)."
+                    )
+                }
+            }
         }
 
         return ExportVerificationResult(
@@ -181,13 +178,19 @@ object ExportVerifier {
             codecName = codecName,
             isHardwareEncoded = isHardwareEncoded,
             passed = true,
-            failureReason = null
+            failureReason = null,
+            hasAudioTrack = hasAudioTrack,
+            audioSampleCount = audioSampleCount,
+            videoDurationMs = videoDurationMs,
+            audioDurationMs = audioDurationMs,
+            avSyncDriftMs = avDriftMs
         )
     }
 
     /**
      * Inspects a finalized local MP4 file with [MediaExtractor] (and [MediaMetadataRetriever] fallback)
-     * to verify its real encoded dimensions and frame rate before publishing to Gallery.
+     * to verify its real encoded dimensions, frame rate, audio track integrity, and A/V sync before
+     * publishing to Gallery.
      */
     fun verifyFile(
         file: File,
@@ -195,7 +198,8 @@ object ExportVerifier {
         expectedWidth: Int,
         expectedHeight: Int,
         codecName: String,
-        isHardwareEncoded: Boolean
+        isHardwareEncoded: Boolean,
+        expectAudioTrack: Boolean = false
     ): ExportVerificationResult {
         val fileSize = if (file.exists()) file.length() else 0L
         if (fileSize < MIN_VALID_FILE_BYTES) {
@@ -209,7 +213,9 @@ object ExportVerifier {
                 videoSampleCount = 0,
                 fileSizeBytes = fileSize,
                 codecName = codecName,
-                isHardwareEncoded = isHardwareEncoded
+                isHardwareEncoded = isHardwareEncoded,
+                expectAudioTrack = expectAudioTrack,
+                hasAudioTrack = false
             )
         }
 
@@ -218,19 +224,27 @@ object ExportVerifier {
         var formatFps = 0.0
         var measuredFps = 0.0
         var sampleCount = 0
+        var videoDurationMs = 0L
+        var hasAudioTrack = false
+        var audioSampleCount = 0
+        var audioDurationMs = 0L
 
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(file.absolutePath)
             var videoTrack = -1
             var videoFormat: MediaFormat? = null
+            var audioTrack = -1
+            var audioFormat: MediaFormat? = null
             for (t in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(t)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/")) {
+                if (videoTrack < 0 && mime.startsWith("video/")) {
                     videoTrack = t
                     videoFormat = fmt
-                    break
+                } else if (audioTrack < 0 && mime.startsWith("audio/")) {
+                    audioTrack = t
+                    audioFormat = fmt
                 }
             }
 
@@ -244,15 +258,24 @@ object ExportVerifier {
                 val rotation = if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
                     videoFormat.getInteger(MediaFormat.KEY_ROTATION)
                 } else 0
-                if (rotation == 90 || rotation == 270) {
-                    actualWidth = rawH
-                    actualHeight = rawW
-                } else {
-                    actualWidth = rawW
-                    actualHeight = rawH
-                }
+                val cropLeft = if (videoFormat.containsKey("crop-left")) videoFormat.getInteger("crop-left") else null
+                val cropRight = if (videoFormat.containsKey("crop-right")) videoFormat.getInteger("crop-right") else null
+                val cropTop = if (videoFormat.containsKey("crop-top")) videoFormat.getInteger("crop-top") else null
+                val cropBottom = if (videoFormat.containsKey("crop-bottom")) videoFormat.getInteger("crop-bottom") else null
+                val (dispW, dispH) = Android16ExportCompat.resolveDisplayDimensions(
+                    rawWidth = rawW,
+                    rawHeight = rawH,
+                    rotationDegrees = rotation,
+                    cropLeft = cropLeft,
+                    cropRight = cropRight,
+                    cropTop = cropTop,
+                    cropBottom = cropBottom
+                )
+                actualWidth = dispW
+                actualHeight = dispH
 
                 formatFps = readFrameRateFromFormat(videoFormat)
+                val metaVideoDurUs = readDurationUsFromFormat(videoFormat)
 
                 extractor.selectTrack(videoTrack)
                 var firstPtsUs = -1L
@@ -265,9 +288,40 @@ object ExportVerifier {
                     sampleCount++
                     if (!extractor.advance()) break
                 }
+                extractor.unselectTrack(videoTrack)
+
                 val spanUs = lastPtsUs - firstPtsUs
                 if (sampleCount >= 2 && spanUs > 0L) {
                     measuredFps = ((sampleCount - 1).toDouble() * 1_000_000.0) / spanUs.toDouble()
+                    val frameStepUs = (1_000_000L / requestedSpec.fps.coerceAtLeast(1))
+                    videoDurationMs = ((spanUs + frameStepUs) / 1000L).coerceAtLeast(1L)
+                } else if (metaVideoDurUs > 0L) {
+                    videoDurationMs = metaVideoDurUs / 1000L
+                }
+            }
+
+            if (audioTrack >= 0 && audioFormat != null) {
+                hasAudioTrack = true
+                val metaAudioDurUs = readDurationUsFromFormat(audioFormat)
+                extractor.selectTrack(audioTrack)
+                extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                var firstAudioPtsUs = -1L
+                var lastAudioPtsUs = -1L
+                while (true) {
+                    val pts = extractor.sampleTime
+                    if (pts < 0L) break
+                    if (firstAudioPtsUs < 0L) firstAudioPtsUs = pts
+                    if (pts > lastAudioPtsUs) lastAudioPtsUs = pts
+                    audioSampleCount++
+                    if (!extractor.advance()) break
+                }
+                extractor.unselectTrack(audioTrack)
+
+                val audioSpanUs = lastAudioPtsUs - firstAudioPtsUs
+                audioDurationMs = when {
+                    metaAudioDurUs > 0L -> metaAudioDurUs / 1000L
+                    audioSampleCount >= 2 && audioSpanUs > 0L -> ((audioSpanUs + 21_333L) / 1000L).coerceAtLeast(1L)
+                    else -> 0L
                 }
             }
         } catch (_: Throwable) {
@@ -327,7 +381,12 @@ object ExportVerifier {
             videoSampleCount = sampleCount,
             fileSizeBytes = fileSize,
             codecName = codecName,
-            isHardwareEncoded = isHardwareEncoded
+            isHardwareEncoded = isHardwareEncoded,
+            expectAudioTrack = expectAudioTrack,
+            hasAudioTrack = hasAudioTrack,
+            audioSampleCount = audioSampleCount,
+            videoDurationMs = videoDurationMs,
+            audioDurationMs = audioDurationMs
         )
     }
 
@@ -341,6 +400,15 @@ object ExportVerifier {
             } catch (_: Throwable) {
                 0.0
             }
+        }
+    }
+
+    private fun readDurationUsFromFormat(format: MediaFormat): Long {
+        if (!format.containsKey(MediaFormat.KEY_DURATION)) return 0L
+        return try {
+            format.getLong(MediaFormat.KEY_DURATION)
+        } catch (_: Throwable) {
+            0L
         }
     }
 }

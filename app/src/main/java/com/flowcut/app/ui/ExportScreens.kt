@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -55,11 +56,13 @@ import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
-import com.flowcut.app.engine.export.ExportCapabilities
+import com.flowcut.app.engine.export.DeviceExportCapabilityReport
+import com.flowcut.app.engine.export.ExportCapabilitiesCache
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
+import com.flowcut.app.engine.export.PresetSupportTier
 import com.flowcut.app.engine.export.Quality
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.ui.exportanim.LithographyExportBridge
@@ -80,7 +83,13 @@ fun ExportConfigSheet(
     onStartExport: (resolution: Int, fps: Int, bitrateBps: Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val capabilities = remember { ExportCapabilities() }
+    val context = LocalContext.current
+    var capabilityReport by remember(exportAspect) {
+        mutableStateOf<DeviceExportCapabilityReport?>(null)
+    }
+    LaunchedEffect(exportAspect) {
+        capabilityReport = ExportCapabilitiesCache.getReport(context, exportAspect)
+    }
 
     val resolutionOptions = remember {
         listOf(
@@ -144,9 +153,10 @@ fun ExportConfigSheet(
     }
     val bitrateMbps = targetBitrateBps / 1_000_000f
 
-    val usesSoftwareFallback = remember(candidateSpec) {
-        !capabilities.hasHardwareEncoder(candidateSpec)
+    val presetCapability = remember(capabilityReport, currentResolution, currentFps) {
+        capabilityReport?.lookup(currentResolution, currentFps)
     }
+    val canExportPreset = presetCapability?.isSupported ?: true
 
     val estimatedSizeBytes = remember(targetBitrateBps, totalDurationMs) {
         ExportEstimator.sizeBytes(targetBitrateBps, totalDurationMs)
@@ -200,7 +210,7 @@ fun ExportConfigSheet(
                     onClick = {
                         onStartExport(currentResolution, currentFps, targetBitrateBps)
                     },
-                    enabled = true,
+                    enabled = canExportPreset,
                     modifier = Modifier.height(32.dp),
                     shape = FlowCutShapes.Control,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
@@ -369,11 +379,30 @@ fun ExportConfigSheet(
                     }
                 }
 
-                // Calm informational note when device hardware encoder isn't available for this preset
-                if (usesSoftwareFallback) {
+                // Honest device-capability status line (never fakes support or silently downgrades)
+                val capabilityMessage: Pair<String, Color>? = when (presetCapability?.supportTier) {
+                    PresetSupportTier.UNSUPPORTED -> {
+                        val reason = presetCapability.detailReason
+                            ?: "Not supported by hardware or software encoders on this device."
+                        reason to Color(0xFFF26D6D)
+                    }
+                    PresetSupportTier.SOFTWARE_FALLBACK -> {
+                        val reason = presetCapability.detailReason
+                            ?: "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)"
+                        reason to Color(0xFFE5B84B).copy(alpha = 0.85f)
+                    }
+                    else -> {
+                        if (presetCapability?.isRecommended == true) {
+                            "Recommended for this device" to Color.White.copy(alpha = 0.56f)
+                        } else {
+                            null
+                        }
+                    }
+                }
+                if (capabilityMessage != null) {
                     Text(
-                        text = "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)",
-                        color = Color.White.copy(alpha = 0.56f),
+                        text = capabilityMessage.first,
+                        color = capabilityMessage.second,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Normal,
                         textAlign = TextAlign.Center,
@@ -411,6 +440,8 @@ fun ExportScreen(
     uiState: EditorUiState,
     aspectRatioMode: AspectRatioMode = AspectRatioMode.RATIO_9_16,
     onBackClick: () -> Unit,
+    onPauseExport: () -> Unit = {},
+    onResumeExport: () -> Unit = {},
     onCancelExport: (reason: String) -> Unit,
     onRetryExport: () -> Unit,
     onShareExport: () -> Unit
@@ -418,7 +449,8 @@ fun ExportScreen(
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
 
     fun handleBackOrCancel() {
-        if (uiState.exportState is ExportState.Exporting) {
+        val currentState = uiState.exportState
+        if (currentState is ExportState.Exporting || currentState is ExportState.Paused) {
             showCancelConfirmDialog = true
         } else {
             onBackClick()
@@ -466,6 +498,11 @@ fun ExportScreen(
             lastRealProgress = p
             p
         }
+        is ExportState.Paused -> {
+            val p = state.progress.coerceIn(0f, 1f)
+            lastRealProgress = p
+            p
+        }
         is ExportState.Done -> {
             lastRealProgress = 1f
             1f
@@ -479,6 +516,7 @@ fun ExportScreen(
 
     val titleText = when (lithographyStatus) {
         LithographyStatus.SCANNING -> "Exporting"
+        LithographyStatus.PAUSED -> "Export Paused"
         LithographyStatus.COMPLETED -> "Export Complete"
         LithographyStatus.CANCELLED -> "Export Cancelled"
         LithographyStatus.ERROR -> "Export Failed"
@@ -592,23 +630,106 @@ fun ExportScreen(
                             shape = RoundedCornerShape(2.dp)
                         )
 
+                        val phaseText = uiState.exportPhaseLabel ?: "Rendering & encoding"
+                        val etaText = uiState.exportEtaLabel
+                        val liveStatusLine = if (etaText != null) "$phaseText  ·  $etaText" else phaseText
+                        Text(
+                            text = liveStatusLine,
+                            color = Color(0xFFA6B0C2),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+
                         Text(
                             text = "Keep the app open until export finishes",
-                            color = Color(0xFF757F91),
-                            fontSize = 12.sp,
+                            color = Color(0xFF6B7486),
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Normal,
                             textAlign = TextAlign.Center
                         )
 
                         Spacer(modifier = Modifier.height(2.dp))
 
-                        ExportTonalActionButton(
-                            text = "Cancel Export",
-                            textColor = Color(0xFFEF5350),
-                            containerColor = tonalSurface,
-                            shape = buttonShape,
-                            onClick = { handleBackOrCancel() }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ExportTonalActionButton(
+                                text = "Pause",
+                                textColor = Color(0xFFE5EAF2),
+                                containerColor = tonalSurface,
+                                shape = buttonShape,
+                                onClick = onPauseExport,
+                                modifier = Modifier.weight(1f)
+                            )
+                            ExportTonalActionButton(
+                                text = "Cancel",
+                                textColor = Color(0xFFEF5350),
+                                containerColor = tonalSurface,
+                                shape = buttonShape,
+                                onClick = { handleBackOrCancel() },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    is ExportState.Paused -> {
+                        FlowCutGradientProgressBar(
+                            progress = realProgress,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
+                            trackColor = Color(0xFF1C202B),
+                            shape = RoundedCornerShape(2.dp)
                         )
+
+                        Text(
+                            text = "Export paused — tap Resume to continue",
+                            color = Color(0xFFA6B0C2),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center
+                        )
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FlowCutGradientButton(
+                                onClick = onResumeExport,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp),
+                                shape = buttonShape
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = "Resume",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Resume",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            ExportTonalActionButton(
+                                text = "Cancel",
+                                textColor = Color(0xFFEF5350),
+                                containerColor = tonalSurface,
+                                shape = buttonShape,
+                                onClick = { handleBackOrCancel() },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     is ExportState.Done -> {
@@ -749,11 +870,11 @@ private fun ExportTonalActionButton(
     textColor: Color,
     containerColor: Color,
     shape: RoundedCornerShape,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth()
 ) {
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .height(46.dp)
             .clip(shape)
             .background(containerColor, shape)

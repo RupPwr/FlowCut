@@ -1,34 +1,23 @@
 package com.flowcut.app.engine
 
 import android.app.ActivityManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.media.MediaScannerConnection
 import android.net.Uri
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLExt
-import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.Matrix
 import android.os.BatteryManager
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
-import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import com.flowcut.app.BuildConfig
@@ -37,14 +26,21 @@ import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.DeviceProfileProbe
 import com.flowcut.app.engine.perf.ThermalMonitor
 import com.flowcut.app.engine.proxy.ProxyStore
+import com.flowcut.app.engine.export.Android16ExportCompat
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
 import com.flowcut.app.engine.export.ExportCapabilities
+import com.flowcut.app.engine.export.ExportCapabilitiesCache
 import com.flowcut.app.engine.export.ExportDevicePolicy
 import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.ExportFrameTimeoutException
+import com.flowcut.app.engine.export.ExportMediaStoreWriter
+import com.flowcut.app.engine.export.ExportPauseGate
+import com.flowcut.app.engine.export.ExportProgressSnapshot
+import com.flowcut.app.engine.export.ExportProgressTracker
 import com.flowcut.app.engine.export.ExportRotationFbo
 import com.flowcut.app.engine.export.ExportRuntimeSignals
+import com.flowcut.app.engine.export.ExportSurfaceSession
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
@@ -71,9 +67,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.ceil
-
-private const val EGL_RECORDABLE_ANDROID = 0x3142
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Resolved frame information for export frame-by-frame loop.
@@ -105,10 +99,22 @@ data class ExportStats(
 class ExportEngine(private val context: Context) {
 
     private val isCancelled = AtomicBoolean(false)
+    private val pauseGate = ExportPauseGate()
+    private val activeGateA = AtomicReference<FrameGate?>(null)
+    private val activeGateB = AtomicReference<FrameGate?>(null)
     var lastStats: ExportStats? = null
+
+    fun pause(): Boolean = pauseGate.pause()
+
+    fun resume(): Boolean = pauseGate.resume()
+
+    fun isPaused(): Boolean = pauseGate.isPaused()
 
     fun cancel() {
         isCancelled.set(true)
+        pauseGate.cancel()
+        activeGateA.get()?.cancel()
+        activeGateB.get()?.cancel()
     }
 
     private fun readRuntimeSignals(thermalMonitor: ThermalMonitor?): ExportRuntimeSignals {
@@ -299,14 +305,18 @@ class ExportEngine(private val context: Context) {
         spec: OutputSpec,
         explicitBitrateBps: Int?,
         allowSoftware: Boolean = true,
+        softwareOnly: Boolean = false,
+        excludedCodecNames: Set<String> = emptySet(),
         lowMemoryMode: Boolean = false,
         renderState: ExportRenderState = ExportRenderState.captureFromRenderStateStore(),
         deviceProfile: DeviceProfile? = null,
         onEncoderSelected: (ExportCapabilities.Choice) -> Unit = {},
         onVerified: (com.flowcut.app.engine.export.ExportVerificationResult) -> Unit = {},
+        onProgressSnapshot: (ExportProgressSnapshot) -> Unit = {},
         onProgress: (Float) -> Unit
     ): Uri = withContext(Dispatchers.IO) {
         isCancelled.set(false)
+        pauseGate.reset()
 
         if (snapshot.project.clips.isEmpty()) {
             error("No clips to export")
@@ -327,8 +337,13 @@ class ExportEngine(private val context: Context) {
             )
         }
 
-        val capabilities = ExportCapabilities()
-        val candidateChoices = capabilities.findAll(spec, allowSoftware = allowSoftware)
+        val capabilities = ExportCapabilitiesCache.getCapabilities()
+        val candidateChoices = capabilities.findAll(
+            spec = spec,
+            allowSoftware = allowSoftware,
+            softwareOnly = softwareOnly,
+            excludedCodecNames = excludedCodecNames
+        )
         if (candidateChoices.isEmpty()) {
             throw UnsupportedOperationException("No supported encoder for ${spec.key()}")
         }
@@ -336,6 +351,13 @@ class ExportEngine(private val context: Context) {
         val fps = spec.fps
         val totalDurationMs = snapshot.totalMs
         val totalFrames = ExportEstimator.totalFrames(totalDurationMs, fps).toInt().coerceAtLeast(1)
+        val progressTracker = ExportProgressTracker(totalFrames, SystemClock.uptimeMillis())
+
+        fun emitProgress(snap: ExportProgressSnapshot) {
+            onProgressSnapshot(snap)
+            onProgress(snap.progress)
+        }
+        emitProgress(progressTracker.onPreparing(0.25f))
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "FlowCut_$timestamp.mp4"
@@ -351,9 +373,7 @@ class ExportEngine(private val context: Context) {
         var audioEncoder: MediaCodec? = null
         var encoderInputSurface: Surface? = null
         var frameCallbackThread: HandlerThread? = null
-        var eglDisplay: EGLDisplay? = null
-        var eglContext: EGLContext? = null
-        var eglSurface: EGLSurface? = null
+        var surfaceSession: ExportSurfaceSession? = null
         var renderer: TransitionRenderer? = null
         var rotationFbo: ExportRotationFbo? = null
         var overlayTextureCache: OverlayTextureCache? = null
@@ -488,10 +508,11 @@ class ExportEngine(private val context: Context) {
                 } catch (_: Throwable) {}
             }
 
-            // Step 3: Configure AAC audio encoder (48kHz, stereo) with Android 11+ format fallback
+            // Step 3: Configure AAC audio encoder (48kHz, stereo) with Android 11-16 format & Codec2 fallback
             var startedAudioEncoder: MediaCodec? = null
             var lastAudioError: Throwable? = null
-            for (audioFormat in ExportCapabilities.buildAudioFormats(runtimePlan.audioBitrateBps)) {
+            val audioFormatsToTry = ExportCapabilities.buildAudioFormats(runtimePlan.audioBitrateBps)
+            for (audioFormat in audioFormatsToTry) {
                 var codec: MediaCodec? = null
                 try {
                     codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -502,6 +523,24 @@ class ExportEngine(private val context: Context) {
                 } catch (e: Throwable) {
                     lastAudioError = e
                     try { codec?.release() } catch (_: Throwable) {}
+                }
+            }
+            if (startedAudioEncoder == null) {
+                for (aacCodecName in capabilities.discoverAacEncoderNames()) {
+                    for (audioFormat in audioFormatsToTry) {
+                        var codec: MediaCodec? = null
+                        try {
+                            codec = MediaCodec.createByCodecName(aacCodecName)
+                            codec.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            codec.start()
+                            startedAudioEncoder = codec
+                            break
+                        } catch (e: Throwable) {
+                            lastAudioError = e
+                            try { codec?.release() } catch (_: Throwable) {}
+                        }
+                    }
+                    if (startedAudioEncoder != null) break
                 }
             }
             val aEnc = startedAudioEncoder
@@ -521,80 +560,10 @@ class ExportEngine(private val context: Context) {
                 } catch (_: Throwable) {}
             }
 
-            // Step 4: Setup EGL for rendering onto encoder's input surface
-            val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (display == EGL14.EGL_NO_DISPLAY) {
-                error("EGL display unavailable")
-            }
-            eglDisplay = display
-            val version = IntArray(2)
-            if (!EGL14.eglInitialize(display, version, 0, version, 1)) {
-                error("EGL initialize failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-            }
-
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            val configCandidates = arrayOf(
-                intArrayOf(
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
-                    EGL_RECORDABLE_ANDROID, 1,
-                    EGL14.EGL_NONE
-                ),
-                intArrayOf(
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                    EGL_RECORDABLE_ANDROID, 1,
-                    EGL14.EGL_NONE
-                ),
-                intArrayOf(
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                    EGL14.EGL_NONE
-                )
-            )
-            var config: EGLConfig? = null
-            for (attribs in configCandidates) {
-                configs[0] = null
-                numConfigs[0] = 0
-                if (EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, numConfigs, 0) &&
-                    numConfigs[0] > 0 && configs[0] != null
-                ) {
-                    config = configs[0]
-                    break
-                }
-            }
-            if (config == null) error("EGL config not found")
-
-            val contextAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                EGL14.EGL_NONE
-            )
-            val eglCtx = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-            if (eglCtx == null || eglCtx == EGL14.EGL_NO_CONTEXT) {
-                error("EGL context creation failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-            }
-            eglContext = eglCtx
-
-            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            val surf = EGL14.eglCreateWindowSurface(display, config, inputSurface, surfaceAttribs, 0)
-            if (surf == null || surf == EGL14.EGL_NO_SURFACE) {
-                error("EGL window surface creation failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-            }
-            eglSurface = surf
-
-            if (!EGL14.eglMakeCurrent(display, surf, surf, eglCtx)) {
-                error("EGL makeCurrent failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-            }
+            // Step 4: Setup dedicated EGL surface session onto encoder's input surface (Android 11-16 ANGLE/Vulkan safe)
+            val eglSession = ExportSurfaceSession.create(inputSurface)
+            surfaceSession = eglSession
+            emitProgress(progressTracker.onPreparing(0.75f))
             val exportAspect = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
             PreviewRenderer.setCanvasAspectRatio(exportAspect)
             TransitionRenderer.canvasAspect = exportAspect
@@ -624,6 +593,8 @@ class ExportEngine(private val context: Context) {
 
             val gateA = FrameGate()
             val gateB = FrameGate()
+            activeGateA.set(gateA)
+            activeGateB.set(gateB)
 
             val cbThread = HandlerThread("FlowCut-ExportFrameCb").apply { start() }
             frameCallbackThread = cbThread
@@ -690,25 +661,33 @@ class ExportEngine(private val context: Context) {
             var lastVideoPtsUs = -1L
             var lastAudioPtsUs = -1L
 
+            val muxerWriteInfo = MediaCodec.BufferInfo()
+
+            fun flushPendingSamples(includeAudio: Boolean) {
+                if (pendingSamples.isEmpty()) return
+                val maxPendingBytes = pendingSamples.maxOf { it.data.size }.coerceAtLeast(64 * 1024)
+                val sampleBuf = ByteBuffer.allocateDirect(maxPendingBytes)
+                val sampleInfo = MediaCodec.BufferInfo()
+                for (pending in pendingSamples) {
+                    if (!pending.isVideo && !includeAudio) continue
+                    val trackIdx = if (pending.isVideo) videoTrackIndex else audioTrackIndex
+                    if (trackIdx < 0) continue
+                    sampleBuf.clear()
+                    sampleBuf.put(pending.data)
+                    sampleBuf.flip()
+                    val cleanFlags = Android16ExportCompat.sanitizeMuxerSampleFlags(pending.flags)
+                    sampleInfo.set(0, pending.data.size, pending.presentationTimeUs, cleanFlags)
+                    mux.writeSampleData(trackIdx, sampleBuf, sampleInfo)
+                }
+                pendingSamples.clear()
+                pendingSamplesBytes = 0L
+            }
+
             fun checkStartMuxer() {
                 if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
                     mux.start()
                     muxerStarted = true
-                    if (pendingSamples.isNotEmpty()) {
-                        val maxPendingBytes = pendingSamples.maxOf { it.data.size }.coerceAtLeast(64 * 1024)
-                        val sampleBuf = ByteBuffer.allocateDirect(maxPendingBytes)
-                        val sampleInfo = MediaCodec.BufferInfo()
-                        for (pending in pendingSamples) {
-                            sampleBuf.clear()
-                            sampleBuf.put(pending.data)
-                            sampleBuf.flip()
-                            sampleInfo.set(0, pending.data.size, pending.presentationTimeUs, pending.flags)
-                            val trackIdx = if (pending.isVideo) videoTrackIndex else audioTrackIndex
-                            mux.writeSampleData(trackIdx, sampleBuf, sampleInfo)
-                        }
-                        pendingSamples.clear()
-                        pendingSamplesBytes = 0L
-                    }
+                    flushPendingSamples(includeAudio = true)
                 }
             }
 
@@ -738,11 +717,15 @@ class ExportEngine(private val context: Context) {
                     lastAudioPtsUs = info.presentationTimeUs
                 }
 
+                val cleanFlags = Android16ExportCompat.sanitizeMuxerSampleFlags(info.flags)
                 if (muxerStarted) {
                     val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
-                    buffer.position(info.offset)
-                    buffer.limit(info.offset + info.size)
-                    mux.writeSampleData(trackIdx, buffer, info)
+                    if (trackIdx >= 0) {
+                        buffer.position(info.offset)
+                        buffer.limit(info.offset + info.size)
+                        muxerWriteInfo.set(info.offset, info.size, info.presentationTimeUs, cleanFlags)
+                        mux.writeSampleData(trackIdx, buffer, muxerWriteInfo)
+                    }
                 } else {
                     val data = ByteArray(info.size)
                     buffer.position(info.offset)
@@ -751,7 +734,7 @@ class ExportEngine(private val context: Context) {
                         PendingSample(
                             isVideo = isVideo,
                             data = data,
-                            flags = info.flags,
+                            flags = cleanFlags,
                             presentationTimeUs = info.presentationTimeUs
                         )
                     )
@@ -779,8 +762,14 @@ class ExportEngine(private val context: Context) {
                         triesWithoutOutput++
                         if (triesWithoutOutput > maxEosTries) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        videoTrackIndex = mux.addTrack(vEnc.outputFormat)
-                        checkStartMuxer()
+                        // Android 16 Codec2 encoders can emit a second INFO_OUTPUT_FORMAT_CHANGED
+                        // (e.g. color aspect updates). Ignore once the track is already registered.
+                        if (videoTrackIndex < 0 && !muxerStarted) {
+                            videoTrackIndex = mux.addTrack(vEnc.outputFormat)
+                            checkStartMuxer()
+                        } else {
+                            Log.w("EXPORT", "Ignoring duplicate video INFO_OUTPUT_FORMAT_CHANGED after track add")
+                        }
                     } else if (status >= 0) {
                         triesWithoutOutput = 0
                         val outBuf = vEnc.getOutputBuffer(status)
@@ -808,8 +797,12 @@ class ExportEngine(private val context: Context) {
                         triesWithoutOutput++
                         if (triesWithoutOutput > 500) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        audioTrackIndex = mux.addTrack(aEnc.outputFormat)
-                        checkStartMuxer()
+                        if (audioTrackIndex < 0 && !muxerStarted) {
+                            audioTrackIndex = mux.addTrack(aEnc.outputFormat)
+                            checkStartMuxer()
+                        } else {
+                            Log.w("EXPORT", "Ignoring duplicate audio INFO_OUTPUT_FORMAT_CHANGED after track add")
+                        }
                     } else if (status >= 0) {
                         triesWithoutOutput = 0
                         val outBuf = aEnc.getOutputBuffer(status)
@@ -871,7 +864,15 @@ class ExportEngine(private val context: Context) {
                 }
             }
 
-            // Step 6: Render frame-by-frame loop with lockstep audio blocks and adaptive thermal/RAM pacing
+            // Precompute immutable per-clip render caches once before the hot loop (zero GC churn per frame)
+            val projectClips = snapshot.project.clips
+            val legacyClips = Array(projectClips.size) { idx -> PreviewRenderer.toLegacyClip(projectClips[idx]) }
+            val cachedTransforms = Array(projectClips.size) { idx -> renderState.getClipTransform(projectClips[idx].id) }
+            val cachedBackgrounds = Array(projectClips.size) { idx -> renderState.getClipBackground(projectClips[idx].id) }
+            val cachedColorAdjusts = Array(projectClips.size) { idx -> renderState.getClipColorAdjust(projectClips[idx].id) }
+            val cachedFilterOverrides = Array(projectClips.size) { idx -> renderState.getLiveFilterOverride(projectClips[idx].id) }
+
+            // Step 6: Render frame-by-frame loop with lockstep audio blocks, pause/resume gate, and adaptive thermal/RAM pacing
             var lastPacingCheckMs = SystemClock.uptimeMillis()
             var currentPacing = ExportDevicePolicy.evaluatePacing(
                 profile = profile,
@@ -879,9 +880,25 @@ class ExportEngine(private val context: Context) {
                 isHardwareEncoder = choice.hardware,
                 isHighRes = isHighResExport
             )
+            emitProgress(progressTracker.onRenderStarted(SystemClock.uptimeMillis()))
 
             for (i in 0 until totalFrames) {
                 if (isCancelled.get()) {
+                    throw CancellationException("Export cancelled by user")
+                }
+
+                // Cooperative Pause/Resume gate: flushes GPU cleanly and parks without busy-wait or deadlock
+                if (!pauseGate.awaitIfPaused(
+                        onEnterPause = {
+                            eglSession.flush()
+                            emitProgress(progressTracker.onPaused(SystemClock.uptimeMillis()))
+                        },
+                        onExitPause = {
+                            lastPacingCheckMs = SystemClock.uptimeMillis()
+                            emitProgress(progressTracker.onResumed(lastPacingCheckMs))
+                        }
+                    )
+                ) {
                     throw CancellationException("Export cancelled by user")
                 }
 
@@ -927,8 +944,8 @@ class ExportEngine(private val context: Context) {
 
                 // 6b. Render video frame
                 val res = resolveExportFrame(snapshot, i, fps, activeSet)
-                val clipA = snapshot.project.clips[res.clipAIndex]
-                val legacyClipA = PreviewRenderer.toLegacyClip(clipA)
+                val clipA = projectClips[res.clipAIndex]
+                val legacyClipA = legacyClips[res.clipAIndex]
 
                 gateA.arm()
                 var renderedA: Boolean
@@ -974,13 +991,13 @@ class ExportEngine(private val context: Context) {
                 }
 
                 val aScreen = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
-                val transformA = renderState.getClipTransform(clipA.id)
+                val transformA = cachedTransforms[res.clipAIndex]
                 PreviewRenderer.computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 PreviewRenderer.applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
                 PreviewRenderer.calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
                 PreviewRenderer.computeBgNormMatrix(bgNormMat, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 Matrix.multiplyMM(bgMatA, 0, rawMatA, 0, bgNormMat, 0)
-                val bgA = renderState.getClipBackground(clipA.id)
+                val bgA = cachedBackgrounds[res.clipAIndex]
                 var bgModeA = PreviewRenderer.packBackground(bgA, bgParamsA)
                 val videoAspectA = PreviewRenderer.computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
                 if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
@@ -1000,8 +1017,8 @@ class ExportEngine(private val context: Context) {
                 var opacityB = 0.0f
 
                 if (isTransition) {
-                    val clipB = snapshot.project.clips[res.clipBIndex]
-                    val legacyClipB = PreviewRenderer.toLegacyClip(clipB)
+                    val clipB = projectClips[res.clipBIndex]
+                    val legacyClipB = legacyClips[res.clipBIndex]
                     gateB.arm()
                     var renderedB: Boolean
                     if (currentBIndex != res.clipBIndex || frameSourceB == null) {
@@ -1045,14 +1062,14 @@ class ExportEngine(private val context: Context) {
                         duplicatesB++
                     }
 
-                    val transformB = renderState.getClipTransform(clipB.id)
+                    val transformB = cachedTransforms[res.clipBIndex]
                     opacityB = transformB.opacity
                     PreviewRenderer.computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     PreviewRenderer.applyClipCropToTexMatrix(rawMatB, matB, clipB.displayWidth, clipB.displayHeight, transformB, cropUvMat)
                     PreviewRenderer.calculateClipCrop(clipB.displayWidth, clipB.displayHeight, transformB, cropB)
                     PreviewRenderer.computeBgNormMatrix(bgNormMat, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     Matrix.multiplyMM(bgMatB, 0, rawMatB, 0, bgNormMat, 0)
-                    bgB = renderState.getClipBackground(clipB.id)
+                    bgB = cachedBackgrounds[res.clipBIndex]
                     bgModeB = PreviewRenderer.packBackground(bgB, bgParamsB)
                     val videoAspectB = PreviewRenderer.computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
                     if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
@@ -1077,12 +1094,11 @@ class ExportEngine(private val context: Context) {
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-                val adjustA = renderState.getClipColorAdjust(clipA.id)
+                val adjustA = cachedColorAdjusts[res.clipAIndex]
                 PreviewRenderer.packAdjust(adjustA, adjA0, adjA1, adjA2)
 
                 if (isTransition) {
-                    val clipB = snapshot.project.clips[res.clipBIndex]
-                    val adjustB = renderState.getClipColorAdjust(clipB.id)
+                    val adjustB = cachedColorAdjusts[res.clipBIndex]
                     PreviewRenderer.packAdjust(adjustB, adjB0, adjB1, adjB2)
                 } else {
                     PreviewRenderer.packAdjust(ClipColorAdjust.DEFAULT, adjB0, adjB1, adjB2)
@@ -1132,7 +1148,7 @@ class ExportEngine(private val context: Context) {
                 }
                 val resolvedFilter = PreviewRenderer.resolveFilterAndEffectState(
                     clip = clipA,
-                    liveOverride = renderState.getLiveFilterOverride(clipA.id),
+                    liveOverride = cachedFilterOverrides[res.clipAIndex],
                     plan = exportPlan,
                     tUs = planResolveUs,
                     activeLayerSet = activeLayerSet
@@ -1260,8 +1276,8 @@ class ExportEngine(private val context: Context) {
 
                 // Non-zero monotonic EGL timestamp: offset by +1ms (1,000,000 ns) to avoid driver 0L pitfalls
                 val presentationTimeNs = (i * 1_000_000_000L / fps) + 1_000_000L
-                EGLExt.eglPresentationTimeANDROID(display, surf, presentationTimeNs)
-                EGL14.eglSwapBuffers(display, surf)
+                eglSession.setPresentationTime(presentationTimeNs)
+                eglSession.swapBuffers(i)
 
                 drainVideo(false)
 
@@ -1278,29 +1294,38 @@ class ExportEngine(private val context: Context) {
                     } catch (_: Throwable) {}
                 }
                 if (currentPacing.shouldFlushGpu || (lowMemoryMode && i > 0 && i % runtimePlan.periodicTrimIntervalFrames == 0)) {
-                    try {
-                        GLES30.glFinish()
-                    } catch (_: Throwable) {}
+                    eglSession.finish()
                 }
                 if (currentPacing.delayMs > 0L) {
                     delay(currentPacing.delayMs)
                 }
 
-                onProgress((i + 1).toFloat() / totalFrames.toFloat())
+                emitProgress(progressTracker.onFrameCompleted(i + 1, SystemClock.uptimeMillis()))
             }
 
-            // Step 7: Signal EOS on both video and audio encoders and drain
+            // Step 7: Signal EOS on both video & audio encoders before draining so short clips never deadlock
+            emitProgress(progressTracker.onFinalizing(0.25f))
             val finalAudioPtsUs = (totalFrames * 48000L / fps * 1_000_000L) / 48000L
             feedAudioInput(ByteArray(0), 0, isEos = true, ptsUs = finalAudioPtsUs)
+            vEnc.signalEndOfInputStream()
+            drainAudio(false)
+            drainVideo(true)
             drainAudio(true)
 
-            vEnc.signalEndOfInputStream()
-            drainVideo(true)
+            // If audio never emitted a track format (e.g. ultra-short/silent edge case) but valid
+            // video frames were produced, flush video-only into the muxer instead of losing the export.
+            if (!muxerStarted && videoTrackIndex >= 0) {
+                Log.w("EXPORT", "Audio track format was not emitted before EOS; finalizing video-only MP4")
+                mux.start()
+                muxerStarted = true
+                flushPendingSamples(includeAudio = false)
+            }
 
             // Step 8: Finalize MediaMuxer BEFORE copying to MediaStore
             if (!muxerStarted || videoTrackIndex < 0) {
                 error("Export failed: encoder produced no valid video frames")
             }
+            emitProgress(progressTracker.onFinalizing(0.85f))
             mux.stop()
             mux.release()
             muxerReleased = true
@@ -1332,74 +1357,40 @@ class ExportEngine(private val context: Context) {
                 error("Export failed: output file is missing or corrupted (${tempFile.length()} bytes)")
             }
 
-            // Step 8b: Verify actual output resolution and FPS strictly match user-selected settings
+            // Step 8b: Verify real output resolution, FPS, audio track presence, and A/V sync
+            emitProgress(progressTracker.onVerifying())
             val verification = com.flowcut.app.engine.export.ExportVerifier.verifyFile(
                 file = tempFile,
                 requestedSpec = spec,
                 expectedWidth = width,
                 expectedHeight = height,
                 codecName = choice.codecName,
-                isHardwareEncoded = choice.hardware
+                isHardwareEncoded = choice.hardware,
+                expectAudioTrack = (audioTrackIndex >= 0)
             )
             if (!verification.passed) {
                 throw com.flowcut.app.engine.export.ExportVerificationException(verification)
             }
             onVerified(verification)
 
-            // Step 9: Insert into MediaStore and copy finalized MP4 bytes
-            val contentResolver = context.contentResolver
-            val outputSizeBytes = tempFile.length()
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/FlowCut")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-                put(MediaStore.Video.Media.DURATION, totalDurationMs)
-                put(MediaStore.Video.Media.WIDTH, verification.actualWidth)
-                put(MediaStore.Video.Media.HEIGHT, verification.actualHeight)
-                put(MediaStore.Video.Media.SIZE, outputSizeBytes)
-            }
-
-            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                ?: error("Failed to create MediaStore entry")
-
-            try {
-                contentResolver.openOutputStream(uri, "w")?.use { out ->
-                    tempFile.inputStream().use { input ->
-                        input.copyTo(out, bufferSize = runtimePlan.copyBufferSizeBytes)
-                    }
-                    out.flush()
-                } ?: error("Failed to open output stream to MediaStore URI")
-
-                // Step 10: Mark IS_PENDING = 0 with DURATION and SIZE populated
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                values.put(MediaStore.Video.Media.DURATION, totalDurationMs)
-                values.put(MediaStore.Video.Media.SIZE, outputSizeBytes)
-                contentResolver.update(uri, values, null, null)
-
-                // Step 11: Trigger system MediaScanner
-                try {
-                    val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-                    val targetFile = File(moviesDir, "FlowCut/$fileName")
-                    MediaScannerConnection.scanFile(
-                        context,
-                        arrayOf(targetFile.absolutePath),
-                        arrayOf("video/mp4"),
-                        null
-                    )
-                } catch (_: Exception) {}
-
-                return@withContext uri
-
-            } catch (e: Throwable) {
-                try {
-                    contentResolver.delete(uri, null, null)
-                } catch (_: Throwable) {}
-                throw e
-            }
+            // Step 9: Publish finalized MP4 via Scoped Storage MediaStore with real chunked copy progress
+            emitProgress(progressTracker.onSaving(0L, tempFile.length()))
+            val uri = ExportMediaStoreWriter.publishMp4(
+                context = context,
+                sourceFile = tempFile,
+                displayName = fileName,
+                copyBufferSizeBytes = runtimePlan.copyBufferSizeBytes,
+                isCancelled = { isCancelled.get() },
+                onBytesCopied = { copied, total ->
+                    emitProgress(progressTracker.onSaving(copied, total))
+                }
+            )
+            emitProgress(progressTracker.onCompleted())
+            return@withContext uri
 
         } finally {
+            activeGateA.set(null)
+            activeGateB.set(null)
             previousThreadPriority?.let { prevPrio ->
                 try {
                     Process.setThreadPriority(prevPrio)
@@ -1422,20 +1413,7 @@ class ExportEngine(private val context: Context) {
             try { overlayTextureCache?.release() } catch (_: Exception) {}
             try { rotationFbo?.release() } catch (_: Exception) {}
             try { renderer?.release() } catch (_: Exception) {}
-
-            if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                try {
-                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                } catch (_: Exception) {}
-                if (eglSurface != null && eglSurface != EGL14.EGL_NO_SURFACE) {
-                    try { EGL14.eglDestroySurface(eglDisplay, eglSurface) } catch (_: Exception) {}
-                }
-                if (eglContext != null && eglContext != EGL14.EGL_NO_CONTEXT) {
-                    try { EGL14.eglDestroyContext(eglDisplay, eglContext) } catch (_: Exception) {}
-                }
-                // Never call EGL14.eglTerminate(EGL_DEFAULT_DISPLAY): it is process-shared with Preview/HWUI.
-                try { EGL14.eglReleaseThread() } catch (_: Exception) {}
-            }
+            try { surfaceSession?.release() } catch (_: Exception) {}
 
             try { encoderInputSurface?.release() } catch (_: Exception) {}
 

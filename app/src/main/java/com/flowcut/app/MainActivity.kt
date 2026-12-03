@@ -399,6 +399,8 @@ class MainActivity : ComponentActivity() {
                             uiState = uiState,
                             aspectRatioMode = uiState.aspectRatioMode,
                             onBackClick = { viewModel.returnToEditorFromExport() },
+                            onPauseExport = { viewModel.pauseExport() },
+                            onResumeExport = { viewModel.resumeExport() },
                             onCancelExport = { reason -> viewModel.cancelExport(reason) },
                             onRetryExport = { viewModel.startExport() },
                             onShareExport = {

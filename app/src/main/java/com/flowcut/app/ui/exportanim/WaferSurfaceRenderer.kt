@@ -521,6 +521,7 @@ class WaferSurfaceRenderer {
         // 4. Precision chamfered specular silicon wafer rim ring
         val rimHighlightColor = when (snapshot.status) {
             LithographyStatus.SCANNING -> Color(0xFF8FA6FF).copy(alpha = 0.42f + 0.16f * snapshot.statusPulse)
+            LithographyStatus.PAUSED -> Color(0xFF94A3B8).copy(alpha = 0.46f)
             LithographyStatus.COMPLETED -> Color(0xFF34D399).copy(alpha = 0.65f)
             LithographyStatus.CANCELLED -> Color(0xFFF59E0B).copy(alpha = 0.58f)
             LithographyStatus.ERROR -> Color(0xFFFF4D4F).copy(alpha = 0.50f + 0.35f * snapshot.statusPulse)

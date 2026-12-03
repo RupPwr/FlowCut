@@ -2,6 +2,7 @@ package com.flowcut.app.ui.timeline
 
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.Project
+import com.flowcut.app.core.model.Transition
 import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
@@ -14,11 +15,11 @@ class TimelineSnapMathTest {
 
     private fun sampleSnapshot(): TimelineSnapshot {
         val project = Project(
-            id = "snap-test",
             clips = listOf(
-                Clip(id = "c1", path = "/tmp/1.mp4", durationMs = 4_000L),
-                Clip(id = "c2", path = "/tmp/2.mp4", durationMs = 6_000L)
-            )
+                Clip(id = "c1", path = "/tmp/1.mp4", durationMs = 4_000L, width = 1080, height = 1920, rotation = 0),
+                Clip(id = "c2", path = "/tmp/2.mp4", durationMs = 6_000L, width = 1080, height = 1920, rotation = 0)
+            ),
+            transitions = listOf(Transition())
         )
         return TimelineSnapshot(1L, project)
     }
@@ -27,10 +28,10 @@ class TimelineSnapMathTest {
     fun collectSnapTargetsIncludesClipsPlayheadAndOtherOverlaysExcludingSelf() {
         val snap = sampleSnapshot()
         val overlays = listOf(
-            OverlayItem(id = "pip1", type = LayerType.VIDEO, startUs = 1_500_000L, endUs = 3_500_000L),
-            OverlayItem(id = "txt1", type = LayerType.TEXT, startUs = 5_000_000L, endUs = 7_000_000L),
-            OverlayItem(id = "stk1", type = LayerType.STICKER, startUs = 2_000_000L, endUs = 4_500_000L),
-            OverlayItem(id = "aud1", type = LayerType.AUDIO, startUs = 6_000_000L, endUs = 9_000_000L)
+            OverlayItem(id = "pip1", type = LayerType.VIDEO, laneIndex = 0, zIndex = 0, startUs = 1_500_000L, endUs = 3_500_000L),
+            OverlayItem(id = "txt1", type = LayerType.TEXT, laneIndex = 1, zIndex = 1, startUs = 5_000_000L, endUs = 7_000_000L),
+            OverlayItem(id = "stk1", type = LayerType.STICKER, laneIndex = 2, zIndex = 2, startUs = 2_000_000L, endUs = 4_500_000L),
+            OverlayItem(id = "aud1", type = LayerType.AUDIO, laneIndex = 3, zIndex = 3, startUs = 6_000_000L, endUs = 9_000_000L)
         )
         val targets = TimelineSnapMath.collectSnapTargets(
             snapshot = snap,

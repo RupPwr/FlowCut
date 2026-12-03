@@ -33,6 +33,7 @@ object LithographyExportBridge {
         return when (exportState) {
             is ExportState.Ready -> LithographyStatus.IDLE
             is ExportState.Exporting -> LithographyStatus.SCANNING
+            is ExportState.Paused -> LithographyStatus.PAUSED
             is ExportState.Done -> LithographyStatus.COMPLETED
             is ExportState.Failed -> {
                 val msg = errorMessage.orEmpty()

@@ -39,7 +39,8 @@ import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.export.Aspect
-import com.flowcut.app.engine.export.ExportCapabilities
+import com.flowcut.app.engine.export.ExportCapabilitiesCache
+import com.flowcut.app.engine.export.ExportCapabilityResolver
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportRequest
 import com.flowcut.app.engine.export.OutCodec
@@ -144,6 +145,8 @@ data class EditorUiState(
     val exportErrorMessage: String? = null,
     val exportFallbackNotice: String? = null,
     val exportVerifiedSummary: String? = null,
+    val exportPhaseLabel: String? = null,
+    val exportEtaLabel: String? = null,
     val exportResolution: Int = 1080,
     val exportFps: Int = 30,
     val exportBitratePreset: Int = 1,
@@ -4685,13 +4688,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                     }
+                    is ExportState.Paused -> {
+                        _uiState.update {
+                            it.copy(
+                                exportState = state,
+                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
+                                exportPhaseLabel = "Export paused",
+                                exportEtaLabel = null,
+                                currentScreen = if (it.currentScreen == AppScreen.HOME) it.currentScreen else AppScreen.EXPORT
+                            )
+                        }
+                    }
                     is ExportState.Done -> {
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Done,
                                 exportedUri = ExportCoordinator.exportedUri,
                                 exportFallbackNotice = ExportCoordinator.fallbackNotice,
-                                exportVerifiedSummary = ExportCoordinator.lastVerification?.summaryLabel()
+                                exportVerifiedSummary = ExportCoordinator.lastVerification?.summaryLabel(),
+                                exportPhaseLabel = null,
+                                exportEtaLabel = null
                             )
                         }
                     }
@@ -4700,12 +4716,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 exportState = ExportState.Failed,
                                 exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again.",
-                                exportVerifiedSummary = null
+                                exportVerifiedSummary = null,
+                                exportPhaseLabel = null,
+                                exportEtaLabel = null
                             )
                         }
                     }
                     is ExportState.Ready -> {
                         // Idle state
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            ExportCoordinator.progressSnapshot.collect { snap ->
+                _uiState.update { state ->
+                    if (state.exportState is ExportState.Exporting || state.exportState is ExportState.Paused) {
+                        state.copy(
+                            exportPhaseLabel = snap?.phaseLabel,
+                            exportEtaLabel = snap?.formattedEta()
+                        )
+                    } else {
+                        state
                     }
                 }
             }
@@ -6354,6 +6386,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openExportSheet() {
         pause()
+        val aspect = resolveCurrentExportAspect(_uiState.value.project, _uiState.value.aspectRatioMode)
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                ExportCapabilitiesCache.getReport(getApplication(), aspect)
+            } catch (_: Throwable) {}
+        }
         _uiState.update {
             it.copy(
                 exportSheetVisible = true,
@@ -6363,8 +6401,25 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeExportSheet() {
-        if (_uiState.value.exportState is ExportState.Exporting) return
+        val currentExport = _uiState.value.exportState
+        if (currentExport is ExportState.Exporting || currentExport is ExportState.Paused) return
         _uiState.update { it.copy(exportSheetVisible = false) }
+    }
+
+    private fun resolveCurrentExportAspect(project: Project, ratioMode: AspectRatioMode): Aspect {
+        return if (ratioMode == AspectRatioMode.ORIGINAL) {
+            val clip0 = project.clips.firstOrNull()
+            if (clip0 != null) {
+                val rot = clip0.rotation
+                val dispW = if (rot == 90 || rot == 270) clip0.height else clip0.width
+                val dispH = if (rot == 90 || rot == 270) clip0.width else clip0.height
+                Aspect(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
+            } else {
+                Aspect.R9_16
+            }
+        } else {
+            Aspect(ratioMode.ratioWidth.coerceAtLeast(1), ratioMode.ratioHeight.coerceAtLeast(1))
+        }
     }
 
     fun setExportResolution(resolution: Int) {
@@ -6433,7 +6488,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 exportState = ExportState.Exporting(0f),
                 exportErrorMessage = null,
                 exportFallbackNotice = null,
-                exportVerifiedSummary = null
+                exportVerifiedSummary = null,
+                exportPhaseLabel = "Preparing export",
+                exportEtaLabel = null
             )
         }
 
@@ -6454,50 +6511,39 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         val snapshot = getSnapshot()
-
-        val aspect = if (ratioMode == AspectRatioMode.ORIGINAL) {
-            val clip0 = currentProject.clips.firstOrNull()
-            if (clip0 != null) {
-                val rot = clip0.rotation
-                val dispW = if (rot == 90 || rot == 270) clip0.height else clip0.width
-                val dispH = if (rot == 90 || rot == 270) clip0.width else clip0.height
-                Aspect(dispW.coerceAtLeast(1), dispH.coerceAtLeast(1))
-            } else {
-                Aspect.R9_16
-            }
-        } else {
-            Aspect(ratioMode.ratioWidth.coerceAtLeast(1), ratioMode.ratioHeight.coerceAtLeast(1))
-        }
-
-        val quality = when {
-            bitrateBps >= 25_000_000 -> Quality.EXTREME
-            bitrateBps >= 18_000_000 -> Quality.ULTRA
-            bitrateBps >= 10_000_000 -> Quality.HIGH
-            bitrateBps >= 5_000_000 -> Quality.MEDIUM
-            else -> Quality.LOW
-        }
-
-        val preferredCodec = try {
-            ExportCapabilities().selectPreferredCodec(aspect, resolution, fps, quality)
-        } catch (_: Throwable) {
-            OutCodec.AVC
-        }
-
-        val spec = OutputSpec(
+        val aspect = resolveCurrentExportAspect(currentProject, ratioMode)
+        val quality = ExportCapabilityResolver.resolveQualityForBitrate(
             aspect = aspect,
             shortSide = resolution,
             fps = fps,
-            quality = quality,
-            codec = preferredCodec
+            bitrateBps = bitrateBps,
+            codec = OutCodec.AVC
         )
 
-        val request = ExportRequest(
-            snapshot = snapshot,
-            spec = spec,
-            explicitBitrateBps = if (bitrateBps > 0) bitrateBps else null,
-            renderState = exportRenderState
-        )
-        ExportCoordinator.start(getApplication(), request)
+        // Probe codec capabilities strictly off the Main Thread to eliminate UI stalls/ANRs
+        val appContext = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.Default) {
+            val preferredCodec = ExportCapabilitiesCache.selectPreferredCodecCached(
+                aspect = aspect,
+                shortSide = resolution,
+                fps = fps,
+                quality = quality
+            )
+            val spec = OutputSpec(
+                aspect = aspect,
+                shortSide = resolution,
+                fps = fps,
+                quality = quality,
+                codec = preferredCodec
+            )
+            val request = ExportRequest(
+                snapshot = snapshot,
+                spec = spec,
+                explicitBitrateBps = if (bitrateBps > 0) bitrateBps else null,
+                renderState = exportRenderState
+            )
+            ExportCoordinator.start(appContext, request)
+        }
     }
 
     fun startExport() {
@@ -6513,18 +6559,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun pauseExport() {
+        ExportCoordinator.pause()
+    }
+
+    fun resumeExport() {
+        ExportCoordinator.resume()
+    }
+
     fun cancelExport(reason: String = "Export cancelled by user") {
         ExportCoordinator.cancel(reason)
         _uiState.update {
             it.copy(
                 exportState = ExportState.Failed,
-                exportErrorMessage = reason
+                exportErrorMessage = reason,
+                exportPhaseLabel = null,
+                exportEtaLabel = null
             )
         }
     }
 
     fun returnToEditorFromExport() {
-        if (_uiState.value.exportState is ExportState.Exporting) {
+        val currentExport = _uiState.value.exportState
+        if (currentExport is ExportState.Exporting || currentExport is ExportState.Paused) {
             cancelExport("Export cancelled by user")
         }
         PreviewRenderer.resumeActiveDecoders()
@@ -6533,7 +6590,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 currentScreen = AppScreen.EDITOR,
                 exportState = ExportState.Ready,
                 exportSheetVisible = false,
-                exportErrorMessage = null
+                exportErrorMessage = null,
+                exportPhaseLabel = null,
+                exportEtaLabel = null
             )
         }
     }
