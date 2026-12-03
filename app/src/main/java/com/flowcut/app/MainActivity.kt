@@ -59,6 +59,7 @@ import com.flowcut.app.ui.FlowCutProgressDialog
 import com.flowcut.app.ui.FlowCutTheme
 import com.flowcut.app.ui.HomeScreen
 import com.flowcut.app.ui.PreEditCanvasScreen
+import com.flowcut.app.ui.SettingsScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -133,6 +134,10 @@ class MainActivity : ComponentActivity() {
 
                 BackHandler(enabled = uiState.currentScreen == AppScreen.PRE_EDIT_IMPORT) {
                     viewModel.cancelPreEditImport()
+                }
+
+                BackHandler(enabled = uiState.currentScreen == AppScreen.SETTINGS) {
+                    viewModel.closeSettings()
                 }
 
                 // Safe photo picker max limit (must be <= MediaStore.getPickImagesMaxLimit())
@@ -256,16 +261,22 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Keep screen on during export
-                LaunchedEffect(uiState.exportState) {
-                    if (uiState.exportState is ExportState.Exporting) {
+                // Keep screen on during export or active playback when enabled in Video Setting
+                LaunchedEffect(
+                    uiState.exportState,
+                    uiState.isPlaying,
+                    uiState.appSettings.videoSettings.keepScreenOnPreview
+                ) {
+                    val keepOn = uiState.exportState is ExportState.Exporting ||
+                        (uiState.isPlaying && uiState.appSettings.videoSettings.keepScreenOnPreview)
+                    if (keepOn) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                 }
 
-                // Navigation: HomeScreen vs EditorScreen
+                // Navigation: HomeScreen, SettingsScreen, PreEditCanvasScreen, EditorScreen
                 when (uiState.currentScreen) {
                     AppScreen.HOME -> {
                         HomeScreen(
@@ -282,7 +293,25 @@ class MainActivity : ComponentActivity() {
                             onRenameDraft = { draftId, title -> viewModel.renameDraft(draftId, title) },
                             onDuplicateDraft = { draftId -> viewModel.duplicateDraft(draftId) },
                             onDeleteDraft = { draftId -> viewModel.deleteDraft(draftId) },
-                            onDeleteDrafts = { draftIds -> viewModel.deleteDrafts(draftIds) }
+                            onDeleteDrafts = { draftIds -> viewModel.deleteDrafts(draftIds) },
+                            onSettingsClick = { viewModel.openSettings() }
+                        )
+                    }
+
+                    AppScreen.SETTINGS -> {
+                        SettingsScreen(
+                            settings = uiState.appSettings,
+                            onBackClick = { viewModel.closeSettings() },
+                            onLanguageSelected = { lang -> viewModel.updateAppLanguage(lang) },
+                            onUpdateVideoSettings = { vs -> viewModel.updateVideoSettings(vs) },
+                            onResetVideoSettings = { viewModel.resetVideoSettings() },
+                            onSubmitFeedback = { category, rating, msg, email, includeDevice ->
+                                viewModel.submitFeedback(category, rating, msg, email, includeDevice)
+                            },
+                            onDeleteFeedbackEntry = { entryId -> viewModel.deleteFeedbackEntry(entryId) },
+                            onCalculateCacheBytes = { viewModel.calculateCacheSizeBytes() },
+                            onClearCache = { viewModel.clearAppCache() },
+                            onShowMessage = { msg -> viewModel.showToast(msg) }
                         )
                     }
 

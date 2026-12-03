@@ -82,9 +82,15 @@ import com.flowcut.app.storage.ImportProgressMath
 import com.flowcut.app.storage.NewerProjectException
 import com.flowcut.app.storage.PreEditImportMode
 import com.flowcut.app.storage.PreEditSelectionLogic
+import com.flowcut.app.storage.AppLanguage
+import com.flowcut.app.storage.AppSettingsState
+import com.flowcut.app.storage.AppSettingsStore
+import com.flowcut.app.storage.FeedbackCategory
+import com.flowcut.app.storage.FeedbackEntry
 import com.flowcut.app.storage.PreEditSessionState
 import com.flowcut.app.storage.ProjectDraftSummary
 import com.flowcut.app.storage.ProjectStore
+import com.flowcut.app.storage.VideoSettings
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
 import com.flowcut.app.shared.ExportState
@@ -104,6 +110,7 @@ import kotlin.math.roundToInt
 
 enum class AppScreen {
     HOME,
+    SETTINGS,
     PRE_EDIT_IMPORT,
     EDITOR,
     EXPORT
@@ -111,6 +118,7 @@ enum class AppScreen {
 
 data class EditorUiState(
     val currentScreen: AppScreen = AppScreen.HOME,
+    val appSettings: AppSettingsState = AppSettingsState(),
     val preEditSession: PreEditSessionState? = null,
     val activeDraftId: String? = null,
     val activeProjectTitle: String = "Project 1",
@@ -205,6 +213,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var lastRenderedFrames: Long = 0L
 
     private val projectStore = ProjectStore(application)
+    private val settingsStore = AppSettingsStore(application)
     private val proxyStore = ProxyStore(application)
     private val pipProxyGenerator = PipProxyGenerator(application, proxyStore, viewModelScope)
     private val clipImporter = ClipImporter(application)
@@ -4510,14 +4519,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             .coerceIn(3L * 1024L * 1024L, 12L * 1024L * 1024L)
         ThumbnailService.defaultMaxDecodeWorkers = qualityBudget.pipDecodeThreads.coerceIn(1, 2)
 
-        // Auto-tune default export settings for low-end devices while allowing manual override
-        val initRes = qualityBudget.recommendedExportResolution
-        val initFps = qualityBudget.recommendedExportFps
+        // Load persisted app settings and apply either user-configured or device-recommended export defaults
+        val loadedSettings = settingsStore.load()
+        val effectiveVideoSettings = if (loadedSettings.hasCustomVideoDefaults) {
+            loadedSettings.videoSettings
+        } else {
+            loadedSettings.videoSettings.copy(
+                defaultResolution = qualityBudget.recommendedExportResolution,
+                defaultFps = qualityBudget.recommendedExportFps
+            )
+        }
+        val initRes = effectiveVideoSettings.defaultResolution
+        val initFps = effectiveVideoSettings.defaultFps
+        val initBitratePreset = effectiveVideoSettings.defaultBitratePreset
+        val initAspectMode = AspectRatioMode.entries.firstOrNull {
+            it.id == effectiveVideoSettings.defaultAspectRatioId
+        } ?: AspectRatioMode.RATIO_9_16
         _uiState.update {
             it.copy(
+                appSettings = loadedSettings.copy(videoSettings = effectiveVideoSettings),
                 exportResolution = initRes,
                 exportFps = initFps,
-                exportBitrateBps = computeTargetExportBitrateBps(initRes, initFps, it.exportBitratePreset)
+                exportBitratePreset = initBitratePreset,
+                exportBitrateBps = computeTargetExportBitrateBps(initRes, initFps, initBitratePreset),
+                aspectRatioMode = if (effectiveVideoSettings.defaultAspectRatioId >= 0) initAspectMode else it.aspectRatioMode
             )
         }
 
@@ -4647,12 +4672,119 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun scheduleAutoSave() {
         if (isNewerProjectBlocked) return
+        if (!_uiState.value.appSettings.videoSettings.autoSaveEnabled) return
         autoSaveJob?.cancel()
         autoSaveJob = viewModelScope.launch {
             delay(500L)
             persistActiveDraftNow()
         }
     }
+
+    // ---- App Settings Actions ----
+
+    fun openSettings() {
+        navigateTo(AppScreen.SETTINGS)
+    }
+
+    fun closeSettings() {
+        navigateTo(AppScreen.HOME)
+    }
+
+    fun updateAppLanguage(language: AppLanguage) {
+        settingsStore.saveLanguage(language)
+        _uiState.update { st ->
+            st.copy(appSettings = st.appSettings.copy(language = language))
+        }
+    }
+
+    fun updateVideoSettings(videoSettings: VideoSettings) {
+        settingsStore.saveVideoSettings(videoSettings, isCustom = true)
+        val matchedAspect = AspectRatioMode.entries.firstOrNull { it.id == videoSettings.defaultAspectRatioId }
+        _uiState.update { st ->
+            st.copy(
+                appSettings = st.appSettings.copy(
+                    videoSettings = videoSettings,
+                    hasCustomVideoDefaults = true
+                ),
+                exportResolution = videoSettings.defaultResolution,
+                exportFps = videoSettings.defaultFps,
+                exportBitratePreset = videoSettings.defaultBitratePreset,
+                exportBitrateBps = computeTargetExportBitrateBps(
+                    videoSettings.defaultResolution,
+                    videoSettings.defaultFps,
+                    videoSettings.defaultBitratePreset
+                ),
+                aspectRatioMode = if (matchedAspect != null && videoSettings.defaultAspectRatioId >= 0 && st.project.clips.isEmpty()) {
+                    matchedAspect
+                } else {
+                    st.aspectRatioMode
+                }
+            )
+        }
+    }
+
+    fun resetVideoSettings() {
+        val recommended = VideoSettings(
+            defaultResolution = qualityBudget.recommendedExportResolution,
+            defaultFps = qualityBudget.recommendedExportFps,
+            defaultBitratePreset = 1,
+            defaultAspectRatioId = -1,
+            autoSaveEnabled = true,
+            keepScreenOnPreview = true
+        )
+        settingsStore.saveVideoSettings(recommended, isCustom = false)
+        _uiState.update { st ->
+            st.copy(
+                appSettings = st.appSettings.copy(
+                    videoSettings = recommended,
+                    hasCustomVideoDefaults = false
+                ),
+                exportResolution = recommended.defaultResolution,
+                exportFps = recommended.defaultFps,
+                exportBitratePreset = recommended.defaultBitratePreset,
+                exportBitrateBps = computeTargetExportBitrateBps(
+                    recommended.defaultResolution,
+                    recommended.defaultFps,
+                    recommended.defaultBitratePreset
+                )
+            )
+        }
+    }
+
+    fun submitFeedback(
+        category: FeedbackCategory,
+        rating: Int,
+        message: String,
+        email: String,
+        includeDeviceInfo: Boolean
+    ) {
+        val entry = FeedbackEntry(
+            id = UUID.randomUUID().toString(),
+            categoryName = category.label,
+            rating = rating.coerceIn(1, 5),
+            message = message.trim(),
+            email = email.trim(),
+            includeDeviceInfo = includeDeviceInfo,
+            timestampMs = System.currentTimeMillis()
+        )
+        _uiState.update { st ->
+            val updated = listOf(entry) + st.appSettings.feedbackHistory
+            settingsStore.saveFeedbackHistory(updated)
+            st.copy(appSettings = st.appSettings.copy(feedbackHistory = updated.take(20)))
+        }
+    }
+
+    fun deleteFeedbackEntry(entryId: String) {
+        _uiState.update { st ->
+            val updated = st.appSettings.feedbackHistory.filterNot { it.id == entryId }
+            settingsStore.saveFeedbackHistory(updated)
+            st.copy(appSettings = st.appSettings.copy(feedbackHistory = updated))
+        }
+    }
+
+    fun calculateCacheSizeBytes(): Long = settingsStore.calculateCacheSizeBytes()
+
+    fun clearAppCache(): Long = settingsStore.clearCache()
 
     private suspend fun persistActiveDraftNow() {
         if (isNewerProjectBlocked) return

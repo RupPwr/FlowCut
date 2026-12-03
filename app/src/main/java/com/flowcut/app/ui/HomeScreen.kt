@@ -147,7 +147,8 @@ fun HomeScreen(
     onRenameDraft: ((String, String) -> Unit)? = null,
     onDuplicateDraft: ((String) -> Unit)? = null,
     onDeleteDraft: ((String) -> Unit)? = null,
-    onDeleteDrafts: ((Set<String>) -> Unit)? = null
+    onDeleteDrafts: ((Set<String>) -> Unit)? = null,
+    onSettingsClick: () -> Unit = {}
 ) {
     val colors = FlowCutTheme.colors
 
@@ -178,7 +179,6 @@ fun HomeScreen(
     var selectedDraftIds by remember { mutableStateOf(emptySet<String>()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
     var showDraftsInfoDialog by remember { mutableStateOf(false) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
     var renamingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deletingDraft by remember { mutableStateOf<ProjectDraftSummary?>(null) }
@@ -238,7 +238,7 @@ fun HomeScreen(
                     )
 
                     IconButton(
-                        onClick = { showSettingsDialog = true },
+                        onClick = onSettingsClick,
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -601,58 +601,6 @@ fun HomeScreen(
                 onClick = { showDraftsInfoDialog = false }
             )
         )
-    }
-
-    // Settings / Studio Info Dialog
-    if (showSettingsDialog) {
-        FlowCutCustomDialog(
-            onDismissRequest = { showSettingsDialog = false },
-            title = "FlowCut Settings",
-            confirmAction = FlowCutDialogAction(
-                label = "Close",
-                role = FlowCutDialogActionRole.PRIMARY,
-                onClick = { showSettingsDialog = false }
-            )
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Saved Drafts", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
-                    Text(
-                        text = "${effectiveDrafts.size}",
-                        color = FlowCutDialogTokens.TitleColor,
-                        fontSize = FlowCutDialogTokens.BodyFontSize,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Auto-Save", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
-                    Text(
-                        text = "Enabled",
-                        color = colors.accent,
-                        fontSize = FlowCutDialogTokens.BodyFontSize,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Drafts Layout", color = FlowCutDialogTokens.BodyColor, fontSize = FlowCutDialogTokens.BodyFontSize)
-                    Text(
-                        text = if (layoutMode == DraftsLayoutMode.GRID) "3-Column Grid" else "List View",
-                        color = FlowCutDialogTokens.TitleColor,
-                        fontSize = FlowCutDialogTokens.BodyFontSize,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
-        }
     }
 
     // Rename Draft Dialog
