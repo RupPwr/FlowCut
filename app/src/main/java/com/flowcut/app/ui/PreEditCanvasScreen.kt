@@ -16,9 +16,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -35,19 +35,14 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCut
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.VideoFile
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -64,27 +59,21 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -98,8 +87,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.flowcut.app.storage.PreEditSelectionLogic
 import com.flowcut.app.storage.PreEditSessionState
 import com.flowcut.app.storage.PreEditVideoItem
-import com.flowcut.app.storage.TrimRangeMs
-import com.flowcut.app.storage.TrimSlot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -113,17 +100,15 @@ private const val FILMSTRIP_FRAME_COUNT = 10
 private const val FILMSTRIP_CACHE_MAX_VIDEOS = 4
 
 /**
- * Clean, minimal Select & Trim Clips screen opened before the Main Editor whenever an imported
- * video exceeds 15 minutes or a multi-clip batch exceeds the 15-minute timeline limit.
+ * Clean, minimal Select & Trim screen allowing simple start-and-end video trimming.
  *
  * Layout hierarchy (top to bottom):
- * 1. Top Bar: Back, Title, primary Import / Add CTA
- * 2. Budget Strip: Selected duration / 15:00 limit + slim progress track + optional notice
- * 3. Uncluttered Preview Stage: Full-height centered video preview
- * 4. Playback Bar: Play/Pause, live playhead timecode, active selection length
- * 5. Feature Action Bar: Distinct, evenly styled buttons for Dual Trim & Include/Exclude
- * 6. Focused Trim Timeline: Single spacious filmstrip with left/right handles & slide window
- * 7. Multi-Clip Strip (only when >1 video): Minimal numbered thumbnails preserving import order
+ * 1. Full-height uncluttered video preview stage with bottom-left restart & play/pause controls
+ * 2. Bottom control panel:
+ *    - Header row: Cancel (X), Title ("Import" / "Add"), Confirm (Check)
+ *    - Timestamps row: start time (accent), "Total <duration>", end time (accent)
+ *    - Simple filmstrip trim scrubber with accent border and circular start/end drag handles
+ *    - Optional compact clip strip only when importing multiple clips
  */
 @Composable
 fun PreEditCanvasScreen(
@@ -131,11 +116,8 @@ fun PreEditCanvasScreen(
     onBackClick: () -> Unit,
     onConfirmImport: () -> Unit,
     onSelectVideo: (Int) -> Unit,
-    onSelectSlot: (TrimSlot) -> Unit,
-    onUpdateRange: (videoIndex: Int, slot: TrimSlot, startMs: Long, endMs: Long, anchorIsLeft: Boolean?) -> Unit,
-    onSlideRange: (videoIndex: Int, slot: TrimSlot, deltaMs: Long) -> Unit,
-    onEnableSecondaryTrim: (videoIndex: Int) -> Unit,
-    onDisableSecondaryTrim: (videoIndex: Int) -> Unit,
+    onUpdateRange: (videoIndex: Int, startMs: Long, endMs: Long, anchorIsLeft: Boolean?) -> Unit,
+    onSlideRange: (videoIndex: Int, deltaMs: Long) -> Unit,
     onToggleIncludeVideo: (videoIndex: Int) -> Unit,
     onClearNotice: () -> Unit
 ) {
@@ -145,13 +127,8 @@ fun PreEditCanvasScreen(
 
     val activeItem = session.activeItem
     val activeCandidate = activeItem?.candidate
-    val activeRange = remember(activeItem, session.activeSlot) {
-        PreEditCanvasUiModel.activeRange(activeItem, session.activeSlot)
-    }
-    val ghostRange = remember(activeItem, session.activeSlot) {
-        PreEditCanvasUiModel.siblingGhostRange(activeItem, session.activeSlot)
-    }
-    val headerState = remember(session) { PreEditCanvasUiModel.buildHeader(session) }
+    val activeRange = remember(activeItem) { PreEditCanvasUiModel.activeRange(activeItem) }
+    val uiState = remember(session) { PreEditCanvasUiModel.buildTrimUiState(session) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var isScrubbing by remember { mutableStateOf(false) }
@@ -256,7 +233,7 @@ fun PreEditCanvasScreen(
         }
     }
 
-    LaunchedEffect(session.activeVideoIndex, session.activeSlot) {
+    LaunchedEffect(session.activeVideoIndex) {
         isPlaying = false
         try {
             if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
@@ -362,7 +339,12 @@ fun PreEditCanvasScreen(
         }
     }
 
-    val dividerColor = colors.border.copy(alpha = 0.45f)
+    val restartPlayback = {
+        if (activeItem?.included == true) {
+            playheadMs = activeRange.startMs
+            seekPlayer(activeRange.startMs, exact = true)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -371,27 +353,13 @@ fun PreEditCanvasScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. Top Bar
-        PreEditTopBar(
-            state = headerState,
-            onBackClick = onBackClick,
-            onConfirmImport = onConfirmImport
-        )
-        HorizontalDivider(thickness = 1.dp, color = dividerColor)
-
-        // 2. Minimal Budget Progress Strip + Optional Inline Notice
-        PreEditBudgetStrip(
-            state = headerState,
-            notice = session.limitNotice,
-            onClearNotice = onClearNotice
-        )
-
-        // 3. Unobstructed Video Preview Stage
+        // 1. Clean Full-Height Preview Stage + Bottom-Left Restart & Play/Pause Controls
         PreEditPreviewStage(
             activeItem = activeItem,
             isPlaying = isPlaying,
             canIncludeClip = !session.isDurationLimitReached && session.remainingClipSlots >= 1,
             onTogglePlayback = togglePlayback,
+            onRestartPlayback = restartPlayback,
             onIncludeClip = { onToggleIncludeVideo(session.activeVideoIndex) },
             onSurfaceAvailable = { surf ->
                 activeSurfaceRef?.release()
@@ -413,229 +381,166 @@ fun PreEditCanvasScreen(
                 .weight(1f)
         )
 
-        if (activeItem != null && activeCandidate != null) {
-            val actionBarState = remember(session, activeItem) {
-                PreEditCanvasUiModel.buildActionBar(session, activeItem)
-            }
-            val activeSlot = if (session.activeSlot == TrimSlot.SECONDARY && activeItem.secondaryRange != null) {
-                TrimSlot.SECONDARY
-            } else {
-                TrimSlot.PRIMARY
-            }
-            val maxSpanMs = remember(session, activeSlot) {
-                PreEditSelectionLogic.maxAllowedDurationForSlot(
-                    state = session,
-                    videoIndex = session.activeVideoIndex,
-                    slot = activeSlot
-                )
-            }
-
-            // 4. Playback & Timecode Bar
-            HorizontalDivider(thickness = 1.dp, color = dividerColor)
-            PreEditPlaybackBar(
-                isIncluded = activeItem.included,
-                isPlaying = isPlaying,
-                playheadMs = playheadMs,
-                sourceDurationMs = activeCandidate.durationMs,
-                selectionDurationMs = activeRange.durationMs,
-                onTogglePlay = togglePlayback
-            )
-
-            // 5. Dedicated Feature Action Bar (Separate buttons per action)
-            HorizontalDivider(thickness = 1.dp, color = dividerColor)
-            PreEditActionBar(
-                state = actionBarState,
-                onSelectSlot = onSelectSlot,
-                onEnableSecondaryTrim = { onEnableSecondaryTrim(session.activeVideoIndex) },
-                onDisableSecondaryTrim = { onDisableSecondaryTrim(session.activeVideoIndex) },
-                onToggleInclude = { onToggleIncludeVideo(session.activeVideoIndex) }
-            )
-
-            // 6. Focused Single-Track Trim Timeline
-            PreEditTrimSection(
-                isIncluded = activeItem.included,
-                hasDualCut = activeItem.secondaryRange != null,
-                activeSlot = activeSlot,
-                range = activeRange,
-                ghostRange = ghostRange,
-                videoDurationMs = activeCandidate.durationMs,
-                maxSpanMs = maxSpanMs,
-                playheadMs = playheadMs,
-                thumbnails = filmstripCache[activeCandidate.uriString].orEmpty(),
-                onRangeChange = { newStart, newEnd, anchorIsLeft ->
-                    isScrubbing = true
-                    isPlaying = false
-                    onUpdateRange(session.activeVideoIndex, activeSlot, newStart, newEnd, anchorIsLeft)
-                    val clampedEnd = newEnd.coerceAtMost(newStart + maxSpanMs)
-                    val clampedStart = newStart.coerceAtLeast(newEnd - maxSpanMs)
-                    val focusTime = if (anchorIsLeft == true) clampedStart else clampedEnd
-                    requestScrubSeek(focusTime.coerceIn(0L, activeCandidate.durationMs))
-                },
-                onSlide = { deltaMs ->
-                    isScrubbing = true
-                    isPlaying = false
-                    val prev = activeRange
-                    onSlideRange(session.activeVideoIndex, activeSlot, deltaMs)
-                    val clampedStart = (prev.startMs + deltaMs).coerceIn(
-                        0L,
-                        (activeCandidate.durationMs - prev.durationMs).coerceAtLeast(0L)
-                    )
-                    requestScrubSeek(clampedStart)
-                },
-                onDragEnd = {
-                    isScrubbing = false
-                    seekPlayer(playheadMs, exact = true)
-                }
-            )
-        }
-
-        // 7. Multi-Clip Selector Strip (only when more than 1 video is queued)
-        if (session.items.size > 1) {
-            HorizontalDivider(thickness = 1.dp, color = dividerColor)
-            PreEditVideoQueueStrip(
-                session = session,
-                queueThumbCache = queueThumbCache,
-                onSelectVideo = onSelectVideo
-            )
-        }
-    }
-}
-
-@Composable
-private fun PreEditTopBar(
-    state: PreEditHeaderUiState,
-    onBackClick: () -> Unit,
-    onConfirmImport: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(52.dp)
-            .background(colors.surface0)
-            .padding(start = 4.dp, end = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(
-            onClick = onBackClick,
-            modifier = Modifier.size(48.dp)
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                tint = colors.textPrimary
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = state.title,
-                color = colors.textPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (state.subtitle != null) {
-                Text(
-                    text = state.subtitle,
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-        Spacer(modifier = Modifier.width(12.dp))
-        FlowCutGradientButton(
-            onClick = onConfirmImport,
-            enabled = state.canConfirm,
-            shape = FlowCutShapes.Control,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-            modifier = Modifier.height(34.dp)
-        ) {
-            Text(
-                text = state.ctaLabel,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-    }
-}
-
-@Composable
-private fun PreEditBudgetStrip(
-    state: PreEditHeaderUiState,
-    notice: String?,
-    onClearNotice: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.surface0)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = state.budgetLabel,
-                color = colors.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = state.remainingLabel,
-                color = if (state.isLimitReached) colors.danger else colors.textSecondary,
-                fontSize = 12.sp,
-                fontWeight = if (state.isLimitReached) FontWeight.SemiBold else FontWeight.Normal
-            )
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Box(
+        // 2. Clean Bottom Trim Control Panel
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(3.dp)
-                .clip(FlowCutShapes.Micro)
-                .background(colors.surface2)
+                .background(colors.surface0)
         ) {
-            if (state.budgetProgress > 0f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(state.budgetProgress)
-                        .fillMaxHeight()
-                        .background(if (state.isLimitReached) colors.danger else colors.accent)
-                )
-            }
-        }
-
-        if (!notice.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(8.dp))
+            // Header: Cancel (X), Title ("Import" / "Add"), Confirm (Check)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(FlowCutShapes.Control)
-                    .background(colors.surface1)
-                    .clickable { onClearNotice() }
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .height(52.dp)
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                IconButton(
+                    onClick = {
+                        onClearNotice()
+                        onBackClick()
+                    },
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Cancel",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
                 Text(
-                    text = notice,
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp,
+                    text = uiState.headerTitle,
+                    color = colors.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Dismiss message",
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(15.dp)
+
+                IconButton(
+                    onClick = onConfirmImport,
+                    enabled = uiState.canConfirm,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Confirm",
+                        tint = if (uiState.canConfirm) colors.textPrimary else colors.textMuted,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+
+            if (activeItem != null && activeCandidate != null) {
+                val maxSpanMs = remember(session) {
+                    PreEditSelectionLogic.maxAllowedDuration(
+                        state = session,
+                        videoIndex = session.activeVideoIndex
+                    )
+                }
+
+                // Start Time (accent underlined) | Total <duration> | End Time (accent underlined)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 4.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = uiState.startTimeLabel,
+                        color = if (activeItem.included) colors.accent else colors.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        textDecoration = if (activeItem.included) TextDecoration.Underline else TextDecoration.None
+                    )
+                    Text(
+                        text = if (activeItem.included) uiState.totalDurationLabel else "Excluded",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal
+                    )
+                    Text(
+                        text = uiState.endTimeLabel,
+                        color = if (activeItem.included) colors.accent else colors.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        textDecoration = if (activeItem.included) TextDecoration.Underline else TextDecoration.None
+                    )
+                }
+
+                // Simple Start/End Filmstrip Scrubber
+                if (activeItem.included) {
+                    PreEditTrimTrackCanvas(
+                        startMs = activeRange.startMs,
+                        endMs = activeRange.endMs,
+                        videoDurationMs = activeCandidate.durationMs,
+                        maxSpanMs = maxSpanMs,
+                        accentColor = colors.accent,
+                        playheadMs = playheadMs,
+                        thumbnails = filmstripCache[activeCandidate.uriString].orEmpty(),
+                        onRangeChange = { newStart, newEnd, anchorIsLeft ->
+                            isScrubbing = true
+                            isPlaying = false
+                            onUpdateRange(session.activeVideoIndex, newStart, newEnd, anchorIsLeft)
+                            val clampedEnd = newEnd.coerceAtMost(newStart + maxSpanMs)
+                            val clampedStart = newStart.coerceAtLeast(newEnd - maxSpanMs)
+                            val focusTime = if (anchorIsLeft == true) clampedStart else clampedEnd
+                            requestScrubSeek(focusTime.coerceIn(0L, activeCandidate.durationMs))
+                        },
+                        onSlide = { deltaMs ->
+                            isScrubbing = true
+                            isPlaying = false
+                            val prev = activeRange
+                            onSlideRange(session.activeVideoIndex, deltaMs)
+                            val clampedStart = (prev.startMs + deltaMs).coerceIn(
+                                0L,
+                                (activeCandidate.durationMs - prev.durationMs).coerceAtLeast(0L)
+                            )
+                            requestScrubSeek(clampedStart)
+                        },
+                        onDragEnd = {
+                            isScrubbing = false
+                            seekPlayer(playheadMs, exact = true)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = if (uiState.showMultiClipStrip) 10.dp else 22.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = if (uiState.showMultiClipStrip) 10.dp else 22.dp)
+                            .height(52.dp)
+                            .clip(FlowCutShapes.Control)
+                            .background(colors.surface1)
+                            .clickable { onToggleIncludeVideo(session.activeVideoIndex) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Tap to include clip",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
+            // Minimal Multi-Clip Selector Strip (only shown when more than 1 video is imported)
+            if (uiState.showMultiClipStrip) {
+                PreEditVideoQueueStrip(
+                    session = session,
+                    queueThumbCache = queueThumbCache,
+                    onSelectVideo = onSelectVideo,
+                    onToggleIncludeVideo = onToggleIncludeVideo
                 )
             }
         }
@@ -648,17 +553,19 @@ private fun PreEditPreviewStage(
     isPlaying: Boolean,
     canIncludeClip: Boolean,
     onTogglePlayback: () -> Unit,
+    onRestartPlayback: () -> Unit,
     onIncludeClip: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = FlowCutTheme.colors
     val activeCandidate = activeItem?.candidate
+
     Box(
         modifier = modifier
-            .background(Color.Black)
-            .clickable(enabled = activeItem?.included == true) { onTogglePlayback() },
-        contentAlignment = Alignment.Center
+            .background(colors.surface1)
+            .clickable(enabled = activeItem?.included == true) { onTogglePlayback() }
     ) {
         if (activeCandidate != null) {
             val aspect = remember(activeCandidate.displayWidth, activeCandidate.displayHeight) {
@@ -666,356 +573,122 @@ private fun PreEditPreviewStage(
                     (activeCandidate.displayWidth.toFloat() / activeCandidate.displayHeight.toFloat())
                         .coerceIn(0.45f, 2.2f)
                 } else {
-                    9f / 16f
+                    16f / 9f
                 }
             }
 
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .aspectRatio(aspect)
-                    .clip(FlowCutShapes.Control)
-                    .background(Color.Black),
+                    .fillMaxSize()
+                    .padding(bottom = 44.dp),
                 contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            isOpaque = true
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    onSurfaceAvailable(Surface(st))
+                val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
+                val videoModifier = if (aspect >= containerAspect) {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(aspect)
+                } else {
+                    Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(aspect)
+                }
+
+                Box(
+                    modifier = videoModifier.background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        onSurfaceAvailable(Surface(st))
+                                    }
+
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        onSurfaceDestroyed()
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                                 }
-
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    onSurfaceDestroyed()
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                             }
                         }
-                    }
-                )
+                    )
 
-                if (activeItem.included && !isPlaying) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(Color(0x88000000)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Play selection",
-                            tint = Color.White,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-                } else if (!activeItem.included) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xB8000000)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(horizontal = 20.dp)
+                    if (!activeItem.included) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xB8000000)),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "Clip Excluded",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Include this clip to trim and preview it",
-                                color = Color(0xFFB4BDCB),
-                                fontSize = 12.sp,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            FlowCutGradientButton(
-                                onClick = onIncludeClip,
-                                enabled = canIncludeClip,
-                                shape = FlowCutShapes.Control,
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                                modifier = Modifier.height(34.dp)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 20.dp)
                             ) {
                                 Text(
-                                    text = "Include Clip",
-                                    fontSize = 12.sp,
+                                    text = "Clip Excluded",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                FlowCutGradientButton(
+                                    onClick = onIncludeClip,
+                                    enabled = canIncludeClip,
+                                    shape = FlowCutShapes.Control,
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text(
+                                        text = "Include Clip",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun PreEditPlaybackBar(
-    isIncluded: Boolean,
-    isPlaying: Boolean,
-    playheadMs: Long,
-    sourceDurationMs: Long,
-    selectionDurationMs: Long,
-    onTogglePlay: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .background(colors.surface0)
-            .padding(start = 8.dp, end = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(
-            onClick = onTogglePlay,
-            enabled = isIncluded,
-            modifier = Modifier.size(40.dp)
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = if (isIncluded) colors.textPrimary else colors.textMuted,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(
-            text = PreEditSelectionLogic.formatPreciseTimeMs(playheadMs),
-            color = if (isIncluded) colors.textPrimary else colors.textMuted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-        Text(
-            text = " / ${PreEditSelectionLogic.formatTimeMs(sourceDurationMs)}",
-            color = colors.textMuted,
-            fontSize = 12.sp
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = if (isIncluded) {
-                "Selection ${PreEditSelectionLogic.formatTimeMs(selectionDurationMs)}"
-            } else {
-                "Excluded"
-            },
-            color = if (isIncluded) colors.accent else colors.textMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium
-        )
-    }
-}
-
-@Composable
-private fun PreEditActionBar(
-    state: PreEditActionBarUiState,
-    onSelectSlot: (TrimSlot) -> Unit,
-    onEnableSecondaryTrim: () -> Unit,
-    onDisableSecondaryTrim: () -> Unit,
-    onToggleInclude: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.surface1)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+        // Bottom-left minimalist transport controls: Restart (|<) and Play/Pause
         Row(
             modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .align(Alignment.BottomStart)
+                .padding(start = 6.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            if (state.isClipIncluded) {
-                if (!state.hasSecondaryCut) {
-                    PreEditFeatureButton(
-                        label = "Add 2nd Cut",
-                        icon = Icons.Rounded.ContentCut,
-                        selected = false,
-                        dimmed = !state.canPotentiallyAddSecondCut,
-                        onClick = onEnableSecondaryTrim
-                    )
-                } else {
-                    PreEditFeatureButton(
-                        label = "Part 1",
-                        selected = state.activeSlot == TrimSlot.PRIMARY,
-                        onClick = { onSelectSlot(TrimSlot.PRIMARY) }
-                    )
-                    PreEditFeatureButton(
-                        label = "Part 2",
-                        selected = state.activeSlot == TrimSlot.SECONDARY,
-                        onClick = { onSelectSlot(TrimSlot.SECONDARY) }
-                    )
-                    PreEditFeatureButton(
-                        label = "Remove 2nd",
-                        icon = Icons.Rounded.DeleteOutline,
-                        selected = false,
-                        onClick = onDisableSecondaryTrim
-                    )
-                }
-            } else {
-                Text(
-                    text = "Trimming disabled while excluded",
-                    color = colors.textMuted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            val enabled = activeItem?.included == true
+            IconButton(
+                onClick = onRestartPlayback,
+                enabled = enabled,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipPrevious,
+                    contentDescription = "Seek to trim start",
+                    tint = if (enabled) colors.textPrimary else colors.textMuted,
+                    modifier = Modifier.size(22.dp)
                 )
             }
-        }
-
-        if (state.showIncludeExcludeButton) {
-            Spacer(modifier = Modifier.width(8.dp))
-            PreEditFeatureButton(
-                label = state.includeExcludeLabel,
-                icon = if (state.isClipIncluded) {
-                    Icons.Rounded.RemoveCircleOutline
-                } else {
-                    Icons.Rounded.AddCircleOutline
-                },
-                selected = !state.isClipIncluded,
-                onClick = onToggleInclude
-            )
-        }
-    }
-}
-
-@Composable
-private fun PreEditFeatureButton(
-    label: String,
-    onClick: () -> Unit,
-    icon: ImageVector? = null,
-    selected: Boolean = false,
-    dimmed: Boolean = false
-) {
-    val colors = FlowCutTheme.colors
-    val containerColor = if (selected) colors.accent else colors.surface2
-    val contentColor = if (selected) colors.onAccent else colors.textPrimary
-
-    Row(
-        modifier = Modifier
-            .height(34.dp)
-            .alpha(if (dimmed) 0.5f else 1f)
-            .clip(FlowCutShapes.Control)
-            .background(containerColor, FlowCutShapes.Control)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = contentColor,
-                modifier = Modifier.size(15.dp)
-            )
-        }
-        Text(
-            text = label,
-            color = contentColor,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
-        )
-    }
-}
-
-@Composable
-private fun PreEditTrimSection(
-    isIncluded: Boolean,
-    hasDualCut: Boolean,
-    activeSlot: TrimSlot,
-    range: TrimRangeMs,
-    ghostRange: TrimRangeMs?,
-    videoDurationMs: Long,
-    maxSpanMs: Long,
-    playheadMs: Long,
-    thumbnails: List<ImageBitmap?>,
-    onRangeChange: (newStartMs: Long, newEndMs: Long, anchorIsLeft: Boolean?) -> Unit,
-    onSlide: (deltaMs: Long) -> Unit,
-    onDragEnd: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.surface1)
-            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-    ) {
-        if (isIncluded) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            IconButton(
+                onClick = onTogglePlayback,
+                enabled = enabled,
+                modifier = Modifier.size(40.dp)
             ) {
-                Text(
-                    text = "Start ${PreEditSelectionLogic.formatTimeMs(range.startMs)}",
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp
-                )
-                val centerLabel = if (hasDualCut) {
-                    val slotName = if (activeSlot == TrimSlot.PRIMARY) "Part 1" else "Part 2"
-                    "$slotName · ${PreEditSelectionLogic.formatTimeMs(range.durationMs)}"
-                } else {
-                    PreEditSelectionLogic.formatTimeMs(range.durationMs)
-                }
-                Text(
-                    text = centerLabel,
-                    color = colors.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "End ${PreEditSelectionLogic.formatTimeMs(range.endMs)}",
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp
-                )
-            }
-
-            PreEditTrimTrackCanvas(
-                startMs = range.startMs,
-                endMs = range.endMs,
-                videoDurationMs = videoDurationMs,
-                maxSpanMs = maxSpanMs,
-                accentColor = colors.accent,
-                ghostRange = ghostRange,
-                playheadMs = playheadMs,
-                thumbnails = thumbnails,
-                onRangeChange = onRangeChange,
-                onSlide = onSlide,
-                onDragEnd = onDragEnd
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(74.dp)
-                    .clip(FlowCutShapes.Control)
-                    .background(colors.surface0.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "Tap Include to select a trim range for this clip",
-                    color = colors.textMuted,
-                    fontSize = 12.sp
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "Pause" else "Play",
+                    tint = if (enabled) colors.textPrimary else colors.textMuted,
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }
@@ -1023,8 +696,8 @@ private fun PreEditTrimSection(
 }
 
 /**
- * Interactive filmstrip trim timeline supporting left handle drag, right handle drag,
- * center window slide, and a subtle sibling indicator when Dual Trim is active.
+ * Simple filmstrip trim scrubber with rectangular accent selection frame and circular
+ * left/right trim handles matching the clean single-range trim design.
  */
 @Composable
 private fun PreEditTrimTrackCanvas(
@@ -1033,14 +706,14 @@ private fun PreEditTrimTrackCanvas(
     videoDurationMs: Long,
     maxSpanMs: Long,
     accentColor: Color,
-    ghostRange: TrimRangeMs?,
     playheadMs: Long?,
     thumbnails: List<ImageBitmap?>,
     onRangeChange: (newStartMs: Long, newEndMs: Long, anchorIsLeft: Boolean?) -> Unit,
     onSlide: (deltaMs: Long) -> Unit,
     onDragEnd: () -> Unit,
-    trackMarginDp: Dp = 14.dp,
-    trackHeightDp: Dp = 46.dp
+    modifier: Modifier = Modifier,
+    trackMarginDp: Dp = 10.dp,
+    trackHeightDp: Dp = 44.dp
 ) {
     val density = LocalDensity.current.density
     val colors = FlowCutTheme.colors
@@ -1052,28 +725,16 @@ private fun PreEditTrimTrackCanvas(
     val currentOnSlide by rememberUpdatedState(onSlide)
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
 
-    // -1 = left handle, 1 = right handle, 2 = slide body, 0 = idle
+    // -1 = left handle, 1 = right handle, 2 = slide selection window, 0 = idle
     var dragMode by remember { mutableIntStateOf(0) }
 
-    val selectionStroke = remember(density) { Stroke(width = 2.dp.value * density) }
-    val chevronStroke = remember(density) { Stroke(width = 1.8f * density, cap = StrokeCap.Round) }
-    val handleWidthPx = remember(density) { 14f * density }
-    val handleHeightPx = remember(density) { 36f * density }
-    val handleCornerRadiusPx = remember(density) { 5f * density }
-    val handleHitRadiusPx = remember(density) { 30f * density }
-    val cornerRadiusPx = remember(density) { 6f * density }
-    val chevronHalfWPx = remember(density) { 2.2f * density }
-    val chevronHalfHPx = remember(density) { 5f * density }
-
-    val trackOutlinePath = remember { Path() }
-    val leftHandlePath = remember { Path() }
-    val rightHandlePath = remember { Path() }
-    val leftChevronPath = remember { Path() }
-    val rightChevronPath = remember { Path() }
+    val selectionStroke = remember(density) { Stroke(width = 2.5f * density) }
+    val handleRadiusPx = remember(density) { 9f * density }
+    val handleActiveRadiusPx = remember(density) { 10.5f * density }
+    val handleHitRadiusPx = remember(density) { 28f * density }
 
     Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .height(54.dp)
             .systemGestureExclusion()
             .pointerInput(Unit) {
@@ -1089,11 +750,9 @@ private fun PreEditTrimTrackCanvas(
                     val sLeftX = trackMarginPx + ((initStart.toDouble() / safeDur) * trackW).toFloat()
                     val sRightX = trackMarginPx + ((initEnd.toDouble() / safeDur) * trackW).toFloat()
 
-                    val leftCenterX = sLeftX - handleWidthPx / 2f
-                    val rightCenterX = sRightX + handleWidthPx / 2f
                     val downX = down.position.x
-                    val leftDist = abs(downX - leftCenterX)
-                    val rightDist = abs(downX - rightCenterX)
+                    val leftDist = abs(downX - sLeftX)
+                    val rightDist = abs(downX - sRightX)
 
                     val mode: Int = when {
                         leftDist <= handleHitRadiusPx && rightDist <= handleHitRadiusPx ->
@@ -1182,186 +841,115 @@ private fun PreEditTrimTrackCanvas(
         val sLeftX = trackLeft + ((startMs.toDouble() / safeDur) * trackW).toFloat().coerceIn(0f, trackW)
         val sRightX = trackLeft + ((endMs.toDouble() / safeDur) * trackW).toFloat().coerceIn(0f, trackW)
 
-        trackOutlinePath.reset()
-        trackOutlinePath.addRoundRect(
-            RoundRect(
-                left = trackLeft,
-                top = trackTop,
-                right = trackRight,
-                bottom = trackBottom,
-                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-            )
+        // Base filmstrip background
+        drawRect(
+            color = colors.surface2,
+            topLeft = Offset(trackLeft, trackTop),
+            size = Size(trackW, trackH)
         )
 
-        clipPath(trackOutlinePath) {
-            drawRect(
-                color = colors.surface2,
-                topLeft = Offset(trackLeft, trackTop),
-                size = Size(trackW, trackH)
-            )
-
-            if (thumbnails.isNotEmpty()) {
-                val count = thumbnails.size
-                val tileW = trackW / count.toFloat()
-                val dstTopInt = trackTop.roundToInt()
-                val dstHeightInt = maxOf(1, ceil(trackH.toDouble()).toInt())
-                for (i in 0 until count) {
-                    val bmp = thumbnails[i]
-                    val dstLeft = trackLeft + i * tileW
-                    val dstLeftInt = dstLeft.roundToInt()
-                    val dstRightInt = (trackLeft + (i + 1) * tileW).roundToInt()
-                    val dstWidthInt = maxOf(1, dstRightInt - dstLeftInt)
-                    if (bmp != null && bmp.width > 0 && bmp.height > 0) {
-                        val dstAspect = dstWidthInt.toFloat() / dstHeightInt.toFloat()
-                        val bmpAspect = bmp.width.toFloat() / bmp.height.toFloat()
-                        val srcW: Int
-                        val srcH: Int
-                        val srcX: Int
-                        val srcY: Int
-                        if (bmpAspect > dstAspect) {
-                            srcH = bmp.height
-                            srcW = (bmp.height * dstAspect).roundToInt().coerceIn(1, bmp.width)
-                            srcX = ((bmp.width - srcW) / 2).coerceAtLeast(0)
-                            srcY = 0
-                        } else {
-                            srcW = bmp.width
-                            srcH = (bmp.width / dstAspect).roundToInt().coerceIn(1, bmp.height)
-                            srcX = 0
-                            srcY = ((bmp.height - srcH) / 2).coerceAtLeast(0)
-                        }
-                        drawImage(
-                            image = bmp,
-                            srcOffset = IntOffset(srcX, srcY),
-                            srcSize = IntSize(srcW, srcH),
-                            dstOffset = IntOffset(dstLeftInt, dstTopInt),
-                            dstSize = IntSize(dstWidthInt, dstHeightInt)
-                        )
+        // Video thumbnails across filmstrip
+        if (thumbnails.isNotEmpty()) {
+            val count = thumbnails.size
+            val tileW = trackW / count.toFloat()
+            val dstTopInt = trackTop.roundToInt()
+            val dstHeightInt = maxOf(1, ceil(trackH.toDouble()).toInt())
+            for (i in 0 until count) {
+                val bmp = thumbnails[i]
+                val dstLeft = trackLeft + i * tileW
+                val dstLeftInt = dstLeft.roundToInt()
+                val dstRightInt = (trackLeft + (i + 1) * tileW).roundToInt()
+                val dstWidthInt = maxOf(1, dstRightInt - dstLeftInt)
+                if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                    val dstAspect = dstWidthInt.toFloat() / dstHeightInt.toFloat()
+                    val bmpAspect = bmp.width.toFloat() / bmp.height.toFloat()
+                    val srcW: Int
+                    val srcH: Int
+                    val srcX: Int
+                    val srcY: Int
+                    if (bmpAspect > dstAspect) {
+                        srcH = bmp.height
+                        srcW = (bmp.height * dstAspect).roundToInt().coerceIn(1, bmp.width)
+                        srcX = ((bmp.width - srcW) / 2).coerceAtLeast(0)
+                        srcY = 0
                     } else {
-                        drawRect(
-                            color = if (i % 2 == 0) colors.surface2 else colors.surface1,
-                            topLeft = Offset(dstLeft, trackTop),
-                            size = Size(tileW + 0.5f, trackH)
-                        )
+                        srcW = bmp.width
+                        srcH = (bmp.width / dstAspect).roundToInt().coerceIn(1, bmp.height)
+                        srcX = 0
+                        srcY = ((bmp.height - srcH) / 2).coerceAtLeast(0)
                     }
-                }
-            }
-
-            if (sLeftX > trackLeft) {
-                drawRect(
-                    color = Color(0xB8000000),
-                    topLeft = Offset(trackLeft, trackTop),
-                    size = Size(sLeftX - trackLeft, trackH)
-                )
-            }
-            if (sRightX < trackRight) {
-                drawRect(
-                    color = Color(0xB8000000),
-                    topLeft = Offset(sRightX, trackTop),
-                    size = Size(trackRight - sRightX, trackH)
-                )
-            }
-
-            // Subtle neutral highlight for the sibling Dual Trim selection on the same video
-            if (ghostRange != null) {
-                val gLeftX = trackLeft + ((ghostRange.startMs.toDouble() / safeDur) * trackW).toFloat().coerceIn(0f, trackW)
-                val gRightX = trackLeft + ((ghostRange.endMs.toDouble() / safeDur) * trackW).toFloat().coerceIn(0f, trackW)
-                if (gRightX > gLeftX + 2f) {
-                    drawRect(
-                        color = Color.White.copy(alpha = 0.16f),
-                        topLeft = Offset(gLeftX, trackTop),
-                        size = Size(gRightX - gLeftX, trackH)
+                    drawImage(
+                        image = bmp,
+                        srcOffset = IntOffset(srcX, srcY),
+                        srcSize = IntSize(srcW, srcH),
+                        dstOffset = IntOffset(dstLeftInt, dstTopInt),
+                        dstSize = IntSize(dstWidthInt, dstHeightInt)
                     )
+                } else {
                     drawRect(
-                        color = Color.White.copy(alpha = 0.7f),
-                        topLeft = Offset(gLeftX, trackBottom - 2.5f * density),
-                        size = Size(gRightX - gLeftX, 2.5f * density)
+                        color = if (i % 2 == 0) colors.surface2 else colors.surface1,
+                        topLeft = Offset(dstLeft, trackTop),
+                        size = Size(tileW + 0.5f, trackH)
                     )
                 }
-            }
-
-            if (playheadMs != null) {
-                val playX = (trackLeft + ((playheadMs.toDouble() / safeDur) * trackW).toFloat())
-                    .coerceIn(sLeftX, maxOf(sLeftX, sRightX))
-                drawLine(
-                    color = Color(0x99000000),
-                    start = Offset(playX, trackTop + 2f * density),
-                    end = Offset(playX, trackBottom - 2f * density),
-                    strokeWidth = 3.5f * density,
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = Color.White,
-                    start = Offset(playX, trackTop + 2f * density),
-                    end = Offset(playX, trackBottom - 2f * density),
-                    strokeWidth = 2f * density,
-                    cap = StrokeCap.Round
-                )
             }
         }
 
-        // Crisp selection outline
+        // Dimmed overlays outside trimmed start..end
+        if (sLeftX > trackLeft) {
+            drawRect(
+                color = Color(0xA8000000),
+                topLeft = Offset(trackLeft, trackTop),
+                size = Size(sLeftX - trackLeft, trackH)
+            )
+        }
+        if (sRightX < trackRight) {
+            drawRect(
+                color = Color(0xA8000000),
+                topLeft = Offset(sRightX, trackTop),
+                size = Size(trackRight - sRightX, trackH)
+            )
+        }
+
+        // Subtle playhead indicator inside selected region
+        if (playheadMs != null && playheadMs > startMs && playheadMs < endMs) {
+            val playX = (trackLeft + ((playheadMs.toDouble() / safeDur) * trackW).toFloat())
+                .coerceIn(sLeftX, maxOf(sLeftX, sRightX))
+            drawLine(
+                color = Color.White.copy(alpha = 0.9f),
+                start = Offset(playX, trackTop + 2f * density),
+                end = Offset(playX, trackBottom - 2f * density),
+                strokeWidth = 2f * density,
+                cap = StrokeCap.Round
+            )
+        }
+
+        // Crisp rectangular accent border around selected start..end range
         val halfStroke = selectionStroke.width / 2f
-        val bLeft = sLeftX + halfStroke
-        val bRight = maxOf(bLeft, sRightX - halfStroke)
-        val bTop = trackTop + halfStroke
-        val bBottom = trackBottom - halfStroke
-        drawRoundRect(
+        val rectLeft = sLeftX
+        val rectRight = maxOf(rectLeft + selectionStroke.width, sRightX)
+        drawRect(
             color = accentColor,
-            topLeft = Offset(bLeft, bTop),
-            size = Size(bRight - bLeft, bBottom - bTop),
-            cornerRadius = CornerRadius(maxOf(0f, cornerRadiusPx - halfStroke)),
+            topLeft = Offset(rectLeft, trackTop - halfStroke),
+            size = Size(rectRight - rectLeft, trackH + selectionStroke.width),
             style = selectionStroke
         )
 
-        // Left & Right Trim Handles
+        // Left & Right circular accent handles centered on selection edges
         val centerY = (trackTop + trackBottom) / 2f
-        val handleTop = centerY - handleHeightPx / 2f
-        val handleBottom = centerY + handleHeightPx / 2f
-        val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, (handleBottom - handleTop) / 2f)
+        val leftRadius = if (dragMode == -1) handleActiveRadiusPx else handleRadiusPx
+        val rightRadius = if (dragMode == 1) handleActiveRadiusPx else handleRadiusPx
 
-        val leftColor = if (dragMode == -1) Color.White else accentColor
-        val rightColor = if (dragMode == 1) Color.White else accentColor
-
-        val leftHandleLeft = sLeftX - handleWidthPx
-        val leftHandleRight = sLeftX + 1f
-        leftHandlePath.reset()
-        leftHandlePath.moveTo(leftHandleRight, handleTop)
-        leftHandlePath.lineTo(leftHandleLeft + r, handleTop)
-        leftHandlePath.quadraticTo(leftHandleLeft, handleTop, leftHandleLeft, handleTop + r)
-        leftHandlePath.lineTo(leftHandleLeft, handleBottom - r)
-        leftHandlePath.quadraticTo(leftHandleLeft, handleBottom, leftHandleLeft + r, handleBottom)
-        leftHandlePath.lineTo(leftHandleRight, handleBottom)
-        leftHandlePath.close()
-        drawPath(path = leftHandlePath, color = leftColor)
-
-        val rightHandleLeft = sRightX - 1f
-        val rightHandleRight = sRightX + handleWidthPx
-        rightHandlePath.reset()
-        rightHandlePath.moveTo(rightHandleLeft, handleTop)
-        rightHandlePath.lineTo(rightHandleRight - r, handleTop)
-        rightHandlePath.quadraticTo(rightHandleRight, handleTop, rightHandleRight, handleTop + r)
-        rightHandlePath.lineTo(rightHandleRight, handleBottom - r)
-        rightHandlePath.quadraticTo(rightHandleRight, handleBottom, rightHandleRight - r, handleBottom)
-        rightHandlePath.lineTo(rightHandleLeft, handleBottom)
-        rightHandlePath.close()
-        drawPath(path = rightHandlePath, color = rightColor)
-
-        val leftChevronColor = if (dragMode == -1) Color(0xFF141416) else Color.White
-        val rightChevronColor = if (dragMode == 1) Color(0xFF141416) else Color.White
-
-        val leftCx = sLeftX - handleWidthPx / 2f
-        leftChevronPath.reset()
-        leftChevronPath.moveTo(leftCx + chevronHalfWPx, centerY - chevronHalfHPx)
-        leftChevronPath.lineTo(leftCx - chevronHalfWPx, centerY)
-        leftChevronPath.lineTo(leftCx + chevronHalfWPx, centerY + chevronHalfHPx)
-        drawPath(path = leftChevronPath, color = leftChevronColor, style = chevronStroke)
-
-        val rightCx = sRightX + handleWidthPx / 2f
-        rightChevronPath.reset()
-        rightChevronPath.moveTo(rightCx - chevronHalfWPx, centerY - chevronHalfHPx)
-        rightChevronPath.lineTo(rightCx + chevronHalfWPx, centerY)
-        rightChevronPath.lineTo(rightCx - chevronHalfWPx, centerY + chevronHalfHPx)
-        drawPath(path = rightChevronPath, color = rightChevronColor, style = chevronStroke)
+        drawCircle(
+            color = accentColor,
+            radius = leftRadius,
+            center = Offset(sLeftX, centerY)
+        )
+        drawCircle(
+            color = accentColor,
+            radius = rightRadius,
+            center = Offset(sRightX, centerY)
+        )
     }
 }
 
@@ -1369,132 +957,111 @@ private fun PreEditTrimTrackCanvas(
 private fun PreEditVideoQueueStrip(
     session: PreEditSessionState,
     queueThumbCache: Map<String, ImageBitmap>,
-    onSelectVideo: (Int) -> Unit
+    onSelectVideo: (Int) -> Unit,
+    onToggleIncludeVideo: (Int) -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.surface0)
-            .padding(top = 10.dp, bottom = 12.dp)
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "Clips (${session.items.size})",
-                color = colors.textSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = "${session.totalSelectedClipCount} selected",
-                color = colors.textMuted,
-                fontSize = 11.5.sp
-            )
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            itemsIndexed(session.items, key = { _, item -> item.candidate.id }) { index, item ->
-                val isActive = index == session.activeVideoIndex
-                val thumb = queueThumbCache[item.candidate.uriString]
-                val caption = PreEditCanvasUiModel.clipQueueCaption(item)
+        itemsIndexed(session.items, key = { _, item -> item.candidate.id }) { index, item ->
+            val isActive = index == session.activeVideoIndex
+            val thumb = queueThumbCache[item.candidate.uriString]
+            val caption = PreEditCanvasUiModel.clipQueueCaption(item)
 
-                Column(
-                    modifier = Modifier
-                        .width(78.dp)
-                        .clickable { onSelectVideo(index) },
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(colors.surface1)
-                            .then(
-                                if (isActive) {
-                                    Modifier.border(2.dp, colors.accent, FlowCutShapes.Control)
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (thumb != null) {
-                            Image(
-                                bitmap = thumb,
-                                contentDescription = item.candidate.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+            Column(
+                modifier = Modifier
+                    .width(68.dp)
+                    .clickable {
+                        if (isActive && !item.included) {
+                            onToggleIncludeVideo(index)
                         } else {
-                            Icon(
-                                imageVector = Icons.Rounded.VideoFile,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            onSelectVideo(index)
                         }
-
-                        if (!item.included) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color(0xA6000000)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "Excluded",
-                                    color = Color(0xFFD1D5DB),
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.surface1)
+                        .then(
+                            if (isActive) {
+                                Modifier.border(2.dp, colors.accent, FlowCutShapes.Control)
+                            } else {
+                                Modifier
                             }
-                        }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = item.candidate.displayName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.VideoFile,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
 
-                        // Flat minimal clip order label (bottom-left)
+                    if (!item.included) {
                         Box(
                             modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(3.dp)
-                                .clip(FlowCutShapes.Micro)
-                                .background(if (isActive) colors.accent else Color(0xB30E0E10))
-                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                .fillMaxSize()
+                                .background(Color(0xA6000000)),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "${index + 1}",
-                                color = Color.White,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold
+                                text = "Excluded",
+                                color = Color(0xFFD1D5DB),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = caption,
-                        color = when {
-                            !item.included -> colors.textMuted
-                            isActive -> colors.textPrimary
-                            item.secondaryRange != null -> colors.accent
-                            else -> colors.textSecondary
-                        },
-                        fontSize = 10.5.sp,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
-                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(2.dp)
+                            .clip(FlowCutShapes.Micro)
+                            .background(if (isActive) colors.accent else Color(0xB30E0E10))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "${index + 1}",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
+
+                Spacer(modifier = Modifier.height(3.dp))
+
+                Text(
+                    text = caption,
+                    color = when {
+                        !item.included -> colors.textMuted
+                        isActive -> colors.textPrimary
+                        else -> colors.textSecondary
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
             }
         }
     }

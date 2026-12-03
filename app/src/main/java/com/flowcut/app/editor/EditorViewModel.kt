@@ -85,7 +85,6 @@ import com.flowcut.app.storage.PreEditSelectionLogic
 import com.flowcut.app.storage.PreEditSessionState
 import com.flowcut.app.storage.ProjectDraftSummary
 import com.flowcut.app.storage.ProjectStore
-import com.flowcut.app.storage.TrimSlot
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
 import com.flowcut.app.shared.ExportState
@@ -5600,16 +5599,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun preEditSelectSlot(slot: TrimSlot) {
-        _uiState.update { st ->
-            val session = st.preEditSession ?: return@update st
-            st.copy(preEditSession = PreEditSelectionLogic.selectSlot(session, slot))
-        }
-    }
-
     fun preEditUpdateRange(
         videoIndex: Int,
-        slot: TrimSlot,
         startMs: Long,
         endMs: Long,
         anchorIsLeft: Boolean?
@@ -5620,7 +5611,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 preEditSession = PreEditSelectionLogic.updateRange(
                     state = session,
                     videoIndex = videoIndex,
-                    slot = slot,
                     requestedStartMs = startMs,
                     requestedEndMs = endMs,
                     anchorIsLeft = anchorIsLeft
@@ -5629,31 +5619,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun preEditSlideRange(videoIndex: Int, slot: TrimSlot, deltaMs: Long) {
+    fun preEditSlideRange(videoIndex: Int, deltaMs: Long) {
         _uiState.update { st ->
             val session = st.preEditSession ?: return@update st
             st.copy(
                 preEditSession = PreEditSelectionLogic.slideRange(
                     state = session,
                     videoIndex = videoIndex,
-                    slot = slot,
                     deltaMs = deltaMs
                 )
             )
-        }
-    }
-
-    fun preEditEnableSecondaryTrim(videoIndex: Int) {
-        _uiState.update { st ->
-            val session = st.preEditSession ?: return@update st
-            st.copy(preEditSession = PreEditSelectionLogic.enableSecondaryTrim(session, videoIndex))
-        }
-    }
-
-    fun preEditDisableSecondaryTrim(videoIndex: Int) {
-        _uiState.update { st ->
-            val session = st.preEditSession ?: return@update st
-            st.copy(preEditSession = PreEditSelectionLogic.disableSecondaryTrim(session, videoIndex))
         }
     }
 

@@ -294,15 +294,12 @@ class MainActivity : ComponentActivity() {
                                 onBackClick = { viewModel.cancelPreEditImport() },
                                 onConfirmImport = { viewModel.confirmPreEditImport() },
                                 onSelectVideo = { idx -> viewModel.preEditSelectVideo(idx) },
-                                onSelectSlot = { slot -> viewModel.preEditSelectSlot(slot) },
-                                onUpdateRange = { videoIdx, slot, startMs, endMs, anchorIsLeft ->
-                                    viewModel.preEditUpdateRange(videoIdx, slot, startMs, endMs, anchorIsLeft)
+                                onUpdateRange = { videoIdx, startMs, endMs, anchorIsLeft ->
+                                    viewModel.preEditUpdateRange(videoIdx, startMs, endMs, anchorIsLeft)
                                 },
-                                onSlideRange = { videoIdx, slot, deltaMs ->
-                                    viewModel.preEditSlideRange(videoIdx, slot, deltaMs)
+                                onSlideRange = { videoIdx, deltaMs ->
+                                    viewModel.preEditSlideRange(videoIdx, deltaMs)
                                 },
-                                onEnableSecondaryTrim = { videoIdx -> viewModel.preEditEnableSecondaryTrim(videoIdx) },
-                                onDisableSecondaryTrim = { videoIdx -> viewModel.preEditDisableSecondaryTrim(videoIdx) },
                                 onToggleIncludeVideo = { videoIdx -> viewModel.preEditToggleIncludeVideo(videoIdx) },
                                 onClearNotice = { viewModel.preEditClearNotice() }
                             )

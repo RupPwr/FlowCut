@@ -1744,7 +1744,7 @@ fun EditorScreen(
                             accentColor = colors.accent,
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(end = 4.dp, bottom = 10.dp),
+                                .padding(end = 8.dp, bottom = 10.dp),
                             onClick = {
                                 val currentProject = resolvedViewModel?.uiState?.value?.project
                                 val clip = currentProject?.clips?.getOrNull(selectedClipIndex)
@@ -6302,6 +6302,15 @@ private fun PreviewOverlayTransformBox(
     }
 }
 
+internal object PreviewApplyToAllStyle {
+    val CornerRadius = FlowCutCorners.Control
+    val Shape = FlowCutShapes.Control
+    val HorizontalPadding = 8.dp
+    val VerticalPadding = 5.dp
+    val BorderWidth = 0.75.dp
+    const val ContainerAlpha = 0.88f
+}
+
 @Composable
 private fun PreviewApplyToAllButton(
     isApplied: Boolean,
@@ -6309,30 +6318,43 @@ private fun PreviewApplyToAllButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = FlowCutTheme.colors
+    val containerColor = colors.surface1.copy(alpha = PreviewApplyToAllStyle.ContainerAlpha)
+    val borderColor = if (isApplied) accentColor.copy(alpha = 0.75f) else colors.border
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .defaultMinSize(minWidth = 104.dp, minHeight = 38.dp)
+            .clip(PreviewApplyToAllStyle.Shape)
+            .background(containerColor, PreviewApplyToAllStyle.Shape)
+            .border(
+                width = PreviewApplyToAllStyle.BorderWidth,
+                color = borderColor,
+                shape = PreviewApplyToAllStyle.Shape
+            )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .padding(
+                horizontal = PreviewApplyToAllStyle.HorizontalPadding,
+                vertical = PreviewApplyToAllStyle.VerticalPadding
+            )
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(15.dp)
+                    .size(14.dp)
                     .clip(CircleShape)
-                    .background(if (isApplied) accentColor else Color.Black.copy(alpha = 0.28f))
+                    .background(if (isApplied) accentColor else Color.Transparent)
                     .border(
-                        width = 1.5.dp,
-                        color = if (isApplied) accentColor else Color.White.copy(alpha = 0.92f),
+                        width = 1.25.dp,
+                        color = if (isApplied) accentColor else colors.textSecondary,
                         shape = CircleShape
                     )
             ) {
@@ -6340,23 +6362,18 @@ private fun PreviewApplyToAllButton(
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Applied to All",
-                        tint = Color.White,
+                        tint = colors.onAccent,
                         modifier = Modifier.size(10.dp)
                     )
                 }
             }
             Text(
                 text = "Apply to All",
-                color = Color.White,
+                color = colors.textPrimary,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                style = TextStyle(
-                    shadow = Shadow(
-                        color = Color.Black.copy(alpha = 0.78f),
-                        offset = Offset(0f, 1.5f),
-                        blurRadius = 4f
-                    )
-                )
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

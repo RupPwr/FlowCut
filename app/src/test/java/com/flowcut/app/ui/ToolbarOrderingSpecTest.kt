@@ -22,6 +22,27 @@ class ToolbarOrderingSpecTest {
     }
 
     @Test
+    fun mainClipToolOptionsMatchExactSpec() {
+        assertEquals(
+            listOf("Trim", "Split", "Volume", "Speed", "Delete", "Crop", "Adjust"),
+            ToolbarOrderingSpec.MAIN_CLIP_OPTIONS.take(7)
+        )
+        assertTrue(
+            ToolbarOrderingSpec.MAIN_CLIP_OPTIONS.containsAll(
+                listOf("Filter", "Effect", "Background", "Rotate", "Flip", "Opacity", "Copy", "Replace", "Freeze")
+            )
+        )
+    }
+
+    @Test
+    fun previewApplyToAllStyleIsCompactAndThemeAligned() {
+        assertEquals(FlowCutCorners.Control, PreviewApplyToAllStyle.CornerRadius)
+        assertEquals(FlowCutShapes.Control, PreviewApplyToAllStyle.Shape)
+        assertTrue(PreviewApplyToAllStyle.HorizontalPadding.value <= 8f)
+        assertTrue(PreviewApplyToAllStyle.VerticalPadding.value <= 6f)
+    }
+
+    @Test
     fun textToolOptionsMatchExactSpec() {
         assertEquals(
             listOf("Add Text", "Split", "Edit", "Font", "Delete", "Color", "Animation", "Adjust", "Copy"),

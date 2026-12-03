@@ -1,17 +1,13 @@
 package com.flowcut.app.storage
 
 import com.flowcut.app.shared.SharedConstants
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
 enum class PreEditImportMode {
     NEW_PROJECT,
     APPEND_TO_EDITOR
-}
-
-enum class TrimSlot {
-    PRIMARY,
-    SECONDARY
 }
 
 data class TrimRangeMs(
@@ -39,17 +35,16 @@ data class PreEditVideoCandidate(
 data class PreEditVideoItem(
     val candidate: PreEditVideoCandidate,
     val included: Boolean,
-    val primaryRange: TrimRangeMs,
-    val secondaryRange: TrimRangeMs? = null
+    val primaryRange: TrimRangeMs
 ) {
     val isOverLimitSource: Boolean
         get() = candidate.durationMs > PreEditSelectionLogic.MAX_TOTAL_DURATION_MS
 
     val selectedDurationMs: Long
-        get() = if (!included) 0L else primaryRange.durationMs + (secondaryRange?.durationMs ?: 0L)
+        get() = if (!included) 0L else primaryRange.durationMs
 
     val selectedClipCount: Int
-        get() = if (!included) 0 else 1 + if (secondaryRange != null) 1 else 0
+        get() = if (!included) 0 else 1
 }
 
 data class PreEditSessionState(
@@ -60,7 +55,6 @@ data class PreEditSessionState(
     val maxClipCount: Int = 30,
     val items: List<PreEditVideoItem> = emptyList(),
     val activeVideoIndex: Int = 0,
-    val activeSlot: TrimSlot = TrimSlot.PRIMARY,
     val limitNotice: String? = null
 ) {
     val activeItem: PreEditVideoItem?
@@ -100,11 +94,10 @@ data class ConfirmedImportSegment(
 }
 
 /**
- * Pure-Kotlin state machine for the Pre-Editing Canvas / Clip Selection Screen.
+ * Pure-Kotlin state machine for the simple Select & Trim screen.
  *
  * Handles:
- * - Single >15-minute video trimming without outright rejection.
- * - Independent Dual Trim Selection (2 trimming boxes per video -> 2 separate clips).
+ * - Single start/end trimming per video (no secondary/dual trim complexity).
  * - Multi-video ordering and strict combined 15-minute timeline budget enforcement.
  *
  * Zero android.* imports for 100% deterministic JVM unit testing.
@@ -133,8 +126,8 @@ object PreEditSelectionLogic {
     }
 
     /**
-     * Initializes a Pre-Editing Canvas session for 1 or more selected videos while preserving
-     * exact user selection order and strictly staying within [maxTotalDurationMs] and [maxClipCount].
+     * Initializes a Select & Trim session for 1 or more selected videos while preserving
+     * exact user selection order and staying within [maxTotalDurationMs] and [maxClipCount].
      */
     fun createInitialSession(
         mode: PreEditImportMode,
@@ -168,8 +161,7 @@ object PreEditSelectionLogic {
                     PreEditVideoItem(
                         candidate = candidate,
                         included = true,
-                        primaryRange = TrimRangeMs(0L, allocEnd),
-                        secondaryRange = null
+                        primaryRange = TrimRangeMs(0L, allocEnd)
                     )
                 )
                 remainingMs = (remainingMs - allocEnd).coerceAtLeast(0L)
@@ -177,14 +169,12 @@ object PreEditSelectionLogic {
             } else {
                 anyPausedForLimit = true
                 if (firstNeedsAttentionIndex == -1) firstNeedsAttentionIndex = idx
-                // Store a sensible default range ready if the user frees space and includes it later
                 val standbyEnd = min(safeDur, maxTotalDurationMs)
                 items.add(
                     PreEditVideoItem(
                         candidate = candidate,
                         included = false,
-                        primaryRange = TrimRangeMs(0L, standbyEnd),
-                        secondaryRange = null
+                        primaryRange = TrimRangeMs(0L, standbyEnd)
                     )
                 )
             }
@@ -194,7 +184,7 @@ object PreEditSelectionLogic {
             anyPausedForLimit ->
                 "15:00 timeline limit reached. Trim selected videos to include remaining clips."
             candidates.size == 1 && candidates[0].durationMs > maxTotalDurationMs ->
-                "Video is longer than 15:00. Select up to ${formatTimeMs((maxTotalDurationMs - existingProjectDurationMs).coerceAtLeast(0L))} or use Dual Trim."
+                "Video is longer than 15:00. Trim up to ${formatTimeMs((maxTotalDurationMs - existingProjectDurationMs).coerceAtLeast(0L))}."
             anyClamped ->
                 "Combined duration exceeds 15:00. Trim your clips to stay within the 15:00 limit."
             else -> null
@@ -208,67 +198,49 @@ object PreEditSelectionLogic {
             maxClipCount = maxClipCount,
             items = items,
             activeVideoIndex = if (firstNeedsAttentionIndex >= 0) firstNeedsAttentionIndex else 0,
-            activeSlot = TrimSlot.PRIMARY,
             limitNotice = initialNotice
         )
     }
 
     fun selectVideo(state: PreEditSessionState, index: Int): PreEditSessionState {
         if (index !in state.items.indices) return state
-        return state.copy(
-            activeVideoIndex = index,
-            activeSlot = TrimSlot.PRIMARY
-        )
-    }
-
-    fun selectSlot(state: PreEditSessionState, slot: TrimSlot): PreEditSessionState {
-        val item = state.activeItem ?: return state
-        if (slot == TrimSlot.SECONDARY && item.secondaryRange == null) return state
-        return state.copy(activeSlot = slot)
+        return state.copy(activeVideoIndex = index)
     }
 
     fun clearNotice(state: PreEditSessionState): PreEditSessionState =
         if (state.limitNotice == null) state else state.copy(limitNotice = null)
 
     /**
-     * Maximum duration allowed for [slot] on [videoIndex] without exceeding the 15-minute
+     * Maximum duration allowed for [videoIndex] without exceeding the 15-minute
      * combined timeline limit or the source video's own duration.
      */
-    fun maxAllowedDurationForSlot(
+    fun maxAllowedDuration(
         state: PreEditSessionState,
-        videoIndex: Int,
-        slot: TrimSlot
+        videoIndex: Int
     ): Long {
         val item = state.items.getOrNull(videoIndex) ?: return 0L
-        val currentSlotDur = if (!item.included) {
-            0L
-        } else when (slot) {
-            TrimSlot.PRIMARY -> item.primaryRange.durationMs
-            TrimSlot.SECONDARY -> item.secondaryRange?.durationMs ?: 0L
-        }
-        val available = state.remainingDurationMs + currentSlotDur
+        val currentDur = if (!item.included) 0L else item.primaryRange.durationMs
+        val available = state.remainingDurationMs + currentDur
         return min(item.candidate.durationMs, available).coerceAtLeast(0L)
     }
 
     /**
-     * Updates start/end boundaries for [slot] on [videoIndex], enforcing [MIN_SEGMENT_MS],
+     * Updates start/end boundaries for [videoIndex], enforcing [MIN_SEGMENT_MS],
      * source video bounds, and the combined 15-minute timeline budget.
      */
     fun updateRange(
         state: PreEditSessionState,
         videoIndex: Int,
-        slot: TrimSlot,
         requestedStartMs: Long,
         requestedEndMs: Long,
         anchorIsLeft: Boolean? = null
     ): PreEditSessionState {
         val item = state.items.getOrNull(videoIndex) ?: return state
         if (!item.included) return state
-        if (slot == TrimSlot.SECONDARY && item.secondaryRange == null) return state
 
         val videoDur = item.candidate.durationMs.coerceAtLeast(MIN_SEGMENT_MS)
         val minDur = min(MIN_SEGMENT_MS, videoDur)
-        val maxSpan = maxAllowedDurationForSlot(state, videoIndex, slot).coerceAtLeast(minDur)
+        val maxSpan = maxAllowedDuration(state, videoIndex).coerceAtLeast(minDur)
 
         var start = requestedStartMs.coerceIn(0L, videoDur)
         var end = requestedEndMs.coerceIn(0L, videoDur)
@@ -301,12 +273,8 @@ object PreEditSelectionLogic {
         }
 
         val updatedRange = TrimRangeMs(start, end)
-        val updatedItem = when (slot) {
-            TrimSlot.PRIMARY -> item.copy(primaryRange = updatedRange)
-            TrimSlot.SECONDARY -> item.copy(secondaryRange = updatedRange)
-        }
         val updatedItems = state.items.toMutableList().apply {
-            this[videoIndex] = updatedItem
+            this[videoIndex] = item.copy(primaryRange = updatedRange)
         }
         val nextNotice = if (hitLimit) {
             "Maximum 15:00 combined timeline duration reached."
@@ -316,136 +284,33 @@ object PreEditSelectionLogic {
         return state.copy(
             items = updatedItems,
             activeVideoIndex = videoIndex,
-            activeSlot = slot,
             limitNotice = nextNotice
         )
     }
 
     /**
-     * Translates an entire trim box by [deltaMs] while keeping its exact duration unchanged.
+     * Translates the trim window by [deltaMs] while keeping its exact duration unchanged.
      */
     fun slideRange(
         state: PreEditSessionState,
         videoIndex: Int,
-        slot: TrimSlot,
         deltaMs: Long
     ): PreEditSessionState {
         val item = state.items.getOrNull(videoIndex) ?: return state
         if (!item.included) return state
-        val current = when (slot) {
-            TrimSlot.PRIMARY -> item.primaryRange
-            TrimSlot.SECONDARY -> item.secondaryRange ?: return state
-        }
+        val current = item.primaryRange
         val span = current.durationMs
         val videoDur = item.candidate.durationMs.coerceAtLeast(span)
         val maxStart = (videoDur - span).coerceAtLeast(0L)
         val newStart = (current.startMs + deltaMs).coerceIn(0L, maxStart)
         val newEnd = (newStart + span).coerceAtMost(videoDur)
         val updatedRange = TrimRangeMs(newStart, newEnd)
-        val updatedItem = when (slot) {
-            TrimSlot.PRIMARY -> item.copy(primaryRange = updatedRange)
-            TrimSlot.SECONDARY -> item.copy(secondaryRange = updatedRange)
-        }
         val updatedItems = state.items.toMutableList().apply {
-            this[videoIndex] = updatedItem
+            this[videoIndex] = item.copy(primaryRange = updatedRange)
         }
         return state.copy(
             items = updatedItems,
-            activeVideoIndex = videoIndex,
-            activeSlot = slot
-        )
-    }
-
-    /**
-     * Activates the second independent Trimming Box (Dual Trim) on [videoIndex].
-     *
-     * Smart budget handling:
-     * - If spare timeline budget exists, places Part 2 in the largest unused part of the video.
-     * - If budget is currently full because Part 1 on THIS video already holds >= 2s, automatically
-     *   rebalances Part 1 to make room so the user can immediately adjust both boxes within 15:00.
-     * - If other videos already consume the entire 15:00 budget (or clip slots are full), blocks
-     *   addition and sets an explicit [PreEditSessionState.limitNotice].
-     */
-    fun enableSecondaryTrim(
-        state: PreEditSessionState,
-        videoIndex: Int
-    ): PreEditSessionState {
-        val item = state.items.getOrNull(videoIndex) ?: return state
-        if (item.secondaryRange != null) {
-            return state.copy(activeVideoIndex = videoIndex, activeSlot = TrimSlot.SECONDARY)
-        }
-        if (!item.included) {
-            return state.copy(
-                limitNotice = "Include this video first before adding Part 2."
-            )
-        }
-        if (state.remainingClipSlots < 1) {
-            return state.copy(
-                limitNotice = "Maximum clip limit reached (${state.maxClipCount} clips)."
-            )
-        }
-
-        val videoDur = item.candidate.durationMs
-        if (videoDur < MIN_SEGMENT_MS * 2) {
-            return state.copy(
-                limitNotice = "Video is too short to split into two separate selections."
-            )
-        }
-
-        var workingPrimary = item.primaryRange
-        var budgetForPart2 = state.remainingDurationMs
-        var notice: String? = null
-
-        if (budgetForPart2 < MIN_SEGMENT_MS) {
-            // Can we rebalance from Part 1 of THIS video?
-            if (workingPrimary.durationMs >= MIN_SEGMENT_MS * 2) {
-                val newPrimaryDur = workingPrimary.durationMs / 2L
-                val freed = workingPrimary.durationMs - newPrimaryDur
-                workingPrimary = TrimRangeMs(workingPrimary.startMs, workingPrimary.startMs + newPrimaryDur)
-                budgetForPart2 = freed
-                notice = "Adjusted Part 1 to fit both selections within the 15:00 limit."
-            } else {
-                return state.copy(
-                    limitNotice = "15:00 timeline limit reached. Trim another clip to add Part 2."
-                )
-            }
-        }
-
-        val secondaryRange = placeSecondaryRange(
-            videoDurationMs = videoDur,
-            primary = workingPrimary,
-            maxDurationMs = budgetForPart2
-        )
-
-        val updatedItem = item.copy(
-            primaryRange = workingPrimary,
-            secondaryRange = secondaryRange
-        )
-        val updatedItems = state.items.toMutableList().apply {
-            this[videoIndex] = updatedItem
-        }
-        return state.copy(
-            items = updatedItems,
-            activeVideoIndex = videoIndex,
-            activeSlot = TrimSlot.SECONDARY,
-            limitNotice = notice
-        )
-    }
-
-    fun disableSecondaryTrim(
-        state: PreEditSessionState,
-        videoIndex: Int
-    ): PreEditSessionState {
-        val item = state.items.getOrNull(videoIndex) ?: return state
-        if (item.secondaryRange == null) return state
-        val updatedItems = state.items.toMutableList().apply {
-            this[videoIndex] = item.copy(secondaryRange = null)
-        }
-        return state.copy(
-            items = updatedItems,
-            activeVideoIndex = videoIndex,
-            activeSlot = TrimSlot.PRIMARY,
-            limitNotice = null
+            activeVideoIndex = videoIndex
         )
     }
 
@@ -460,12 +325,11 @@ object PreEditSelectionLogic {
         val item = state.items.getOrNull(videoIndex) ?: return state
         if (item.included) {
             val updatedItems = state.items.toMutableList().apply {
-                this[videoIndex] = item.copy(included = false, secondaryRange = null)
+                this[videoIndex] = item.copy(included = false)
             }
             return state.copy(
                 items = updatedItems,
                 activeVideoIndex = videoIndex,
-                activeSlot = TrimSlot.PRIMARY,
                 limitNotice = null
             )
         }
@@ -490,8 +354,7 @@ object PreEditSelectionLogic {
         val updatedItems = state.items.toMutableList().apply {
             this[videoIndex] = item.copy(
                 included = true,
-                primaryRange = newRange,
-                secondaryRange = null
+                primaryRange = newRange
             )
         }
         val notice = if (allocDur < safeDur) {
@@ -502,14 +365,12 @@ object PreEditSelectionLogic {
         return state.copy(
             items = updatedItems,
             activeVideoIndex = videoIndex,
-            activeSlot = TrimSlot.PRIMARY,
             limitNotice = notice
         )
     }
 
     /**
-     * Produces the ordered flat list of segments to import into Main Editor.
-     * Strict order: Video 0 (Part 1, optional Part 2) -> Video 1 (Part 1, optional Part 2) -> ...
+     * Produces the ordered list of trimmed segments to import into Main Editor.
      * Strictly guarantees combined duration <= [PreEditSessionState.maxTotalDurationMs]
      * and total clip count <= [PreEditSessionState.maxClipCount].
      */
@@ -537,24 +398,6 @@ object PreEditSelectionLogic {
                 remainingMs = (remainingMs - (pEnd - p.startMs)).coerceAtLeast(0L)
                 remainingSlots--
             }
-
-            val s = item.secondaryRange
-            if (s != null && remainingSlots > 0 && remainingMs >= MIN_SEGMENT_MS) {
-                val sDur = min(s.durationMs, remainingMs)
-                if (sDur >= MIN_SEGMENT_MS) {
-                    val sEnd = (s.startMs + sDur).coerceAtMost(item.candidate.durationMs)
-                    result.add(
-                        ConfirmedImportSegment(
-                            candidate = item.candidate,
-                            startMs = s.startMs,
-                            endMs = sEnd,
-                            partIndex = 2
-                        )
-                    )
-                    remainingMs = (remainingMs - (sEnd - s.startMs)).coerceAtLeast(0L)
-                    remainingSlots--
-                }
-            }
         }
         return result
     }
@@ -565,9 +408,9 @@ object PreEditSelectionLogic {
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
         return if (hours > 0L) {
-            String.format("%d:%02d:%02d", hours, mins, secs)
+            String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
         } else {
-            String.format("%02d:%02d", mins, secs)
+            String.format(Locale.US, "%02d:%02d", mins, secs)
         }
     }
 
@@ -579,42 +422,26 @@ object PreEditSelectionLogic {
         val mins = (totalSec % 3600L) / 60L
         val secs = totalSec % 60L
         return if (hours > 0L) {
-            String.format("%d:%02d:%02d.%d", hours, mins, secs, tenths)
+            String.format(Locale.US, "%d:%02d:%02d.%d", hours, mins, secs, tenths)
         } else {
-            String.format("%02d:%02d.%d", mins, secs, tenths)
+            String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths)
         }
     }
 
-    private fun placeSecondaryRange(
-        videoDurationMs: Long,
-        primary: TrimRangeMs,
-        maxDurationMs: Long
-    ): TrimRangeMs {
-        val afterStart = primary.endMs
-        val afterGap = (videoDurationMs - afterStart).coerceAtLeast(0L)
-        val beforeGap = primary.startMs.coerceAtLeast(0L)
-        val desiredMax = maxDurationMs.coerceAtLeast(MIN_SEGMENT_MS)
-
-        // Prefer the unused region after Part 1; if too small, use the region before Part 1.
-        return when {
-            afterGap >= MIN_SEGMENT_MS && afterGap >= beforeGap -> {
-                val len = min(afterGap, desiredMax)
-                // If huge unused tail exists on a very long video, start cleanly after a small visual gap when room allows
-                val gapOffset = if (afterGap - len >= 2_000L) min(afterGap - len, (afterGap - len) / 2L) else 0L
-                val start = (afterStart + gapOffset).coerceAtMost(videoDurationMs - len)
-                TrimRangeMs(start, start + len)
-            }
-            beforeGap >= MIN_SEGMENT_MS -> {
-                val len = min(beforeGap, desiredMax)
-                val start = (beforeGap - len).coerceAtLeast(0L) / 2L
-                TrimRangeMs(start, start + len)
-            }
-            else -> {
-                // Fallback when Part 1 covers nearly the entire video
-                val len = min(videoDurationMs / 2L, desiredMax).coerceAtLeast(MIN_SEGMENT_MS)
-                val start = (videoDurationMs - len).coerceAtLeast(0L)
-                TrimRangeMs(start, min(videoDurationMs, start + len))
-            }
+    /**
+     * Compact screenshot-style timecode with tenths (e.g. "0:00.0", "3:19.7", "15:39.0").
+     */
+    fun formatCompactPreciseTimeMs(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val totalSec = safe / 1000L
+        val tenths = (safe % 1000L) / 100L
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d.%d", hours, mins, secs, tenths)
+        } else {
+            String.format(Locale.US, "%d:%02d.%d", mins, secs, tenths)
         }
     }
 }
