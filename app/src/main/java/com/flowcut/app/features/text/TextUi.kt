@@ -43,11 +43,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.ui.EditorBottomSheet
 import com.flowcut.app.ui.EditorSheetSize
+import com.flowcut.app.ui.FlowCutRgbColorControl
 import com.flowcut.app.ui.FlowCutTheme
 
 @Composable
@@ -110,8 +112,8 @@ fun TextEditorUi(
                     value = currentText,
                     onValueChange = { currentText = it },
                     label = { Text("Text content", color = colors.textSecondary) },
-                    minLines = 3,
-                    maxLines = 6,
+                    minLines = 2,
+                    maxLines = 3,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = colors.textPrimary,
                         unfocusedTextColor = colors.textPrimary,
@@ -121,31 +123,15 @@ fun TextEditorUi(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                Text(text = "Color", color = colors.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    for (c in TextLogic.PRESET_COLORS) {
-                        val isSelected = currentStyle.color == c
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(c)
-                                .border(
-                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) colors.accent else Color(0x33FFFFFF),
-                                    shape = CircleShape
-                                )
-                                .clickable { currentStyle = currentStyle.copy(color = c) }
-                        )
-                    }
-                }
+                FlowCutRgbColorControl(
+                    colorArgb = currentStyle.color.toArgb(),
+                    onColorChange = { nextArgb ->
+                        currentStyle = currentStyle.copy(color = Color(nextArgb))
+                    },
+                    verticalSpacing = 10.dp
+                )
             }
         }
     }

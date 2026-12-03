@@ -1,24 +1,23 @@
 package com.flowcut.app.ui
 
 /**
- * Pure layout and scroll math for the fixed-dimension, upward-shifting multiline text input box
- * used in [TextEditorSheet].
+ * Pure layout and scroll math for the compact fixed-dimension, upward-shifting multiline text
+ * input box used in [TextEditorSheet].
  *
- * The box preserves the exact initial 3-line dimensions of the editor text field (width, height,
- * padding, border, corner radius) regardless of how many lines the user types. New lines push
- * existing text upward from the bottom edge of the inner viewport instead of expanding the box
- * downward.
+ * The box preserves compact 2-line dimensions (width, height, padding, border, corner radius)
+ * regardless of how many lines the user types. New lines push existing text upward from the
+ * bottom edge of the inner viewport instead of expanding the box downward.
  */
 object TextBoxUpwardShiftMath {
-    const val DEFAULT_VISIBLE_LINES: Int = 3
-    const val TEXT_FONT_SIZE_SP: Float = 16f
-    const val TEXT_LINE_HEIGHT_SP: Float = 24f
-    const val CONTENT_PADDING_HORIZONTAL_DP: Float = 16f
-    const val CONTENT_PADDING_VERTICAL_DP: Float = 16f
-    const val CORNER_RADIUS_DP: Float = 12f
-    const val FOCUSED_BORDER_WIDTH_DP: Float = 2f
+    const val DEFAULT_VISIBLE_LINES: Int = 2
+    const val TEXT_FONT_SIZE_SP: Float = 14.5f
+    const val TEXT_LINE_HEIGHT_SP: Float = 20f
+    const val CONTENT_PADDING_HORIZONTAL_DP: Float = 12f
+    const val CONTENT_PADDING_VERTICAL_DP: Float = 10f
+    const val CORNER_RADIUS_DP: Float = 8f
+    const val FOCUSED_BORDER_WIDTH_DP: Float = 1.5f
     const val UNFOCUSED_BORDER_WIDTH_DP: Float = 1f
-    const val MIN_BOX_HEIGHT_DP: Float = 64f
+    const val MIN_BOX_HEIGHT_DP: Float = 48f
 
     /**
      * Computes the invariant height of the text box in dp.

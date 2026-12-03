@@ -350,12 +350,8 @@ fun TrimTrackCanvas(
         val handleBottom = clipCenterY + handleHeightPx / 2f
         val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, (handleBottom - handleTop) / 2f)
 
-        val leftHandleColor = when {
-            lockLeftHandle -> Color(0x99FFFFFF)
-            activeHandle == -1 -> Color(0xFF7B61FF)
-            else -> Color.White
-        }
-        val rightHandleColor = if (activeHandle == 1) Color(0xFF7B61FF) else Color.White
+        val leftHandleColor = if (lockLeftHandle) Color(0x99FFFFFF) else Color.White
+        val rightHandleColor = Color.White
 
         val leftHandleLeft = sLeftX - handleWidthPx
         val leftHandleRight = sLeftX + 1f
@@ -381,8 +377,8 @@ fun TrimTrackCanvas(
         rightHandlePath.close()
         drawPath(path = rightHandlePath, color = rightHandleColor)
 
-        val leftChevronColor = if (activeHandle == -1) Color.White else Color(0xFF141414)
-        val rightChevronColor = if (activeHandle == 1) Color.White else Color(0xFF141414)
+        val leftChevronColor = Color(0xFF141414)
+        val rightChevronColor = Color(0xFF141414)
 
         val leftHandleCenterX = sLeftX - (handleWidthPx / 2f)
         leftChevronPath.reset()

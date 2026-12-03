@@ -171,7 +171,7 @@ fun StickerPickerSheet(
                 .fillMaxSize()
                 .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
         ) {
-            // 1. Compact Header Row (Close ✕ | Title | + Import & Apply ✓)
+            // 1. Compact Header Row (Close ✕ | Title | Simple Done ✓)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -201,83 +201,26 @@ fun StickerPickerSheet(
                     modifier = Modifier.align(Alignment.Center)
                 )
 
-                Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                val activeSelection = selectedSticker
+                val canApply = activeSelection != null
+                IconButton(
+                    onClick = {
+                        if (activeSelection != null) {
+                            applySelected(activeSelection)
+                        } else {
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(36.dp)
                 ) {
-                    // Always-accessible Gallery Import action
-                    Surface(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clickable { onAddImageClick() },
-                        shape = FlowCutShapes.Control,
-                        color = DARK_CARD_BG,
-                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AddPhotoAlternate,
-                                contentDescription = "Import from Gallery",
-                                tint = PINK_RED_ACCENT,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Import",
-                                color = Color.White.copy(alpha = 0.92f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
-                    // Apply selected sticker button
-                    val activeSelection = selectedSticker
-                    val canApply = activeSelection != null
-                    Surface(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .then(
-                                if (canApply) {
-                                    Modifier.clickable { applySelected(activeSelection!!) }
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                        shape = FlowCutShapes.Control,
-                        color = if (canApply) PINK_RED_ACCENT else DARK_CARD_BG,
-                        border = BorderStroke(
-                            width = 0.75.dp,
-                            color = if (canApply) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Apply Sticker",
-                                tint = if (canApply) Color.White else Color.White.copy(alpha = 0.35f),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Apply",
-                                color = if (canApply) Color.White else Color.White.copy(alpha = 0.38f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = if (canApply) PINK_RED_ACCENT else Color.White.copy(alpha = 0.5f),
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
             }
 
@@ -309,17 +252,10 @@ fun StickerPickerSheet(
                             color = if (isSelectedTab) PINK_RED_ACCENT else DARK_SURFACE_BORDER
                         )
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Box(
+                            modifier = Modifier.padding(horizontal = 11.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = category.iconGlyph,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false
-                            )
                             Text(
                                 text = tabLabel,
                                 color = if (isSelectedTab) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
@@ -348,7 +284,7 @@ fun StickerPickerSheet(
                     Text(
                         text = if (totalCustomCount > 0) {
                             if (isManageMode) "Tap ✕ on any custom sticker to remove"
-                            else "Tap to select, tap again or Apply to add"
+                            else "Tap to select, tap again or Done to add"
                         } else {
                             "Import PNG/JPG stickers or add keyboard emojis"
                         },

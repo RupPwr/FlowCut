@@ -273,7 +273,7 @@ fun TextEditorSheet(
             onDismiss = onCancel,
             modifier = modifier,
             applyImePadding = true,
-            imeCompactMinHeight = 176.dp
+            imeCompactMinHeight = 132.dp
         ) {
             Column(
                 modifier = Modifier
@@ -574,18 +574,6 @@ fun TextColorSheet(
         else -> shadowAlpha
     }
 
-    val currentRed = (currentSelectedColor shr 16) and 0xFF
-    val currentGreen = (currentSelectedColor shr 8) and 0xFF
-    val currentBlue = currentSelectedColor and 0xFF
-
-    fun updateRgb(r: Int = currentRed, g: Int = currentGreen, b: Int = currentBlue) {
-        val clampedR = r.coerceIn(0, 255)
-        val clampedG = g.coerceIn(0, 255)
-        val clampedB = b.coerceIn(0, 255)
-        val argb = (0xFF shl 24) or (clampedR shl 16) or (clampedG shl 8) or clampedB
-        pickColor(argb)
-    }
-
     BackHandler { onCancel() }
 
     EditorBottomSheet(
@@ -715,75 +703,11 @@ fun TextColorSheet(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Live Mixed Color Preview Card
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(38.dp),
-                    shape = FlowCutShapes.Control,
-                    color = DARK_CARD_BG,
-                    border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(Color(currentSelectedColor or 0xFF000000.toInt()))
-                                .border(0.75.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(5.dp))
-                        )
-                        Text(
-                            text = "RGB($currentRed, $currentGreen, $currentBlue)",
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                        Text(
-                            text = String.format(Locale.US, "#%06X", 0xFFFFFF and currentSelectedColor),
-                            color = PINK_RED_ACCENT,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
-                // 3 RGB Sliders (Red, Green, Blue — Range 0..255 with Direct Numeric Input)
-                RgbChannelSliderRow(
-                    channelLabel = "R",
-                    badgeColor = Color(0xFFFF453A),
-                    value = currentRed,
-                    trackStartColor = Color(0, currentGreen, currentBlue),
-                    trackEndColor = Color(255, currentGreen, currentBlue),
-                    onValueChange = { newR -> updateRgb(r = newR) }
-                )
-
-                RgbChannelSliderRow(
-                    channelLabel = "G",
-                    badgeColor = Color(0xFF32D74B),
-                    value = currentGreen,
-                    trackStartColor = Color(currentRed, 0, currentBlue),
-                    trackEndColor = Color(currentRed, 255, currentBlue),
-                    onValueChange = { newG -> updateRgb(g = newG) }
-                )
-
-                RgbChannelSliderRow(
-                    channelLabel = "B",
-                    badgeColor = Color(0xFF0A84FF),
-                    value = currentBlue,
-                    trackStartColor = Color(currentRed, currentGreen, 0),
-                    trackEndColor = Color(currentRed, currentGreen, 255),
-                    onValueChange = { newB -> updateRgb(b = newB) }
+                // Unified RGB Color Mixer with clickable Color Preview opening Top Color Palette
+                FlowCutRgbColorControl(
+                    colorArgb = currentSelectedColor,
+                    onColorChange = { pickedArgb -> pickColor(pickedArgb) },
+                    verticalSpacing = 12.dp
                 )
 
                 // Compact Inline Opacity Slider
@@ -822,140 +746,7 @@ fun TextColorSheet(
     }
 }
 
-@Composable
-private fun RgbChannelSliderRow(
-    channelLabel: String,
-    badgeColor: Color,
-    value: Int,
-    trackStartColor: Color,
-    trackEndColor: Color,
-    onValueChange: (Int) -> Unit
-) {
-    val focusManager = LocalFocusManager.current
-    var textValue by remember { mutableStateOf(value.toString()) }
-    var isFocused by remember { mutableStateOf(false) }
-
-    LaunchedEffect(value) {
-        val parsed = textValue.toIntOrNull()
-        val isEmptyWhileEditingZero = isFocused && textValue.isEmpty() && value == 0
-        if (!isEmptyWhileEditingZero && (!isFocused || parsed != value)) {
-            textValue = value.toString()
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        // Channel Badge (R / G / B)
-        Box(
-            modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(badgeColor.copy(alpha = 0.18f))
-                .border(0.75.dp, badgeColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = channelLabel,
-                color = badgeColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        // Dynamic RGB Gradient Slider (0..255)
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Brush.horizontalGradient(listOf(trackStartColor, trackEndColor)))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
-            )
-            FlowCutSlider(
-                value = value.toFloat(),
-                onValueChange = { raw ->
-                    val intVal = raw.roundToInt().coerceIn(0, 255)
-                    textValue = intVal.toString()
-                    onValueChange(intVal)
-                },
-                valueRange = 0f..255f,
-                valueLabel = "$value",
-                showTrack = false,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-
-        // Editable 0..255 Numeric Value Box
-        Surface(
-            modifier = Modifier
-                .width(46.dp)
-                .height(30.dp),
-            shape = RoundedCornerShape(6.dp),
-            color = DARK_CARD_BG,
-            border = BorderStroke(
-                width = if (isFocused) 1.5.dp else 0.75.dp,
-                color = if (isFocused) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-            )
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                BasicTextField(
-                    value = textValue,
-                    onValueChange = { input ->
-                        val digits = input.filter { it.isDigit() }.take(3)
-                        if (digits.isEmpty()) {
-                            textValue = ""
-                            onValueChange(0)
-                        } else {
-                            val clamped = (digits.toIntOrNull() ?: 0).coerceIn(0, 255)
-                            textValue = clamped.toString()
-                            onValueChange(clamped)
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center
-                    ),
-                    cursorBrush = SolidColor(PINK_RED_ACCENT),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Number,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            if (textValue.isEmpty()) textValue = value.toString()
-                            focusManager.clearFocus()
-                        }
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { state ->
-                            isFocused = state.isFocused
-                            if (!state.isFocused) {
-                                textValue = value.toString()
-                            }
-                        }
-                )
-            }
-        }
-    }
-}
+// Shared RGB channel controls & top-screen Color Palette live in FlowCutColorPicker.kt.
 
 /**
  * 2. TextFontSheet:
@@ -2720,22 +2511,12 @@ fun PipCutoutSheet(
         onLiveChange(chromaEnabled, selectedColorArgb, threshold, blend)
     }
 
-    val swatches = listOf(
-        "Green" to 0xFF00FF00.toInt(),
-        "Blue" to 0xFF0000FF.toInt(),
-        "Black" to 0xFF000000.toInt(),
-        "White" to 0xFFFFFFFF.toInt(),
-        "Red" to 0xFFFF0000.toInt(),
-        "Yellow" to 0xFFFFFF00.toInt(),
-        "Cyan" to 0xFF00FFFF.toInt(),
-        "Magenta" to 0xFFFF00FF.toInt()
-    )
-
     BackHandler { onCancel() }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        applyImePadding = true,
         modifier = modifier
     ) {
         Column(
@@ -2794,35 +2575,16 @@ fun PipCutoutSheet(
                     .verticalScroll(rememberScrollState())
             ) {
 
-                    // Color Swatches Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        for ((name, colorInt) in swatches) {
-                            val isSelected = selectedColorArgb == colorInt
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(colorInt))
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 3.dp else 1.dp,
-                                            if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.3f)
-                                        ),
-                                        CircleShape
-                                    )
-                                    .clickable {
-                                        selectedColorArgb = colorInt
-                                        if (!chromaEnabled) chromaEnabled = true
-                                        notifyChange()
-                                    }
-                            )
-                        }
-                    }
+                    // Unified RGB Color Control + Top Color Palette (matches Text Color Design)
+                    FlowCutRgbColorControl(
+                        colorArgb = selectedColorArgb,
+                        onColorChange = { nextArgb ->
+                            selectedColorArgb = nextArgb
+                            if (!chromaEnabled) chromaEnabled = true
+                            notifyChange()
+                        },
+                        verticalSpacing = 8.dp
+                    )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
@@ -3687,18 +3449,6 @@ fun CanvasRatioSheet(
 
     val ratios = AspectRatioMode.entries
 
-    val solidColors = listOf(
-        0xFF000000.toInt() to "Black",
-        0xFFFFFFFF.toInt() to "White",
-        0xFF24242A.toInt() to "Dark Gray",
-        0xFFFF2D55.toInt() to "Pink Red",
-        0xFF2196F3.toInt() to "Blue",
-        0xFF9C27B0.toInt() to "Purple",
-        0xFF009688.toInt() to "Teal",
-        0xFFFF9800.toInt() to "Orange",
-        0xFF4CAF50.toInt() to "Green"
-    )
-
     val gradientPresets = listOf(
         Pair(Color(0xFF1E0D40), Color(0xFF8C1A73)), // 0: Deep Purple to Magenta
         Pair(Color(0xFF0D1A40), Color(0xFF0080A6)), // 1: Midnight Blue to Cyan
@@ -3712,7 +3462,8 @@ fun CanvasRatioSheet(
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
-        onDismiss = { onCancel?.invoke() ?: onDismiss() }
+        onDismiss = { onCancel?.invoke() ?: onDismiss() },
+        applyImePadding = true
     ) {
         Column(
             modifier = Modifier
@@ -3953,42 +3704,20 @@ fun CanvasRatioSheet(
                         }
                     }
                     "Color" -> {
-                        // Solid Colors
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            solidColors.forEach { (colorArgb, colorName) ->
-                                val isSelected = selectedBg.gradientIndex < 0 && selectedBg.type == BackgroundType.COLOR && selectedBg.colorArgb == colorArgb
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.clickable {
-                                        val newBg = ClipBackground(type = BackgroundType.COLOR, colorArgb = colorArgb, gradientIndex = -1)
-                                        selectedBg = newBg
-                                        onBackgroundChanged(newBg)
-                                    }
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(42.dp)
-                                            .background(Color(colorArgb), CircleShape)
-                                            .border(
-                                                width = if (isSelected) 2.5.dp else 1.dp,
-                                                color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                                shape = CircleShape
-                                            )
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = colorName,
-                                        color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.7f),
-                                        fontSize = 9.sp
-                                    )
-                                }
-                            }
-                        }
+                        // Unified RGB Color Control + Top Color Palette (matches Text Color Design)
+                        FlowCutRgbColorControl(
+                            colorArgb = selectedBg.colorArgb,
+                            onColorChange = { nextArgb ->
+                                val newBg = ClipBackground(
+                                    type = BackgroundType.COLOR,
+                                    colorArgb = nextArgb,
+                                    gradientIndex = -1
+                                )
+                                selectedBg = newBg
+                                onBackgroundChanged(newBg)
+                            },
+                            verticalSpacing = 10.dp
+                        )
                     }
                     "Gradient" -> {
                         // 6 Vertical Gradients

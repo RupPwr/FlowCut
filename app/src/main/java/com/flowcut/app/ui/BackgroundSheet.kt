@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -189,8 +189,9 @@ fun BackgroundSheet(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = if (selectedTab == BackgroundTab.COLOR) EditorSheetSize.LARGE else EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        applyImePadding = selectedTab == BackgroundTab.COLOR,
         modifier = modifier
     ) {
         Column(
@@ -405,84 +406,26 @@ fun BackgroundSheet(
                     }
 
                     BackgroundTab.COLOR -> {
-                        // Color Palette Header
-                        val selectedColorName = CURATED_COLORS.firstOrNull { it.argb == currentBackground.colorArgb }?.name ?: "Custom"
+                        // Unified RGB Color Control + Top Color Palette (matches Text Color Design)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp)
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 2.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Solid Colors",
-                                    color = colors.textSecondary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = selectedColorName,
-                                    color = colors.accent,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            // 18 Curated Colors Palette Row
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                CURATED_COLORS.forEach { curated ->
-                                    val isSelected = currentBackground.type == BackgroundType.COLOR &&
-                                        currentBackground.colorArgb == curated.argb
-                                    val composeColor = Color(curated.argb)
-
-                                    Box(
-                                        modifier = Modifier
-                                            .size(44.dp)
-                                            .clip(CircleShape)
-                                            .background(composeColor)
-                                            .border(
-                                                BorderStroke(
-                                                    if (isSelected) 3.dp else 1.dp,
-                                                    if (isSelected) colors.accent else if (curated.name == "Black") colors.borderStrong else Color.Transparent
-                                                ),
-                                                CircleShape
-                                            )
-                                            .clickable {
-                                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                val newBg = currentBackground.copy(
-                                                    type = BackgroundType.COLOR,
-                                                    colorArgb = curated.argb
-                                                )
-                                                currentBackground = newBg
-                                                applyLive(newBg, isApplyToAll)
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = "Selected",
-                                                tint = if (curated.name == "White" || curated.name == "Warm Cream") Color.Black else Color.White,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            FlowCutRgbColorControl(
+                                colorArgb = currentBackground.colorArgb,
+                                onColorChange = { nextArgb ->
+                                    val newBg = currentBackground.copy(
+                                        type = BackgroundType.COLOR,
+                                        colorArgb = nextArgb
+                                    )
+                                    currentBackground = newBg
+                                    applyLive(newBg, isApplyToAll)
+                                },
+                                verticalSpacing = 10.dp
+                            )
                         }
                     }
 

@@ -8,28 +8,28 @@ import org.junit.Test
 class TextBoxUpwardShiftMathTest {
 
     @Test
-    fun fixedBoxHeight_matchesThreeLineOutlinedFieldAndRemainsInvariant() {
+    fun fixedBoxHeight_matchesCompactTwoLineFieldAndRemainsInvariant() {
         val defaultHeight = TextBoxUpwardShiftMath.computeFixedBoxHeightDp(
-            lineHeightDp = 24f,
+            lineHeightDp = 20f,
             maxAvailableHeightDp = 260f
         )
         val imeCompactHeight = TextBoxUpwardShiftMath.computeFixedBoxHeightDp(
-            lineHeightDp = 24f,
-            maxAvailableHeightDp = 104f
+            lineHeightDp = 20f,
+            maxAvailableHeightDp = 80f
         )
-        // 3 lines * 24dp + 2 * 16dp vertical padding = 104dp
-        assertEquals(104f, defaultHeight, 0.001f)
-        assertEquals(104f, imeCompactHeight, 0.001f)
+        // 2 lines * 20dp + 2 * 10dp vertical padding = 60dp
+        assertEquals(60f, defaultHeight, 0.001f)
+        assertEquals(60f, imeCompactHeight, 0.001f)
     }
 
     @Test
     fun fixedBoxHeight_clampsSafelyOnVeryLargeFontScaleInsideCompactSheet() {
-        // E.g. 1.5x font scale -> lineHeight = 36dp, ideal = 3*36 + 32 = 140dp, but IME slot is 104dp
+        // E.g. 1.8x font scale -> lineHeight = 36dp, ideal = 2*36 + 20 = 92dp, but IME slot is 72dp
         val clamped = TextBoxUpwardShiftMath.computeFixedBoxHeightDp(
             lineHeightDp = 36f,
-            maxAvailableHeightDp = 104f
+            maxAvailableHeightDp = 72f
         )
-        assertEquals(104f, clamped, 0.001f)
+        assertEquals(72f, clamped, 0.001f)
     }
 
     @Test
