@@ -411,9 +411,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             float fgAlpha = smoothstep(0.0, feather, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
-            if (fgAlpha >= 0.999) {
+            // Compute foreground color once so GLSL compilers inline applyColorAdjust once per clip sample.
+            vec4 fg = vec4(0.0);
+            if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
-                return applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+                fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+            }
+            if (fgAlpha >= 0.999) {
+                return fg;
             }
 
             vec4 bg = vec4(0.0, 0.0, 0.0, 1.0);
@@ -450,9 +455,6 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fgAlpha <= 0.0) {
                 return bg;
             }
-
-            vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
-            vec4 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
             return mix(bg, fg, fgAlpha);
         }
 
@@ -715,9 +717,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             float fgAlpha = smoothstep(0.0, feather, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
-            if (fgAlpha >= 0.999) {
+            // Single applyColorAdjust call site per clip reduces shader compiler expansion overhead.
+            vec4 fg = vec4(0.0);
+            if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
-                return applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+                fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+            }
+            if (fgAlpha >= 0.999) {
+                return fg;
             }
 
             vec4 bg = vec4(0.0, 0.0, 0.0, 1.0);
@@ -752,9 +759,6 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             }
 
             if (fgAlpha <= 0.0) return bg;
-
-            vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
-            vec4 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
             return mix(bg, fg, fgAlpha);
         }
 
@@ -767,9 +771,13 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             float fgAlpha = smoothstep(0.0, feather, edgeDist);
             fgAlpha *= clamp(uOpacityB, 0.0, 1.0);
 
-            if (fgAlpha >= 0.999) {
+            vec4 fg = vec4(0.0);
+            if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatB * vec4(fgCoord, 0.0, 1.0)).xy;
-                return applyColorAdjust(uTexB, texUv, uAdjB0, uAdjB1, uAdjB2, uTexelSize);
+                fg = applyColorAdjust(uTexB, texUv, uAdjB0, uAdjB1, uAdjB2, uTexelSize);
+            }
+            if (fgAlpha >= 0.999) {
+                return fg;
             }
 
             vec4 bg = vec4(0.0, 0.0, 0.0, 1.0);
@@ -804,9 +812,6 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             }
 
             if (fgAlpha <= 0.0) return bg;
-
-            vec2 texUv = (uMatB * vec4(fgCoord, 0.0, 1.0)).xy;
-            vec4 fg = applyColorAdjust(uTexB, texUv, uAdjB0, uAdjB1, uAdjB2, uTexelSize);
             return mix(bg, fg, fgAlpha);
         }
 
@@ -1227,8 +1232,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         baseUniforms.programId = buildProgram("BasePassthrough", vertexShaderSource, baseFragmentShaderSource)
         initBaseUniforms()
 
-        // Precompile Transition program during init() so entering a transition has 0.0ms compile latency
-        getOrCompileTransitionProgram(forceCompile = true)
+        // Load Transition program during init() only if its binary is already cached on disk (~2ms);
+        // never synchronously invoke mali-compiler for the full transition shader on surface init.
+        tryPreloadTransitionProgramFromDisk()
 
         // Setup VAO & VBO
         val vaos = IntArray(1)
@@ -1334,12 +1340,30 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
     private var lastLoggedTransP: Float = -1f
 
+    private fun tryPreloadTransitionProgramFromDisk() {
+        if (transitionUniforms.programId != 0) return
+        val cacheFile = getCacheFile("Transition", vertexShaderSource, transitionFragmentShaderSource) ?: return
+        if (!cacheFile.exists() || !isProgramBinarySupported()) return
+        val program = GLES30.glCreateProgram()
+        if (program == 0) return
+        if (tryLoadFromDisk(program, cacheFile)) {
+            transitionUniforms.programId = program
+            bindTransitionUniforms(program)
+        } else {
+            GLES30.glDeleteProgram(program)
+        }
+    }
+
     fun getOrCompileTransitionProgram(forceCompile: Boolean = false): Int {
         if (transitionUniforms.programId != 0) return transitionUniforms.programId
         if (!forceCompile && lazyCompileBudgetRemaining <= 0) return baseUniforms.programId
         if (!forceCompile) lazyCompileBudgetRemaining--
         transitionUniforms.programId = buildProgram("Transition", vertexShaderSource, transitionFragmentShaderSource)
-        val p = transitionUniforms.programId
+        bindTransitionUniforms(transitionUniforms.programId)
+        return transitionUniforms.programId
+    }
+
+    private fun bindTransitionUniforms(p: Int) {
         transitionUniforms.uTexALoc = GLES30.glGetUniformLocation(p, "uTexA")
         transitionUniforms.uTexBLoc = GLES30.glGetUniformLocation(p, "uTexB")
         transitionUniforms.uMatALoc = GLES30.glGetUniformLocation(p, "uMatA")
@@ -1375,7 +1399,6 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         transitionUniforms.uEffectPresetIdLoc = GLES30.glGetUniformLocation(p, "uEffectPresetId")
         transitionUniforms.uEffectIntensityLoc = GLES30.glGetUniformLocation(p, "uEffectIntensity")
         transitionUniforms.uTimeSecLoc = GLES30.glGetUniformLocation(p, "uTimeSec")
-        return transitionUniforms.programId
     }
 
     private fun getOrCompileOverlayProgram(): Int {

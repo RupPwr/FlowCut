@@ -1,5 +1,6 @@
 package com.flowcut.app.audio
 
+import android.os.Looper
 import com.flowcut.app.core.feature.AudioContributor
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.map
@@ -101,6 +102,10 @@ class ClipAudioContributor(
             Thread(runnable, "FlowCut-StaticAudioPrewarm")
         }
 
+        private val staticReleaseExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "FlowCut-AudioDecRelease").apply { isDaemon = true }
+        }
+
         fun syncAudioOverlays(items: List<OverlayItem>) {
             activeAudioOverlays = items
             hasSyncedAudioOverlays = true
@@ -118,7 +123,7 @@ class ClipAudioContributor(
                         val d = entry.value
                         it.remove()
                         try {
-                            staticPrewarmExecutor.execute {
+                            staticReleaseExecutor.execute {
                                 try { d.release() } catch (_: Throwable) {}
                             }
                         } catch (_: Throwable) {}
@@ -827,19 +832,16 @@ class ClipAudioContributor(
             prewarmExecutor.shutdownNow()
         } catch (_: Throwable) {}
 
-        for (d in decoders.values) {
-            try { d.release() } catch (_: Throwable) {}
-        }
+        val toRelease = ArrayList<ClipAudioDecoder>(
+            decoders.size + exportClipDecoders.size + overlayDecoders.size
+        )
+        toRelease.addAll(decoders.values)
         decoders.clear()
 
-        for (d in exportClipDecoders.values) {
-            try { d.release() } catch (_: Throwable) {}
-        }
+        toRelease.addAll(exportClipDecoders.values)
         exportClipDecoders.clear()
 
-        for (d in overlayDecoders.values) {
-            try { d.release() } catch (_: Throwable) {}
-        }
+        toRelease.addAll(overlayDecoders.values)
         overlayDecoders.clear()
         overlayDecoderLastUsedBlock.clear()
 
@@ -847,5 +849,28 @@ class ClipAudioContributor(
         lastBIndex = -1
         lastPrewarmedKey = null
         isFirstBlockAfterStop = true
+
+        if (toRelease.isEmpty()) return
+
+        val isMain = try {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() == main
+        } catch (_: Throwable) {
+            false
+        }
+
+        val releaseTask = Runnable {
+            for (i in toRelease.indices) {
+                try { toRelease[i].release() } catch (_: Throwable) {}
+            }
+        }
+
+        if (isMain) {
+            try {
+                staticReleaseExecutor.execute(releaseTask)
+                return
+            } catch (_: Throwable) {}
+        }
+        releaseTask.run()
     }
 }

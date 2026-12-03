@@ -10,12 +10,14 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTimestamp
 import android.media.AudioTrack
+import android.os.Looper
 import android.os.Process
 import androidx.core.content.ContextCompat
 import com.flowcut.app.core.feature.DefaultFeatureRegistry
 import com.flowcut.app.core.playback.Clock
 import com.flowcut.app.core.time.usToAudioFrames
 import com.flowcut.app.engine.perf.ResourceTracker
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -38,6 +40,17 @@ class AudioEngine(
         const val BLOCK_SAMPLES = BLOCK_FRAMES * CHANNELS // 960 floats
         const val NANOS_PER_SECOND = 1_000_000_000L
         const val US_PER_SECOND = 1_000_000L
+
+        private val releaseExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "FlowCut-AudioRelease").apply { isDaemon = true }
+        }
+
+        private fun isMainThread(): Boolean = try {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() == main
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private val appContext: Context? = context?.applicationContext
@@ -275,6 +288,8 @@ class AudioEngine(
     }
 
     fun release() {
+        onPlaybackStopped = null
+        onAudioFocusLost = null
         synchronized(lock) {
             isReleased = true
             isPlaying = false
@@ -283,6 +298,16 @@ class AudioEngine(
             lock.notifyAll()
         }
         releaseAudioFocusAndNoisyReceiver()
+        if (isMainThread()) {
+            try {
+                releaseExecutor.execute { releaseTrackAndJoinAudioThread() }
+                return
+            } catch (_: Throwable) {}
+        }
+        releaseTrackAndJoinAudioThread()
+    }
+
+    private fun releaseTrackAndJoinAudioThread() {
         // Unblock any active WRITE_BLOCKING call immediately before joining audioThread
         try {
             audioTrack.pause()

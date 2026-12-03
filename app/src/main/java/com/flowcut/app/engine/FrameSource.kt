@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -31,6 +32,13 @@ class FrameSource(
     companion object {
         private val releaseExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "FlowCut-CodecRelease").apply { isDaemon = true }
+        }
+
+        private fun isMainThread(): Boolean = try {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() == main
+        } catch (_: Throwable) {
+            false
         }
 
         internal fun mapExtractorFlagsToCodecFlags(extractorFlags: Int): Int {
@@ -2692,7 +2700,8 @@ class FrameSource(
             PreviewEventLog.log(PreviewEventType.FRAMESOURCE_RELEASE, slot = slot, clipId = clip.id, arg0 = durMs, reason = "release_done(sync=$synchronous)")
         }
 
-        if (synchronous) {
+        // Never block the Main/UI thread on synchronous MediaCodec.stop()/release() Binder IPC.
+        if (synchronous && !isMainThread()) {
             task.run()
         } else {
             releaseExecutor.execute(task)

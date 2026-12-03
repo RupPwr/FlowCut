@@ -575,6 +575,31 @@ fun EditorScreen(
         }
     }
 
+    // Hold off heavy background audio waveform / thumbnail decodes while the initial GL frame latches
+    // so MediaCodec, GLThread, and input dispatch never contend with oid.aac.decoder on startup.
+    LaunchedEffect(previewRenderer) {
+        if (snapshotHolder.current.project.clips.isNotEmpty() && !previewRenderer.isFirstFrameLatched) {
+            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(true)
+            try {
+                var waitedMs = 0L
+                while (snapshotHolder.current.project.clips.isNotEmpty() &&
+                    !previewRenderer.isFirstFrameLatched &&
+                    waitedMs < 1200L
+                ) {
+                    delay(50L)
+                    waitedMs += 50L
+                }
+            } finally {
+                val modeNow = playbackController.playhead.mode
+                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
+                        previewRenderer.trimPreviewMode != PlayMode.PAUSED
+                if (modeNow == PlayMode.PAUSED && !trimInteractiveActive) {
+                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
+                }
+            }
+        }
+    }
+
     val currentSelectedClipIndex by rememberUpdatedState(selectedClipIndex)
     val handleReplaceClipUri: (android.net.Uri) -> Unit = { uri ->
         val clipIdx = currentSelectedClipIndex
@@ -1482,18 +1507,23 @@ fun EditorScreen(
                 LaunchedEffect(targetCanvasAspect, currentAspectRatioMode, timeline.project.clips.firstOrNull()?.id) {
                     val firstClip = timeline.project.clips.firstOrNull()
                     previewRenderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
-                    previewRenderer.setCanvasAspectRatio(targetCanvasAspect)
-                    val bufW: Int
-                    val bufH: Int
-                    if (targetCanvasAspect >= 1f) {
-                        bufW = (720f * targetCanvasAspect).toInt() and 1.inv()
-                        bufH = 720
-                    } else {
-                        bufW = 720
-                        bufH = (720f / targetCanvasAspect).toInt() and 1.inv()
+                    if (firstClip != null) {
+                        val bufW: Int
+                        val bufH: Int
+                        if (targetCanvasAspect >= 1f) {
+                            bufW = (720f * targetCanvasAspect).toInt() and 1.inv()
+                            bufH = 720
+                        } else {
+                            bufW = 720
+                            bufH = (720f / targetCanvasAspect).toInt() and 1.inv()
+                        }
+                        val activeSurface = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
+                            previewRenderer.glSurfaceView
+                        } else {
+                            glSurfaceView
+                        }
+                        (activeSurface as? android.view.SurfaceView)?.holder?.setFixedSize(bufW, bufH)
                     }
-                    (glSurfaceView as? android.view.SurfaceView)?.holder?.setFixedSize(bufW, bufH)
-                    (previewRenderer.glSurfaceView as? android.view.SurfaceView)?.holder?.setFixedSize(bufW, bufH)
                     previewRenderer.glSurfaceView?.requestRender()
                     frameDriver.wake()
                 }
@@ -4758,16 +4788,14 @@ private fun BoxScope.FirstClipThumbnailOverlay(
     if (!USE_NEW_CORE || isFirstFrameLatched || clips.isEmpty()) return
     val firstClipPath = clips.firstOrNull()?.path ?: return
     var thumbBmp by remember(firstClipPath) {
-        mutableStateOf(FirstClipThumbnailCache.get(firstClipPath))
+        mutableStateOf(FirstClipThumbnailCache.peek(firstClipPath))
     }
     LaunchedEffect(firstClipPath) {
-        if (thumbBmp == null) {
-            withContext(Dispatchers.IO) {
-                val bmp = FirstClipThumbnailCache.get(firstClipPath)
-                withContext(Dispatchers.Main) {
-                    thumbBmp = bmp
-                }
+        if (thumbBmp == null || thumbBmp?.isRecycled == true) {
+            val bmp = withContext(Dispatchers.IO) {
+                FirstClipThumbnailCache.get(firstClipPath)
             }
+            thumbBmp = bmp
         }
     }
     thumbBmp?.let { bmp ->
@@ -4799,10 +4827,19 @@ private fun BoxScope.FirstClipThumbnailOverlay(
 private object FirstClipThumbnailCache {
     private val cache = android.util.LruCache<String, android.graphics.Bitmap>(4)
 
-    fun get(path: String): android.graphics.Bitmap? {
+    fun peek(path: String): android.graphics.Bitmap? {
         if (path.isEmpty()) return null
-        val cached = cache.get(path)
-        if (cached != null) return cached
+        val cached = cache.get(path) ?: return null
+        if (cached.isRecycled) {
+            cache.remove(path)
+            return null
+        }
+        return cached
+    }
+
+    fun get(path: String): android.graphics.Bitmap? {
+        peek(path)?.let { return it }
+        if (path.isEmpty()) return null
         return try {
             val file = java.io.File(path)
             if (!file.exists()) return null
