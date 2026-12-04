@@ -490,100 +490,78 @@ fun HomeScreen(
             }
         }
 
-        // Bottom Selection Action Bar: Select All & Delete
+        // Bottom Selection Action Bar: Select All & Delete (clean, borderless, normal background)
         if (isSelectionMode) {
             val allDraftIds = effectiveDrafts.map { it.id }
             val allSelected = allDraftIds.isNotEmpty() && allDraftIds.all { it in selectedDraftIds }
             val hasSelection = selectedDraftIds.isNotEmpty()
 
-            Surface(
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .fillMaxWidth(),
-                color = colors.surface1,
-                shadowElevation = 12.dp
+                    .fillMaxWidth()
+                    .background(colors.surface0)
+                    .padding(horizontal = 24.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    HorizontalDivider(color = colors.borderStrong, thickness = 0.75.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Select All / Deselect All Button
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .clip(FlowCutShapes.Control)
-                                .background(colors.surface2)
-                                .border(0.75.dp, colors.borderStrong, FlowCutShapes.Control)
-                                .clickable(enabled = allDraftIds.isNotEmpty()) {
-                                    selectedDraftIds = HomeScreenUtils.toggleSelectAllDrafts(
-                                        selectedDraftIds,
-                                        allDraftIds
-                                    )
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DoneAll,
-                                    contentDescription = null,
-                                    tint = if (allSelected) colors.accent else colors.textPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (allSelected) "Deselect All" else "Select All",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (allSelected) colors.accent else colors.textPrimary,
-                                    maxLines = 1
-                                )
-                            }
-                        }
+                // Select All / Deselect All Action (no box, no outline, no border)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable(enabled = allDraftIds.isNotEmpty()) {
+                            selectedDraftIds = HomeScreenUtils.toggleSelectAllDrafts(
+                                selectedDraftIds,
+                                allDraftIds
+                            )
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DoneAll,
+                        contentDescription = null,
+                        tint = if (allSelected) colors.accent else colors.textPrimary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (allSelected) "Deselect All" else "Select All",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (allSelected) colors.accent else colors.textPrimary,
+                        maxLines = 1
+                    )
+                }
 
-                        // Delete Selected Drafts Button
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .clip(FlowCutShapes.Control)
-                                .background(
-                                    if (hasSelection) colors.danger else colors.surface2.copy(alpha = 0.6f)
-                                )
-                                .clickable(enabled = hasSelection) {
-                                    showBatchDeleteDialog = true
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = null,
-                                    tint = if (hasSelection) Color.White else colors.textMuted,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (hasSelection) "Delete (${selectedDraftIds.size})" else "Delete",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (hasSelection) Color.White else colors.textMuted,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
+                // Delete Selected Drafts Action (no box, no outline, no border)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable(enabled = hasSelection) {
+                            showBatchDeleteDialog = true
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = null,
+                        tint = if (hasSelection) colors.danger else colors.textMuted,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (hasSelection) "Delete (${selectedDraftIds.size})" else "Delete",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasSelection) colors.danger else colors.textMuted,
+                        maxLines = 1
+                    )
                 }
             }
         }

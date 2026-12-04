@@ -1684,8 +1684,8 @@ fun EditorScreen(
                         )
                     }
 
-                    // On-Preview Free Transform Gestures overlay when a clip is selected
-                    if (hasClips && selectedClipIndex != null) {
+                    // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop tool is open)
+                    if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible) {
                         val activeClipId = resolvedViewModel?.uiState?.value?.project?.clips?.getOrNull(selectedClipIndex)?.id
                         val activeClip = resolvedViewModel?.uiState?.value?.project?.clips?.getOrNull(selectedClipIndex)
                         if (activeClipId != null) {
@@ -1703,8 +1703,24 @@ fun EditorScreen(
                         }
                     }
 
+                    // On-Preview Interactive Custom Crop overlay (drag edges/corners/interior or pinch directly on Preview)
+                    if (hasClips && clipCropSheet.isVisible && clipCropSheet.isCustomCropActive) {
+                        PreviewCustomCropOverlay(
+                            cropRect = clipCropSheet.customCropRect,
+                            targetCanvasAspect = targetCanvasAspect,
+                            clipDisplayWidth = clipCropSheet.activeClipDisplayWidth,
+                            clipDisplayHeight = clipCropSheet.activeClipDisplayHeight,
+                            rotationDeg = clipCropSheet.liveRotationDeg,
+                            isFlippedH = clipCropSheet.liveIsFlippedH,
+                            onCropChange = { updatedRect ->
+                                clipCropSheet.updateCustomCropFromPreview(updatedRect)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
                     // On-Preview Free Transform Gestures overlay when a visual spatial Overlay Item (Text/Sticker/Mosaic/PIP) is selected and active
-                    if (hasClips && selectedClipIndex == null && isSelectedOverlayActiveAtPlayhead && activeOverlay != null &&
+                    if (hasClips && !clipCropSheet.isVisible && selectedClipIndex == null && isSelectedOverlayActiveAtPlayhead && activeOverlay != null &&
                         activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
                         activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
                         activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
@@ -1773,7 +1789,7 @@ fun EditorScreen(
                     }
 
                     // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
-                    if (hasClips && selectedClipIndex != null && showApplyToAll) {
+                    if (hasClips && selectedClipIndex != null && showApplyToAll && !clipCropSheet.isVisible) {
                         PreviewApplyToAllButton(
                             isApplied = isAppliedToAll,
                             accentColor = colors.accent,
@@ -4290,42 +4306,11 @@ private fun TextAndStickerSheetsHost(
 
     // Sticker Picker BottomSheet (Control-Bar extended, full standard emojis & custom stickers)
     if (isStickerSheetVisible) {
-        DisposableEffect(Unit) {
-            onDispose {
-                resolvedViewModel?.clearStickerPreview(resync = true)
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
-            }
-        }
-
         StickerPickerSheet(
-            onPreviewSticker = { glyph ->
-                resolvedViewModel?.previewStickerOverlay(
-                    stickerGlyph = glyph,
-                    mediaPath = "",
-                    startUs = playheadUs,
-                    durationUs = 3_000_000L,
-                    isReplaceMode = isStickerReplaceMode
-                )
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
-            },
-            onPreviewImageSticker = { filePath ->
-                resolvedViewModel?.previewStickerOverlay(
-                    stickerGlyph = "",
-                    mediaPath = filePath,
-                    startUs = playheadUs,
-                    durationUs = 3_000_000L,
-                    isReplaceMode = isStickerReplaceMode
-                )
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
-            },
             onSelectSticker = { glyph ->
                 val updated = StickerCatalogLogic.addRecentEmoji(recentEmojiStickers, glyph)
                 recentEmojiStickers = updated
                 CustomStickerStorage.saveRecentEmojis(context, updated)
-                resolvedViewModel?.clearStickerPreview(resync = false)
                 if (isStickerReplaceMode) {
                     resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = glyph, newMediaPath = "")
                 } else {
@@ -4348,12 +4333,7 @@ private fun TextAndStickerSheetsHost(
                     }
                 }
             },
-            onDismiss = {
-                resolvedViewModel?.clearStickerPreview(resync = true)
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
-                onCloseStickerPicker()
-            },
+            onDismiss = onCloseStickerPicker,
             isReplaceMode = isStickerReplaceMode,
             customImageStickers = customImageStickerPaths,
             customEmojiStickers = customEmojiStickers,
@@ -4361,7 +4341,6 @@ private fun TextAndStickerSheetsHost(
             newlyImportedStickerPath = newlyImportedStickerPath,
             onConsumeNewlyImportedSticker = { newlyImportedStickerPath = null },
             onSelectImageSticker = { filePath ->
-                resolvedViewModel?.clearStickerPreview(resync = false)
                 if (isStickerReplaceMode) {
                     resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = "", newMediaPath = filePath)
                 } else {
@@ -4928,16 +4907,22 @@ private fun TransitionSheetHost(
     fun triggerAutoPreview() {
         previewJob?.cancel()
         val s = snapshotHolder.current
-        if (j in 0 until s.main.n - 1) {
+        if (j in 0 until s.main.n - 1 && s.main.dMs[j] > 0L) {
             val transStartUs = msToUs(s.main.startMs[j + 1])
             val transEndUs = msToUs(s.main.endMs[j])
-            val previewStartUs = (transStartUs - 1_000_000L).coerceAtLeast(0L)
+            val totalUs = msToUs(s.main.totalMs)
+            val previewStartUs = (transStartUs - 650_000L).coerceAtLeast(0L)
+            val previewStopUs = (transEndUs + 400_000L).coerceAtMost(totalUs)
             playbackController.pause()
             playbackController.seekTo(previewStartUs)
             previewRenderer.requestRender()
             frameDriver.wake()
             previewJob = coroutineScope.launch {
-                delay(80L)
+                // Allow the seek tick and standby Slot B prewarm to settle before starting playback
+                withFrameNanos { }
+                withFrameNanos { }
+                delay(90L)
+                if (!isActive) return@launch
                 playbackController.play()
                 frameDriver.wake()
                 while (isActive) {
@@ -4945,7 +4930,7 @@ private fun TransitionSheetHost(
                     if (playbackController.playhead.mode != PlayMode.PLAYING) {
                         break
                     }
-                    if (playbackController.playhead.timeUs >= transEndUs) {
+                    if (playbackController.playhead.timeUs >= previewStopUs) {
                         playbackController.pause()
                         frameDriver.wake()
                         break
@@ -4969,7 +4954,25 @@ private fun TransitionSheetHost(
             frameDriver.wake()
             if (mode > 0) {
                 triggerAutoPreview()
+            } else {
+                previewJob?.cancel()
+                playbackController.pause()
             }
+        },
+        onDurationLiveChanged = { mode, durMs ->
+            previewJob?.cancel()
+            playbackController.pause()
+            resolvedViewModel?.setTransitionLive(j, mode, durMs)
+            resolvedViewModel?.let { vm ->
+                val snap = vm.getSnapshot()
+                snapshotHolder.current = snap
+                if (j in 0 until snap.main.n - 1 && snap.main.dMs[j] > 0L) {
+                    val midUs = (msToUs(snap.main.startMs[j + 1]) + msToUs(snap.main.endMs[j])) / 2L
+                    playbackController.seekTo(midUs)
+                }
+            }
+            previewRenderer.requestRender()
+            frameDriver.wake()
         },
         onApplyToAll = { mode, durMs ->
             previewJob?.cancel()

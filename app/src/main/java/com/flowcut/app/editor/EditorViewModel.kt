@@ -310,7 +310,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var preSheetUserLocked: Boolean = false
     private val _layerItems = mutableStateListOf<OverlayItem>()
     val layerItems: List<OverlayItem> get() = _layerItems
-    private var _previewStickerItem: OverlayItem? = null
 
     fun getProjectTotalDurationMs(project: Project = _uiState.value.project): Long =
         ProgramTimeline(project).total
@@ -320,18 +319,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun syncLayerPlan(audioChanged: Boolean = true, scheduleSave: Boolean = true) {
         val items = _layerItems.toList()
-        val previewItem = _previewStickerItem
-        val renderItems = if (previewItem != null) {
-            val replaceIdx = items.indexOfFirst { it.id == previewItem.id }
-            if (replaceIdx >= 0) {
-                items.toMutableList().also { it[replaceIdx] = previewItem }
-            } else {
-                items + previewItem
-            }
-        } else {
-            items
-        }
-        val plan = CompiledLayerPlan.compile(renderItems)
+        val plan = CompiledLayerPlan.compile(items)
         PreviewRenderer.setLayerPlan(plan)
         if (audioChanged) {
             val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
@@ -1289,84 +1277,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             bgStyle = bgStyle
         )
         return if (addLayerItem(item)) _layerItems.lastOrNull() else null
-    }
-
-    /**
-     * Shows a transient live sticker preview in the video preview without adding it
-     * to the timeline or project until the user confirms with Done.
-     */
-    fun previewStickerOverlay(
-        stickerGlyph: String = "",
-        mediaPath: String = "",
-        startUs: Long,
-        durationUs: Long = 3_000_000L,
-        isReplaceMode: Boolean = false
-    ) {
-        var intrinsicW = 0
-        var intrinsicH = 0
-        if (mediaPath.isNotEmpty()) {
-            try {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(mediaPath, opts)
-                var w = opts.outWidth
-                var h = opts.outHeight
-                if (w > 0 && h > 0) {
-                    val exif = ExifInterface(mediaPath)
-                    val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                    if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                        orientation == ExifInterface.ORIENTATION_ROTATE_270
-                    ) {
-                        val tmp = w
-                        w = h
-                        h = tmp
-                    }
-                    intrinsicW = w
-                    intrinsicH = h
-                }
-            } catch (_: Throwable) {}
-        }
-
-        val existingToReplace = if (isReplaceMode) {
-            val selectedId = _uiState.value.selectedOverlayId
-            _layerItems.firstOrNull { it.id == selectedId }
-        } else null
-
-        _previewStickerItem = if (existingToReplace != null) {
-            existingToReplace.copy(
-                text = stickerGlyph,
-                mediaPath = mediaPath,
-                intrinsicWidth = intrinsicW,
-                intrinsicHeight = intrinsicH
-            )
-        } else {
-            val topZ = (_layerItems.maxOfOrNull { it.zIndex } ?: 0) + 1
-            val safeEndUs = maxOf(getProjectTotalDurationUs(), startUs + durationUs, 3_000_000L)
-            OverlayItem(
-                id = "__preview_sticker__",
-                type = LayerType.STICKER,
-                laneIndex = -1,
-                zIndex = topZ,
-                startUs = 0L,
-                endUs = safeEndUs,
-                text = stickerGlyph,
-                mediaPath = mediaPath,
-                intrinsicWidth = intrinsicW,
-                intrinsicHeight = intrinsicH
-            )
-        }
-        syncLayerPlan(audioChanged = false, scheduleSave = false)
-    }
-
-    /**
-     * Clears any active transient sticker preview from the video preview renderer.
-     */
-    fun clearStickerPreview(resync: Boolean = true) {
-        if (_previewStickerItem != null) {
-            _previewStickerItem = null
-            if (resync) {
-                syncLayerPlan(audioChanged = false, scheduleSave = false)
-            }
-        }
     }
 
     fun addStickerOverlay(
@@ -6447,9 +6357,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun getMaxTransitionDuration(junctionIndex: Int): Long {
         val clips = _uiState.value.project.clips
         if (!isJunctionTransitionEligible(clips, junctionIndex)) return 0L
-        val d1 = clips[junctionIndex].durationMs
-        val d2 = clips[junctionIndex + 1].durationMs
-        return maxOf(200L, minOf(d1, d2) - 100L)
+        return com.flowcut.app.core.model.TransitionConstraints.maxDurationMs(
+            clips[junctionIndex].durationMs,
+            clips[junctionIndex + 1].durationMs
+        )
     }
 
     fun getJunctionTransitionMode(junctionIndex: Int): Int {

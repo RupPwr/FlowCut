@@ -478,6 +478,8 @@ class PreviewRenderer(
 
     private var currentClipIndexA: Int = -1
     private var currentClipIndexB: Int = -1
+    private var latchedClipIdA: String? = null
+    private var latchedClipIdB: String? = null
     private var primarySlot: Int = 0 // 0 = Slot A (stA / texAId), 1 = Slot B (stB / texBId)
     private var standbySlotReadyForClipId: String? = null
     private var standbyPreparedPath: String? = null
@@ -545,10 +547,25 @@ class PreviewRenderer(
     private fun latchStandbySlotTexture(targetSlot: Int, nextClip: Clip, nextClipInUs: Long) {
         if (targetSlot == 1) {
             val stB = surfaceTextureB ?: return
-            pendingSurfaceFramesB.set(0)
+            if (pendingSurfaceFramesB.get() == 0) {
+                synchronized(frameLockB) {
+                    if (pendingSurfaceFramesB.get() == 0) {
+                        try { frameLockB.wait(4L) } catch (_: InterruptedException) {}
+                    }
+                }
+            }
+            val pending = pendingSurfaceFramesB.getAndSet(0)
             try {
-                stB.updateTexImage()
+                var drained = 0
+                while (drained < pending) {
+                    stB.updateTexImage()
+                    drained++
+                }
+                if (drained == 0) {
+                    stB.updateTexImage()
+                }
                 stB.getTransformMatrix(rawMatB)
+                latchedClipIdB = nextClip.id
                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                     val ts = stB.timestamp
                     if (ts != lastSeenTexTimestampB) {
@@ -565,10 +582,25 @@ class PreviewRenderer(
             calculateClipCrop(nextClip.displayWidth, nextClip.displayHeight, nextTransform, cropB)
         } else {
             val stA = surfaceTextureA ?: return
-            pendingSurfaceFramesA.set(0)
+            if (pendingSurfaceFramesA.get() == 0) {
+                synchronized(frameLockA) {
+                    if (pendingSurfaceFramesA.get() == 0) {
+                        try { frameLockA.wait(4L) } catch (_: InterruptedException) {}
+                    }
+                }
+            }
+            val pending = pendingSurfaceFramesA.getAndSet(0)
             try {
-                stA.updateTexImage()
+                var drained = 0
+                while (drained < pending) {
+                    stA.updateTexImage()
+                    drained++
+                }
+                if (drained == 0) {
+                    stA.updateTexImage()
+                }
                 stA.getTransformMatrix(rawMatA)
+                latchedClipIdA = nextClip.id
                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                     val ts = stA.timestamp
                     if (ts != lastSeenTexTimestampA) {
@@ -641,22 +673,42 @@ class PreviewRenderer(
             }
             return
         }
-        // Only prewarm upcoming clips off the GL thread during active playback
-        if (isScrubbing || resolveEffectivePlayMode() != PlayMode.PLAYING || isReleased) return
+        if (isReleased) return
+        val modeNow = resolveEffectivePlayMode()
+        val isPlayingNow = modeNow == PlayMode.PLAYING
+        val isPausedNow = modeNow == PlayMode.PAUSED
+        val hasActiveTransition = (frame.clipAIndex in s.main.dMs.indices) && s.main.dMs[frame.clipAIndex] > 0L
+
+        // Proactively prewarm transition shader program before reaching the junction
+        // so the very first transition frame renders at locked 60fps with 0ms compile stall.
+        if (hasActiveTransition && !isScrubbing && !renderer.isTransitionProgramReady()) {
+            renderer.prewarmTransitionProgram()
+        }
 
         val nextClip = s.project.clips[m]
-        val isContinuousSameFileSplit = (nextClip.path == clipA.path) &&
-            kotlin.math.abs(nextClip.map().inUs - clipA.map().outUs) <= 50_000L
-        if (isContinuousSameFileSplit) return
-
         val transitionStartUs = msToUs(s.main.startMs[m])
         val timeUntilTransitionUs = transitionStartUs - frame.tUs
-        if (timeUntilTransitionUs !in -500_000L..3_000_000L) return
-
         val nextClipInUs = nextClip.map().inUs
+        if (!TransitionSyncPolicy.shouldPrewarmStandbyClip(
+                nextClipPath = nextClip.path,
+                currentClipPath = clipA.path,
+                nextClipInUs = nextClipInUs,
+                currentClipOutUs = clipA.map().outUs,
+                hasActiveTransition = hasActiveTransition,
+                isPlaying = isPlayingNow,
+                isPaused = isPausedNow,
+                isScrubbing = isScrubbing,
+                timeUntilTransitionUs = timeUntilTransitionUs
+            )
+        ) {
+            return
+        }
+
         val standbyFs = if (targetSlot == 1) frameSourceB else frameSourceA
-        val alreadyPrepared = (standbyPreparedPath == nextClip.path && standbyPreparedInUs == nextClipInUs) ||
-            (standbySlotReadyForClipId == nextClip.id && (standbyFs?.prewarmStage ?: 0) >= 3)
+        val alreadyPrepared = (standbySlotReadyForClipId == nextClip.id &&
+            standbyPreparedPath == nextClip.path &&
+            standbyPreparedInUs == nextClipInUs &&
+            (standbyFs?.prewarmStage ?: 0) >= 3)
         if (alreadyPrepared) return
 
         val currentJob = activeStandbyPrep
@@ -685,9 +737,11 @@ class PreviewRenderer(
         if (targetSlot == 1) {
             frameSourceB = null
             currentClipIndexB = -1
+            latchedClipIdB = null
         } else {
             frameSourceA = null
             currentClipIndexA = -1
+            latchedClipIdA = null
         }
 
         val targetSt = if (targetSlot == 1) {
@@ -1163,6 +1217,7 @@ class PreviewRenderer(
             ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE_TEXTURE, "stA")
         }
         pendingSurfaceFramesA.set(0)
+        latchedClipIdA = null
         val texIdA = if (regenerateGlTexture && context != null && Thread.currentThread() === PreviewWatchdog.glThread) {
             renderer.recreateTextureA()
         } else {
@@ -1196,6 +1251,7 @@ class PreviewRenderer(
             ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE_TEXTURE, "stB")
         }
         pendingSurfaceFramesB.set(0)
+        latchedClipIdB = null
         val texIdB = if (regenerateGlTexture && context != null && Thread.currentThread() === PreviewWatchdog.glThread) {
             renderer.recreateTextureB()
         } else {
@@ -1284,11 +1340,18 @@ class PreviewRenderer(
                     if (prewarmGuard.isExhausted(0) && prewarmGuard.isExhausted(1)) {
                         return false
                     }
-                    val readyA = prewarmGuard.isExhausted(0) || (frameSourceA != null && frameSourceA!!.prewarmStage >= 3 &&
-                            !frameSourceA!!.isCatchingUpFromSeek && frameSourceA!!.hasValidFrameNear(frame.clipASourceUs))
-                    val readyB = prewarmGuard.isExhausted(1) || (frameSourceB != null && frameSourceB!!.prewarmStage >= 3 &&
-                            !frameSourceB!!.isCatchingUpFromSeek && frameSourceB!!.hasValidFrameNear(frame.clipBSourceUs))
-                    !(readyA && readyB)
+                    val isOutgoingOnSlotB = drawSpec.swapTextures
+                    val slot0TargetUs = TransitionSyncPolicy.slot0TargetSourceUs(
+                        isOutgoingOnSlotB, frame.clipASourceUs, frame.clipBSourceUs
+                    )
+                    val slot1TargetUs = TransitionSyncPolicy.slot1TargetSourceUs(
+                        isOutgoingOnSlotB, frame.clipASourceUs, frame.clipBSourceUs
+                    )
+                    val readySlot0 = prewarmGuard.isExhausted(0) || (frameSourceA != null && frameSourceA!!.prewarmStage >= 3 &&
+                            !frameSourceA!!.isCatchingUpFromSeek && frameSourceA!!.hasValidFrameNear(slot0TargetUs))
+                    val readySlot1 = prewarmGuard.isExhausted(1) || (frameSourceB != null && frameSourceB!!.prewarmStage >= 3 &&
+                            !frameSourceB!!.isCatchingUpFromSeek && frameSourceB!!.hasValidFrameNear(slot1TargetUs))
+                    !(readySlot0 && readySlot1)
                 } else {
                     if (prewarmGuard.isExhausted(primarySlot)) {
                         return false
@@ -1302,8 +1365,15 @@ class PreviewRenderer(
             lastPausedTargetUs = -1L
             pausedCatchUpAttempts = 0
             val hasValidFrameNear = if (isTransition) {
-                (frameSourceA?.hasValidFrameNear(frame.clipASourceUs) == true) &&
-                        (frameSourceB?.hasValidFrameNear(frame.clipBSourceUs) == true)
+                val isOutgoingOnSlotB = drawSpec.swapTextures
+                val slot0TargetUs = TransitionSyncPolicy.slot0TargetSourceUs(
+                    isOutgoingOnSlotB, frame.clipASourceUs, frame.clipBSourceUs
+                )
+                val slot1TargetUs = TransitionSyncPolicy.slot1TargetSourceUs(
+                    isOutgoingOnSlotB, frame.clipASourceUs, frame.clipBSourceUs
+                )
+                (frameSourceA?.hasValidFrameNear(slot0TargetUs) == true) &&
+                        (frameSourceB?.hasValidFrameNear(slot1TargetUs) == true)
             } else {
                 val activeFs = if (primarySlot == 0) frameSourceA else frameSourceB
                 activeFs?.hasValidFrameNear(frame.clipASourceUs) == true
@@ -1496,6 +1566,7 @@ class PreviewRenderer(
 
                     val transformA = getClipTransform(clipA.id)
                     val transformB = getClipTransform(clipB.id)
+                    val latchWaitMs = if (isPlayingMode) 2L else 6L
 
                     if (isOutgoingOnSlotB) {
                         // Outgoing clipA is on Slot B (stB)
@@ -1506,6 +1577,7 @@ class PreviewRenderer(
                         if (clipAChanged) {
                             val oldPathB = frameSourceB?.clip?.path
                             frameSourceB?.release(synchronous = true)
+                            latchedClipIdB = null
                             if (oldPathB != null && oldPathB != clipA.path) {
                                 stB = recreateSurfaceTextureB()
                             } else {
@@ -1520,6 +1592,7 @@ class PreviewRenderer(
                         val fsWaitStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                         val fsOutgoing = frameSourceB
                         fsOutgoing?.playbackSpeed = speedA
+                        fsOutgoing?.didReleaseOutputBuffer = false
                         if (fsOutgoing != null && fsOutgoing.prewarmStage < 3) {
                             fsOutgoing.ensureDecodedAt(frame.clipASourceUs)
                         }
@@ -1530,10 +1603,23 @@ class PreviewRenderer(
                             false
                         }
                         if (!renderedA && !isPlayingMode && fsOutgoing?.isCatchingUpFromSeek == true) {
-                            safeRequestRender()
+                            prewarmGuard.syncSlotKey(1, clipA.id, clipA.path, frame.clipASourceUs)
+                            val retryNowMs = android.os.SystemClock.uptimeMillis()
+                            if (prewarmGuard.onCatchUpStep(1, renderedFrame = false, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(1)) {
+                                isWaitingForFrame = false
+                            }
+                        }
+                        if (fsOutgoing?.didReleaseOutputBuffer == true && pendingSurfaceFramesB.get() == 0) {
+                            synchronized(frameLockB) {
+                                if (pendingSurfaceFramesB.get() == 0) {
+                                    try { frameLockB.wait(latchWaitMs) } catch (_: InterruptedException) {}
+                                }
+                            }
                         }
                         val pendingB = pendingSurfaceFramesB.getAndSet(0)
-                        if (renderedA || pendingB > 0) {
+                        if (pendingB > 0 || (renderedA && latchedClipIdB != clipA.id && (fsOutgoing?.lastRenderedPtsUs ?: -1L) >= 0L)) {
                             val updateStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                             try {
                                 var drained = 0
@@ -1541,12 +1627,14 @@ class PreviewRenderer(
                                     stB.updateTexImage()
                                     drained++
                                 }
-                                if (drained == 0 && renderedA) {
+                                if (drained == 0 && (fsOutgoing?.lastRenderedPtsUs ?: -1L) >= 0L) {
                                     stB.updateTexImage()
                                 }
                                 stB.getTransformMatrix(rawMatB)
+                                latchedClipIdB = clipA.id
                                 isFirstFrameLatched = true
                                 isWaitingForFrame = false
+                                prewarmGuard.onFrameLatched(1)
                                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                                     val ts = stB.timestamp
                                     if (ts != lastSeenTexTimestampB) {
@@ -1564,6 +1652,8 @@ class PreviewRenderer(
                                 if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                                 framePerfUpdateTexCount++
                             }
+                        } else if (fsOutgoing?.didReleaseOutputBuffer == true && !isPlayingMode) {
+                            safeRequestRender()
                         }
 
                         // Incoming clipB is on Slot A (stA)
@@ -1574,6 +1664,7 @@ class PreviewRenderer(
                         if (clipBChanged) {
                             val oldPathA = frameSourceA?.clip?.path
                             frameSourceA?.release(synchronous = true)
+                            latchedClipIdA = null
                             if (oldPathA != null && oldPathA != clipB.path) {
                                 stA = recreateSurfaceTextureA()
                             } else {
@@ -1587,6 +1678,7 @@ class PreviewRenderer(
                         }
                         val fsIncoming = frameSourceA
                         fsIncoming?.playbackSpeed = speedB
+                        fsIncoming?.didReleaseOutputBuffer = false
                         if (fsIncoming != null && fsIncoming.prewarmStage < 3) {
                             fsIncoming.ensureDecodedAt(frame.clipBSourceUs)
                         }
@@ -1597,10 +1689,23 @@ class PreviewRenderer(
                             false
                         }
                         if (!renderedB && !isPlayingMode && fsIncoming?.isCatchingUpFromSeek == true) {
-                            safeRequestRender()
+                            prewarmGuard.syncSlotKey(0, clipB.id, clipB.path, frame.clipBSourceUs)
+                            val retryNowMs = android.os.SystemClock.uptimeMillis()
+                            if (prewarmGuard.onCatchUpStep(0, renderedFrame = false, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(0)) {
+                                isWaitingForFrame = false
+                            }
+                        }
+                        if (fsIncoming?.didReleaseOutputBuffer == true && pendingSurfaceFramesA.get() == 0) {
+                            synchronized(frameLockA) {
+                                if (pendingSurfaceFramesA.get() == 0) {
+                                    try { frameLockA.wait(latchWaitMs) } catch (_: InterruptedException) {}
+                                }
+                            }
                         }
                         val pendingA = pendingSurfaceFramesA.getAndSet(0)
-                        if (renderedB || pendingA > 0) {
+                        if (pendingA > 0 || (renderedB && latchedClipIdA != clipB.id && (fsIncoming?.lastRenderedPtsUs ?: -1L) >= 0L)) {
                             val updateStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                             try {
                                 var drained = 0
@@ -1608,12 +1713,14 @@ class PreviewRenderer(
                                     stA.updateTexImage()
                                     drained++
                                 }
-                                if (drained == 0 && renderedB) {
+                                if (drained == 0 && (fsIncoming?.lastRenderedPtsUs ?: -1L) >= 0L) {
                                     stA.updateTexImage()
                                 }
                                 stA.getTransformMatrix(rawMatA)
+                                latchedClipIdA = clipB.id
                                 isFirstFrameLatched = true
                                 isWaitingForFrame = false
+                                prewarmGuard.onFrameLatched(0)
                                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                                     val ts = stA.timestamp
                                     if (ts != lastSeenTexTimestampA) {
@@ -1631,6 +1738,8 @@ class PreviewRenderer(
                                 if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                                 framePerfUpdateTexCount++
                             }
+                        } else if (fsIncoming?.didReleaseOutputBuffer == true && !isPlayingMode) {
+                            safeRequestRender()
                         }
                         if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) {
                             val fsWaitDur = System.nanoTime() - fsWaitStartNs
@@ -1663,6 +1772,7 @@ class PreviewRenderer(
                         if (clipAChanged) {
                             val oldPathA = frameSourceA?.clip?.path
                             frameSourceA?.release(synchronous = true)
+                            latchedClipIdA = null
                             if (oldPathA != null && oldPathA != clipA.path) {
                                 stA = recreateSurfaceTextureA()
                             } else {
@@ -1677,6 +1787,7 @@ class PreviewRenderer(
                         val fsWaitStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                         val fsOutgoing = frameSourceA
                         fsOutgoing?.playbackSpeed = speedA
+                        fsOutgoing?.didReleaseOutputBuffer = false
                         if (fsOutgoing != null && fsOutgoing.prewarmStage < 3) {
                             fsOutgoing.ensureDecodedAt(frame.clipASourceUs)
                         }
@@ -1687,10 +1798,23 @@ class PreviewRenderer(
                             false
                         }
                         if (!renderedA && !isPlayingMode && fsOutgoing?.isCatchingUpFromSeek == true) {
-                            safeRequestRender()
+                            prewarmGuard.syncSlotKey(0, clipA.id, clipA.path, frame.clipASourceUs)
+                            val retryNowMs = android.os.SystemClock.uptimeMillis()
+                            if (prewarmGuard.onCatchUpStep(0, renderedFrame = false, nowMs = retryNowMs)) {
+                                safeRequestRender()
+                            } else if (prewarmGuard.isExhausted(0)) {
+                                isWaitingForFrame = false
+                            }
+                        }
+                        if (fsOutgoing?.didReleaseOutputBuffer == true && pendingSurfaceFramesA.get() == 0) {
+                            synchronized(frameLockA) {
+                                if (pendingSurfaceFramesA.get() == 0) {
+                                    try { frameLockA.wait(latchWaitMs) } catch (_: InterruptedException) {}
+                                }
+                            }
                         }
                         val pendingA = pendingSurfaceFramesA.getAndSet(0)
-                        if (renderedA || pendingA > 0) {
+                        if (pendingA > 0 || (renderedA && latchedClipIdA != clipA.id && (fsOutgoing?.lastRenderedPtsUs ?: -1L) >= 0L)) {
                             val updateStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                             try {
                                 var drained = 0
@@ -1698,12 +1822,14 @@ class PreviewRenderer(
                                     stA.updateTexImage()
                                     drained++
                                 }
-                                if (drained == 0 && renderedA) {
+                                if (drained == 0 && (fsOutgoing?.lastRenderedPtsUs ?: -1L) >= 0L) {
                                     stA.updateTexImage()
                                 }
                                 stA.getTransformMatrix(rawMatA)
+                                latchedClipIdA = clipA.id
                                 isFirstFrameLatched = true
                                 isWaitingForFrame = false
+                                prewarmGuard.onFrameLatched(0)
                                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                                     val ts = stA.timestamp
                                     if (ts != lastSeenTexTimestampA) {
@@ -1721,6 +1847,8 @@ class PreviewRenderer(
                                 if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                                 framePerfUpdateTexCount++
                             }
+                        } else if (fsOutgoing?.didReleaseOutputBuffer == true && !isPlayingMode) {
+                            safeRequestRender()
                         }
 
                         // Incoming clipB is on Slot B (stB)
@@ -1731,6 +1859,7 @@ class PreviewRenderer(
                         if (clipBChanged) {
                             val oldPathB = frameSourceB?.clip?.path
                             frameSourceB?.release(synchronous = true)
+                            latchedClipIdB = null
                             if (oldPathB != null && oldPathB != clipB.path) {
                                 stB = recreateSurfaceTextureB()
                             } else {
@@ -1744,6 +1873,7 @@ class PreviewRenderer(
                         }
                         val fsIncoming = frameSourceB
                         fsIncoming?.playbackSpeed = speedB
+                        fsIncoming?.didReleaseOutputBuffer = false
                         if (fsIncoming != null && fsIncoming.prewarmStage < 3) {
                             fsIncoming.ensureDecodedAt(frame.clipBSourceUs)
                         }
@@ -1762,8 +1892,15 @@ class PreviewRenderer(
                                 isWaitingForFrame = false
                             }
                         }
+                        if (fsIncoming?.didReleaseOutputBuffer == true && pendingSurfaceFramesB.get() == 0) {
+                            synchronized(frameLockB) {
+                                if (pendingSurfaceFramesB.get() == 0) {
+                                    try { frameLockB.wait(latchWaitMs) } catch (_: InterruptedException) {}
+                                }
+                            }
+                        }
                         val pendingB = pendingSurfaceFramesB.getAndSet(0)
-                        if (renderedB || pendingB > 0) {
+                        if (pendingB > 0 || (renderedB && latchedClipIdB != clipB.id && (fsIncoming?.lastRenderedPtsUs ?: -1L) >= 0L)) {
                             val updateStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                             try {
                                 var drained = 0
@@ -1771,12 +1908,14 @@ class PreviewRenderer(
                                     stB.updateTexImage()
                                     drained++
                                 }
-                                if (drained == 0 && renderedB) {
+                                if (drained == 0 && (fsIncoming?.lastRenderedPtsUs ?: -1L) >= 0L) {
                                     stB.updateTexImage()
                                 }
                                 stB.getTransformMatrix(rawMatB)
+                                latchedClipIdB = clipB.id
                                 isFirstFrameLatched = true
                                 isWaitingForFrame = false
+                                prewarmGuard.onFrameLatched(1)
                                 if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                                     val ts = stB.timestamp
                                     if (ts != lastSeenTexTimestampB) {
@@ -1794,6 +1933,8 @@ class PreviewRenderer(
                                 if (updateDur > framePerfUpdateTexMaxNs) framePerfUpdateTexMaxNs = updateDur
                                 framePerfUpdateTexCount++
                             }
+                        } else if (fsIncoming?.didReleaseOutputBuffer == true && !isPlayingMode) {
+                            safeRequestRender()
                         }
                         if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) {
                             val fsWaitDur = System.nanoTime() - fsWaitStartNs
@@ -1849,24 +1990,16 @@ class PreviewRenderer(
                         bgModeB = 0
                     }
 
+                    val outgoingLatched = if (isOutgoingOnSlotB) latchedClipIdB == clipA.id else latchedClipIdA == clipA.id
+                    val incomingLatched = if (isOutgoingOnSlotB) latchedClipIdA == clipB.id else latchedClipIdB == clipB.id
                     val targetLinearP = frame.linearP.coerceIn(0.0f, 1.0f)
-                    val effectiveLinearP: Float
-                    if (isPlayingMode && !isScrubbing) {
-                        if (lastRenderedTransitionJunction != frame.clipAIndex) {
-                            lastRenderedTransitionJunction = frame.clipAIndex
-                            smoothedTransitionP = 0f
-                        }
-                        smoothedTransitionP = if (targetLinearP > smoothedTransitionP) {
-                            (smoothedTransitionP + 0.25f).coerceAtMost(targetLinearP)
-                        } else {
-                            targetLinearP
-                        }
-                        effectiveLinearP = smoothedTransitionP
-                    } else {
-                        lastRenderedTransitionJunction = frame.clipAIndex
-                        smoothedTransitionP = targetLinearP
-                        effectiveLinearP = targetLinearP
-                    }
+                    val effectiveLinearP = TransitionSyncPolicy.resolveEffectiveTransitionProgress(
+                        targetLinearP = targetLinearP,
+                        outgoingLatched = outgoingLatched,
+                        incomingLatched = incomingLatched
+                    )
+                    lastRenderedTransitionJunction = frame.clipAIndex
+                    smoothedTransitionP = effectiveLinearP
                     val easedP = ProgramTimeline.ease(effectiveLinearP)
                     val legacyType = when (frame.transitionType) {
                         TransitionType.NONE -> com.flowcut.app.model.TransitionType.NONE
@@ -1876,16 +2009,16 @@ class PreviewRenderer(
                         TransitionType.FADE -> com.flowcut.app.model.TransitionType.FADE
                     }
 
-                    val needsScissor = (bgModeA == 0 && bgModeB == 0) &&
-                        computeScissorRect(viewportWidth, viewportHeight, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
+                    // Never scissor during active transitions: Clip B may have a different aspect ratio
+                    // or transform than Clip A, and Slide/Zoom transitions animate across the full canvas.
                     val baseStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
                     GlPassScope.runPass(
                         passName = "TransitionVideoPass",
                         viewportWidth = viewportWidth,
                         viewportHeight = viewportHeight,
                         enableBlend = false,
-                        enableScissor = needsScissor,
-                        scissorRect = if (needsScissor) scissorRect else null
+                        enableScissor = false,
+                        scissorRect = null
                     ) {
                         val adjustA = getClipColorAdjust(clipA.id)
                         packAdjust(adjustA, adjA0, adjA1, adjA2)
@@ -1944,7 +2077,7 @@ class PreviewRenderer(
                             }
                         }
 
-                        resolveFilterAndEffect(clipA, frame.tUs)
+                        resolveFilterAndEffect(if (easedP < 0.5f) clipA else clipB, frame.tUs)
                         val drawCpuStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                         PreviewEventLog.onVideoDrawn()
                         renderer.draw(drawSpec)
@@ -1968,8 +2101,8 @@ class PreviewRenderer(
 
                     renderOverlaysStage(frame.tUs)
 
-            val isTransition = frame.isTransition && frame.clipBIndex >= 0
-            updateWaitingStateAfterDraw(frame, isTransition, isPaused, isPlayingMode)
+                    val isTransition = frame.isTransition && frame.clipBIndex >= 0
+                    updateWaitingStateAfterDraw(frame, isTransition, isPaused, isPlayingMode)
                     return
                 }
             }
@@ -1983,10 +2116,12 @@ class PreviewRenderer(
                     frameSourceB?.release()
                     frameSourceB = null
                     currentClipIndexB = -1
+                    latchedClipIdB = null
                 } else {
                     frameSourceA?.release()
                     frameSourceA = null
                     currentClipIndexA = -1
+                    latchedClipIdA = null
                 }
                 standbySlotReadyForClipId = null
                 standbyPreparedPath = null
@@ -2070,6 +2205,9 @@ class PreviewRenderer(
                 if (activeFs != null && activeFs.clip.path == clipA.path && activeFs.canReuse(legacyClipA)) {
                     // Reuse active decoder across split clips sharing the same media path
                     activeFs.clip = legacyClipA
+                    if (activeFs.lastRenderedPtsUs >= 0L) {
+                        latchedClipIdA = clipA.id
+                    }
                     PreviewEventLog.log(PreviewEventType.FRAMESOURCE_REUSE, slot = 0, clipId = clipA.id, reason = "split_reuse")
                     currentClipIndexA = frame.clipAIndex
                     if (activeFs.prewarmStage >= 3) {
@@ -2100,6 +2238,7 @@ class PreviewRenderer(
                 } else {
                     val oldPathA = frameSourceA?.clip?.path
                     frameSourceA?.release(synchronous = true)
+                    latchedClipIdA = null
                     if (oldPathA != null && oldPathA != clipA.path) {
                         stA = recreateSurfaceTextureA()
                     } else {
@@ -2114,6 +2253,7 @@ class PreviewRenderer(
                 if (frameSourceA == null || frameSourceA?.clip?.path != clipA.path) {
                     val oldPathA = frameSourceA?.clip?.path
                     frameSourceA?.release(synchronous = true)
+                    latchedClipIdA = null
                     if (oldPathA != null && oldPathA != clipA.path) {
                         stA = recreateSurfaceTextureA()
                     } else {
@@ -2206,6 +2346,7 @@ class PreviewRenderer(
                         drained++
                     }
                     stA.getTransformMatrix(rawMatA)
+                    latchedClipIdA = clipA.id
                     isFirstFrameLatched = true
                     isWaitingForFrame = false
                     prewarmGuard.onFrameLatched(0)
@@ -2337,6 +2478,9 @@ class PreviewRenderer(
                 if (activeFs != null && activeFs.clip.path == clipA.path && activeFs.canReuse(legacyClipA)) {
                     // Reuse active decoder across split clips sharing the same media path
                     activeFs.clip = legacyClipA
+                    if (activeFs.lastRenderedPtsUs >= 0L) {
+                        latchedClipIdB = clipA.id
+                    }
                     PreviewEventLog.log(PreviewEventType.FRAMESOURCE_REUSE, slot = 1, clipId = clipA.id, reason = "split_reuse")
                     currentClipIndexB = frame.clipAIndex
                     if (activeFs.prewarmStage >= 3) {
@@ -2367,6 +2511,7 @@ class PreviewRenderer(
                 } else {
                     val oldPathB = frameSourceB?.clip?.path
                     frameSourceB?.release(synchronous = true)
+                    latchedClipIdB = null
                     if (oldPathB != null && oldPathB != clipA.path) {
                         stB = recreateSurfaceTextureB()
                     } else {
@@ -2381,6 +2526,7 @@ class PreviewRenderer(
                 if (frameSourceB == null || frameSourceB?.clip?.path != clipA.path) {
                     val oldPathB = frameSourceB?.clip?.path
                     frameSourceB?.release(synchronous = true)
+                    latchedClipIdB = null
                     if (oldPathB != null && oldPathB != clipA.path) {
                         stB = recreateSurfaceTextureB()
                     } else {
@@ -2473,6 +2619,7 @@ class PreviewRenderer(
                         drained++
                     }
                     stB.getTransformMatrix(rawMatB)
+                    latchedClipIdB = clipA.id
                     isFirstFrameLatched = true
                     isWaitingForFrame = false
                     prewarmGuard.onFrameLatched(1)
@@ -2779,10 +2926,12 @@ class PreviewRenderer(
         frameSourceA?.release(synchronous = synchronous)
         frameSourceA = null
         currentClipIndexA = -1
+        latchedClipIdA = null
 
         frameSourceB?.release(synchronous = synchronous)
         frameSourceB = null
         currentClipIndexB = -1
+        latchedClipIdB = null
 
         primarySlot = 0
         standbySlotReadyForClipId = null

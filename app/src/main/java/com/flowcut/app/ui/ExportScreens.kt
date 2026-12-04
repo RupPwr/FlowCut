@@ -391,13 +391,7 @@ fun ExportConfigSheet(
                             ?: "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)"
                         reason to Color(0xFFE5B84B).copy(alpha = 0.85f)
                     }
-                    else -> {
-                        if (presetCapability?.isRecommended == true) {
-                            "Recommended for this device" to Color.White.copy(alpha = 0.56f)
-                        } else {
-                            null
-                        }
-                    }
+                    else -> null
                 }
                 if (capabilityMessage != null) {
                     Text(

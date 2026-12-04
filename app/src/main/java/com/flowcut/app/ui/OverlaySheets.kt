@@ -3879,6 +3879,7 @@ fun TransitionSheet(
     initialDurationMs: Long = 600L,
     maxDurationMs: Long = 1000L,
     onTransitionChanged: (mode: Int, durationMs: Long) -> Unit,
+    onDurationLiveChanged: ((mode: Int, durationMs: Long) -> Unit)? = null,
     onApplyToAll: (mode: Int, durationMs: Long) -> Unit,
     onDone: (mode: Int, durationMs: Long) -> Unit,
     onCancel: () -> Unit,
@@ -4007,7 +4008,17 @@ fun TransitionSheet(
                     value = durSec,
                     onValueChange = { newSec ->
                         val newMs = (newSec * 1000f).toLong().coerceIn(100L, maxDurationMs)
-                        currentDurationMs = newMs
+                        if (newMs != currentDurationMs) {
+                            currentDurationMs = newMs
+                            if (selectedMode > 0) {
+                                onDurationLiveChanged?.invoke(selectedMode, newMs)
+                            }
+                        }
+                    },
+                    onValueChangeFinished = {
+                        if (selectedMode > 0) {
+                            onTransitionChanged(selectedMode, currentDurationMs)
+                        }
                     },
                     valueRange = 0.1f..maxSec,
                     enabled = selectedMode > 0,

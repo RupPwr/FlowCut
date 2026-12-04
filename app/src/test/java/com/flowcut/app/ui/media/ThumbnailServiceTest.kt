@@ -115,4 +115,26 @@ class ThumbnailServiceTest {
         assertEquals(10_000_000L, trimmedAnchors.first())
         assertTrue(trimmedAnchors.last() <= 18_000_000L)
     }
+
+    @Test
+    fun testPriorityOrderAndDiskCacheAntiPoisoning() {
+        // Visible on-screen tiles and visible refinement MUST outrank off-screen prefetch and anchors
+        assertTrue(ThumbnailService.PRIORITY_VISIBLE < ThumbnailService.PRIORITY_REFINE)
+        assertTrue(ThumbnailService.PRIORITY_REFINE < ThumbnailService.PRIORITY_PREFETCH)
+        assertTrue(ThumbnailService.PRIORITY_PREFETCH < ThumbnailService.PRIORITY_ANCHOR)
+
+        // Accurate frames always persist; coarse sync frames NEVER persist on refinement-capable devices
+        assertTrue(ThumbnailService.shouldPersistToDisk(isAccurate = true, allowAccurateRefinement = true))
+        assertFalse(ThumbnailService.shouldPersistToDisk(isAccurate = false, allowAccurateRefinement = true))
+        // On ultra-low devices where accurate refinement is disabled, sync frames may persist
+        assertTrue(ThumbnailService.shouldPersistToDisk(isAccurate = false, allowAccurateRefinement = false))
+    }
+
+    @Test
+    fun testStaticImageCanonicalBucketCollapsesAllTimestamps() {
+        assertEquals(0L, ThumbnailService.canonicalBucketUs("/storage/photo.jpg", 0L))
+        assertEquals(0L, ThumbnailService.canonicalBucketUs("/storage/photo.png", 4_500_000L))
+        assertEquals(0L, ThumbnailService.canonicalBucketUs("/storage/photo.WEBP", 12_750_000L))
+        assertEquals(4_500_000L, ThumbnailService.canonicalBucketUs("/storage/video.mp4", 4_750_000L))
+    }
 }

@@ -304,6 +304,7 @@ fun EditorBottomSheet(
     scrollContent: Boolean = false,
     fitContent: Boolean = false,
     wrapContentHeight: Boolean = false,
+    allowBackgroundInteraction: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
@@ -403,16 +404,18 @@ fun EditorBottomSheet(
             .then(if (applyImePadding) Modifier.imePadding() else Modifier),
         contentAlignment = Alignment.BottomCenter
     ) {
-        // Dismiss scrim above the sheet
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (scrimColor != Color.Transparent) Modifier.background(scrimColor) else Modifier)
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-        )
+        // Dismiss scrim above the sheet (omitted when preview above sheet must remain interactive)
+        if (!allowBackgroundInteraction) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (scrimColor != Color.Transparent) Modifier.background(scrimColor) else Modifier)
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) { onDismiss() }
+            )
+        }
 
         // Uniform bottom sheet panel
         Surface(

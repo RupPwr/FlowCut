@@ -284,10 +284,10 @@ object TimelineHitTester {
         val leftX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
         val rightX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
         val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
-        val effectiveHandleWidthPx = handleWidthDp * density
+        val effectiveHandleWidthPx = (if (isPip) 10f else handleWidthDp) * density
 
-        val outerSlopPx = if (isPip) 16f * density else 10f * density
-        val innerSlopPx = minOf((if (isPip) 12f else 4f) * density, (rightX - leftX) / 3f).coerceAtLeast(0f)
+        val outerSlopPx = 10f * density
+        val innerSlopPx = minOf(4f * density, (rightX - leftX) / 3f).coerceAtLeast(0f)
         val leftHitMin = leftX - effectiveHandleWidthPx - outerSlopPx
         val leftHitMax = leftX + innerSlopPx
         val rightHitMin = rightX - innerSlopPx
@@ -406,7 +406,8 @@ object TimelineHitTester {
         val leftX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
         val rightX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
         val kfX = zoomState.timeUsToX(item.startUs + keyframeHit.offsetUs, playheadUs, halfWidthPx, density)
-        val effectiveHandleWidthPx = handleWidthDp * density
+        val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
+        val effectiveHandleWidthPx = (if (isPip) 10f else handleWidthDp) * density
         val handleCenterX = when (overlayTrimEdge) {
             OverlayTrimEdge.LEFT -> leftX - (effectiveHandleWidthPx / 2f)
             OverlayTrimEdge.RIGHT -> rightX + (effectiveHandleWidthPx / 2f)

@@ -136,15 +136,37 @@ fun FlowCutProgressDialog(
         onDismissRequest = onDismissRequest,
         properties = properties
     ) {
+        val resolvedSubtitle = when {
+            !subtitle.isNullOrBlank() -> subtitle
+            clampedProgress != null -> "${(clampedProgress * 100f).toInt().coerceIn(0, 100)}%"
+            else -> null
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(FlowCutDialogTokens.Shape)
                 .background(FlowCutDialogTokens.ContainerColor, FlowCutDialogTokens.Shape)
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                .padding(horizontal = 24.dp, vertical = 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
+            Text(
+                text = title,
+                color = FlowCutDialogTokens.TitleColor,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            if (onCancel != null && !resolvedSubtitle.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = resolvedSubtitle,
+                    color = FlowCutDialogTokens.BodyColor,
+                    fontSize = 12.5.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+            }
+            Spacer(modifier = Modifier.height(16.dp))
             if (clampedProgress == null) {
                 CircularProgressIndicator(
                     color = colors.accent,
@@ -162,28 +184,17 @@ fun FlowCutProgressDialog(
                         .clip(FlowCutShapes.Control)
                 )
             }
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = title,
-                color = FlowCutDialogTokens.TitleColor,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            val resolvedSubtitle = when {
-                !subtitle.isNullOrBlank() -> subtitle
-                clampedProgress != null -> "${(clampedProgress * 100f).toInt().coerceIn(0, 100)}%"
-                else -> null
-            }
-            if (!resolvedSubtitle.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
+            if (onCancel == null && !resolvedSubtitle.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = resolvedSubtitle,
                     color = FlowCutDialogTokens.BodyColor,
-                    fontSize = 12.5.sp
+                    fontSize = 12.5.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
             }
             if (onCancel != null) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 TextButton(
                     onClick = onCancel,
                     shape = FlowCutShapes.Control

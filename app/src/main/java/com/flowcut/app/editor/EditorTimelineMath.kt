@@ -66,12 +66,17 @@ fun toCoreProject(
     }
     val coreTransitions = project.transitions.mapIndexed { idx, trans ->
         val eligible = isJunctionTransitionEligible(project.clips, idx)
-        if (!eligible || trans.type == TransitionType.NONE) {
+        if (!eligible || trans.type == TransitionType.NONE || trans.durationMs <= 0L) {
             com.flowcut.app.core.model.Transition(
                 type = com.flowcut.app.core.model.TransitionType.NONE,
                 durationMs = 0L
             )
         } else {
+            val clampedDur = TransitionConstraints.clampDurationMs(
+                trans.durationMs,
+                project.clips[idx].durationMs,
+                project.clips[idx + 1].durationMs
+            )
             com.flowcut.app.core.model.Transition(
                 type = when (trans.type) {
                     TransitionType.NONE -> com.flowcut.app.core.model.TransitionType.NONE
@@ -80,7 +85,7 @@ fun toCoreProject(
                     TransitionType.ZOOM -> com.flowcut.app.core.model.TransitionType.ZOOM
                     TransitionType.FADE -> com.flowcut.app.core.model.TransitionType.FADE
                 },
-                durationMs = trans.durationMs
+                durationMs = clampedDur
             )
         }
     }
@@ -227,7 +232,7 @@ fun sanitizeTransitionsForClipDurations(
                 changed = true
             }
         } else {
-            val maxAllowed = minOf(clips[j].durationMs, clips[j + 1].durationMs)
+            val maxAllowed = TransitionConstraints.maxDurationMs(clips[j].durationMs, clips[j + 1].durationMs)
             if (current.durationMs > maxAllowed) {
                 transitions[j] = current.copy(durationMs = maxAllowed)
                 changed = true
@@ -239,7 +244,7 @@ fun sanitizeTransitionsForClipDurations(
 
 /**
  * Enforces both the 1.40s minimum adjacent clip duration rule (clearing ineligible transitions
- * to NONE) and the transition duration invariant (`durationMs <= min(left, right) / 2`)
+ * to NONE) and the canonical transition duration invariant (`TransitionConstraints.maxDurationMs`)
  * across the inclusive junction range [startJunction..endJunction].
  */
 fun clampAdjacentTransitionDurations(
@@ -256,7 +261,7 @@ fun clampAdjacentTransitionDurations(
             transitions[j] = Transition(TransitionType.NONE, 0L)
             continue
         }
-        val maxAllowed = minOf(clips[j].durationMs, clips[j + 1].durationMs) / 2L
+        val maxAllowed = TransitionConstraints.maxDurationMs(clips[j].durationMs, clips[j + 1].durationMs)
         if (transitions[j].durationMs > maxAllowed) {
             transitions[j] = transitions[j].copy(durationMs = maxAllowed)
         }

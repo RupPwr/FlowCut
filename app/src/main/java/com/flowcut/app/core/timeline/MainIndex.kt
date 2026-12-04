@@ -9,18 +9,19 @@ import com.flowcut.app.core.time.usToMs
 class MainIndex(project: Project) {
     val n: Int = project.clips.size
     val durMs: LongArray = LongArray(n) { project.clips[it].durationMs }
+    val dMs: LongArray = LongArray(maxOf(0, n - 1)) { j ->
+        val raw = project.transitions[j]
+        if (raw.type != TransitionType.NONE && raw.durationMs > 0L && TransitionConstraints.isEligible(durMs[j], durMs[j + 1])) {
+            TransitionConstraints.clampDurationMs(raw.durationMs, durMs[j], durMs[j + 1])
+        } else {
+            0L
+        }
+    }
     val types: Array<TransitionType> = Array(maxOf(0, n - 1)) { j ->
-        if (TransitionConstraints.isEligible(durMs[j], durMs[j + 1])) {
+        if (dMs[j] > 0L) {
             project.transitions[j].type
         } else {
             TransitionType.NONE
-        }
-    }
-    val dMs: LongArray = LongArray(maxOf(0, n - 1)) { j ->
-        if (types[j] != TransitionType.NONE && TransitionConstraints.isEligible(durMs[j], durMs[j + 1])) {
-            project.transitions[j].durationMs
-        } else {
-            0L
         }
     }
     val startMs: LongArray = LongArray(n)

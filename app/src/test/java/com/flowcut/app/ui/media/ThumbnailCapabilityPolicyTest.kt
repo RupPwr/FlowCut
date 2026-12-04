@@ -194,6 +194,20 @@ class ThumbnailCapabilityPolicyTest {
             )
         )
 
+        // Live playback ALWAYS uses DISK_ONLY even on Flagship so PreviewRenderer + AudioEngine have zero HW decoder contention
+        assertEquals(
+            ThumbnailService.ThrottleMode.DISK_ONLY,
+            ThumbnailCapabilityPolicy.resolveThrottleMode(
+                isFlinging = false,
+                isScrubbing = false,
+                isPlaying = true,
+                scrollSpeedPxPerSec = 0f,
+                backgroundWorkDeferred = false,
+                profile = flagshipProfile
+            )
+        )
+        assertFalse(flagshipProfile.allowLiveSingleLaneWhilePlaying)
+
         // Settled idle state uses FULL
         assertEquals(
             ThumbnailService.ThrottleMode.FULL,

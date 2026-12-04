@@ -794,8 +794,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (uv - 0.5) * uCropA + 0.5;
             vec2 fgCoord = (uFgNormMatA * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
-            if (feather < 0.0005) feather = 0.0005;
+            // Deterministic texel feather avoids 2x2 quad fwidth() derivative spikes across Slide seams
+            float feather = max(max(uTexelSize.x, uTexelSize.y) * 1.5, 0.0005);
             float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
@@ -848,8 +848,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (uv - 0.5) * uCropB + 0.5;
             vec2 fgCoord = (uFgNormMatB * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
-            if (feather < 0.0005) feather = 0.0005;
+            // Deterministic texel feather avoids 2x2 quad fwidth() derivative spikes across Slide seams
+            float feather = max(max(uTexelSize.x, uTexelSize.y) * 1.5, 0.0005);
             float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityB, 0.0, 1.0);
 
@@ -1480,6 +1480,20 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         }
     }
 
+    fun isTransitionProgramReady(): Boolean = transitionUniforms.programId != 0
+
+    /**
+     * Proactively compiles or loads the transition shader program on the GL thread
+     * before playback enters a transition, eliminating first-transition compile freezes.
+     */
+    fun prewarmTransitionProgram() {
+        if (transitionUniforms.programId != 0) return
+        tryPreloadTransitionProgramFromDisk()
+        if (transitionUniforms.programId == 0) {
+            getOrCompileTransitionProgram(forceCompile = true)
+        }
+    }
+
     fun getOrCompileTransitionProgram(forceCompile: Boolean = false): Int {
         if (transitionUniforms.programId != 0) return transitionUniforms.programId
         if (!forceCompile && lazyCompileBudgetRemaining <= 0) return baseUniforms.programId
@@ -1624,7 +1638,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         val isRealTransition = (spec.transitionType > 0 || spec.type != TransitionType.NONE)
 
         if (isRealTransition) {
-            val prog = getOrCompileTransitionProgram()
+            // Never skip transition shader compilation on an active transition frame;
+            // falling back to baseUniforms would flash a 1-frame hard cut.
+            val prog = getOrCompileTransitionProgram(forceCompile = true)
             if (prog == transitionUniforms.programId && prog != 0) {
                 drawTransition(spec)
                 return

@@ -256,7 +256,7 @@ object ThumbnailCapabilityPolicy {
                 accurateCooldownMs = 15_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = true,
-                allowLiveSingleLaneWhilePlaying = safeCodecHeadroom >= 4,
+                allowLiveSingleLaneWhilePlaying = false,
                 slowScrubMaxPxPerSec = 1_150f,
                 idleRetrieverReleaseMs = 3_500L,
                 maxAnchorsPerClip = 24,
@@ -287,7 +287,7 @@ object ThumbnailCapabilityPolicy {
                 accurateCooldownMs = 12_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = true,
-                allowLiveSingleLaneWhilePlaying = true,
+                allowLiveSingleLaneWhilePlaying = false,
                 slowScrubMaxPxPerSec = 1_450f,
                 idleRetrieverReleaseMs = 4_000L,
                 maxAnchorsPerClip = 28,
@@ -369,14 +369,9 @@ object ThumbnailCapabilityPolicy {
             }
         }
         if (isPlaying) {
-            return if (profile.allowLiveSingleLaneWhilePlaying &&
-                profile.governorLevel == Level.FULL &&
-                !backgroundWorkDeferred
-            ) {
-                ThumbnailService.ThrottleMode.SINGLE_LANE
-            } else {
-                ThumbnailService.ThrottleMode.DISK_ONLY
-            }
+            // Never contend with PreviewRenderer + AudioEngine hardware codecs during live playback;
+            // RAM + disk cache tiles still stream live with <1ms reads.
+            return ThumbnailService.ThrottleMode.DISK_ONLY
         }
         if (backgroundWorkDeferred) {
             return ThumbnailService.ThrottleMode.DISK_ONLY

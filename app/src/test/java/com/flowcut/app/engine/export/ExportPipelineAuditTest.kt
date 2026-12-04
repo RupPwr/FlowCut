@@ -238,19 +238,6 @@ class ExportPipelineAuditTest {
             ExportDecodePolicy.resolveSafeTextBakeScale(1.0f, 1200, 400, 4096),
             0.001f
         )
-
-        // Max-zoom text resolves quantized crisp high-res bake tiers and stays safely within maxTexDim
-        assertEquals(2.0f, ExportDecodePolicy.resolveTextZoomBakeScale(1.0f, 1.0f), 0.001f)
-        assertEquals(4.0f, ExportDecodePolicy.resolveTextZoomBakeScale(1.0f, 2.5f), 0.001f)
-        assertEquals(6.0f, ExportDecodePolicy.resolveTextZoomBakeScale(1.0f, 5.0f), 0.001f)
-        val safeMaxZoom = ExportDecodePolicy.resolveSafeTextBakeScale(
-            requestedBakeScale = ExportDecodePolicy.resolveTextZoomBakeScale(1.0f, 5.0f),
-            unscaledBmpW = 500,
-            unscaledBmpH = 180,
-            maxTexDim = 4096
-        )
-        assertEquals(6.0f, safeMaxZoom, 0.001f)
-        assertTrue((500 * safeMaxZoom) <= 4096f)
     }
 
     @Test

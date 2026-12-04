@@ -1146,9 +1146,10 @@ class ExportEngine(private val context: Context) {
                 } else {
                     res.tUs
                 }
+                val activeFilterClipIndex = if (isTransition && res.easedP >= 0.5f) res.clipBIndex else res.clipAIndex
                 val resolvedFilter = PreviewRenderer.resolveFilterAndEffectState(
-                    clip = clipA,
-                    liveOverride = cachedFilterOverrides[res.clipAIndex],
+                    clip = projectClips[activeFilterClipIndex],
+                    liveOverride = cachedFilterOverrides[activeFilterClipIndex],
                     plan = exportPlan,
                     tUs = planResolveUs,
                     activeLayerSet = activeLayerSet
@@ -1160,14 +1161,10 @@ class ExportEngine(private val context: Context) {
                 drawSpec.effectIntensity = resolvedFilter.effectIntensity
                 drawSpec.timeSec = timeSec
 
-                // Match PreviewRenderer exactly: disable scissor whenever bgMode auto-fills blur/color/gradient
-                val needsScissor = if (isTransition) {
-                    (bgModeA == 0 && bgModeB == 0) &&
-                        PreviewRenderer.computeScissorRect(width, height, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
-                } else {
-                    (bgModeA == 0) &&
-                        PreviewRenderer.computeScissorRect(width, height, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
-                }
+                // Match PreviewRenderer exactly: never scissor during active transitions (Clip B may have
+                // different dimensions/transforms, and Slide/Zoom animate across the full canvas).
+                val needsScissor = !isTransition && (bgModeA == 0) &&
+                    PreviewRenderer.computeScissorRect(width, height, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
                 if (needsScissor) {
                     GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
                     GLES30.glScissor(scissorRect[0], scissorRect[1], scissorRect[2], scissorRect[3])

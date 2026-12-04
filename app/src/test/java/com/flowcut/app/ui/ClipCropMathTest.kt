@@ -279,5 +279,126 @@ class ClipCropMathTest {
             )
         )
     }
+
+    @Test
+    fun previewVideoQuad_fitsClipInsideCanvasAndRoundTripsRotatedFlippedCoords() {
+        // At 0°, a 16:9 clip inside a 16:9 canvas (1080 x 607.5) fills the canvas edge-to-edge
+        val unrotated = ClipCropMath.computePreviewVideoQuad(
+            containerWidthPx = 1080f,
+            containerHeightPx = 1080f,
+            targetCanvasAspect = 16f / 9f,
+            clipDisplayWidth = 1920,
+            clipDisplayHeight = 1080,
+            rotationDeg = 0f,
+            isFlippedH = false
+        )
+        assertTrue(unrotated.isValid)
+        assertEquals(540f, unrotated.centerX, 0.01f)
+        assertEquals(540f, unrotated.centerY, 0.01f)
+        assertEquals(1080f, unrotated.width, 0.5f)
+        assertEquals(607.5f, unrotated.height, 0.5f)
+
+        // At 35° rotation, PreviewRenderer shrinks the quad so all 4 rotated corners stay within canvas bounds
+        val rotated = ClipCropMath.computePreviewVideoQuad(
+            containerWidthPx = 1080f,
+            containerHeightPx = 1080f,
+            targetCanvasAspect = 16f / 9f,
+            clipDisplayWidth = 1920,
+            clipDisplayHeight = 1080,
+            rotationDeg = 35f,
+            isFlippedH = true
+        )
+        assertTrue(rotated.isValid)
+        assertTrue(rotated.width < unrotated.width)
+        val canvasTop = 540f - 607.5f * 0.5f
+        val canvasBottom = 540f + 607.5f * 0.5f
+        for ((cx, cy) in listOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)) {
+            val (sx, sy) = ClipCropMath.normToScreen(cx, cy, rotated)
+            assertTrue("Corner X=$sx inside [0, 1080]", sx in -0.5f..1080.5f)
+            assertTrue("Corner Y=$sy inside [$canvasTop, $canvasBottom]", sy in (canvasTop - 0.5f)..(canvasBottom + 0.5f))
+        }
+
+        val testPoints = listOf(0f to 0f, 1f to 0f, 0.25f to 0.75f, 0.8f to 0.3f, 0.5f to 0.5f)
+        for (angle in listOf(0f, 35f, -90f, 180f)) {
+            for (flipped in listOf(false, true)) {
+                val q = ClipCropMath.computePreviewVideoQuad(
+                    containerWidthPx = 1080f,
+                    containerHeightPx = 1080f,
+                    targetCanvasAspect = 16f / 9f,
+                    clipDisplayWidth = 1920,
+                    clipDisplayHeight = 1080,
+                    rotationDeg = angle,
+                    isFlippedH = flipped
+                )
+                for ((nx, ny) in testPoints) {
+                    val (sx, sy) = ClipCropMath.normToScreen(nx, ny, q)
+                    val (rx, ry) = ClipCropMath.screenToNorm(sx, sy, q)
+                    assertEquals("Round-trip X for angle=$angle flipped=$flipped", nx, rx, 0.001f)
+                    assertEquals("Round-trip Y for angle=$angle flipped=$flipped", ny, ry, 0.001f)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun previewCropHitTestAndPinchResize_handleCornersEdgesInteriorAndBounds() {
+        val quad = ClipCropMath.computePreviewVideoQuad(
+            containerWidthPx = 1000f,
+            containerHeightPx = 1000f,
+            targetCanvasAspect = 1f,
+            clipDisplayWidth = 1000,
+            clipDisplayHeight = 1000,
+            rotationDeg = 20f,
+            isFlippedH = false
+        )
+        val rect = ClipCropMath.CustomCropRect(0.2f, 0.25f, 0.8f, 0.75f)
+
+        val (tlX, tlY) = ClipCropMath.normToScreen(rect.left, rect.top, quad)
+        assertEquals(
+            ClipCropMath.CustomCropHandle.TOP_LEFT,
+            ClipCropMath.hitTestPreviewCropHandlePx(tlX + 4f, tlY - 4f, rect, quad, 32f, 20f)
+        )
+
+        val (rightMidX, rightMidY) = ClipCropMath.normToScreen(rect.right, 0.5f, quad)
+        assertEquals(
+            ClipCropMath.CustomCropHandle.RIGHT,
+            ClipCropMath.hitTestPreviewCropHandlePx(rightMidX, rightMidY, rect, quad, 32f, 20f)
+        )
+
+        val (centerX, centerY) = ClipCropMath.normToScreen(0.5f, 0.5f, quad)
+        assertEquals(
+            ClipCropMath.CustomCropHandle.MOVE,
+            ClipCropMath.hitTestPreviewCropHandlePx(centerX, centerY, rect, quad, 32f, 20f)
+        )
+
+        // Screen delta maps cleanly into normalized video delta when horizontally flipped
+        val flippedQuad = ClipCropMath.computePreviewVideoQuad(
+            containerWidthPx = 1000f,
+            containerHeightPx = 1000f,
+            targetCanvasAspect = 1f,
+            clipDisplayWidth = 1000,
+            clipDisplayHeight = 1000,
+            rotationDeg = 0f,
+            isFlippedH = true
+        )
+        val (dx, dy) = ClipCropMath.screenDeltaToNormDelta(100f, 50f, flippedQuad)
+        assertEquals(-0.1f, dx, 0.001f)
+        assertEquals(0.05f, dy, 0.001f)
+
+        // Pinch shrinks/expands around center while respecting [0, 1] and MIN_CUSTOM_CROP_SPAN
+        val shrunk = ClipCropMath.pinchCustomCropRect(rect, scaleFactor = 0.5f, deltaNormX = 0f, deltaNormY = 0f)
+        assertEquals(0.3f, shrunk.width, 0.001f)
+        assertEquals(0.25f, shrunk.height, 0.001f)
+
+        val tiny = ClipCropMath.pinchCustomCropRect(rect, scaleFactor = 0.05f, deltaNormX = 0f, deltaNormY = 0f)
+        assertTrue(tiny.width >= ClipCropMath.MIN_CUSTOM_CROP_SPAN - 0.0001f)
+        assertTrue(tiny.height >= ClipCropMath.MIN_CUSTOM_CROP_SPAN - 0.0001f)
+
+        val expanded = ClipCropMath.pinchCustomCropRect(rect, scaleFactor = 5f, deltaNormX = 0.4f, deltaNormY = -0.3f)
+        assertEquals(0f, expanded.left, 0.0001f)
+        assertEquals(0f, expanded.top, 0.0001f)
+        assertEquals(1f, expanded.right, 0.0001f)
+        assertEquals(1f, expanded.bottom, 0.0001f)
+    }
 }
 

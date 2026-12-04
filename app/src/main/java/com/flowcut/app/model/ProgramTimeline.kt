@@ -64,9 +64,10 @@ class ProgramTimeline(
 
     val d: LongArray = LongArray(maxOf(0, n - 1)) {
         if (transitions[it].type != TransitionType.NONE &&
+            transitions[it].durationMs > 0L &&
             TransitionConstraints.isEligible(dur[it], dur[it + 1])
         ) {
-            transitions[it].durationMs
+            TransitionConstraints.clampDurationMs(transitions[it].durationMs, dur[it], dur[it + 1])
         } else {
             0L
         }
@@ -178,14 +179,7 @@ class ProgramTimeline(
 
     fun maxDuration(j: Int): Long {
         if (!isTransitionEligible(j)) return 0L
-        val dInJ = if (j == 0) 0L else d[j - 1]
-        val dOutJ1 = if (j + 1 == n - 1) 0L else d[j + 1]
-        val limit1 = 2000L
-        val limit2 = dur[j] - dInJ - 200L
-        val limit3 = dur[j + 1] - dOutJ1 - 200L
-        val maxMs = minOf(limit1, limit2, limit3)
-        if (maxMs < 0L) return 0L
-        return (maxMs / 100L) * 100L
+        return TransitionConstraints.maxDurationMs(dur[j], dur[j + 1])
     }
 
     fun getClipLayout(k: Int): ClipLayoutInfo {
@@ -199,13 +193,13 @@ class ProgramTimeline(
     fun getJunctionLayout(j: Int): JunctionLayoutInfo {
         val centerX = (start[j + 1] + d[j] / 2f) / 1000f * DP_PER_SECOND
         val bandWidth = d[j] / 1000f * DP_PER_SECOND
-        val eligible = isTransitionEligible(j)
+        val clampedDurationMs = d[j]
         return JunctionLayoutInfo(
             index = j,
             centerX = centerX,
             bandWidth = bandWidth,
-            type = if (eligible) transitions[j].type else TransitionType.NONE,
-            durationMs = if (eligible) transitions[j].durationMs else 0L
+            type = if (clampedDurationMs > 0L) transitions[j].type else TransitionType.NONE,
+            durationMs = clampedDurationMs
         )
     }
 
