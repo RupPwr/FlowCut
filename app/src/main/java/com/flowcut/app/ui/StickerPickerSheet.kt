@@ -44,7 +44,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,8 +61,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private val customStickerThumbCache = LruCache<String, ImageBitmap>(24)
 
 /**
  * Full Control-Bar-extended Sticker Tool BottomSheet starting right below the Video Preview.
@@ -375,6 +377,7 @@ fun StickerPickerSheet(
                             onClick = {
                                 if (isManageMode) {
                                     if (isItemSelected) selectedSticker = null
+                                    customStickerThumbCache.remove(path)
                                     onDeleteCustomImageSticker(path)
                                 } else if (isItemSelected) {
                                     applySelected(itemSelection)
@@ -384,6 +387,7 @@ fun StickerPickerSheet(
                             },
                             onDeleteClick = {
                                 if (isItemSelected) selectedSticker = null
+                                customStickerThumbCache.remove(path)
                                 onDeleteCustomImageSticker(path)
                             }
                         )
@@ -554,9 +558,16 @@ private fun CustomImageStickerTile(
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
-    val thumbnail by produceState<ImageBitmap?>(initialValue = null, key1 = filePath) {
-        value = withContext(Dispatchers.IO) {
-            CustomStickerStorage.decodeStickerThumbnailBitmap(filePath, maxDimPx = 192)?.asImageBitmap()
+    var thumbnail by remember(filePath) { mutableStateOf(customStickerThumbCache.get(filePath)) }
+    LaunchedEffect(filePath) {
+        if (thumbnail == null) {
+            val decoded = withContext(Dispatchers.IO) {
+                CustomStickerStorage.decodeStickerThumbnailBitmap(filePath, maxDimPx = 192)?.asImageBitmap()
+            }
+            if (decoded != null) {
+                customStickerThumbCache.put(filePath, decoded)
+                thumbnail = decoded
+            }
         }
     }
 
@@ -694,7 +705,9 @@ private fun AddKeyboardEmojiDialog(
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Throwable) {}
     }
 
     val isValid = StickerCatalogLogic.sanitizeKeyboardEmojiInput(emojiInput).isNotEmpty()

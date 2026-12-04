@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -358,6 +359,14 @@ internal fun AudioSoundsSheet(
                                                     }
                                                     try { player.release() } catch (_: Throwable) {}
                                                 }
+                                                mp.setOnErrorListener { player, _, _ ->
+                                                    if (previewPlayer === player) {
+                                                        previewPlayer = null
+                                                        previewingId = null
+                                                    }
+                                                    try { player.release() } catch (_: Throwable) {}
+                                                    true
+                                                }
                                                 mp.start()
                                                 previewPlayer = mp
                                             } catch (_: Throwable) {
@@ -566,6 +575,14 @@ internal fun AudioEffectsSheet(
                                                             }
                                                             try { player.release() } catch (_: Throwable) {}
                                                         }
+                                                        mp.setOnErrorListener { player, _, _ ->
+                                                            if (previewPlayer === player) {
+                                                                previewPlayer = null
+                                                                previewingId = null
+                                                            }
+                                                            try { player.release() } catch (_: Throwable) {}
+                                                            true
+                                                        }
                                                         mp.start()
                                                         previewPlayer = mp
                                                     } catch (_: Throwable) {
@@ -624,9 +641,9 @@ internal fun AudioVoiceRecordSheet(
 
     LaunchedEffect(isRecording) {
         if (isRecording) {
-            val start = System.currentTimeMillis()
+            val start = SystemClock.elapsedRealtime()
             while (isRecording) {
-                elapsedMs = System.currentTimeMillis() - start
+                elapsedMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
                 delay(50L)
             }
         }
@@ -690,12 +707,7 @@ internal fun AudioVoiceRecordSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = {
-            if (isRecording) {
-                try { activeRecorder?.stop() } catch (_: Exception) {}
-                try { activeRecorder?.release() } catch (_: Exception) {}
-                activeRecorder = null
-                recordFile?.delete()
-            }
+            abortActiveRecording(deleteFile = true)
             onDismiss()
         },
         scrimColor = Color.Black.copy(alpha = 0.45f)
@@ -719,12 +731,7 @@ internal fun AudioVoiceRecordSheet(
                         fontWeight = FontWeight.Bold
                     )
                     IconButton(onClick = {
-                        if (isRecording) {
-                            try { activeRecorder?.stop() } catch (_: Exception) {}
-                            try { activeRecorder?.release() } catch (_: Exception) {}
-                            activeRecorder = null
-                            recordFile?.delete()
-                        }
+                        abortActiveRecording(deleteFile = true)
                         onDismiss()
                     }) {
                         Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)

@@ -1686,8 +1686,8 @@ fun EditorScreen(
 
                     // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop tool is open)
                     if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible) {
-                        val activeClipId = resolvedViewModel?.uiState?.value?.project?.clips?.getOrNull(selectedClipIndex)?.id
-                        val activeClip = resolvedViewModel?.uiState?.value?.project?.clips?.getOrNull(selectedClipIndex)
+                        val activeClip = vmUiState?.project?.clips?.getOrNull(selectedClipIndex)
+                        val activeClipId = activeClip?.id
                         if (activeClipId != null) {
                             PreviewClipTransformOverlay(
                                 activeClipId = activeClipId,
@@ -3510,12 +3510,13 @@ private fun ExportConfigSheetHost(
 ) {
     if (!exportSheetVisible) return
 
-    val res = resolvedViewModel?.uiState?.value?.exportResolution ?: 1080
-    val fps = resolvedViewModel?.uiState?.value?.exportFps ?: 30
-    val bitrateBps = resolvedViewModel?.uiState?.value?.exportBitrateBps ?: 14_000_000
-    val ratioMode = resolvedViewModel?.uiState?.value?.aspectRatioMode ?: AspectRatioMode.RATIO_9_16
+    val uiState = resolvedViewModel?.uiState?.collectAsState()?.value
+    val res = uiState?.exportResolution ?: 1080
+    val fps = uiState?.exportFps ?: 30
+    val bitrateBps = uiState?.exportBitrateBps ?: 14_000_000
+    val ratioMode = uiState?.aspectRatioMode ?: AspectRatioMode.RATIO_9_16
     val exportAspect = if (ratioMode == AspectRatioMode.ORIGINAL) {
-        val clip0 = resolvedViewModel?.uiState?.value?.project?.clips?.firstOrNull()
+        val clip0 = uiState?.project?.clips?.firstOrNull()
         if (clip0 != null) {
             val rot = clip0.rotation
             val dispW = if (rot == 90 || rot == 270) clip0.height else clip0.width
@@ -4887,8 +4888,9 @@ private fun TransitionSheetHost(
         }
         return
     }
+    val uiState = resolvedViewModel?.uiState?.collectAsState()?.value
     val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
-    val existingDur = resolvedViewModel?.uiState?.value?.project?.transitions?.getOrNull(j)?.durationMs
+    val existingDur = uiState?.project?.transitions?.getOrNull(j)?.durationMs
     val initialDur = if (initialMode <= 0 || existingDur == null || existingDur <= 0L) {
         defaultDur
     } else {

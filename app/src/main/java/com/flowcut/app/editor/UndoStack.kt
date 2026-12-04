@@ -70,7 +70,12 @@ data class EditorUndoSnapshot(
         transforms = transforms.mapValuesTo(HashMap(transforms.size)) { (_, v) -> v.copy() },
         colorAdjusts = HashMap(colorAdjusts),
         backgrounds = HashMap(backgrounds),
-        layerItems = ArrayList(layerItems),
+        layerItems = layerItems.mapTo(ArrayList(layerItems.size)) { item ->
+            item.copy(
+                transform = item.transform.copy(),
+                keyframes = ArrayList(item.keyframes)
+            )
+        },
         aspectRatioMode = aspectRatioMode,
         junctionTransitionModes = HashMap(junctionTransitionModes)
     )

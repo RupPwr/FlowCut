@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -66,8 +67,11 @@ fun OpacitySheet(
     val colors = FlowCutTheme.colors
 
     val currentSnapshot = snapshotHolder.current
-    val clip = currentSnapshot.project.clips.getOrNull(clipIndex) ?: run {
-        onDismiss()
+    val clip = currentSnapshot.project.clips.getOrNull(clipIndex)
+    if (clip == null) {
+        LaunchedEffect(clipIndex) {
+            onDismiss()
+        }
         return
     }
 

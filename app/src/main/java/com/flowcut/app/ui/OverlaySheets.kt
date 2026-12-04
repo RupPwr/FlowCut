@@ -229,7 +229,9 @@ fun TextEditorSheet(
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Throwable) {}
     }
 
     LaunchedEffect(textFieldValue.text, textLayoutResult) {
@@ -353,7 +355,9 @@ fun TextEditorSheet(
                                 interactionSource = containerInteractionSource,
                                 indication = null
                             ) {
-                                focusRequester.requestFocus()
+                                try {
+                                    focusRequester.requestFocus()
+                                } catch (_: Throwable) {}
                                 keyboardController?.show()
                             }
                             .padding(
@@ -1741,8 +1745,11 @@ fun FilterSheet(
     modifier: Modifier = Modifier
 ) {
     val currentSnapshot = snapshotHolder.current
-    val clip = currentSnapshot.project.clips.getOrNull(targetClipIndex) ?: run {
-        onDismiss()
+    val clip = currentSnapshot.project.clips.getOrNull(targetClipIndex)
+    if (clip == null) {
+        LaunchedEffect(targetClipIndex) {
+            onDismiss()
+        }
         return
     }
 
@@ -1909,8 +1916,11 @@ fun EffectSheet(
     modifier: Modifier = Modifier
 ) {
     val currentSnapshot = snapshotHolder.current
-    val clip = currentSnapshot.project.clips.getOrNull(targetClipIndex) ?: run {
-        onDismiss()
+    val clip = currentSnapshot.project.clips.getOrNull(targetClipIndex)
+    if (clip == null) {
+        LaunchedEffect(targetClipIndex) {
+            onDismiss()
+        }
         return
     }
 

@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,8 +97,11 @@ fun SpeedSheetUi(
 
     val legacyClip = initialProject.clips.getOrNull(clipIndex)
     val coreClip = if (legacyClip == null) snapshotHolder.current.project.clips.getOrNull(clipIndex) else null
-    val clipId = legacyClip?.id ?: coreClip?.id ?: run {
-        onDismiss()
+    val clipId = legacyClip?.id ?: coreClip?.id
+    if (clipId == null) {
+        LaunchedEffect(clipIndex) {
+            onDismiss()
+        }
         return
     }
     val initialClipDurationMs = legacyClip?.durationMs ?: coreClip?.durationMs ?: 0L

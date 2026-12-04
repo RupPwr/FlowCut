@@ -6,7 +6,12 @@ import com.flowcut.app.audio.WaveformData
 import com.flowcut.app.audio.WaveformService
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.core.timeline.TimelineSnapshot
+import com.flowcut.app.editor.CaptionParser
+import com.flowcut.app.editor.EditorUndoHistory
+import com.flowcut.app.editor.EditorUndoSnapshot
+import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.OutCodec
@@ -20,6 +25,7 @@ import com.flowcut.app.storage.FullProjectDraft
 import com.flowcut.app.storage.OverlayItemDraft
 import com.flowcut.app.storage.ProjectStore
 import com.flowcut.app.storage.StillClipGenerator
+import com.flowcut.app.ui.StickerCatalogLogic
 import com.flowcut.app.ui.media.PipThumbLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -310,5 +316,71 @@ class StabilityAuditRegressionTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun undoHistory_deepCopiesMutableOverlayTransformAcrossSnapshots() {
+        val history = EditorUndoHistory(maxCapacity = 10)
+        val liveTransform = ClipTransform(rotationDeg = 0f, scale = 1.0f, panX = 0.1f, panY = -0.2f)
+        val overlay = OverlayItem(
+            id = "ov_1",
+            type = LayerType.TEXT,
+            startUs = 0L,
+            endUs = 2_000_000L,
+            laneIndex = 0,
+            zIndex = 1,
+            text = "Hello",
+            transform = liveTransform
+        )
+        val initialSnapshot = EditorUndoSnapshot(
+            project = Project(clips = emptyList(), transitions = emptyList()),
+            layerItems = listOf(overlay)
+        )
+        history.push(initialSnapshot)
+
+        // Mutate the live ClipTransform in-place (simulating drag/pinch gesture updates)
+        liveTransform.scale = 2.5f
+        liveTransform.panX = 0.75f
+        liveTransform.rotationDeg = 45f
+
+        val currentSnapshot = EditorUndoSnapshot(
+            project = Project(clips = emptyList(), transitions = emptyList()),
+            layerItems = listOf(overlay)
+        )
+        val restored = history.undo(currentSnapshot)
+        assertNotNull(restored)
+        val restoredTransform = restored!!.layerItems.first().transform
+        assertEquals(1.0f, restoredTransform.scale, 1e-6f)
+        assertEquals(0.1f, restoredTransform.panX, 1e-6f)
+        assertEquals(0f, restoredTransform.rotationDeg, 1e-6f)
+    }
+
+    @Test
+    fun captionParser_handlesUtf8BomAndMissingBlankLinesBetweenSrtCues() {
+        val srtWithBom = "\uFEFF00:00:01,000 --> 00:00:02,500\nFirst cue\n2\n00:00:03,000 --> 00:00:04,500\nSecond cue"
+        assertTrue("UTF-8 BOM SRT must be detected as timestamped", CaptionParser.containsSrtTimestamps(srtWithBom))
+
+        val cues = CaptionParser.parseInputToTimedCues(srtWithBom, startUs = 0L, endUs = 10_000_000L)
+        assertEquals(2, cues.size)
+        assertEquals("First cue", cues[0].text)
+        assertEquals(1_000_000L, cues[0].startUs)
+        assertEquals(2_500_000L, cues[0].endUs)
+        assertEquals("Second cue", cues[1].text)
+        assertEquals(3_000_000L, cues[1].startUs)
+        assertEquals(4_500_000L, cues[1].endUs)
+    }
+
+    @Test
+    fun stickerCatalog_sanitizeKeyboardEmojiInputNeverSplitsUtf16SurrogatePairs() {
+        // 1 ASCII char + 10 surrogate-pair emojis (21 UTF-16 code units > MAX_CUSTOM_EMOJI_CHARS=16)
+        // Cutting at index 16 lands right between the high & low surrogate of the 8th emoji!
+        val input = "A" + "\uD83D\uDE00".repeat(10)
+        val sanitized = StickerCatalogLogic.sanitizeKeyboardEmojiInput(input)
+        assertTrue(sanitized.length <= StickerCatalogLogic.MAX_CUSTOM_EMOJI_CHARS)
+        assertFalse(
+            "Sanitized emoji string must never end with an orphaned high surrogate",
+            Character.isHighSurrogate(sanitized.last())
+        )
+        assertEquals("A" + "\uD83D\uDE00".repeat(7), sanitized)
     }
 }

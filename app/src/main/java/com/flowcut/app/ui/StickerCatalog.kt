@@ -8,6 +8,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 /**
  * Standard Sticker & Keyboard Emoji categories matching Gboard's full category layout.
@@ -376,11 +377,13 @@ object StickerCatalogLogic {
     fun sanitizeKeyboardEmojiInput(rawInput: String): String {
         val trimmed = rawInput.trim().replace("\n", "").replace("\r", "")
         if (trimmed.isEmpty()) return ""
-        return if (trimmed.length > MAX_CUSTOM_EMOJI_CHARS) {
-            trimmed.substring(0, MAX_CUSTOM_EMOJI_CHARS)
-        } else {
-            trimmed
+        if (trimmed.length <= MAX_CUSTOM_EMOJI_CHARS) return trimmed
+        var cut = MAX_CUSTOM_EMOJI_CHARS
+        // Avoid splitting a UTF-16 surrogate pair in half (which produces an invalid orphaned high surrogate)
+        if (cut > 0 && Character.isHighSurrogate(trimmed[cut - 1])) {
+            cut--
         }
+        return trimmed.substring(0, cut)
     }
 
     fun addCustomEmoji(
@@ -446,18 +449,28 @@ object CustomStickerStorage {
     }
 
     fun importImageSticker(context: Context, uri: Uri): String? {
+        var outFile: File? = null
         return try {
             val mime = context.contentResolver.getType(uri)
             val ext = StickerCatalogLogic.detectImageExtension(mime, uri.path)
             val dir = stickersDir(context)
-            val outFile = File(dir, "sticker_${System.currentTimeMillis()}$ext")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                outFile.outputStream().use { output ->
+            val unique = UUID.randomUUID().toString().substring(0, 8)
+            val target = File(dir, "sticker_${System.currentTimeMillis()}_$unique$ext")
+            outFile = target
+            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
                     input.copyTo(output)
                 }
+                true
+            } ?: false
+            if (copied && target.exists() && target.length() > 0L) {
+                target.absolutePath
+            } else {
+                runCatching { target.delete() }
+                null
             }
-            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else null
         } catch (_: Throwable) {
+            runCatching { outFile?.delete() }
             null
         }
     }
@@ -545,6 +558,14 @@ object CustomStickerStorage {
                 ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                 ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                 ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
             }
             if (!matrix.isIdentity) {
                 val oriented = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)

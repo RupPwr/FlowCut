@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,8 +109,11 @@ fun BackgroundSheet(
     val hapticFeedback = LocalHapticFeedback.current
 
     val currentSnapshot = snapshotHolder.current
-    val clip = currentSnapshot.project.clips.getOrNull(clipIndex) ?: run {
-        onDismiss()
+    val clip = currentSnapshot.project.clips.getOrNull(clipIndex)
+    if (clip == null) {
+        LaunchedEffect(clipIndex) {
+            onDismiss()
+        }
         return
     }
 

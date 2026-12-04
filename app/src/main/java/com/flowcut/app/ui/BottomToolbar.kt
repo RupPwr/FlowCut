@@ -1124,12 +1124,12 @@ private fun PipToolbarContent(
     val itemToolsEnabled = isPipItemSelected
     val volumeSpeedEnabled = isPipItemSelected && isPipVideo
     val splitEnabled = isPipItemSelected && canSplitPip
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
                 // 1. Left ⌄ collapse chevron (returns to S0_NONE)
                 Box(
                     modifier = Modifier
@@ -1505,12 +1505,12 @@ private fun SelectedOverlayToolbar(
     onDeleteClipClick: (() -> Unit)?
 ) {
     val colors = FlowCutTheme.colors
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
                 // 1. Back / Dismiss button on the far left
                 Box(
                     modifier = Modifier

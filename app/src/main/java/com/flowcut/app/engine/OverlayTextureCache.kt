@@ -339,7 +339,7 @@ class OverlayTextureCache(
                 .setAlignment(alignment)
                 .setLineSpacing(0f, lineSpacingMultiplier)
                 .setIncludePad(true)
-                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
 
@@ -610,7 +610,7 @@ class OverlayTextureCache(
                 .setAlignment(alignment)
                 .setLineSpacing(0f, lineSpacingMultiplier)
                 .setIncludePad(true)
-                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
 
@@ -634,7 +634,7 @@ class OverlayTextureCache(
                 .setAlignment(alignment)
                 .setLineSpacing(0f, lineSpacingMultiplier)
                 .setIncludePad(true)
-                .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
 

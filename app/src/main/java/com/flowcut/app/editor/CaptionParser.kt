@@ -33,12 +33,16 @@ object CaptionParser {
     private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
     private val SENTENCE_SPLIT_REGEX = Regex("""(?<=[.!?।])\s+""")
 
+    private fun stripLeadingBom(text: String): String =
+        if (text.startsWith('\uFEFF')) text.substring(1) else text
+
     /**
      * Returns true if the text looks like an SRT or WebVTT file containing timestamp arrow lines.
      */
     fun containsSrtTimestamps(input: String): Boolean {
-        if (input.isBlank()) return false
-        return input.lineSequence().any { TIMING_LINE_REGEX.matches(it) }
+        val normalized = stripLeadingBom(input)
+        if (normalized.isBlank()) return false
+        return normalized.lineSequence().any { TIMING_LINE_REGEX.matches(it) }
     }
 
     /**
@@ -50,8 +54,9 @@ object CaptionParser {
         offsetUs: Long = 0L,
         minDurationUs: Long = DEFAULT_MIN_CUE_DURATION_US
     ): List<CaptionCue> {
-        if (input.isBlank()) return emptyList()
-        val lines = input.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+        val normalized = stripLeadingBom(input)
+        if (normalized.isBlank()) return emptyList()
+        val lines = normalized.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         val cues = ArrayList<CaptionCue>()
         var i = 0
         while (i < lines.size) {
@@ -82,6 +87,13 @@ object CaptionParser {
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) break
                 if (TIMING_LINE_REGEX.matches(trimmed)) break
+                // If a blank line between cues was omitted, don't swallow the next cue's numeric index.
+                if (trimmed.all { it.isDigit() } &&
+                    i + 1 < lines.size &&
+                    TIMING_LINE_REGEX.matches(lines[i + 1].trim())
+                ) {
+                    break
+                }
                 val cleaned = cleanCaptionLine(trimmed)
                 if (cleaned.isNotEmpty()) {
                     textLines.add(cleaned)
@@ -113,11 +125,12 @@ object CaptionParser {
         script: String,
         maxWordsPerCue: Int = DEFAULT_MAX_WORDS_PER_CUE
     ): List<String> {
-        if (script.isBlank()) return emptyList()
+        val normalized = stripLeadingBom(script)
+        if (normalized.isBlank()) return emptyList()
         val limit = maxWordsPerCue.coerceIn(3, 20)
         val result = ArrayList<String>()
 
-        val rawLines = script.replace("\r\n", "\n").replace('\r', '\n')
+        val rawLines = normalized.replace("\r\n", "\n").replace('\r', '\n')
             .split('\n')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -159,12 +172,13 @@ object CaptionParser {
         endUs: Long,
         minDurationUs: Long = DEFAULT_MIN_CUE_DURATION_US
     ): List<CaptionCue> {
-        if (input.isBlank()) return emptyList()
-        if (containsSrtTimestamps(input)) {
-            return parseSrt(input, offsetUs = startUs.coerceAtLeast(0L), minDurationUs = minDurationUs)
+        val normalized = stripLeadingBom(input)
+        if (normalized.isBlank()) return emptyList()
+        if (containsSrtTimestamps(normalized)) {
+            return parseSrt(normalized, offsetUs = startUs.coerceAtLeast(0L), minDurationUs = minDurationUs)
         }
 
-        val lines = input.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalized.replace("\r\n", "\n").replace('\r', '\n')
             .split('\n')
             .map { cleanCaptionLine(it) }
             .filter { it.isNotEmpty() }
