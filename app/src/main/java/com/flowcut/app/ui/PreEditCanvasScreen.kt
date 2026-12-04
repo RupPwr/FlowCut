@@ -113,6 +113,7 @@ private const val FILMSTRIP_CACHE_MAX_VIDEOS = 4
 @Composable
 fun PreEditCanvasScreen(
     session: PreEditSessionState,
+    isImporting: Boolean = false,
     onBackClick: () -> Unit,
     onConfirmImport: () -> Unit,
     onSelectVideo: (Int) -> Unit,
@@ -286,7 +287,18 @@ fun PreEditCanvasScreen(
         }
     }
 
-    LaunchedEffect(activeCandidate?.uriString) {
+    // Pause playback immediately once import begins so hardware decoders & file I/O are 100% free
+    LaunchedEffect(isImporting) {
+        if (isImporting) {
+            isPlaying = false
+            try {
+                if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    LaunchedEffect(activeCandidate?.uriString, isImporting) {
+        if (isImporting) return@LaunchedEffect
         val cand = activeCandidate ?: return@LaunchedEffect
         val key = cand.uriString
         if (filmstripCache.containsKey(key)) return@LaunchedEffect
@@ -306,10 +318,11 @@ fun PreEditCanvasScreen(
                 durationMs = cand.durationMs,
                 count = FILMSTRIP_FRAME_COUNT,
                 thumbW = 112,
-                thumbH = 68
+                thumbH = 68,
+                shouldCancel = { !isActive }
             )
         }
-        if (isActive) {
+        if (isActive && decoded.any { it != null }) {
             filmstripCache[key] = decoded
             decoded.firstOrNull()?.let { first ->
                 if (!queueThumbCache.containsKey(key)) {
@@ -319,9 +332,10 @@ fun PreEditCanvasScreen(
         }
     }
 
-    LaunchedEffect(session.items.map { it.candidate.uriString }) {
-        if (session.items.size <= 1) return@LaunchedEffect
+    LaunchedEffect(session.items.map { it.candidate.uriString }, isImporting) {
+        if (isImporting || session.items.size <= 1) return@LaunchedEffect
         for (item in session.items) {
+            if (!isActive) break
             val key = item.candidate.uriString
             if (queueThumbCache.containsKey(key)) continue
             val thumb = withContext(Dispatchers.IO) {
@@ -422,8 +436,14 @@ fun PreEditCanvasScreen(
                 )
 
                 IconButton(
-                    onClick = onConfirmImport,
-                    enabled = uiState.canConfirm,
+                    onClick = {
+                        isPlaying = false
+                        try {
+                            if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
+                        } catch (_: Throwable) {}
+                        onConfirmImport()
+                    },
+                    enabled = uiState.canConfirm && !isImporting,
                     modifier = Modifier.size(44.dp)
                 ) {
                     Icon(
@@ -1073,14 +1093,17 @@ private fun decodeFilmstripThumbnails(
     durationMs: Long,
     count: Int,
     thumbW: Int,
-    thumbH: Int
+    thumbH: Int,
+    shouldCancel: () -> Boolean = { false }
 ): List<ImageBitmap?> {
     val result = MutableList<ImageBitmap?>(count) { null }
+    if (shouldCancel()) return result
     val retriever = MediaMetadataRetriever()
     try {
         retriever.setDataSource(context, uri)
         val safeDurUs = maxOf(1_000_000L, durationMs * 1000L)
         for (i in 0 until count) {
+            if (shouldCancel()) break
             val frac = (i.toDouble() + 0.5) / count.toDouble()
             val timeUs = (safeDurUs * frac).toLong().coerceIn(0L, safeDurUs - 1L)
             val bmp: Bitmap? = try {

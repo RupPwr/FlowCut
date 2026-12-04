@@ -56,23 +56,36 @@ object KeyframeIndex {
             }
 
             BackgroundWorkGate.awaitIdle()
-            val file = File(indexPath)
-            val tempFile = File("$indexPath.tmp")
-            DataOutputStream(FileOutputStream(tempFile).buffered()).use { out ->
-                out.writeInt(syncTimes.size)
-                for (time in syncTimes) {
-                    out.writeLong(time)
-                }
-            }
-            if (tempFile.exists()) {
-                tempFile.renameTo(file)
-            }
+            writeSyncKeyframes(indexPath, syncTimes)
         } catch (e: Exception) {
             // Best-effort background index
         } finally {
             try {
                 extractor.release()
             } catch (e: Exception) {}
+        }
+    }
+
+    /**
+     * Atomically persists a pre-collected list of sync-frame timestamps (ms) to [indexPath],
+     * eliminating redundant post-import MediaExtractor scans when remuxing trimmed segments.
+     */
+    fun writeSyncKeyframes(indexPath: String, syncTimesMs: List<Long>) {
+        if (syncTimesMs.isEmpty()) return
+        try {
+            val file = File(indexPath)
+            val tempFile = File("$indexPath.tmp")
+            DataOutputStream(FileOutputStream(tempFile).buffered()).use { out ->
+                out.writeInt(syncTimesMs.size)
+                for (time in syncTimesMs) {
+                    out.writeLong(time)
+                }
+            }
+            if (tempFile.exists()) {
+                tempFile.renameTo(file)
+            }
+        } catch (_: Throwable) {
+            // Best-effort index write
         }
     }
 

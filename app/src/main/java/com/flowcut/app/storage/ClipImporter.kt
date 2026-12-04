@@ -202,7 +202,7 @@ class ClipImporter(private val context: Context) {
         isCancelled: () -> Boolean,
         onFraction: (Float) -> Unit
     ) {
-        val buffer = ByteArray(64 * 1024)
+        val buffer = ByteArray(512 * 1024)
         var copied = 0L
         var lastReportedPct = -1
         while (true) {
@@ -549,7 +549,8 @@ class ClipImporter(private val context: Context) {
     private data class RemuxOutcome(
         val success: Boolean,
         val syncOffsetUs: Long = 0L,
-        val muxedDurationUs: Long = 0L
+        val muxedDurationUs: Long = 0L,
+        val syncKeyframesMs: List<Long> = emptyList()
     )
 
     private fun importSingleConfirmedSegment(
@@ -589,32 +590,61 @@ class ClipImporter(private val context: Context) {
             val longSide = maxOf(c.displayWidth, c.displayHeight)
             val isWithin1080p = shortSide <= MAX_1080P_SHORT_SIDE && longSide <= MAX_1080P_LONG_SIDE
             val canHwDecode = isWithin1080p || isHardwareDecoderSupported(c.videoMime, c.rawWidth, c.rawHeight)
-            val extractWeightEnd = if (canHwDecode) 0.95f else 0.40f
+            val extractWeightEnd = if (canHwDecode) 0.96f else 0.40f
 
-            val remux = extractTrimmedSegmentToFile(
+            // Primary path: single-extractor interleaved lossless bitstream remux (zero decode/re-encode).
+            var remux = extractTrimmedSegmentToFile(
                 uri = uri,
                 outputFile = tempFile,
                 startUs = startUs,
                 endUs = endUs,
-                orientationHint = c.rotation
+                orientationHint = c.rotation,
+                includeAudio = true,
+                isCancelled = isCancelled,
+                onProgressFraction = { frac ->
+                    onProgressFraction(ImportProgressMath.stageProgress(0.02f, extractWeightEnd, frac))
+                }
             )
             if (isCancelled()) throw CancellationException("Import cancelled")
-            onProgressFraction(extractWeightEnd)
 
-            var clipTimeMap: TimeMap?
+            // If audio track caused a muxer failure on an exotic container, retry fast video-only remux
+            // instead of falling back to a slow full-file copy.
+            if (!remux.success || !tempFile.exists() || tempFile.length() <= 1024L) {
+                tempFile.delete()
+                remux = extractTrimmedSegmentToFile(
+                    uri = uri,
+                    outputFile = tempFile,
+                    startUs = startUs,
+                    endUs = endUs,
+                    orientationHint = c.rotation,
+                    includeAudio = false,
+                    isCancelled = isCancelled,
+                    onProgressFraction = { frac ->
+                        onProgressFraction(ImportProgressMath.stageProgress(0.02f, extractWeightEnd, frac))
+                    }
+                )
+            }
+            if (isCancelled()) throw CancellationException("Import cancelled")
+
+            var clipTimeMap: TimeMap
             var naturalDurationUs: Long
+            var prebuiltKeyframes: List<Long> = emptyList()
 
             if (remux.success && tempFile.exists() && tempFile.length() > 1024L) {
-                val trimInUs = (startUs - remux.syncOffsetUs).coerceAtLeast(0L)
-                val maxNatural = maxOf(remux.muxedDurationUs, trimInUs + targetDurationUs)
-                val trimOutUs = (trimInUs + targetDurationUs).coerceIn(trimInUs + msToUs(MIN_CLIP_MS), maxNatural)
-                clipTimeMap = TimeMap(trimInUs, trimOutUs)
-                naturalDurationUs = maxNatural
+                val (tm, natDur) = TrimmedRemuxPlanner.computePostRemuxTimeMap(
+                    requestedStartUs = startUs,
+                    requestedEndUs = endUs,
+                    syncOffsetUs = remux.syncOffsetUs,
+                    muxedDurationUs = remux.muxedDurationUs
+                )
+                clipTimeMap = tm
+                naturalDurationUs = natDur
+                prebuiltKeyframes = remux.syncKeyframesMs
+                onProgressFraction(extractWeightEnd)
             } else {
-                // Graceful fallback: copy full source if storage allows and apply exact TimeMap
+                // Only fall back to direct copy for small files (<= 250 MB); never hang copying multi-GB videos.
                 tempFile.delete()
-                val requiredBytes = if (c.fileSizeBytes > 0L) (c.fileSizeBytes * 1.15).toLong() else 50L * 1024L * 1024L
-                if (clipsDir.usableSpace < requiredBytes) {
+                if (!TrimmedRemuxPlanner.shouldAllowFullFileFallback(c.fileSizeBytes, clipsDir.usableSpace)) {
                     return null
                 }
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -625,7 +655,7 @@ class ClipImporter(private val context: Context) {
                             totalBytes = c.fileSizeBytes,
                             isCancelled = isCancelled,
                             onFraction = { frac ->
-                                onProgressFraction(ImportProgressMath.stageProgress(0.1f, extractWeightEnd, frac))
+                                onProgressFraction(ImportProgressMath.stageProgress(0.08f, extractWeightEnd, frac))
                             }
                         )
                     }
@@ -668,11 +698,20 @@ class ClipImporter(private val context: Context) {
                 finalWidth = targetW
                 finalHeight = targetH
                 finalRotation = 0
+                prebuiltKeyframes = emptyList()
                 onProgressFraction(1f)
             }
 
-            importerScope.launch {
-                KeyframeIndex.build(destFile.absolutePath, destFile.absolutePath.replace(".mp4", ".idx"))
+            val indexPath = destFile.absolutePath.replace(".mp4", ".idx")
+            if (prebuiltKeyframes.isNotEmpty()) {
+                // Zero-cost keyframe index captured during the single remux pass (no redundant MediaExtractor scan!)
+                importerScope.launch {
+                    KeyframeIndex.writeSyncKeyframes(indexPath, prebuiltKeyframes)
+                }
+            } else {
+                importerScope.launch {
+                    KeyframeIndex.build(destFile.absolutePath, indexPath)
+                }
             }
 
             val finalDurationMs = usToMs(clipTimeMap.outUs - clipTimeMap.inUs).coerceAtLeast(MIN_CLIP_MS)
@@ -690,6 +729,10 @@ class ClipImporter(private val context: Context) {
                 timeMap = clipTimeMap,
                 naturalDurationUs = naturalDurationUs
             )
+        } catch (ce: CancellationException) {
+            try { tempFile.delete() } catch (_: Throwable) {}
+            try { destFile.delete() } catch (_: Throwable) {}
+            throw ce
         } catch (_: Throwable) {
             try { tempFile.delete() } catch (_: Throwable) {}
             try { destFile.delete() } catch (_: Throwable) {}
@@ -698,52 +741,72 @@ class ClipImporter(private val context: Context) {
     }
 
     /**
-     * Losslessly extracts [startUs..endUs] (keyframe-aligned at start) from [uri] into [outputFile]
-     * with zero video/audio re-encoding and bounded direct ByteBuffer memory.
+     * Ultra-fast, single-extractor interleaved lossless extraction of `[startUs..endUs]`
+     * (keyframe-aligned at start) from [uri] into [outputFile].
+     *
+     * Key optimizations for multi-GB long videos:
+     * - Opens ONE ParcelFileDescriptor and ONE MediaExtractor (parses huge MP4 `moov` table once).
+     * - Reads video and audio packets naturally interleaved in sequential file order.
+     * - Zero video/audio decoding or re-encoding (compressed bitstream packet copy only).
+     * - Auto-grows direct ByteBuffer using `extractor.sampleSize` so large 4K IDR frames never fail.
+     * - Bounds early-audio skipping so broken audio sync tables never scan minutes of audio packets.
+     * - Reports live progress and checks cancellation cooperatively every 32 packets.
+     * - Captures sync keyframe timestamps in-pass to avoid a redundant post-import index scan.
      */
     private fun extractTrimmedSegmentToFile(
         uri: Uri,
         outputFile: File,
         startUs: Long,
         endUs: Long,
-        orientationHint: Int
+        orientationHint: Int,
+        includeAudio: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+        onProgressFraction: (Float) -> Unit = {}
     ): RemuxOutcome {
-        var pfdVideo: android.os.ParcelFileDescriptor? = null
-        var pfdAudio: android.os.ParcelFileDescriptor? = null
-        var videoExtractor: MediaExtractor? = null
-        var audioExtractor: MediaExtractor? = null
+        var pfd: android.os.ParcelFileDescriptor? = null
+        var extractor: MediaExtractor? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         try {
-            pfdVideo = context.contentResolver.openFileDescriptor(uri, "r") ?: return RemuxOutcome(false)
-            val vExt = MediaExtractor()
-            videoExtractor = vExt
-            vExt.setDataSource(pfdVideo.fileDescriptor)
+            if (isCancelled()) throw CancellationException("Import cancelled")
+            pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return RemuxOutcome(false)
+            val ext = MediaExtractor()
+            extractor = ext
+            ext.setDataSource(pfd.fileDescriptor)
 
             var vTrack = -1
             var aTrack = -1
             var vFormat: MediaFormat? = null
             var aFormat: MediaFormat? = null
 
-            for (i in 0 until vExt.trackCount) {
-                val fmt = vExt.getTrackFormat(i)
+            for (i in 0 until ext.trackCount) {
+                val fmt = ext.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
                 if (mime.startsWith("video/") && vTrack == -1) {
                     vTrack = i
                     vFormat = fmt
-                } else if (mime.startsWith("audio/") && aTrack == -1) {
-                    aTrack = i
-                    aFormat = fmt
+                } else if (includeAudio && mime.startsWith("audio/") && aTrack == -1) {
+                    if (TrimmedRemuxPlanner.isMp4MuxableAudioMime(mime, Build.VERSION.SDK_INT)) {
+                        aTrack = i
+                        aFormat = fmt
+                    }
                 }
             }
             if (vTrack < 0 || vFormat == null) return RemuxOutcome(false)
 
-            vExt.selectTrack(vTrack)
-            vExt.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val firstVideoPts = vExt.sampleTime
+            // 1. Seek video track first to find the exact preceding IDR keyframe timestamp.
+            ext.selectTrack(vTrack)
+            ext.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val firstVideoPts = ext.sampleTime
             if (firstVideoPts < 0L) return RemuxOutcome(false)
-            val syncOffsetUs = minOf(firstVideoPts, startUs).coerceAtLeast(0L)
+
+            val window = TrimmedRemuxPlanner.computeRemuxWindow(
+                startUs = startUs,
+                endUs = endUs,
+                firstVideoPtsUs = firstVideoPts
+            )
+            val syncOffsetUs = window.syncOffsetUs
 
             val mux = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = mux
@@ -761,106 +824,208 @@ class ClipImporter(private val context: Context) {
                 }
             }
 
+            // 2. Select audio on the SAME MediaExtractor and align both tracks to firstVideoPts
+            //    (+1ms avoids strict-< boundary jump to an earlier GOP) so video and audio
+            //    packets arrive sequentially interleaved in disk order.
             if (muxAudioTrack >= 0) {
-                pfdAudio = context.contentResolver.openFileDescriptor(uri, "r")
-                if (pfdAudio != null) {
-                    val aExt = MediaExtractor()
-                    audioExtractor = aExt
-                    aExt.setDataSource(pfdAudio.fileDescriptor)
-                    aExt.selectTrack(aTrack)
-                    aExt.seekTo(syncOffsetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                } else {
-                    muxAudioTrack = -1
-                }
+                ext.selectTrack(aTrack)
+                ext.seekTo(firstVideoPts + 1_000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
             mux.start()
             muxerStarted = true
 
-            val maxInputBytes = try {
+            val hintedMax = try {
                 if (vFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                     vFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
                 } else {
-                    1024 * 1024
+                    TrimmedRemuxPlanner.DEFAULT_SAMPLE_BUFFER_BYTES
                 }
             } catch (_: Throwable) {
-                1024 * 1024
-            }.coerceIn(256 * 1024, 4 * 1024 * 1024)
-            val sampleBuf = ByteBuffer.allocateDirect(maxInputBytes)
+                TrimmedRemuxPlanner.DEFAULT_SAMPLE_BUFFER_BYTES
+            }
+            var sampleBuf = ByteBuffer.allocateDirect(
+                hintedMax.coerceIn(
+                    TrimmedRemuxPlanner.DEFAULT_SAMPLE_BUFFER_BYTES,
+                    TrimmedRemuxPlanner.MAX_SAMPLE_BUFFER_BYTES
+                )
+            )
             val info = MediaCodec.BufferInfo()
 
-            // Margin of +250ms past endUs ensures full final GOP/B-frame decode coverage
-            val videoStopUs = endUs + 250_000L
+            var actualBasePtsUs = syncOffsetUs
+            var videoDone = false
+            var audioDone = muxAudioTrack < 0
             var lastVideoOutPtsUs = -1L
+            var lastAudioOutPtsUs = -1L
             var videoSamplesWritten = 0
+            var earlyAudioSkipped = 0
+            var packetCounter = 0
+            var lastReportedPct = -1
+            val syncKeyframesMs = ArrayList<Long>(64)
 
-            while (true) {
-                val rawPts = vExt.sampleTime
+            while (!videoDone || !audioDone) {
+                if ((packetCounter and 31) == 0 && isCancelled()) {
+                    throw CancellationException("Import cancelled")
+                }
+                packetCounter++
+
+                val trackIdx = ext.sampleTrackIndex
+                if (trackIdx < 0) break
+
+                val rawPts = ext.sampleTime
                 if (rawPts < 0L) break
-                if (rawPts > videoStopUs && videoSamplesWritten > 0) break
 
-                sampleBuf.clear()
-                val size = vExt.readSampleData(sampleBuf, 0)
-                if (size < 0) break
-
-                val shiftedPts = (rawPts - syncOffsetUs).coerceAtLeast(0L)
-                val flags = mapExtractorFlagsToCodecFlags(vExt.sampleFlags)
-                sampleBuf.position(0)
-                sampleBuf.limit(size)
-                info.set(0, size, shiftedPts, flags)
-                mux.writeSampleData(muxVideoTrack, sampleBuf, info)
-                if (shiftedPts > lastVideoOutPtsUs) lastVideoOutPtsUs = shiftedPts
-                videoSamplesWritten++
-                if (!vExt.advance()) break
-            }
-
-            if (videoSamplesWritten == 0) return RemuxOutcome(false)
-
-            val aExt = audioExtractor
-            if (muxAudioTrack >= 0 && aExt != null) {
-                val audioStopUs = endUs + 250_000L
-                var lastAudioOutPtsUs = -1L
-                while (true) {
-                    val rawPts = aExt.sampleTime
-                    if (rawPts < 0L || rawPts > audioStopUs) break
-                    if (rawPts < syncOffsetUs) {
-                        if (!aExt.advance()) break
+                if (trackIdx == vTrack) {
+                    if (videoDone || (rawPts > window.videoStopUs && videoSamplesWritten > 0)) {
+                        if (!videoDone) {
+                            videoDone = true
+                            try { ext.unselectTrack(vTrack) } catch (_: Throwable) {}
+                        }
+                        if (audioDone) break
+                        if (!ext.advance()) break
                         continue
                     }
+
+                    // Ensure direct buffer fits even huge 4K/high-bitrate IDR frames without throwing.
+                    val sampleSizeHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        ext.sampleSize.toInt()
+                    } else {
+                        -1
+                    }
+                    if (sampleSizeHint > sampleBuf.capacity()) {
+                        val nextCap = TrimmedRemuxPlanner.computeNextBufferCapacity(
+                            currentCapacity = sampleBuf.capacity(),
+                            neededBytes = sampleSizeHint
+                        )
+                        if (nextCap <= 0) return RemuxOutcome(false)
+                        sampleBuf = ByteBuffer.allocateDirect(nextCap)
+                    }
+
                     sampleBuf.clear()
-                    val size = aExt.readSampleData(sampleBuf, 0)
-                    if (size < 0) break
-                    var shiftedPts = (rawPts - syncOffsetUs).coerceAtLeast(0L)
+                    val size = try {
+                        ext.readSampleData(sampleBuf, 0)
+                    } catch (_: IllegalArgumentException) {
+                        val nextCap = TrimmedRemuxPlanner.computeNextBufferCapacity(
+                            currentCapacity = sampleBuf.capacity(),
+                            neededBytes = sampleBuf.capacity() * 2
+                        )
+                        if (nextCap <= 0) return RemuxOutcome(false)
+                        sampleBuf = ByteBuffer.allocateDirect(nextCap)
+                        sampleBuf.clear()
+                        ext.readSampleData(sampleBuf, 0)
+                    }
+                    if (size < 0) {
+                        videoDone = true
+                        try { ext.unselectTrack(vTrack) } catch (_: Throwable) {}
+                        if (audioDone) break
+                        continue
+                    }
+
+                    val extFlags = ext.sampleFlags
+                    val codecFlags = mapExtractorFlagsToCodecFlags(extFlags)
+                    val isKey = (extFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+
+                    // Drop stray pre-sync non-key frames before the first IDR so output starts cleanly.
+                    if (videoSamplesWritten == 0 && !isKey) {
+                        if (!ext.advance()) break
+                        continue
+                    }
+
+                    if (videoSamplesWritten == 0 && rawPts < actualBasePtsUs) {
+                        actualBasePtsUs = rawPts.coerceAtLeast(0L)
+                    }
+
+                    val shiftedPts = (rawPts - actualBasePtsUs).coerceAtLeast(0L)
+                    sampleBuf.position(0)
+                    sampleBuf.limit(size)
+                    info.set(0, size, shiftedPts, codecFlags)
+                    mux.writeSampleData(muxVideoTrack, sampleBuf, info)
+                    if (shiftedPts > lastVideoOutPtsUs) lastVideoOutPtsUs = shiftedPts
+                    if (isKey) {
+                        syncKeyframesMs.add(shiftedPts / 1000L)
+                    }
+                    videoSamplesWritten++
+
+                    // Throttle progress updates to every 2% to keep UI silky smooth with minimal state churn.
+                    val frac = TrimmedRemuxPlanner.computeRemuxProgress(rawPts, actualBasePtsUs, endUs)
+                    val pct = (frac * 100f).toInt()
+                    if (pct >= lastReportedPct + 2) {
+                        lastReportedPct = pct
+                        onProgressFraction(frac)
+                    }
+                } else if (trackIdx == aTrack && muxAudioTrack >= 0) {
+                    if (audioDone || rawPts > window.audioStopUs) {
+                        if (!audioDone) {
+                            audioDone = true
+                            try { ext.unselectTrack(aTrack) } catch (_: Throwable) {}
+                        }
+                        if (videoDone) break
+                        if (!ext.advance()) break
+                        continue
+                    }
+
+                    if (rawPts < actualBasePtsUs) {
+                        earlyAudioSkipped++
+                        // Guard against broken containers where audio seek landed far earlier than video.
+                        if (earlyAudioSkipped > TrimmedRemuxPlanner.MAX_EARLY_AUDIO_SKIP_PACKETS && videoSamplesWritten == 0) {
+                            audioDone = true
+                            try { ext.unselectTrack(aTrack) } catch (_: Throwable) {}
+                        }
+                        if (!ext.advance()) break
+                        continue
+                    }
+
+                    sampleBuf.clear()
+                    val size = ext.readSampleData(sampleBuf, 0)
+                    if (size < 0) {
+                        audioDone = true
+                        try { ext.unselectTrack(aTrack) } catch (_: Throwable) {}
+                        if (videoDone) break
+                        continue
+                    }
+
+                    var shiftedPts = (rawPts - actualBasePtsUs).coerceAtLeast(0L)
                     if (shiftedPts <= lastAudioOutPtsUs) {
                         shiftedPts = lastAudioOutPtsUs + 1L
                     }
                     lastAudioOutPtsUs = shiftedPts
                     sampleBuf.position(0)
                     sampleBuf.limit(size)
-                    info.set(0, size, shiftedPts, mapExtractorFlagsToCodecFlags(aExt.sampleFlags))
-                    mux.writeSampleData(muxAudioTrack, sampleBuf, info)
-                    if (!aExt.advance()) break
+                    info.set(0, size, shiftedPts, mapExtractorFlagsToCodecFlags(ext.sampleFlags))
+                    try {
+                        mux.writeSampleData(muxAudioTrack, sampleBuf, info)
+                    } catch (_: Throwable) {
+                        // Isolate audio packet anomalies so video remux still succeeds instantaneously.
+                        audioDone = true
+                        try { ext.unselectTrack(aTrack) } catch (_: Throwable) {}
+                    }
                 }
+
+                if (!ext.advance()) break
             }
+
+            if (videoSamplesWritten == 0) return RemuxOutcome(false)
 
             mux.stop()
             muxerStarted = false
             mux.release()
             muxer = null
 
-            val muxedDurUs = (lastVideoOutPtsUs + 40_000L).coerceAtLeast(endUs - syncOffsetUs)
+            onProgressFraction(1f)
+            val muxedDurUs = (lastVideoOutPtsUs + 40_000L).coerceAtLeast(endUs - actualBasePtsUs)
             return RemuxOutcome(
                 success = true,
-                syncOffsetUs = syncOffsetUs,
-                muxedDurationUs = muxedDurUs
+                syncOffsetUs = actualBasePtsUs,
+                muxedDurationUs = muxedDurUs,
+                syncKeyframesMs = syncKeyframesMs
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             return RemuxOutcome(false)
         } finally {
-            try { videoExtractor?.release() } catch (_: Throwable) {}
-            try { audioExtractor?.release() } catch (_: Throwable) {}
-            try { pfdVideo?.close() } catch (_: Throwable) {}
-            try { pfdAudio?.close() } catch (_: Throwable) {}
+            try { extractor?.release() } catch (_: Throwable) {}
+            try { pfd?.close() } catch (_: Throwable) {}
             if (muxerStarted) {
                 try { muxer?.stop() } catch (_: Throwable) {}
             }
@@ -1152,25 +1317,36 @@ class ClipImporter(private val context: Context) {
 
     private fun isHardwareDecoderSupported(mime: String, width: Int, height: Int): Boolean {
         return try {
-            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            for (info in codecList.codecInfos) {
-                if (info.isEncoder) continue
+            val decoders = getCachedHardwareDecoders()
+            val alignedW = (width and 15.inv()).coerceAtLeast(16)
+            val alignedH = (height and 15.inv()).coerceAtLeast(16)
+            for (info in decoders) {
                 val types = info.supportedTypes
                 if (types.none { it.equals(mime, ignoreCase = true) }) continue
-                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    info.isHardwareAccelerated
-                } else {
-                    !info.name.startsWith("omx.google.", ignoreCase = true) &&
-                            !info.name.startsWith("c2.android.", ignoreCase = true)
-                }
-                if (!isHw) continue
                 val caps = try {
                     info.getCapabilitiesForType(mime)
                 } catch (_: Throwable) {
                     null
                 } ?: continue
                 val videoCaps = caps.videoCapabilities ?: continue
-                if (videoCaps.isSizeSupported(width, height) || videoCaps.isSizeSupported(height, width)) {
+                if (videoCaps.isSizeSupported(width, height) ||
+                    videoCaps.isSizeSupported(height, width) ||
+                    videoCaps.isSizeSupported(alignedW, alignedH) ||
+                    videoCaps.isSizeSupported(alignedH, alignedW)
+                ) {
+                    return true
+                }
+                val wRange = videoCaps.supportedWidths
+                val hRange = videoCaps.supportedHeights
+                if (TrimmedRemuxPlanner.isSizeWithinDecoderBounds(
+                        rawW = width,
+                        rawH = height,
+                        minWidth = wRange.lower,
+                        maxWidth = wRange.upper,
+                        minHeight = hRange.lower,
+                        maxHeight = hRange.upper
+                    )
+                ) {
                     return true
                 }
             }
@@ -1702,6 +1878,31 @@ class ClipImporter(private val context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var cachedHwDecoders: List<MediaCodecInfo>? = null
+
+        private fun getCachedHardwareDecoders(): List<MediaCodecInfo> {
+            cachedHwDecoders?.let { return it }
+            return synchronized(this) {
+                cachedHwDecoders?.let { return it }
+                val list = try {
+                    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+                        if (info.isEncoder) return@filter false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            info.isHardwareAccelerated
+                        } else {
+                            !info.name.startsWith("omx.google.", ignoreCase = true) &&
+                                !info.name.startsWith("c2.android.", ignoreCase = true)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                cachedHwDecoders = list
+                list
+            }
+        }
+
         internal fun mapExtractorFlagsToCodecFlags(extractorFlags: Int): Int {
             var codecFlags = 0
             if ((extractorFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {

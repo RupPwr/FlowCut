@@ -88,9 +88,14 @@ import com.flowcut.app.storage.AppSettingsState
 import com.flowcut.app.storage.AppSettingsStore
 import com.flowcut.app.storage.FeedbackCategory
 import com.flowcut.app.storage.FeedbackEntry
+import com.flowcut.app.storage.GalleryMediaKind
+import com.flowcut.app.storage.GalleryMode
+import com.flowcut.app.storage.GallerySelectionItem
+import com.flowcut.app.storage.GalleryThumbnailCache
 import com.flowcut.app.storage.PreEditSessionState
 import com.flowcut.app.storage.ProjectDraftSummary
 import com.flowcut.app.storage.ProjectStore
+import com.flowcut.app.storage.StillClipGenerator
 import com.flowcut.app.storage.VideoSettings
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
@@ -104,6 +109,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -111,6 +117,7 @@ import kotlin.math.roundToInt
 
 enum class AppScreen {
     HOME,
+    GALLERY,
     SETTINGS,
     PRE_EDIT_IMPORT,
     EDITOR,
@@ -119,6 +126,7 @@ enum class AppScreen {
 
 data class EditorUiState(
     val currentScreen: AppScreen = AppScreen.HOME,
+    val galleryMode: GalleryMode = GalleryMode.NEW_PROJECT,
     val appSettings: AppSettingsState = AppSettingsState(),
     val preEditSession: PreEditSessionState? = null,
     val activeDraftId: String? = null,
@@ -220,6 +228,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val proxyStore = ProxyStore(application)
     private val pipProxyGenerator = PipProxyGenerator(application, proxyStore, viewModelScope)
     private val clipImporter = ClipImporter(application)
+    private val stillClipGenerator = StillClipGenerator(application)
     private val exportEngine = ExportEngine(application)
     private val undoHistory = EditorUndoHistory()
     private val animEvaluator = AnimatedTransformEvaluator()
@@ -4802,6 +4811,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---- Gallery Navigation Actions ----
+
+    fun openGallery(mode: GalleryMode = GalleryMode.NEW_PROJECT) {
+        if (_uiState.value.isPlaying) {
+            playPause()
+        }
+        _uiState.update {
+            it.copy(
+                galleryMode = mode,
+                currentScreen = AppScreen.GALLERY
+            )
+        }
+    }
+
+    fun closeGallery() {
+        val state = _uiState.value
+        val target = if (state.galleryMode == GalleryMode.APPEND_TO_EDITOR && state.project.clips.isNotEmpty()) {
+            AppScreen.EDITOR
+        } else {
+            AppScreen.HOME
+        }
+        _uiState.update { it.copy(currentScreen = target) }
+    }
+
     // ---- App Settings Actions ----
 
     fun openSettings() {
@@ -5823,13 +5856,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             val firstClip = clamped.clips.first()
                             val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
                             _uiState.update {
-                                it.copy(aspectRatioMode = autoMode)
+                                it.copy(
+                                    aspectRatioMode = autoMode,
+                                    currentScreen = AppScreen.EDITOR
+                                )
                             }
                             preSheetAspectRatioMode = autoMode
                             val effective = resolveEffectiveAspect(autoMode)
                             PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
                             PreviewRenderer.setCanvasAspectRatio(effective)
                             previewEngine?.requestRender()
+                        } else if (_uiState.value.currentScreen == AppScreen.GALLERY) {
+                            _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
                         }
                     }
                 }
@@ -5837,6 +5875,223 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 // User cancelled import cleanly
             } catch (e: Throwable) {
                 showToast(e.message ?: "Failed to import clips")
+            } finally {
+                activeImportJob = null
+                resetImportUiState()
+            }
+        }
+    }
+
+    /**
+     * Imports an ordered selection of Videos, Photos, and/or Color canvases from the in-app Gallery Screen.
+     * Pure-video selections delegate directly to [createNewProject]/[importClips] to preserve the
+     * full long-video Select & Trim Canvas workflow; Photo/Color/Mixed selections process in exact
+     * user selection order.
+     */
+    fun importFromGallery(items: List<GallerySelectionItem>, mode: GalleryMode) {
+        if (items.isEmpty()) return
+        if (activeImportJob?.isActive == true) return
+
+        val allVideos = items.all { it.kind == GalleryMediaKind.VIDEO && !it.uriString.isNullOrBlank() }
+        if (allVideos) {
+            val uris = items.mapNotNull { it.uriString?.let(Uri::parse) }
+            if (uris.isNotEmpty()) {
+                if (mode == GalleryMode.NEW_PROJECT) {
+                    createNewProject(uris)
+                } else {
+                    importClips(uris)
+                }
+            }
+            return
+        }
+
+        val currentClips = _uiState.value.project.clips
+        val wasEmpty = currentClips.isEmpty()
+        val availableSlots = if (mode == GalleryMode.APPEND_TO_EDITOR) {
+            val remaining = MAX_CLIPS - currentClips.size
+            if (remaining <= 0) {
+                showToast("Maximum clip limit reached ($MAX_CLIPS clips)")
+                return
+            }
+            val currentTotalUs = msToUs(currentClips.sumOf { it.durationMs })
+            if (currentTotalUs >= MAX_TIMELINE_DURATION_US) {
+                showToast("Maximum timeline duration is 15 minutes")
+                return
+            }
+            remaining
+        } else {
+            MAX_CLIPS
+        }
+
+        val itemsToProcess = items.take(availableSlots)
+        isNewerProjectBlocked = false
+
+        activeImportJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isImporting = true,
+                        importProgressText = "Preparing 1/${itemsToProcess.size}...",
+                        importProgressFraction = 0.03f
+                    )
+                }
+
+                if (mode == GalleryMode.NEW_PROJECT && _uiState.value.project.clips.isNotEmpty()) {
+                    autoSaveJob?.cancel()
+                    try {
+                        persistActiveDraftNow()
+                    } catch (_: Throwable) {}
+                }
+
+                val importedClips = ArrayList<Clip>(itemsToProcess.size)
+                var runningTotalMs = if (mode == GalleryMode.APPEND_TO_EDITOR) timeline.total else 0L
+                val totalCount = itemsToProcess.size
+
+                for ((index, item) in itemsToProcess.withIndex()) {
+                    val stepStart = 0.04f + (index.toFloat() / totalCount.toFloat()) * 0.90f
+                    val stepEnd = 0.04f + ((index + 1).toFloat() / totalCount.toFloat()) * 0.90f
+                    _uiState.update {
+                        it.copy(
+                            importProgressText = "Preparing ${index + 1}/$totalCount...",
+                            importProgressFraction = stepStart
+                        )
+                    }
+
+                    when (item.kind) {
+                        GalleryMediaKind.COLOR -> {
+                            val preset = item.colorPreset ?: continue
+                            val clip = withContext(Dispatchers.IO) {
+                                stillClipGenerator.generateFromColorPreset(
+                                    preset = preset,
+                                    isCancelled = { !coroutineContext.isActive },
+                                    onProgress = { localFrac ->
+                                        _uiState.update { st ->
+                                            st.copy(
+                                                importProgressFraction = ImportProgressMath.stageProgress(
+                                                    stepStart,
+                                                    stepEnd,
+                                                    localFrac
+                                                )
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                            if (clip != null) {
+                                importedClips.add(clip)
+                                runningTotalMs += clip.durationMs
+                            }
+                        }
+
+                        GalleryMediaKind.PHOTO -> {
+                            val uriStr = item.uriString ?: continue
+                            val clip = withContext(Dispatchers.IO) {
+                                stillClipGenerator.generateFromPhoto(
+                                    uri = Uri.parse(uriStr),
+                                    isCancelled = { !coroutineContext.isActive },
+                                    onProgress = { localFrac ->
+                                        _uiState.update { st ->
+                                            st.copy(
+                                                importProgressFraction = ImportProgressMath.stageProgress(
+                                                    stepStart,
+                                                    stepEnd,
+                                                    localFrac
+                                                )
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                            if (clip != null) {
+                                importedClips.add(clip)
+                                runningTotalMs += clip.durationMs
+                            } else {
+                                showToast("Could not prepare photo: ${item.displayName}")
+                            }
+                        }
+
+                        GalleryMediaKind.VIDEO -> {
+                            val uriStr = item.uriString ?: continue
+                            val candidates = clipImporter.probeUris(
+                                uris = listOf(Uri.parse(uriStr)),
+                                onProgress = { _, _ -> },
+                                onError = { msg -> showToast(msg) }
+                            )
+                            val candidate = candidates.firstOrNull() ?: continue
+                            if (candidate.durationMs > com.flowcut.app.model.MAX_CLIP_MS) {
+                                showToast("Videos over 15 minutes must be trimmed separately")
+                                continue
+                            }
+                            val imported = clipImporter.importProbedCandidates(
+                                candidates = listOf(candidate),
+                                currentTotalMs = runningTotalMs,
+                                onProgress = { _, _ -> },
+                                onError = { msg -> showToast(msg) },
+                                onProgressFraction = { localFrac ->
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            importProgressFraction = ImportProgressMath.stageProgress(
+                                                stepStart,
+                                                stepEnd,
+                                                localFrac
+                                            )
+                                        )
+                                    }
+                                }
+                            )
+                            if (imported.isNotEmpty()) {
+                                importedClips.addAll(imported)
+                                runningTotalMs += imported.sumOf { it.durationMs }
+                            }
+                        }
+                    }
+                }
+
+                if (importedClips.isEmpty()) {
+                    return@launch
+                }
+
+                if (mode == GalleryMode.NEW_PROJECT) {
+                    clearInMemoryProjectState()
+                    val clamped = clampClipsToRemainingTimeline(importedClips, startingAccumulatedUs = 0L)
+                    if (clamped.hitCap) {
+                        showToast("Maximum timeline duration is 15 minutes")
+                    }
+                    if (clamped.clips.isNotEmpty()) {
+                        commitNewImportedProject(clamped.clips)
+                    }
+                } else {
+                    val startAccUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+                    val clamped = clampClipsToRemainingTimeline(importedClips, startingAccumulatedUs = startAccUs)
+                    if (clamped.hitCap) {
+                        showToast("Maximum timeline duration is 15 minutes")
+                    }
+                    if (clamped.clips.isNotEmpty()) {
+                        val newProject = ProgramTimeline.addClips(_uiState.value.project, clamped.clips)
+                        updateProject(newProject, recordUndo = true)
+                        if (wasEmpty && !isAspectRatioUserLocked) {
+                            val firstClip = clamped.clips.first()
+                            val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
+                            _uiState.update {
+                                it.copy(
+                                    aspectRatioMode = autoMode,
+                                    currentScreen = AppScreen.EDITOR
+                                )
+                            }
+                            preSheetAspectRatioMode = autoMode
+                            val effective = resolveEffectiveAspect(autoMode)
+                            PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
+                            PreviewRenderer.setCanvasAspectRatio(effective)
+                            previewEngine?.requestRender()
+                        } else {
+                            _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                // User cancelled cleanly
+            } catch (e: Throwable) {
+                showToast(e.message ?: "Failed to prepare selected media")
             } finally {
                 activeImportJob = null
                 resetImportUiState()
@@ -6667,9 +6922,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
             OverlayTextureCache.pruneDefaultCache()
             ThumbnailService.trimActiveMemory(32)
+            GalleryThumbnailCache.trimMemory()
         } else if (isUiHiddenOrBg) {
             // Normal backgrounding: gently trim caches without downgrading preview quality.
             ThumbnailService.trimActiveMemory(64)
+            GalleryThumbnailCache.trimMemory()
         }
     }
 

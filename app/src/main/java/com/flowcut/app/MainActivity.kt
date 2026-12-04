@@ -1,8 +1,6 @@
 package com.flowcut.app
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.os.Build
@@ -11,11 +9,8 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -41,12 +36,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.content.ContextCompat
 import com.flowcut.app.editor.AppScreen
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.TransitionRenderer
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.storage.GalleryMode
 import com.flowcut.app.ui.EditorExitConfirmationOverlay
 import com.flowcut.app.ui.EditorExitGuardState
 import com.flowcut.app.ui.EditorScreen
@@ -57,6 +52,7 @@ import com.flowcut.app.engine.perf.PreviewWatchdog
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.ui.FlowCutProgressDialog
 import com.flowcut.app.ui.FlowCutTheme
+import com.flowcut.app.ui.GalleryScreen
 import com.flowcut.app.ui.HomeScreen
 import com.flowcut.app.ui.PreEditCanvasScreen
 import com.flowcut.app.ui.SettingsScreen
@@ -140,116 +136,20 @@ class MainActivity : ComponentActivity() {
                     viewModel.closeSettings()
                 }
 
-                // Safe photo picker max limit (must be <= MediaStore.getPickImagesMaxLimit())
-                val maxPickerItems = remember {
-                    val systemLimit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        try {
-                            android.provider.MediaStore.getPickImagesMaxLimit()
-                        } catch (_: Exception) {
-                            100
-                        }
-                    } else {
-                        try {
-                            val method = android.provider.MediaStore::class.java.getMethod("getPickImagesMaxLimit")
-                            (method.invoke(null) as? Int) ?: 100
-                        } catch (_: Exception) {
-                            100
-                        }
-                    }
-                    minOf(MAX_CLIPS, maxOf(2, systemLimit))
+                BackHandler(enabled = uiState.currentScreen == AppScreen.GALLERY && !uiState.isImporting) {
+                    viewModel.closeGallery()
                 }
 
-                // 1. New Project Video Pickers
-                val newProjectMultiplePicker = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = maxPickerItems)
-                ) { uris ->
-                    if (uris.isNotEmpty()) {
-                        viewModel.createNewProject(uris)
-                    }
+                val openNewProjectGallery = {
+                    viewModel.openGallery(GalleryMode.NEW_PROJECT)
                 }
 
-                val newProjectFallbackPicker = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.GetMultipleContents()
-                ) { uris ->
-                    if (uris.isNotEmpty()) {
-                        viewModel.createNewProject(uris)
-                    }
-                }
-
-                // 2. Editor "Add clips" Pickers (appends to existing project)
-                val remainingSlots = maxOf(2, minOf(maxPickerItems, MAX_CLIPS - uiState.project.clips.size))
-                val editorMultiplePicker = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = remainingSlots)
-                ) { uris ->
-                    if (uris.isNotEmpty()) {
-                        viewModel.importClips(uris)
-                    }
-                }
-
-                val editorFallbackPicker = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.GetMultipleContents()
-                ) { uris ->
-                    if (uris.isNotEmpty()) {
-                        viewModel.importClips(uris)
-                    }
-                }
-
-                // Media Permission for Android 11 (API 30) fallback when photo picker is not available
-                val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    Manifest.permission.READ_MEDIA_VIDEO
-                } else {
-                    Manifest.permission.READ_EXTERNAL_STORAGE
-                }
-
-                var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-                val permissionLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission()
-                ) { isGranted ->
-                    if (isGranted) {
-                        pendingAction?.invoke()
-                    } else {
-                        viewModel.showToast("Storage permission is required to select videos")
-                    }
-                    pendingAction = null
-                }
-
-                val launchWithPermissionIfNeeded: (() -> Unit) -> Unit = { action ->
-                    val isPhotoPickerAvail = ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)
-                    if (isPhotoPickerAvail || ContextCompat.checkSelfPermission(this@MainActivity, mediaPermission) == PackageManager.PERMISSION_GRANTED) {
-                        action()
-                    } else {
-                        pendingAction = action
-                        permissionLauncher.launch(mediaPermission)
-                    }
-                }
-
-                val openNewProjectPicker = {
-                    launchWithPermissionIfNeeded {
-                        if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)) {
-                            newProjectMultiplePicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                            )
-                        } else {
-                            newProjectFallbackPicker.launch("video/*")
-                        }
-                    }
-                }
-
-                val openEditorAddClipsPicker = {
+                val openEditorAddClipsGallery = {
                     val slots = MAX_CLIPS - uiState.project.clips.size
                     if (slots <= 0) {
                         viewModel.showToast("Maximum clip limit reached ($MAX_CLIPS clips)")
                     } else {
-                        launchWithPermissionIfNeeded {
-                            if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(this@MainActivity)) {
-                                editorMultiplePicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                )
-                            } else {
-                                editorFallbackPicker.launch("video/*")
-                            }
-                        }
+                        viewModel.openGallery(GalleryMode.APPEND_TO_EDITOR)
                     }
                 }
 
@@ -276,17 +176,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Navigation: HomeScreen, SettingsScreen, PreEditCanvasScreen, EditorScreen
+                // Navigation: HomeScreen, GalleryScreen, SettingsScreen, PreEditCanvasScreen, EditorScreen
                 when (uiState.currentScreen) {
                     AppScreen.HOME -> {
                         HomeScreen(
                             currentProject = uiState.project,
                             drafts = uiState.savedDrafts,
-                            onNewProjectClick = openNewProjectPicker,
+                            onNewProjectClick = openNewProjectGallery,
                             onResumeProjectClick = { viewModel.openExistingProject() },
                             onResetAndNewProjectClick = {
                                 viewModel.resetProject {
-                                    openNewProjectPicker()
+                                    openNewProjectGallery()
                                 }
                             },
                             onOpenDraft = { draftId -> viewModel.openDraft(draftId) },
@@ -295,6 +195,23 @@ class MainActivity : ComponentActivity() {
                             onDeleteDraft = { draftId -> viewModel.deleteDraft(draftId) },
                             onDeleteDrafts = { draftIds -> viewModel.deleteDrafts(draftIds) },
                             onSettingsClick = { viewModel.openSettings() }
+                        )
+                    }
+
+                    AppScreen.GALLERY -> {
+                        val maxSelectable = if (uiState.galleryMode == GalleryMode.APPEND_TO_EDITOR) {
+                            maxOf(1, MAX_CLIPS - uiState.project.clips.size)
+                        } else {
+                            MAX_CLIPS
+                        }
+                        GalleryScreen(
+                            maxSelectable = maxSelectable,
+                            isImporting = uiState.isImporting,
+                            onBackClick = { viewModel.closeGallery() },
+                            onConfirmSelection = { items ->
+                                viewModel.importFromGallery(items, uiState.galleryMode)
+                            },
+                            onShowMessage = { msg -> viewModel.showToast(msg) }
                         )
                     }
 
@@ -320,6 +237,7 @@ class MainActivity : ComponentActivity() {
                         if (session != null) {
                             PreEditCanvasScreen(
                                 session = session,
+                                isImporting = uiState.isImporting,
                                 onBackClick = { viewModel.cancelPreEditImport() },
                                 onConfirmImport = { viewModel.confirmPreEditImport() },
                                 onSelectVideo = { idx -> viewModel.preEditSelectVideo(idx) },
@@ -351,7 +269,7 @@ class MainActivity : ComponentActivity() {
                                 exportState = uiState.exportState,
                                 onBackClick = handleEditorBackPress,
                                 onExportButtonClick = { viewModel.openExportSheet() },
-                                onAddClipsClick = openEditorAddClipsPicker,
+                                onAddClipsClick = openEditorAddClipsGallery,
                                 onUndoClick = { viewModel.undo() },
                                 onRedoClick = { viewModel.redo() },
                                 onPlayPauseClick = { viewModel.playPause() },
