@@ -95,6 +95,7 @@ object ExportCoordinator {
 
     private val isExportInProgress = AtomicBoolean(false)
     private val pendingRequest = AtomicReference<ExportRequest?>()
+    private val queuedRestart = AtomicReference<Pair<Context, ExportRequest>?>()
     private val activeEngine = AtomicReference<ExportEngine?>()
     private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -102,9 +103,18 @@ object ExportCoordinator {
 
     fun start(context: Context, request: ExportRequest) {
         if (!isExportInProgress.compareAndSet(false, true)) {
+            if (isCancelRequested) {
+                // Previous export is still winding down after cancel; queue the user's retry so it starts immediately after cleanup.
+                queuedRestart.set(context.applicationContext to request)
+                _progressSnapshot.value = ExportProgressSnapshot(progress = 0f, phase = ExportPhase.PREPARING)
+                _state.value = ExportState.Exporting(0f)
+                Log.i("EXPORT", "Previous export is still cancelling; queued immediate restart")
+                return
+            }
             Log.w("EXPORT", "Export start ignored: an export is already in progress")
             return
         }
+        queuedRestart.set(null)
 
         val preflight = ExportPreflight.check(context, request.snapshot.totalMs, request.bitrateBps)
         if (preflight is PreflightResult.InsufficientStorage) {
@@ -185,6 +195,7 @@ object ExportCoordinator {
 
     fun cancel(reason: String = "Export cancelled by user") {
         isCancelRequested = true
+        queuedRestart.set(null)
         val hadPending = pendingRequest.getAndSet(null) != null
         val engine = activeEngine.get()
         engine?.cancel()
@@ -465,7 +476,12 @@ object ExportCoordinator {
         } finally {
             activeEngine.set(null)
             isExportInProgress.set(false)
-            PreviewRenderer.resumeActiveDecoders()
+            val next = queuedRestart.getAndSet(null)
+            if (next != null) {
+                start(next.first, next.second)
+            } else {
+                PreviewRenderer.resumeActiveDecoders()
+            }
         }
     }
 }

@@ -125,7 +125,7 @@ class OverlayTextureCache(
      * Dedicated background executor for non-blocking preview PIP video frame decoding.
      */
     private val pipDecodeExecutor = Executors.newFixedThreadPool(pipDecodeThreads.coerceIn(1, 4)) { runnable ->
-        Thread(runnable, "FlowCut-PipDecode")
+        Thread(runnable, "FlowCut-PipDecode").apply { isDaemon = true }
     }
 
     /**
@@ -482,6 +482,8 @@ class OverlayTextureCache(
                 }
                 total -= vState.texEntry.byteSize
                 synchronized(vState.lock) {
+                    vState.removed = true
+                    vState.hasDirtyBitmap = false
                     vState.backBitmap?.recycle()
                     vState.backBitmap = null
                 }
@@ -910,26 +912,31 @@ class OverlayTextureCache(
                 if (bmp != null && !bmp.isRecycled) {
                     val w = bmp.width
                     val h = bmp.height
-                    val targetTexId = if (state.texEntry.texId > 0) {
-                        state.texEntry.texId
+                    if (w <= 0 || h <= 0) {
+                        bmp.recycle()
                     } else {
-                        GLES20.glGenTextures(1, tempTexIds, 0)
-                        tempTexIds[0]
+                        val targetTexId = if (state.texEntry.texId > 0) {
+                            state.texEntry.texId
+                        } else {
+                            GLES20.glGenTextures(1, tempTexIds, 0)
+                            tempTexIds[0]
+                        }
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                        bmp.recycle()
+
+                        state.texEntry.texId = targetTexId
+                        state.texEntry.width = w
+                        state.texEntry.height = h
+                        state.currentBucket = frameBucket
+                        pruneToBudget(item.id)
                     }
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-                    bmp.recycle()
-
-                    state.texEntry.texId = targetTexId
-                    state.texEntry.width = w
-                    state.texEntry.height = h
-                    state.currentBucket = frameBucket
                 }
             }
             if (state.texEntry.texId > 0) {
@@ -944,7 +951,7 @@ class OverlayTextureCache(
         if (state == null) {
             val newState = VideoPipState(item.id)
             newState.decodeTask = Runnable {
-                if (isReleased) {
+                if (isReleased || newState.removed) {
                     newState.isDecoding = false
                     return@Runnable
                 }
@@ -966,7 +973,7 @@ class OverlayTextureCache(
                 if (decoded != null && !decoded.isRecycled) {
                     var shouldNotify = false
                     synchronized(newState.lock) {
-                        if (isReleased) {
+                        if (isReleased || newState.removed) {
                             decoded.recycle()
                         } else {
                             val old = newState.backBitmap
@@ -1016,26 +1023,31 @@ class OverlayTextureCache(
             if (bmpToUpload != null && !bmpToUpload!!.isRecycled) {
                 val w = bmpToUpload!!.width
                 val h = bmpToUpload!!.height
-                val targetTexId = if (state.texEntry.texId > 0) {
-                    state.texEntry.texId
+                if (w <= 0 || h <= 0) {
+                    bmpToUpload!!.recycle()
                 } else {
-                    GLES20.glGenTextures(1, tempTexIds, 0)
-                    tempTexIds[0]
+                    val targetTexId = if (state.texEntry.texId > 0) {
+                        state.texEntry.texId
+                    } else {
+                        GLES20.glGenTextures(1, tempTexIds, 0)
+                        tempTexIds[0]
+                    }
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                    bmpToUpload!!.recycle()
+
+                    state.texEntry.texId = targetTexId
+                    state.texEntry.width = w
+                    state.texEntry.height = h
+                    state.currentBucket = uploadedBucket
+                    pruneToBudget(item.id)
                 }
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmpToUpload, 0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-                bmpToUpload!!.recycle()
-
-                state.texEntry.texId = targetTexId
-                state.texEntry.width = w
-                state.texEntry.height = h
-                state.currentBucket = uploadedBucket
             }
         }
 
@@ -1116,6 +1128,8 @@ class OverlayTextureCache(
                 vState.texEntry.texId = 0
             }
             synchronized(vState.lock) {
+                vState.removed = true
+                vState.hasDirtyBitmap = false
                 vState.backBitmap?.recycle()
                 vState.backBitmap = null
             }
@@ -1145,6 +1159,7 @@ class OverlayTextureCache(
                 vState.texEntry.texId = 0
             }
             synchronized(vState.lock) {
+                vState.removed = true
                 vState.backBitmap?.recycle()
                 vState.backBitmap = null
                 vState.hasDirtyBitmap = false
@@ -1206,6 +1221,7 @@ private class VideoPipState(
     @Volatile var lastFailedAtMs: Long = 0L,
     @Volatile var isDecoding: Boolean = false,
     @Volatile var hasDirtyBitmap: Boolean = false,
+    @Volatile var removed: Boolean = false,
     var backBitmap: Bitmap? = null,
     val lock: Any = Any()
 ) {
@@ -1259,6 +1275,14 @@ private class RetrieverPool(private val maxEntries: Int = 4) {
                 lru.lastUsedTime = now
                 lru
             } catch (_: Throwable) {
+                // Failed setDataSource can leave the native MediaMetadataRetriever in a broken state
+                // while lru.path still points at an older media file; evict and release it cleanly.
+                lru.path = ""
+                entries.remove(lru)
+                try {
+                    lru.retriever.release()
+                    ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_METADATA_RETRIEVER, "RetrieverPool")
+                } catch (_: Throwable) {}
                 null
             }
         }

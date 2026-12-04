@@ -24,6 +24,7 @@ import android.view.Surface
 import com.flowcut.app.engine.export.FrameGate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +55,8 @@ class PipProxyGenerator(
     private val proxyScope = CoroutineScope(scope.coroutineContext + job)
     private val transcodeSemaphore = Semaphore(1)
     private val inFlight = ConcurrentHashMap<String, Deferred<String?>>()
+    @Volatile
+    private var activeFrameGate: FrameGate? = null
 
     /**
      * Checks if a ready proxy exists without triggering transcode.
@@ -74,32 +77,46 @@ class PipProxyGenerator(
         }
 
         val key = proxyStore.computeKeyForSource(sourcePath)
-        return inFlight.computeIfAbsent(key) {
-            proxyScope.async(Dispatchers.IO) {
-                try {
-                    transcodeSemaphore.withPermit {
-                        val existing = proxyStore.getReadyProxyPath(sourcePath)
-                        if (existing != null) return@withPermit existing
+        inFlight[key]?.let { existing ->
+            if (!existing.isCancelled) return existing
+        }
 
-                        val tempFile = proxyStore.getTempProxyFile(key)
-                        val checkCancelled = { !isActive || Thread.currentThread().isInterrupted }
-                        val ok = transcodeWithFallback(sourcePath, tempFile, checkCancelled)
-                        if (ok && !checkCancelled() && tempFile.exists() && tempFile.length() > 0L) {
-                            val committed = proxyStore.commitProxy(key)
-                            committed?.absolutePath
-                        } else {
-                            try { tempFile.delete() } catch (_: Throwable) {}
-                            null
-                        }
+        var selfRef: Deferred<String?>? = null
+        val created = proxyScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                transcodeSemaphore.withPermit {
+                    val existing = proxyStore.getReadyProxyPath(sourcePath)
+                    if (existing != null) return@withPermit existing
+
+                    val tempFile = proxyStore.getTempProxyFile(key)
+                    val checkCancelled = { !isActive || Thread.currentThread().isInterrupted }
+                    val ok = transcodeWithFallback(sourcePath, tempFile, checkCancelled)
+                    if (ok && !checkCancelled() && tempFile.exists() && tempFile.length() > 0L) {
+                        val committed = proxyStore.commitProxy(key)
+                        committed?.absolutePath
+                    } else {
+                        try { tempFile.delete() } catch (_: Throwable) {}
+                        null
                     }
-                } catch (_: Throwable) {
-                    try { proxyStore.getTempProxyFile(key).delete() } catch (_: Throwable) {}
-                    null
-                } finally {
-                    inFlight.remove(key)
                 }
+            } catch (_: Throwable) {
+                try { proxyStore.getTempProxyFile(key).delete() } catch (_: Throwable) {}
+                null
+            } finally {
+                selfRef?.let { inFlight.remove(key, it) }
             }
         }
+        selfRef = created
+        val winner = inFlight.putIfAbsent(key, created)
+        if (winner != null && !winner.isCancelled) {
+            created.cancel()
+            return winner
+        }
+        if (winner != null && winner.isCancelled) {
+            inFlight.replace(key, winner, created)
+        }
+        created.start()
+        return created
     }
 
     /**
@@ -243,6 +260,7 @@ class PipProxyGenerator(
             extractor.selectTrack(videoTrackIdx)
 
             // 1. Encoder setup (video-only, AVC, max-side 640, 4 Mbps, 30 fps, I-frame interval 0)
+            // Try HW encoder first, then fall back to c2.android.avc.encoder on low-end codec pressure.
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, targetW, targetH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
@@ -252,12 +270,33 @@ class PipProxyGenerator(
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
             }
-            val vEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder = vEnc
-            vEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = vEnc.createInputSurface()
-            encoderInputSurface = inputSurface
-            vEnc.start()
+            var vEnc: MediaCodec? = null
+            var inputSurface: Surface? = null
+            try {
+                val hwEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                vEnc = hwEnc
+                encoder = hwEnc
+                hwEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = hwEnc.createInputSurface()
+                encoderInputSurface = inputSurface
+                hwEnc.start()
+            } catch (_: Throwable) {
+                try { inputSurface?.release() } catch (_: Throwable) {}
+                inputSurface = null
+                encoderInputSurface = null
+                try { vEnc?.release() } catch (_: Throwable) {}
+                vEnc = null
+                encoder = null
+                val swEnc = MediaCodec.createByCodecName("c2.android.avc.encoder")
+                vEnc = swEnc
+                encoder = swEnc
+                swEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = swEnc.createInputSurface()
+                encoderInputSurface = inputSurface
+                swEnc.start()
+            }
+            val activeEnc = vEnc ?: return false
+            val activeInputSurface = inputSurface ?: return false
 
             // 2. EGL setup for encoder inputSurface
             val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -309,7 +348,7 @@ class PipProxyGenerator(
             eglContext = ctx
 
             val surfAttribs = intArrayOf(EGL14.EGL_NONE)
-            val surf = EGL14.eglCreateWindowSurface(display, config, inputSurface, surfAttribs, 0)
+            val surf = EGL14.eglCreateWindowSurface(display, config, activeInputSurface, surfAttribs, 0)
             if (surf == null || surf == EGL14.EGL_NO_SURFACE) return false
             eglSurface = surf
 
@@ -329,6 +368,7 @@ class PipProxyGenerator(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
             val frameGate = FrameGate()
+            activeFrameGate = frameGate
             val cbThread = HandlerThread("FlowCut-PipProxyCb").apply { start() }
             frameCallbackThread = cbThread
             val cbHandler = Handler(cbThread.looper)
@@ -342,14 +382,25 @@ class PipProxyGenerator(
             val decSurf = Surface(st)
             decoderSurface = decSurf
 
-            // 4. Decoder setup
-            val decMime = videoFormat.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
-            val vDec = MediaCodec.createDecoderByType(decMime)
+            // 4. Decoder setup (propagate rotation metadata if container omitted KEY_ROTATION,
+            // normalize Dolby Vision -> HEVC, and fall back to SW decoder if HW decoder fails).
+            val rawMime = videoFormat.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
+            val decMime = if (rawMime.contains("dolby-vision", ignoreCase = true)) {
+                videoFormat.setString(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_HEVC)
+                MediaFormat.MIMETYPE_VIDEO_HEVC
+            } else {
+                rawMime
+            }
+            if (rotation != 0 && !videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                try { videoFormat.setInteger(MediaFormat.KEY_ROTATION, rotation) } catch (_: Throwable) {}
+            }
+            val vDec = createDecoderWithSwFallback(decMime, videoFormat, decSurf) ?: return false
             decoder = vDec
-            vDec.configure(videoFormat, decSurf, null, 0)
-            vDec.start()
 
             // 5. Muxer setup (video-only)
+            tempFile.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
             if (tempFile.exists()) tempFile.delete()
             val mux = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = mux
@@ -406,7 +457,7 @@ class PipProxyGenerator(
 
                                     if (syncBundle != null) {
                                         try {
-                                            vEnc.setParameters(syncBundle)
+                                            activeEnc.setParameters(syncBundle)
                                         } catch (_: Throwable) {}
                                     }
 
@@ -426,7 +477,7 @@ class PipProxyGenerator(
                         if ((decBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             decoderEos = true
                             if (!encoderSignaledEos) {
-                                vEnc.signalEndOfInputStream()
+                                activeEnc.signalEndOfInputStream()
                                 encoderSignaledEos = true
                             }
                         }
@@ -435,18 +486,19 @@ class PipProxyGenerator(
 
                 // C. Drain Encoder -> Muxer
                 while (true) {
-                    val encStatus = vEnc.dequeueOutputBuffer(encBufferInfo, 5_000L)
+                    if (isCancelled()) return false
+                    val encStatus = activeEnc.dequeueOutputBuffer(encBufferInfo, 5_000L)
                     if (encStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         break
                     } else if (encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
-                            val newFormat = vEnc.outputFormat
+                            val newFormat = activeEnc.outputFormat
                             videoTrackIndexInMuxer = mux.addTrack(newFormat)
                             mux.start()
                             muxerStarted = true
                         }
                     } else if (encStatus >= 0) {
-                        val outBuf = vEnc.getOutputBuffer(encStatus)
+                        val outBuf = activeEnc.getOutputBuffer(encStatus)
                         if (outBuf != null) {
                             if ((encBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                                 encBufferInfo.size = 0
@@ -464,7 +516,7 @@ class PipProxyGenerator(
                                 mux.writeSampleData(videoTrackIndexInMuxer, outBuf, encBufferInfo)
                             }
                         }
-                        vEnc.releaseOutputBuffer(encStatus, false)
+                        activeEnc.releaseOutputBuffer(encStatus, false)
                         if ((encBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             encoderEos = true
                             break
@@ -480,10 +532,17 @@ class PipProxyGenerator(
                 }
             }
 
+            if (!muxerStarted || lastMuxedPtsUs < 0L) {
+                return false
+            }
+            // Finalize MP4 container inside try block so muxer.stop() errors fail cleanly.
+            mux.stop()
+            muxerStarted = false
             return true
         } catch (_: Throwable) {
             return false
         } finally {
+            activeFrameGate = null
             try { extractor.release() } catch (_: Throwable) {}
             try { decoder?.stop() } catch (_: Throwable) {}
             try { decoder?.release() } catch (_: Throwable) {}
@@ -518,7 +577,55 @@ class PipProxyGenerator(
         }
     }
 
+    private fun createDecoderWithSwFallback(
+        mime: String,
+        format: MediaFormat,
+        surface: Surface
+    ): MediaCodec? {
+        var dec: MediaCodec? = null
+        try {
+            dec = MediaCodec.createDecoderByType(mime)
+            dec.configure(format, surface, null, 0)
+            dec.start()
+            return dec
+        } catch (_: Throwable) {
+            try { dec?.release() } catch (_: Throwable) {}
+            dec = null
+        }
+
+        val swName = findSoftwareDecoderName(mime) ?: return null
+        return try {
+            val swDec = MediaCodec.createByCodecName(swName)
+            dec = swDec
+            swDec.configure(format, surface, null, 0)
+            swDec.start()
+            swDec
+        } catch (_: Throwable) {
+            try { dec?.release() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    private fun findSoftwareDecoderName(mime: String): String? {
+        return try {
+            val infos = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            infos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                val isSw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly
+                } else {
+                    info.name.startsWith("omx.google.", ignoreCase = true) ||
+                        info.name.startsWith("c2.android.", ignoreCase = true)
+                }
+                isSw && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }?.name
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun cancelAll() {
+        try { activeFrameGate?.cancel() } catch (_: Throwable) {}
         inFlight.values.forEach { it.cancel() }
         inFlight.clear()
     }

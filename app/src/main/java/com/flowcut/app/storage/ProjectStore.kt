@@ -630,11 +630,24 @@ class ProjectStore(private val context: Context) {
         val parent = target.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
         val tempFile = File(parent, "${target.name}.${UUID.randomUUID()}.tmp")
+        val bytes = content.toByteArray(Charsets.UTF_8)
         try {
-            tempFile.writeText(content)
+            java.io.FileOutputStream(tempFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Throwable) {
+                    // Best-effort durability sync (some virtual/test FS may not support fsync)
+                }
+            }
             if (tempFile.exists()) {
                 if (!tempFile.renameTo(target)) {
-                    target.writeText(content)
+                    java.io.FileOutputStream(target).use { fos ->
+                        fos.write(bytes)
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Throwable) {}
+                    }
                     tempFile.delete()
                 }
             }
@@ -773,9 +786,12 @@ class ProjectStore(private val context: Context) {
         }
     }
 
-    private fun cleanupOrphanClipsLocked(extraActiveProject: Project? = null) {
+    private fun cleanupOrphanClipsLocked(
+        extraActiveProject: Project? = null,
+        extraActiveDraft: FullProjectDraft? = null
+    ) {
         val index = ensureMigratedSync()
-        val loadedDrafts = ArrayList<FullProjectDraft>(index.drafts.size + 1)
+        val loadedDrafts = ArrayList<FullProjectDraft>(index.drafts.size + 2)
         for (summary in index.drafts) {
             val file = draftFileFor(summary.id)
             if (file.exists()) {
@@ -784,15 +800,16 @@ class ProjectStore(private val context: Context) {
                 } catch (_: Exception) {}
             }
         }
-        if (extraActiveProject != null) {
+        if (extraActiveDraft != null) {
+            loadedDrafts.add(extraActiveDraft)
+        } else if (extraActiveProject != null) {
             loadedDrafts.add(FullProjectDraft(project = extraActiveProject))
         }
         val activePaths = DraftLibraryUtils.collectReferencedMediaPaths(loadedDrafts)
         clipsDir.listFiles()?.forEach { file ->
             if (file.isFile && !activePaths.contains(file.absolutePath)) {
-                // Keep sidecar .idx files for active clips
-                val isSidecarForActive = file.name.endsWith(".idx") &&
-                    activePaths.contains(file.absolutePath.removeSuffix(".idx") + ".mp4")
+                // Keep sidecar .idx files for active clips regardless of video container extension
+                val isSidecarForActive = isSidecarForActivePath(file.absolutePath, activePaths)
                 if (!isSidecarForActive) {
                     file.delete()
                 }
@@ -915,12 +932,31 @@ class ProjectStore(private val context: Context) {
         ioMutex.withLock { loadFullLocked().project }
     }
 
-    suspend fun cleanupOrphanClipsAcrossAllDrafts(extraActiveProject: Project? = null): Unit = withContext(Dispatchers.IO) {
-        ioMutex.withLock { cleanupOrphanClipsLocked(extraActiveProject) }
+    suspend fun cleanupOrphanClipsAcrossAllDrafts(
+        extraActiveProject: Project? = null,
+        extraActiveDraft: FullProjectDraft? = null
+    ): Unit = withContext(Dispatchers.IO) {
+        ioMutex.withLock { cleanupOrphanClipsLocked(extraActiveProject, extraActiveDraft) }
     }
 
     suspend fun cleanupOrphanClips(activeProject: Project): Unit =
         cleanupOrphanClipsAcrossAllDrafts(extraActiveProject = activeProject)
+
+    companion object {
+        internal fun isSidecarForActivePath(filePath: String, activePaths: Set<String>): Boolean {
+            if (!filePath.endsWith(".idx", ignoreCase = true)) return false
+            val stem = filePath.dropLast(4)
+            if (stem.isEmpty()) return false
+            if (activePaths.contains(stem)) return true
+            val stemDot = "$stem."
+            for (active in activePaths) {
+                if (active.startsWith(stemDot) && active.indexOf('/', stemDot.length) < 0) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
 
     suspend fun clearAll(): Unit = withContext(Dispatchers.IO) {
         ioMutex.withLock {

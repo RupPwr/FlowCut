@@ -218,10 +218,12 @@ class AudioEngine(
     private fun runAudioLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
 
+        var consecutiveWriteErrors = 0
         try {
             while (!isReleased) {
                 if (pendingStop) {
                     pendingStop = false
+                    consecutiveWriteErrors = 0
                     try {
                         audioTrack.pause()
                         audioTrack.flush()
@@ -241,6 +243,7 @@ class AudioEngine(
 
                 if (pendingStop) {
                     pendingStop = false
+                    consecutiveWriteErrors = 0
                     try {
                         audioTrack.pause()
                         audioTrack.flush()
@@ -250,12 +253,26 @@ class AudioEngine(
 
                 if (pendingPlay) {
                     pendingPlay = false
+                    consecutiveWriteErrors = 0
                     try {
-                        audioTrack.play()
+                        if (audioTrack.state == AudioTrack.STATE_INITIALIZED) {
+                            audioTrack.play()
+                        }
                     } catch (_: Exception) {}
                 }
 
                 if (!isPlaying) continue
+
+                if (audioTrack.state != AudioTrack.STATE_INITIALIZED) {
+                    // AudioTrack failed to initialize (e.g. audio server unavailable); pause cleanly instead of spinning.
+                    synchronized(lock) {
+                        isPlaying = false
+                        pendingPlay = false
+                        pendingStop = false
+                    }
+                    try { onPlaybackStopped?.invoke() } catch (_: Throwable) {}
+                    continue
+                }
 
                 // Zero-allocation: fill pre-allocated buffer with 0.0f
                 outBlock.fill(0f)
@@ -275,10 +292,33 @@ class AudioEngine(
                 val written = try {
                     audioTrack.write(outBlock, 0, BLOCK_SAMPLES, AudioTrack.WRITE_BLOCKING)
                 } catch (_: Throwable) {
-                    0
+                    AudioTrack.ERROR_INVALID_OPERATION
                 }
                 if (written > 0) {
+                    consecutiveWriteErrors = 0
                     currentTimelineFrame += (written / CHANNELS).toLong()
+                } else {
+                    consecutiveWriteErrors++
+                    val isDeadTrack = written == AudioTrack.ERROR_DEAD_OBJECT || consecutiveWriteErrors >= 10
+                    if (isDeadTrack) {
+                        synchronized(lock) {
+                            isPlaying = false
+                            pendingPlay = false
+                            pendingStop = true
+                        }
+                        try { onPlaybackStopped?.invoke() } catch (_: Throwable) {}
+                        continue
+                    }
+                    // Brief non-busy backoff via monitor wait (Rule 4 compliant)
+                    synchronized(lock) {
+                        if (!isReleased && isPlaying && !pendingStop) {
+                            try {
+                                lock.wait(10L)
+                            } catch (_: InterruptedException) {
+                                // Outer while (!isReleased) loop checks isReleased immediately
+                            }
+                        }
+                    }
                 }
             }
         } finally {

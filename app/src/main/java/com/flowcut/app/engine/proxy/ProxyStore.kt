@@ -78,7 +78,12 @@ class ProxyStore(
     /**
      * Temporary proxy file written during transcode before atomic rename.
      */
-    fun getTempProxyFile(key: String): File = File(proxyDir, "$key.mp4.tmp")
+    fun getTempProxyFile(key: String): File {
+        if (!proxyDir.exists()) {
+            try { proxyDir.mkdirs() } catch (_: Throwable) {}
+        }
+        return File(proxyDir, "$key.mp4.tmp")
+    }
 
     /**
      * Atomically commits a completed temporary proxy file to its final destination.
@@ -88,6 +93,9 @@ class ProxyStore(
         val temp = getTempProxyFile(key)
         val target = getProxyFile(key)
         synchronized(lock) {
+            if (!proxyDir.exists()) {
+                try { proxyDir.mkdirs() } catch (_: Throwable) {}
+            }
             if (!temp.exists() || temp.length() == 0L) {
                 try { temp.delete() } catch (_: Throwable) {}
                 return null

@@ -85,16 +85,18 @@ class MainActivity : ComponentActivity() {
             // Best effort
         }
 
-        val importUriString = intent?.getStringExtra("import_uri")
-        if (importUriString != null) {
-            val uri = android.net.Uri.parse(importUriString)
-            viewModel.createNewProject(listOf(uri))
-        } else if (intent?.getBooleanExtra("open_editor", false) == true) {
-            viewModel.navigateTo(AppScreen.EDITOR)
-        }
+        if (savedInstanceState == null) {
+            val importUriString = intent?.getStringExtra("import_uri")
+            if (importUriString != null) {
+                val uri = android.net.Uri.parse(importUriString)
+                viewModel.createNewProject(listOf(uri))
+            } else if (intent?.getBooleanExtra("open_editor", false) == true) {
+                viewModel.navigateTo(AppScreen.EDITOR)
+            }
 
-        if (intent?.getBooleanExtra("test_shader_init", false) == true) {
-            testShaderWarmup()
+            if (intent?.getBooleanExtra("test_shader_init", false) == true) {
+                testShaderWarmup()
+            }
         }
 
         setContent {
@@ -287,12 +289,7 @@ class MainActivity : ComponentActivity() {
                                 onCancelExport = { viewModel.cancelExport() },
                                 onShareExport = {
                                     uiState.exportedUri?.let { uri ->
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "video/mp4"
-                                            putExtra(Intent.EXTRA_STREAM, uri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        startActivity(Intent.createChooser(shareIntent, "Share video"))
+                                        shareExportedVideo(uri)
                                     }
                                 },
                                 onCloseExportSheet = { viewModel.closeExportSheet() },
@@ -323,12 +320,7 @@ class MainActivity : ComponentActivity() {
                             onRetryExport = { viewModel.startExport() },
                             onShareExport = {
                                 uiState.exportedUri?.let { uri ->
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "video/mp4"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    startActivity(Intent.createChooser(shareIntent, "Share video"))
+                                    shareExportedVideo(uri)
                                 }
                             }
                         )
@@ -381,9 +373,28 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        jankStats?.isTrackingEnabled = false
+        jankStats = null
         super.onDestroy()
         PreviewEventLog.log(PreviewEventType.ACTIVITY_LIFECYCLE, reason = "onDestroy")
         ResourceTracker.logAliveCounts("MainActivity.onDestroy")
+    }
+
+    private fun shareExportedVideo(uri: android.net.Uri) {
+        try {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri("Exported video", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share video").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(chooser)
+        } catch (_: Throwable) {
+            viewModel.showToast("Unable to open share sheet for this video")
+        }
     }
 
     private fun testShaderWarmup() {

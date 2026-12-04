@@ -9,6 +9,7 @@ import android.os.Process
 import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -66,6 +67,8 @@ class WaveformService(
     private var ready: Map<String, WaveformData> = emptyMap()
 
     private val inFlight = ConcurrentHashMap<String, Job>()
+    // Tracks silent video clips (no audio track) so scrolling/editing doesn't re-probe MediaExtractor endlessly
+    private val noAudioPaths = ConcurrentHashMap.newKeySet<String>()
 
     var onGeneratingChanged: ((Boolean) -> Unit)? = null
     @Volatile
@@ -101,11 +104,14 @@ class WaveformService(
      */
     fun ensure(paths: Collection<String>, onChanged: () -> Unit) {
         for (path in paths) {
-            if (path.isEmpty() || ready.containsKey(path) || inFlight.containsKey(path)) {
+            if (path.isEmpty() || ready.containsKey(path) || noAudioPaths.contains(path) || inFlight.containsKey(path)) {
                 continue
             }
 
-            val job = scope.launch(Dispatchers.IO) {
+            // Use LAZY start + putIfAbsent BEFORE starting so a fast disk-cache hit can never
+            // finish and call inFlight.remove(path) before inFlight[path] = job runs!
+            var launchedJob: Job? = null
+            val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
                     val key = computeWaveformKey(path)
                     val diskFile = File(diskDir, "$key.wave")
@@ -125,6 +131,12 @@ class WaveformService(
                             try {
                                 writeToDisk(diskFile, data)
                             } catch (_: Throwable) {}
+                        } else {
+                            // No audio track or un-decodable audio: remember to avoid repeated extractor overhead
+                            if (noAudioPaths.size >= MAX_NO_AUDIO_CACHE) {
+                                noAudioPaths.clear()
+                            }
+                            noAudioPaths.add(path)
                         }
                     }
 
@@ -137,13 +149,42 @@ class WaveformService(
                 } catch (_: CancellationException) {
                 } catch (_: Throwable) {
                 } finally {
-                    inFlight.remove(path)
+                    val self = launchedJob
+                    if (self != null) {
+                        inFlight.remove(path, self)
+                    } else {
+                        inFlight.remove(path)
+                    }
                     checkGeneratingState()
                 }
             }
-            inFlight[path] = job
-            checkGeneratingState()
+            launchedJob = job
+            if (inFlight.putIfAbsent(path, job) == null) {
+                checkGeneratingState()
+                job.start()
+            } else {
+                job.cancel()
+            }
         }
+    }
+
+    /**
+     * Trims in-memory waveforms down to [maxKeep] most-recently published entries under RAM pressure.
+     */
+    @Synchronized
+    fun trimMemory(maxKeep: Int) {
+        val target = maxKeep.coerceAtLeast(0)
+        if (ready.size <= target) return
+        if (target == 0) {
+            ready = emptyMap()
+            return
+        }
+        val next = LinkedHashMap(ready)
+        while (next.size > target) {
+            val oldest = next.keys.firstOrNull() ?: break
+            next.remove(oldest)
+        }
+        ready = next
     }
 
     /**
@@ -152,6 +193,7 @@ class WaveformService(
     fun clearMemory() {
         inFlight.values.forEach { it.cancel() }
         inFlight.clear()
+        noAudioPaths.clear()
         ready = emptyMap()
         checkGeneratingState()
     }
@@ -170,7 +212,12 @@ class WaveformService(
     @Synchronized
     private fun publish(path: String, data: WaveformData) {
         val next = LinkedHashMap(ready)
+        next.remove(path)
         next[path] = data
+        while (next.size > MAX_MEMORY_WAVEFORMS) {
+            val oldest = next.keys.firstOrNull() ?: break
+            next.remove(oldest)
+        }
         ready = next
     }
 
@@ -467,6 +514,9 @@ class WaveformService(
 
             return peaks
         }
+
+        private const val MAX_MEMORY_WAVEFORMS = 32
+        private const val MAX_NO_AUDIO_CACHE = 128
 
         fun computeWaveformKey(path: String): String {
             val file = File(path)

@@ -51,6 +51,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -78,6 +79,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.flowcut.app.storage.GalleryColorPreset
 import com.flowcut.app.storage.GalleryLogic
 import com.flowcut.app.storage.GalleryMediaItem
@@ -137,12 +141,35 @@ fun GalleryScreen(
         mediaReloadToken++
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasResumedOnce by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
         val currentGranted = readGrantedPermissions(context, requiredPermissions)
         grantedPermissions = currentGranted
         if (!GalleryLogic.hasAnyGalleryMediaAccess(Build.VERSION.SDK_INT, currentGranted) && !permissionRequestedOnce) {
             permissionRequestedOnce = true
             permissionLauncher.launch(requiredPermissions.toTypedArray())
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val updatedGranted = readGrantedPermissions(context, requiredPermissions)
+                val permsChanged = updatedGranted != grantedPermissions
+                if (permsChanged) {
+                    grantedPermissions = updatedGranted
+                }
+                if (hasResumedOnce || permsChanged) {
+                    mediaReloadToken++
+                }
+                hasResumedOnce = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 

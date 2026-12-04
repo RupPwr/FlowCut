@@ -784,8 +784,8 @@ class ExportEngine(private val context: Context) {
                 }
             }
 
-            fun drainAudio(endOfStream: Boolean) {
-                val timeoutUs = if (endOfStream) 10_000L else 0L
+            fun drainAudio(endOfStream: Boolean, pollTimeoutUs: Long = 0L) {
+                val timeoutUs = if (endOfStream) 10_000L else pollTimeoutUs
                 var triesWithoutOutput = 0
                 while (true) {
                     if (endOfStream && isCancelled.get()) {
@@ -880,6 +880,7 @@ class ExportEngine(private val context: Context) {
                 isHardwareEncoder = choice.hardware,
                 isHighRes = isHighResExport
             )
+            val activeVisualIdsForTrim = HashSet<String>()
             emitProgress(progressTracker.onRenderStarted(SystemClock.uptimeMillis()))
 
             for (i in 0 until totalFrames) {
@@ -1281,15 +1282,27 @@ class ExportEngine(private val context: Context) {
                 drainVideo(false)
 
                 if (!muxerStarted && pendingSamplesBytes > runtimePlan.maxPendingMuxerBytes) {
-                    drainAudio(false)
-                    drainVideo(false)
+                    var flushTries = 0
+                    while (!muxerStarted && flushTries < 20 && !isCancelled.get()) {
+                        drainAudio(false, pollTimeoutUs = 5_000L)
+                        drainVideo(false)
+                        flushTries++
+                    }
                 }
 
                 if (currentPacing.shouldTrimCaches ||
                     (i > 0 && i % runtimePlan.periodicTrimIntervalFrames == 0)
                 ) {
                     try {
-                        otc.pruneToBudget()
+                        activeVisualIdsForTrim.clear()
+                        if (exportPlan.segments.isNotEmpty() && activeLayerSet.visualCount > 0) {
+                            val safeVisualCount = activeLayerSet.visualCount.coerceAtMost(activeLayerSet.activeVisualIndices.size)
+                            for (v in 0 until safeVisualCount) {
+                                val itemIndex = activeLayerSet.activeVisualIndices[v]
+                                exportPlan.items.getOrNull(itemIndex)?.id?.let { activeVisualIdsForTrim.add(it) }
+                            }
+                        }
+                        otc.pruneToBudget(activeVisualIdsForTrim)
                     } catch (_: Throwable) {}
                 }
                 if (currentPacing.shouldFlushGpu || (lowMemoryMode && i > 0 && i % runtimePlan.periodicTrimIntervalFrames == 0)) {
@@ -1395,53 +1408,53 @@ class ExportEngine(private val context: Context) {
                     Process.setThreadPriority(prevPrio)
                 } catch (_: Throwable) {}
             }
-            try { thermalMonitor?.stop() } catch (_: Exception) {}
-            try { thermalExec?.shutdownNow() } catch (_: Exception) {}
+            try { thermalMonitor?.stop() } catch (_: Throwable) {}
+            try { thermalExec?.shutdownNow() } catch (_: Throwable) {}
             try {
                 PreviewRenderer.setCanvasAspectRatio(prevCanvasAspect)
                 TransitionRenderer.canvasAspect = prevCanvasAspect
-            } catch (_: Exception) {}
-            try { audioContributor?.release() } catch (_: Exception) {}
-            try { frameSourceA?.release(synchronous = true) } catch (_: Exception) {}
-            try { frameSourceB?.release(synchronous = true) } catch (_: Exception) {}
-            try { surfaceTextureA?.setOnFrameAvailableListener(null) } catch (_: Exception) {}
-            try { surfaceTextureB?.setOnFrameAvailableListener(null) } catch (_: Exception) {}
-            try { surfaceTextureA?.release() } catch (_: Exception) {}
-            try { surfaceTextureB?.release() } catch (_: Exception) {}
-            try { frameCallbackThread?.quitSafely() } catch (_: Exception) {}
-            try { overlayTextureCache?.release() } catch (_: Exception) {}
-            try { rotationFbo?.release() } catch (_: Exception) {}
-            try { renderer?.release() } catch (_: Exception) {}
-            try { surfaceSession?.release() } catch (_: Exception) {}
+            } catch (_: Throwable) {}
+            try { audioContributor?.release() } catch (_: Throwable) {}
+            try { frameSourceA?.release(synchronous = true) } catch (_: Throwable) {}
+            try { frameSourceB?.release(synchronous = true) } catch (_: Throwable) {}
+            try { surfaceTextureA?.setOnFrameAvailableListener(null) } catch (_: Throwable) {}
+            try { surfaceTextureB?.setOnFrameAvailableListener(null) } catch (_: Throwable) {}
+            try { surfaceTextureA?.release() } catch (_: Throwable) {}
+            try { surfaceTextureB?.release() } catch (_: Throwable) {}
+            try { frameCallbackThread?.quitSafely() } catch (_: Throwable) {}
+            try { overlayTextureCache?.release() } catch (_: Throwable) {}
+            try { rotationFbo?.release() } catch (_: Throwable) {}
+            try { renderer?.release() } catch (_: Throwable) {}
+            try { surfaceSession?.release() } catch (_: Throwable) {}
 
-            try { encoderInputSurface?.release() } catch (_: Exception) {}
+            try { encoderInputSurface?.release() } catch (_: Throwable) {}
 
             try {
                 videoEncoder?.stop()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
             try {
                 videoEncoder?.release()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             try {
                 audioEncoder?.stop()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
             try {
                 audioEncoder?.release()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             if (!muxerReleased) {
                 try {
                     if (muxerStarted) muxer?.stop()
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
                 try {
                     muxer?.release()
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             }
 
             try {
                 tempFile.delete()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 }

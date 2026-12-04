@@ -15,6 +15,7 @@ import com.flowcut.app.MainActivity
 import com.flowcut.app.shared.ExportState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -22,18 +23,52 @@ import kotlinx.coroutines.launch
 class ExportService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile
+    private var activeExportJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun promoteForeground(initialNotification: Notification): Boolean {
+        ensureChannel()
+        val typesToTry = Android16ExportCompat.foregroundServiceTypePriority(Build.VERSION.SDK_INT)
+        for (fgsType in typesToTry) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, initialNotification, fgsType)
+                } else {
+                    startForeground(NOTIF_ID, initialNotification)
+                }
+                return true
+            } catch (e: Throwable) {
+                android.util.Log.w(
+                    "EXPORT",
+                    "startForeground failed for fgsType=$fgsType (sdk=${Build.VERSION.SDK_INT}): ${e.message}"
+                )
+            }
+        }
+        return false
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 ExportCoordinator.cancel("Export cancelled by user")
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                // If an export coroutine is actively tearing down codecs/EGL/temp files, let its
+                // finally block remove foreground and stopSelf(startId) cleanly instead of
+                // triggering onDestroy() -> scope.cancel() mid-cleanup.
+                if (activeExportJob?.isActive != true) {
+                    try {
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    } catch (_: Throwable) {}
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
+                if (activeExportJob?.isActive != true) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 ExportCoordinator.pause()
                 val pct = ((ExportCoordinator.progressSnapshot.value?.progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
                 try {
@@ -43,6 +78,10 @@ class ExportService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RESUME -> {
+                if (activeExportJob?.isActive != true) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 ExportCoordinator.resume()
                 val pct = ((ExportCoordinator.progressSnapshot.value?.progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
                 try {
@@ -53,31 +92,25 @@ class ExportService : Service() {
             }
         }
 
-        val request = ExportCoordinator.takePendingRequest() ?: run {
-            stopSelf(startId)
+        val request = ExportCoordinator.takePendingRequest()
+        if (request == null) {
+            // If started via startForegroundService() and cancelled before onStartCommand arrived,
+            // Android 11-16 requires startForeground() before stopSelf() to avoid
+            // ForegroundServiceDidNotStartInTimeException.
+            if (activeExportJob?.isActive != true) {
+                val promoted = promoteForeground(buildNotification(0, isPaused = false))
+                if (promoted) {
+                    try {
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    } catch (_: Throwable) {}
+                }
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
 
-        ensureChannel()
         val initialNotification = buildNotification(0, isPaused = false)
-        var promotedToForeground = false
-        val typesToTry = Android16ExportCompat.foregroundServiceTypePriority(Build.VERSION.SDK_INT)
-        for (fgsType in typesToTry) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIF_ID, initialNotification, fgsType)
-                } else {
-                    startForeground(NOTIF_ID, initialNotification)
-                }
-                promotedToForeground = true
-                break
-            } catch (e: Throwable) {
-                android.util.Log.w(
-                    "EXPORT",
-                    "startForeground failed for fgsType=$fgsType (sdk=${Build.VERSION.SDK_INT}): ${e.message}"
-                )
-            }
-        }
+        val promotedToForeground = promoteForeground(initialNotification)
         if (!promotedToForeground) {
             android.util.Log.w(
                 "EXPORT",
@@ -85,7 +118,7 @@ class ExportService : Service() {
             )
         }
 
-        scope.launch(Dispatchers.IO) {
+        activeExportJob = scope.launch(Dispatchers.IO) {
             try {
                 ExportCoordinator.run(applicationContext, request) { pct ->
                     if (!promotedToForeground) return@run
@@ -102,6 +135,7 @@ class ExportService : Service() {
             } catch (_: Throwable) {
                 // ExportCoordinator sets the failed state
             } finally {
+                activeExportJob = null
                 if (promotedToForeground) {
                     try {
                         ServiceCompat.stopForeground(this@ExportService, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -117,7 +151,9 @@ class ExportService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
         ExportCoordinator.cancel("Foreground service timeout")
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {}
         stopSelf()
     }
 
@@ -126,6 +162,7 @@ class ExportService : Service() {
         if (st is ExportState.Exporting || st is ExportState.Paused) {
             ExportCoordinator.cancel("Export service stopped")
         }
+        activeExportJob = null
         scope.cancel()
         super.onDestroy()
     }

@@ -460,13 +460,21 @@ fun ExportScreen(
     LaunchedEffect(uiState.project.clips) {
         val firstClip = uiState.project.clips.firstOrNull()
         if (firstClip != null) {
-            val loaded = withContext(Dispatchers.IO) {
-                LithographyExportBridge.loadEditedPreviewFrame(firstClip, targetMaxDim = 360)
-            }
-            val previous = editedPreviewBitmap
-            editedPreviewBitmap = loaded
-            if (previous != null && previous !== loaded && !previous.isRecycled) {
-                previous.recycle()
+            var loaded: android.graphics.Bitmap? = null
+            try {
+                loaded = withContext(Dispatchers.IO) {
+                    LithographyExportBridge.loadEditedPreviewFrame(firstClip, targetMaxDim = 360)
+                }
+                val previous = editedPreviewBitmap
+                editedPreviewBitmap = loaded
+                loaded = null
+                if (previous != null && previous !== editedPreviewBitmap && !previous.isRecycled) {
+                    previous.recycle()
+                }
+            } finally {
+                if (loaded != null && !loaded.isRecycled) {
+                    loaded.recycle()
+                }
             }
         }
     }

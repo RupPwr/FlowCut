@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.asImageBitmap
 import com.flowcut.app.ui.media.ThumbnailService
 import kotlinx.coroutines.Dispatchers
@@ -155,7 +156,8 @@ object GalleryThumbnailCache {
 
     private val lru = object : LruCache<String, ImageBitmap>(maxCacheKb) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
-            val bytes = value.width.toLong() * value.height.toLong() * 2L
+            val bytesPerPixel = if (value.config == ImageBitmapConfig.Rgb565) 2L else 4L
+            val bytes = value.width.toLong() * value.height.toLong() * bytesPerPixel
             return (bytes / 1024L).toInt().coerceAtLeast(1)
         }
     }

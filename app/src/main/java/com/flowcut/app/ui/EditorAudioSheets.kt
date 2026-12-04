@@ -46,9 +46,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,8 +59,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.flowcut.app.engine.OverlayItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -196,11 +204,15 @@ internal fun copyUriToCacheFile(context: Context, uri: Uri, prefix: String): Str
             "jpeg" -> ".jpg"
             "mpeg" -> ".mp3"
             "x-wav", "wav" -> ".wav"
-            "mp4", "m4a", "aac", "png", "webp", "gif", "ogg", "webm", "3gpp", "mkv" -> ".$rawSubType"
+            "x-matroska", "matroska" -> ".mkv"
+            "quicktime" -> ".mov"
+            "3gpp", "3gp" -> ".3gp"
+            "mp4", "m4a", "aac", "png", "webp", "gif", "ogg", "webm", "mkv" -> ".$rawSubType"
             null, "" -> ".bin"
             else -> ".${rawSubType.replace(Regex("[^a-z0-9]"), "").ifEmpty { "bin" }}"
         }
-        val targetFile = File(persistentMediaDir(context), "${prefix}${System.currentTimeMillis()}${extension}")
+        val uniqueSuffix = java.util.UUID.randomUUID().toString().substring(0, 8)
+        val targetFile = File(persistentMediaDir(context), "${prefix}${System.currentTimeMillis()}_${uniqueSuffix}${extension}")
         context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(targetFile).use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
@@ -238,16 +250,34 @@ internal fun AudioSoundsSheet(
     }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var previewingId by remember { mutableStateOf<String?>(null) }
+    var previewRequestSeq by remember { mutableIntStateOf(0) }
+    var isDisposed by remember { mutableStateOf(false) }
+    val sheetScope = rememberCoroutineScope()
+
+    fun stopPreview() {
+        previewRequestSeq++
+        val mp = previewPlayer
+        previewPlayer = null
+        previewingId = null
+        if (mp != null) {
+            try { mp.stop() } catch (_: Throwable) {}
+            try { mp.release() } catch (_: Throwable) {}
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
-            try { previewPlayer?.release() } catch (_: Exception) {}
+            isDisposed = true
+            stopPreview()
         }
     }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
-        onDismiss = onDismiss,
+        onDismiss = {
+            stopPreview()
+            onDismiss()
+        },
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
@@ -267,7 +297,10 @@ internal fun AudioSoundsSheet(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = {
+                    stopPreview()
+                    onDismiss()
+                }) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
                 }
             }
@@ -297,22 +330,41 @@ internal fun AudioSoundsSheet(
                             IconButton(
                                 onClick = {
                                     if (isPlaying) {
-                                        try { previewPlayer?.stop(); previewPlayer?.release() } catch (_: Exception) {}
-                                        previewPlayer = null
-                                        previewingId = null
+                                        stopPreview()
                                     } else {
-                                        try { previewPlayer?.release() } catch (_: Exception) {}
-                                        val path = generateSynthesizedAudioFile(context, beat.id, beat.genre, beat.title, beat.durationSec)
-                                        val mp = MediaPlayer().apply {
-                                            setDataSource(path)
-                                            prepare()
-                                            start()
-                                            setOnCompletionListener {
-                                                previewingId = null
+                                        stopPreview()
+                                        val token = ++previewRequestSeq
+                                        previewingId = beat.id
+                                        sheetScope.launch {
+                                            val path = try {
+                                                withContext(Dispatchers.IO) {
+                                                    generateSynthesizedAudioFile(context, beat.id, beat.genre, beat.title, beat.durationSec)
+                                                }
+                                            } catch (_: Throwable) {
+                                                null
+                                            }
+                                            if (isDisposed || token != previewRequestSeq || path == null) {
+                                                if (token == previewRequestSeq) previewingId = null
+                                                return@launch
+                                            }
+                                            val mp = MediaPlayer()
+                                            try {
+                                                mp.setDataSource(path)
+                                                mp.prepare()
+                                                mp.setOnCompletionListener { player ->
+                                                    if (previewPlayer === player) {
+                                                        previewPlayer = null
+                                                        previewingId = null
+                                                    }
+                                                    try { player.release() } catch (_: Throwable) {}
+                                                }
+                                                mp.start()
+                                                previewPlayer = mp
+                                            } catch (_: Throwable) {
+                                                try { mp.release() } catch (_: Throwable) {}
+                                                if (token == previewRequestSeq) previewingId = null
                                             }
                                         }
-                                        previewPlayer = mp
-                                        previewingId = beat.id
                                     }
                                 }
                             ) {
@@ -332,9 +384,19 @@ internal fun AudioSoundsSheet(
                             shape = FlowCutShapes.Control,
                             color = colors.accent,
                             modifier = Modifier.clickable {
-                                try { previewPlayer?.release() } catch (_: Exception) {}
-                                val path = generateSynthesizedAudioFile(context, beat.id, beat.genre, beat.title, beat.durationSec)
-                                onAddSound(path, beat.title)
+                                stopPreview()
+                                sheetScope.launch {
+                                    val path = try {
+                                        withContext(Dispatchers.IO) {
+                                            generateSynthesizedAudioFile(context, beat.id, beat.genre, beat.title, beat.durationSec)
+                                        }
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (!isDisposed && path != null) {
+                                        onAddSound(path, beat.title)
+                                    }
+                                }
                             }
                         ) {
                             Text(
@@ -373,16 +435,34 @@ internal fun AudioEffectsSheet(
     }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var previewingId by remember { mutableStateOf<String?>(null) }
+    var previewRequestSeq by remember { mutableIntStateOf(0) }
+    var isDisposed by remember { mutableStateOf(false) }
+    val sheetScope = rememberCoroutineScope()
+
+    fun stopPreview() {
+        previewRequestSeq++
+        val mp = previewPlayer
+        previewPlayer = null
+        previewingId = null
+        if (mp != null) {
+            try { mp.stop() } catch (_: Throwable) {}
+            try { mp.release() } catch (_: Throwable) {}
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
-            try { previewPlayer?.release() } catch (_: Exception) {}
+            isDisposed = true
+            stopPreview()
         }
     }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
-        onDismiss = onDismiss,
+        onDismiss = {
+            stopPreview()
+            onDismiss()
+        },
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
@@ -402,7 +482,10 @@ internal fun AudioEffectsSheet(
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = {
+                    stopPreview()
+                    onDismiss()
+                }) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
                 }
             }
@@ -427,9 +510,19 @@ internal fun AudioEffectsSheet(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clickable {
-                                        try { previewPlayer?.release() } catch (_: Exception) {}
-                                        val path = generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
-                                        onAddEffect(path, fx.title, fx.durationSec)
+                                        stopPreview()
+                                        sheetScope.launch {
+                                            val path = try {
+                                                withContext(Dispatchers.IO) {
+                                                    generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
+                                                }
+                                            } catch (_: Throwable) {
+                                                null
+                                            }
+                                            if (!isDisposed && path != null) {
+                                                onAddEffect(path, fx.title, fx.durationSec)
+                                            }
+                                        }
                                     },
                                 shape = FlowCutShapes.Control,
                                 color = colors.surface1,
@@ -445,22 +538,41 @@ internal fun AudioEffectsSheet(
                                         modifier = Modifier.size(28.dp),
                                         onClick = {
                                             if (isPlaying) {
-                                                try { previewPlayer?.stop(); previewPlayer?.release() } catch (_: Exception) {}
-                                                previewPlayer = null
-                                                previewingId = null
+                                                stopPreview()
                                             } else {
-                                                try { previewPlayer?.release() } catch (_: Exception) {}
-                                                val path = generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
-                                                val mp = MediaPlayer().apply {
-                                                    setDataSource(path)
-                                                    prepare()
-                                                    start()
-                                                    setOnCompletionListener {
-                                                        previewingId = null
+                                                stopPreview()
+                                                val token = ++previewRequestSeq
+                                                previewingId = fx.id
+                                                sheetScope.launch {
+                                                    val path = try {
+                                                        withContext(Dispatchers.IO) {
+                                                            generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
+                                                        }
+                                                    } catch (_: Throwable) {
+                                                        null
+                                                    }
+                                                    if (isDisposed || token != previewRequestSeq || path == null) {
+                                                        if (token == previewRequestSeq) previewingId = null
+                                                        return@launch
+                                                    }
+                                                    val mp = MediaPlayer()
+                                                    try {
+                                                        mp.setDataSource(path)
+                                                        mp.prepare()
+                                                        mp.setOnCompletionListener { player ->
+                                                            if (previewPlayer === player) {
+                                                                previewPlayer = null
+                                                                previewingId = null
+                                                            }
+                                                            try { player.release() } catch (_: Throwable) {}
+                                                        }
+                                                        mp.start()
+                                                        previewPlayer = mp
+                                                    } catch (_: Throwable) {
+                                                        try { mp.release() } catch (_: Throwable) {}
+                                                        if (token == previewRequestSeq) previewingId = null
                                                     }
                                                 }
-                                                previewPlayer = mp
-                                                previewingId = fx.id
                                             }
                                         }
                                     ) {
@@ -520,15 +632,35 @@ internal fun AudioVoiceRecordSheet(
         }
     }
 
-    DisposableEffect(Unit) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun abortActiveRecording(deleteFile: Boolean = true) {
+        val recorder = activeRecorder
+        activeRecorder = null
+        val wasRecording = isRecording
+        isRecording = false
+        if (recorder != null) {
+            try { recorder.stop() } catch (_: Throwable) {}
+            try { recorder.release() } catch (_: Throwable) {}
+        }
+        if (deleteFile && wasRecording) {
+            try { recordFile?.delete() } catch (_: Throwable) {}
+            recordFile = null
+            elapsedMs = 0L
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) && isRecording) {
+                abortActiveRecording(deleteFile = true)
+                errorMessage = "Recording stopped because app moved to background."
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            try {
-                activeRecorder?.stop()
-            } catch (_: Exception) {}
-            try {
-                activeRecorder?.release()
-            } catch (_: Exception) {}
-            activeRecorder = null
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            abortActiveRecording(deleteFile = true)
         }
     }
 

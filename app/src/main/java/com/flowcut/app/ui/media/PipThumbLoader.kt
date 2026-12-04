@@ -2,6 +2,8 @@ package com.flowcut.app.ui.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.os.Build
@@ -142,12 +144,7 @@ class PipThumbLoader(
     private fun decode(path: String, targetPx: Int): Bitmap? {
         val file = File(path)
         if (!file.exists()) return null
-        val isVideo = path.endsWith(".mp4", ignoreCase = true) ||
-            path.endsWith(".mkv", ignoreCase = true) ||
-            path.endsWith(".mov", ignoreCase = true) ||
-            path.contains("overlay_vid_")
-
-        return if (isVideo) {
+        return if (isVideoMediaPath(path)) {
             decodeVideoThumb(file, targetPx)
         } else {
             decodeImageThumb(path, targetPx)
@@ -216,9 +213,37 @@ class PipThumbLoader(
             opts.inSampleSize = sample
             opts.inPreferredConfig = Bitmap.Config.RGB_565
             val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-            ensureRgb565PreservingAspect(raw, targetPx)
+            val oriented = applyExifOrientation(path, raw)
+            ensureRgb565PreservingAspect(oriented, targetPx)
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun applyExifOrientation(path: String, raw: Bitmap): Bitmap {
+        val orientation = try {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Throwable) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            else -> return raw
+        }
+        return try {
+            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+            if (rotated !== raw) raw.recycle()
+            rotated
+        } catch (_: Throwable) {
+            raw
         }
     }
 
@@ -265,6 +290,19 @@ class PipThumbLoader(
 
         fun trimActiveMemory(maxKeepEntries: Int) {
             activeInstance?.trimMemory(maxKeepEntries)
+        }
+
+        internal fun isVideoMediaPath(path: String): Boolean {
+            if (path.contains("overlay_vid_")) return true
+            val lower = path.lowercase(java.util.Locale.US)
+            return lower.endsWith(".mp4") ||
+                lower.endsWith(".mkv") ||
+                lower.endsWith(".mov") ||
+                lower.endsWith(".webm") ||
+                lower.endsWith(".3gp") ||
+                lower.endsWith(".m4v") ||
+                lower.endsWith(".avi") ||
+                lower.endsWith(".ts")
         }
     }
 }

@@ -183,10 +183,20 @@ fun PreEditCanvasScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(activeCandidate?.uriString) {
+    DisposableEffect(Unit) {
+        onDispose {
+            try { mediaPlayerRef?.setSurface(null) } catch (_: Throwable) {}
+            try { activeSurfaceRef?.release() } catch (_: Throwable) {}
+            activeSurfaceRef = null
+        }
+    }
+
+    // Keyed on isImporting too so MediaPlayer releases its hardware video decoder the instant
+    // import starts, freeing codec slots on 3GB low-end devices during 4K->1080p transcodes.
+    DisposableEffect(activeCandidate?.uriString, isImporting) {
         isPlaying = false
         playerPrepared = false
-        val uriStr = activeCandidate?.uriString
+        val uriStr = if (isImporting) null else activeCandidate?.uriString
         var mp: MediaPlayer? = null
         if (uriStr != null) {
             playheadMs = activeRange.startMs
@@ -229,6 +239,7 @@ fun PreEditCanvasScreen(
             isPlaying = false
             playerPrepared = false
             mediaPlayerRef = null
+            try { mp?.setSurface(null) } catch (_: Throwable) {}
             try { mp?.stop() } catch (_: Throwable) {}
             try { mp?.release() } catch (_: Throwable) {}
         }
@@ -629,6 +640,8 @@ private fun PreEditPreviewStage(
                     modifier = videoModifier.background(Color.Black),
                     contentAlignment = Alignment.Center
                 ) {
+                    val latestOnSurfaceAvailable by rememberUpdatedState(onSurfaceAvailable)
+                    val latestOnSurfaceDestroyed by rememberUpdatedState(onSurfaceDestroyed)
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
@@ -636,13 +649,13 @@ private fun PreEditPreviewStage(
                                 isOpaque = true
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                        onSurfaceAvailable(Surface(st))
+                                        latestOnSurfaceAvailable(Surface(st))
                                     }
 
                                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
 
                                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        onSurfaceDestroyed()
+                                        latestOnSurfaceDestroyed()
                                         return true
                                     }
 

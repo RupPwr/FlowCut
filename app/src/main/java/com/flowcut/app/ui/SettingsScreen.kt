@@ -1539,7 +1539,9 @@ private fun launchEmailFeedback(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (intent.resolveActivity(context.packageManager) != null) {
-            context.startActivity(Intent.createChooser(intent, "Send Feedback"))
+            val chooser = Intent.createChooser(intent, "Send Feedback")
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
             true
         } else {
             false

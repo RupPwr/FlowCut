@@ -552,8 +552,10 @@ class FrameSource(
         if (!file.exists()) return false
 
         val t0 = SystemClock.elapsedRealtime()
+        var createdExt: MediaExtractor? = null
         try {
             val ext = MediaExtractor()
+            createdExt = ext
             ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_EXTRACTOR, clip.id)
             ext.setDataSource(clip.path)
             var track = -1
@@ -569,12 +571,14 @@ class FrameSource(
             }
             if (track == -1 || format == null) {
                 ext.release()
+                createdExt = null
                 ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_EXTRACTOR, clip.id)
                 return false
             }
 
             ext.selectTrack(track)
             extractor = ext
+            createdExt = null
             videoTrackIndex = track
 
             val keyframes = getKeyframes()
@@ -658,19 +662,20 @@ class FrameSource(
                 }
             }
             if (mediaDurationUs <= 0L) {
+                val retriever = android.media.MediaMetadataRetriever()
+                ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_METADATA_RETRIEVER, clip.id)
                 try {
-                    val retriever = android.media.MediaMetadataRetriever()
-                    ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_METADATA_RETRIEVER, clip.id)
                     retriever.setDataSource(clip.path)
                     val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    retriever.release()
-                    ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_METADATA_RETRIEVER, clip.id)
                     val durMs = durStr?.toLongOrNull() ?: 0L
                     if (durMs > 0L) {
                         mediaDurationUs = durMs * 1000L
                     }
                 } catch (e: Exception) {
                     PreviewEventLog.logSwallowedException("FrameSource.retriever_dur", e)
+                } finally {
+                    try { retriever.release() } catch (_: Throwable) {}
+                    ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_METADATA_RETRIEVER, clip.id)
                 }
             }
             val clipDurUs = clip.durationMs * 1000L
@@ -683,6 +688,10 @@ class FrameSource(
             return true
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.prepareExtractorOnly", e)
+            createdExt?.let { leaked ->
+                try { leaked.release() } catch (_: Throwable) {}
+                ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_EXTRACTOR, clip.id)
+            }
             return false
         }
     }
@@ -2669,7 +2678,7 @@ class FrameSource(
         val task = Runnable {
             try {
                 oldCodec?.stop()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 PreviewEventLog.logSwallowedException("FrameSource.release_stop", e)
             }
             try {
@@ -2677,7 +2686,7 @@ class FrameSource(
                     oldCodec.release()
                     ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 PreviewEventLog.logSwallowedException("FrameSource.release_codec", e)
             }
             try {
@@ -2685,7 +2694,7 @@ class FrameSource(
                     oldSurface.release()
                     ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE, clip.id)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 PreviewEventLog.logSwallowedException("FrameSource.release_surface", e)
             }
             try {
@@ -2693,7 +2702,7 @@ class FrameSource(
                     oldExt.release()
                     ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_EXTRACTOR, clip.id)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 PreviewEventLog.logSwallowedException("FrameSource.release_ext", e)
             }
             val durMs = SystemClock.elapsedRealtime() - t0
@@ -2704,7 +2713,11 @@ class FrameSource(
         if (synchronous && !isMainThread()) {
             task.run()
         } else {
-            releaseExecutor.execute(task)
+            try {
+                releaseExecutor.execute(task)
+            } catch (_: Throwable) {
+                if (!isMainThread()) task.run()
+            }
         }
     }
 }

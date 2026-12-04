@@ -113,9 +113,14 @@ class StillClipGenerator(private val context: Context) {
             BitmapFactory.decodeStream(it, null, opts)
         } ?: return null
 
-        val exifRot = readExifRotation(uri)
-        val oriented = if (exifRot != 0) {
-            val m = Matrix().apply { postRotate(exifRot.toFloat()) }
+        val exifOrientation = readExifOrientation(uri)
+        val exifTransform = resolveExifTransform(exifOrientation)
+        val oriented = if (exifTransform.isTransformed) {
+            val m = Matrix().apply {
+                if (exifTransform.flipHorizontal) postScale(-1f, 1f)
+                if (exifTransform.flipVertical) postScale(1f, -1f)
+                if (exifTransform.rotationDegrees != 0) postRotate(exifTransform.rotationDegrees.toFloat())
+            }
             val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
             if (rotated !== raw && !raw.isRecycled) raw.recycle()
             rotated
@@ -142,19 +147,14 @@ class StillClipGenerator(private val context: Context) {
         return scaled
     }
 
-    private fun readExifRotation(uri: Uri): Int {
+    private fun readExifOrientation(uri: Uri): Int {
         return try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val exif = ExifInterface(stream)
-                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                    else -> 0
-                }
-            } ?: 0
+                exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
         } catch (_: Throwable) {
-            0
+            ExifInterface.ORIENTATION_NORMAL
         }
     }
 
@@ -181,36 +181,42 @@ class StillClipGenerator(private val context: Context) {
         val clipId = UUID.randomUUID().toString()
         val destFile = File(clipsDir, "$clipId.mp4")
 
-        val encoded = tryEncodeYuvLoop(
-            destFile = destFile,
-            width = width,
-            height = height,
-            fps = fps,
-            totalFrames = totalFrames,
-            frameDurationUs = frameDurationUs,
-            yPlane = yPlane,
-            uPlane = uPlane,
-            vPlane = vPlane,
-            preferSoftware = false,
-            isCancelled = isCancelled,
-            onProgress = onProgress
-        ) || tryEncodeYuvLoop(
-            destFile = destFile,
-            width = width,
-            height = height,
-            fps = fps,
-            totalFrames = totalFrames,
-            frameDurationUs = frameDurationUs,
-            yPlane = yPlane,
-            uPlane = uPlane,
-            vPlane = vPlane,
-            preferSoftware = true,
-            isCancelled = isCancelled,
-            onProgress = onProgress
-        )
-
-        if (!encoded || !destFile.exists() || destFile.length() <= 1024L) {
+        val encoded = try {
+            tryEncodeYuvLoop(
+                destFile = destFile,
+                width = width,
+                height = height,
+                fps = fps,
+                totalFrames = totalFrames,
+                frameDurationUs = frameDurationUs,
+                yPlane = yPlane,
+                uPlane = uPlane,
+                vPlane = vPlane,
+                preferSoftware = false,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            ) || (!isCancelled() && tryEncodeYuvLoop(
+                destFile = destFile,
+                width = width,
+                height = height,
+                fps = fps,
+                totalFrames = totalFrames,
+                frameDurationUs = frameDurationUs,
+                yPlane = yPlane,
+                uPlane = uPlane,
+                vPlane = vPlane,
+                preferSoftware = true,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            ))
+        } catch (ce: CancellationException) {
             try { destFile.delete() } catch (_: Throwable) {}
+            throw ce
+        }
+
+        if (isCancelled() || !encoded || !destFile.exists() || destFile.length() <= 1024L) {
+            try { destFile.delete() } catch (_: Throwable) {}
+            if (isCancelled()) throw CancellationException("Import cancelled")
             return null
         }
 
@@ -220,7 +226,8 @@ class StillClipGenerator(private val context: Context) {
             syncKeyframes.add(kfMs)
             kfMs += 1_000L
         }
-        KeyframeIndex.writeSyncKeyframes(destFile.absolutePath.replace(".mp4", ".idx"), syncKeyframes)
+        val idxPath = destFile.absolutePath.removeSuffix(".mp4") + ".idx"
+        KeyframeIndex.writeSyncKeyframes(idxPath, syncKeyframes)
 
         return Clip(
             id = clipId,
@@ -298,12 +305,33 @@ class StillClipGenerator(private val context: Context) {
                             enc.queueInputBuffer(inIdx, 0, 0, submittedFrames * frameDurationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputEosSent = true
                         } else {
+                            // Query input buffer capacity BEFORE getInputImage() because calling
+                            // getInputBuffer() after getInputImage() invalidates the MediaImage in AOSP.
+                            val bufferCapacity = try {
+                                enc.getInputBuffer(inIdx)?.capacity() ?: 0
+                            } catch (_: Throwable) {
+                                0
+                            }
                             val inputImage = enc.getInputImage(inIdx)
                             if (inputImage != null) {
+                                val stride = inputImage.planes.getOrNull(0)?.rowStride ?: width
+                                val sliceHeight = try {
+                                    val inFmt = enc.inputFormat
+                                    if (inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+                                        inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT)
+                                    } else height
+                                } catch (_: Throwable) {
+                                    height
+                                }
                                 fillYuvInputImage(inputImage, width, height, yPlane, uPlane, vPlane)
                                 val ptsUs = submittedFrames * frameDurationUs
-                                val capacity = enc.getInputBuffer(inIdx)?.capacity() ?: (yPlane.size + uPlane.size + vPlane.size)
-                                val size = minOf(capacity, yPlane.size + uPlane.size + vPlane.size)
+                                val size = computeYuvInputBufferSize(
+                                    width = width,
+                                    height = height,
+                                    stride = stride,
+                                    sliceHeight = sliceHeight,
+                                    bufferCapacity = bufferCapacity
+                                )
                                 enc.queueInputBuffer(inIdx, 0, size, ptsUs, 0)
                                 submittedFrames++
                                 onProgress((submittedFrames.toFloat() / totalFrames.toFloat()).coerceIn(0f, 0.95f))
@@ -439,6 +467,53 @@ class StillClipGenerator(private val context: Context) {
                     vOut[uvIndex] = v.coerceIn(0, 255).toByte()
                     uvIndex++
                 }
+            }
+        }
+    }
+
+    internal data class ExifOrientationTransform(
+        val rotationDegrees: Int = 0,
+        val flipHorizontal: Boolean = false,
+        val flipVertical: Boolean = false
+    ) {
+        val isTransformed: Boolean
+            get() = rotationDegrees != 0 || flipHorizontal || flipVertical
+    }
+
+    companion object {
+        internal fun resolveExifTransform(orientation: Int): ExifOrientationTransform = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> ExifOrientationTransform(rotationDegrees = 90)
+            ExifInterface.ORIENTATION_ROTATE_180 -> ExifOrientationTransform(rotationDegrees = 180)
+            ExifInterface.ORIENTATION_ROTATE_270 -> ExifOrientationTransform(rotationDegrees = 270)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> ExifOrientationTransform(flipHorizontal = true)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> ExifOrientationTransform(flipVertical = true)
+            ExifInterface.ORIENTATION_TRANSPOSE -> ExifOrientationTransform(rotationDegrees = 90, flipHorizontal = true)
+            ExifInterface.ORIENTATION_TRANSVERSE -> ExifOrientationTransform(rotationDegrees = 270, flipHorizontal = true)
+            else -> ExifOrientationTransform()
+        }
+
+        /**
+         * Computes the full YUV420 byte count accounting for hardware encoder stride/sliceHeight
+         * padding so MediaCodec never truncates bottom chroma rows on Qualcomm/MediaTek/Exynos.
+         */
+        internal fun computeYuvInputBufferSize(
+            width: Int,
+            height: Int,
+            stride: Int,
+            sliceHeight: Int,
+            bufferCapacity: Int
+        ): Int {
+            val safeW = width.coerceAtLeast(2)
+            val safeH = height.coerceAtLeast(2)
+            val effStride = stride.coerceAtLeast(safeW)
+            val effSliceH = sliceHeight.coerceAtLeast(safeH)
+            val paddedBytes = ((effStride.toLong() * effSliceH.toLong()) * 3L) / 2L
+            val tightBytes = ((safeW.toLong() * safeH.toLong()) * 3L) / 2L
+            val required = maxOf(paddedBytes, tightBytes)
+            return if (bufferCapacity > 0) {
+                minOf(bufferCapacity.toLong(), required).toInt().coerceAtLeast(1)
+            } else {
+                required.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             }
         }
     }

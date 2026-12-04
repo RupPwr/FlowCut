@@ -433,6 +433,22 @@ internal class GaussianBlurPipeline(
             programsFailed = false
             true
         } catch (_: Throwable) {
+            if (progOesDown != 0) {
+                try { GLES30.glDeleteProgram(progOesDown) } catch (_: Throwable) {}
+                progOesDown = 0
+            }
+            if (progDown2D != 0) {
+                try { GLES30.glDeleteProgram(progDown2D) } catch (_: Throwable) {}
+                progDown2D = 0
+            }
+            if (progGauss1D != 0) {
+                try { GLES30.glDeleteProgram(progGauss1D) } catch (_: Throwable) {}
+                progGauss1D = 0
+            }
+            if (progUp2D != 0) {
+                try { GLES30.glDeleteProgram(progUp2D) } catch (_: Throwable) {}
+                progUp2D = 0
+            }
             programsFailed = true
             false
         }
@@ -440,10 +456,16 @@ internal class GaussianBlurPipeline(
 
     private fun deletePyramidFbos(hasGlContext: Boolean) {
         if (hasGlContext) {
-            if (fbos[0] != 0) {
+            var hasFbo = false
+            var hasTex = false
+            for (i in fbos.indices) {
+                if (fbos[i] != 0) hasFbo = true
+                if (texs[i] != 0) hasTex = true
+            }
+            if (hasFbo) {
                 GLES30.glDeleteFramebuffers(fbos.size, fbos, 0)
             }
-            if (texs[0] != 0) {
+            if (hasTex) {
                 GLES30.glDeleteTextures(texs.size, texs, 0)
             }
         }

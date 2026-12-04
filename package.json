@@ -1,0 +1,12 @@
+{
+  "name": "flowcut-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FlowCut Native Android Video Editor (Gradle/Kotlin/Jetpack Compose) with local APK preview server",
+  "scripts": {
+    "dev": "node preview-server.mjs",
+    "start": "node preview-server.mjs",
+    "build": "./gradlew checkRules assembleDebug --no-daemon",
+    "lint": "./gradlew checkRules testDebugUnitTest --no-daemon"
+  }
+}

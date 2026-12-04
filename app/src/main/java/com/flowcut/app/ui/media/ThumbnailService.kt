@@ -1374,6 +1374,7 @@ class ThumbnailService(
     private fun persistTileToDisk(key: String, bmp: Bitmap, jpegQuality: Int) {
         try {
             if (bmp.isRecycled) return
+            if (!diskDir.exists()) diskDir.mkdirs()
             val diskFile = File(diskDir, "$key.jpg")
             val temp = File(diskDir, "$key.jpg.tmp")
             FileOutputStream(temp).use { fos ->

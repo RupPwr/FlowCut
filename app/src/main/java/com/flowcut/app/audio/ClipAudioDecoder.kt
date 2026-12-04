@@ -72,11 +72,16 @@ class ClipAudioDecoder(val filePath: String) {
     @Volatile var lastReadEndSourceFrame: Long = -1L
     @Volatile private var lastReadEndSourceFrameExact: Double = -1.0
 
-    // Bounded pre-allocated circular ring buffer
-    private val pcmBuffer = FloatArray(BUFFER_SAMPLES)
+    // Bounded circular ring buffer, allocated lazily only when MediaCodec or streaming-WAV audio is prepared
+    // (saves ~1.05 MB heap per silent clip or small in-memory WAV clip).
+    private var pcmBuffer: FloatArray? = null
     @Volatile private var bufferStartFrame: Long = 0L
     @Volatile private var writeFrame: Long = 0L
     @Volatile private var bufferedFrames: Int = 0
+
+    private fun ensurePcmBuffer(): FloatArray {
+        return pcmBuffer ?: FloatArray(BUFFER_SAMPLES).also { pcmBuffer = it }
+    }
 
     private var inputEos: Boolean = false
     private var outputEos: Boolean = false
@@ -151,6 +156,7 @@ class ClipAudioDecoder(val filePath: String) {
                     audioFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
                 } else AudioFormat.ENCODING_PCM_16BIT
 
+                ensurePcmBuffer()
                 hasAudio = true
                 isPrepared = true
 
@@ -198,6 +204,7 @@ class ClipAudioDecoder(val filePath: String) {
             raf.seek(meta.dataOffset)
             raf = null // ownership transferred to wavStreamRaf
 
+            ensurePcmBuffer()
             hasAudio = true
             isPrepared = true
             internalSeekToFrame(0L, maxIterations = 12, targetMinFrames = PREFILL_FRAMES / 2)
@@ -375,6 +382,7 @@ class ClipAudioDecoder(val filePath: String) {
                 }
             }
 
+            val ring = pcmBuffer ?: return
             var curFrame = actualSourceFrame
             var dstIdx = outOffset
             val curStart = bufferStartFrame
@@ -383,8 +391,8 @@ class ClipAudioDecoder(val filePath: String) {
             for (i in 0 until count) {
                 if (curFrame in curStart until (curStart + curBuffered)) {
                     val ringIdx = ((curFrame and BUFFER_MASK.toLong()).toInt()) shl 1
-                    out[dstIdx] += pcmBuffer[ringIdx] * gain
-                    out[dstIdx + 1] += pcmBuffer[ringIdx + 1] * gain
+                    out[dstIdx] += ring[ringIdx] * gain
+                    out[dstIdx + 1] += ring[ringIdx + 1] * gain
                 }
                 curFrame++
                 dstIdx += TARGET_CHANNELS
@@ -497,6 +505,7 @@ class ClipAudioDecoder(val filePath: String) {
                 }
             }
 
+            val ring = pcmBuffer ?: return
             val curStart = bufferStartFrame
             val curBuffered = bufferedFrames
             val curEnd = curStart + curBuffered
@@ -510,15 +519,15 @@ class ClipAudioDecoder(val filePath: String) {
 
                 if (f0 in curStart until curEnd) {
                     val ringIdx0 = ((f0 and BUFFER_MASK.toLong()).toInt()) shl 1
-                    val s0L = pcmBuffer[ringIdx0]
-                    val s0R = pcmBuffer[ringIdx0 + 1]
+                    val s0L = ring[ringIdx0]
+                    val s0R = ring[ringIdx0 + 1]
 
                     val sL: Float
                     val sR: Float
                     if (f1 in curStart until curEnd) {
                         val ringIdx1 = ((f1 and BUFFER_MASK.toLong()).toInt()) shl 1
-                        val s1L = pcmBuffer[ringIdx1]
-                        val s1R = pcmBuffer[ringIdx1 + 1]
+                        val s1L = ring[ringIdx1]
+                        val s1R = ring[ringIdx1 + 1]
                         sL = s0L * (1f - frac) + s1L * frac
                         sR = s0R * (1f - frac) + s1R * frac
                     } else {
@@ -584,6 +593,7 @@ class ClipAudioDecoder(val filePath: String) {
                 }
             }
 
+            val ring = pcmBuffer ?: return
             val curStart = bufferStartFrame
             val curBuffered = bufferedFrames
             val curEnd = curStart + curBuffered
@@ -597,15 +607,15 @@ class ClipAudioDecoder(val filePath: String) {
 
                 if (f0 in curStart until curEnd) {
                     val ringIdx0 = ((f0 and BUFFER_MASK.toLong()).toInt()) shl 1
-                    val s0L = pcmBuffer[ringIdx0]
-                    val s0R = pcmBuffer[ringIdx0 + 1]
+                    val s0L = ring[ringIdx0]
+                    val s0R = ring[ringIdx0 + 1]
 
                     val sL: Float
                     val sR: Float
                     if (f1 in curStart until curEnd) {
                         val ringIdx1 = ((f1 and BUFFER_MASK.toLong()).toInt()) shl 1
-                        val s1L = pcmBuffer[ringIdx1]
-                        val s1R = pcmBuffer[ringIdx1 + 1]
+                        val s1L = ring[ringIdx1]
+                        val s1R = ring[ringIdx1 + 1]
                         sL = s0L * (1f - frac) + s1L * frac
                         sR = s0R * (1f - frac) + s1R * frac
                     } else {
@@ -666,6 +676,7 @@ class ClipAudioDecoder(val filePath: String) {
                 }
             }
 
+            val ring = pcmBuffer ?: return
             var curFrame = actualSourceFrame
             var dstIdx = outOffset
             val curStart = bufferStartFrame
@@ -674,8 +685,8 @@ class ClipAudioDecoder(val filePath: String) {
             for (i in 0 until count) {
                 if (curFrame in curStart until (curStart + curBuffered)) {
                     val ringIdx = ((curFrame and BUFFER_MASK.toLong()).toInt()) shl 1
-                    out[dstIdx] += pcmBuffer[ringIdx] * gain
-                    out[dstIdx + 1] += pcmBuffer[ringIdx + 1] * gain
+                    out[dstIdx] += ring[ringIdx] * gain
+                    out[dstIdx + 1] += ring[ringIdx + 1] * gain
                 }
                 curFrame++
                 dstIdx += TARGET_CHANNELS
@@ -973,9 +984,10 @@ class ClipAudioDecoder(val filePath: String) {
     }
 
     private fun writeSampleToRing(sampleL: Float, sampleR: Float) {
+        val ring = pcmBuffer ?: return
         val ringIdx = ((writeFrame and BUFFER_MASK.toLong()).toInt()) shl 1
-        pcmBuffer[ringIdx] = sampleL.coerceIn(-1f, 1f)
-        pcmBuffer[ringIdx + 1] = sampleR.coerceIn(-1f, 1f)
+        ring[ringIdx] = sampleL.coerceIn(-1f, 1f)
+        ring[ringIdx + 1] = sampleR.coerceIn(-1f, 1f)
 
         writeFrame++
         if (bufferedFrames < BUFFER_FRAMES) {
@@ -1021,6 +1033,7 @@ class ClipAudioDecoder(val filePath: String) {
         isPrepared = false
         pendingSeekSync = false
         bufferedFrames = 0
+        pcmBuffer = null
         wavPcmData = null
         wavTotalFrames = 0
         lastReadEndSourceFrame = -1L

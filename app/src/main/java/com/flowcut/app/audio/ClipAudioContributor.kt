@@ -55,8 +55,11 @@ class ClipAudioContributor(
 
     // Dedicated single-thread background worker for pre-warming next clips
     private val prewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "FlowCut-AudioPrewarm")
+        Thread(runnable, "FlowCut-AudioPrewarm").apply { isDaemon = true }
     }
+
+    @Volatile
+    private var isReleased: Boolean = false
 
     // Pre-allocated scratch buffers for zero-allocation overlay and transition mixing (Rule R10)
     private val overlayScratch = FloatArray(MAX_SCRATCH_SAMPLES)
@@ -67,7 +70,8 @@ class ClipAudioContributor(
     private var isFirstBlockAfterStop: Boolean = true
     private var lastAIndex: Int = -1
     private var lastBIndex: Int = -1
-    private var lastPrewarmedKey: String? = null
+    private var lastPrewarmedClipKey: String? = null
+    private var lastPrewarmedInUs: Long = Long.MIN_VALUE
 
     companion object {
         const val DECLICK_RAMP_FRAMES = 144 // 3 ms at 48,000 Hz
@@ -100,7 +104,7 @@ class ClipAudioContributor(
         val sharedOverlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
 
         private val staticPrewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "FlowCut-StaticAudioPrewarm")
+            Thread(runnable, "FlowCut-StaticAudioPrewarm").apply { isDaemon = true }
         }
 
         private val staticReleaseExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -127,7 +131,9 @@ class ClipAudioContributor(
                             staticReleaseExecutor.execute {
                                 try { d.release() } catch (_: Throwable) {}
                             }
-                        } catch (_: Throwable) {}
+                        } catch (_: Throwable) {
+                            try { d.release() } catch (_: Throwable) {}
+                        }
                     }
                 }
             }
@@ -146,6 +152,16 @@ class ClipAudioContributor(
             try {
                 staticPrewarmExecutor.execute {
                     try {
+                        val cap = maxOverlayDecoders.coerceAtLeast(4)
+                        if (!sharedOverlayDecoders.containsKey(path) && sharedOverlayDecoders.size >= cap) {
+                            val oldestKey = sharedOverlayDecoders.keys.firstOrNull()
+                            if (oldestKey != null) {
+                                val evicted = sharedOverlayDecoders.remove(oldestKey)
+                                if (evicted != null) {
+                                    try { evicted.release() } catch (_: Throwable) {}
+                                }
+                            }
+                        }
                         val dec = sharedOverlayDecoders.computeIfAbsent(path) {
                             ClipAudioDecoder(path)
                         }
@@ -155,6 +171,28 @@ class ClipAudioContributor(
                     } catch (_: Throwable) {}
                 }
             } catch (_: Throwable) {}
+        }
+
+        fun releaseSharedOverlayDecoders() {
+            val toRelease = ArrayList<ClipAudioDecoder>(sharedOverlayDecoders.size)
+            val it = sharedOverlayDecoders.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                toRelease.add(entry.value)
+                it.remove()
+            }
+            if (toRelease.isEmpty()) return
+            try {
+                staticReleaseExecutor.execute {
+                    for (d in toRelease) {
+                        try { d.release() } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {
+                for (d in toRelease) {
+                    try { d.release() } catch (_: Throwable) {}
+                }
+            }
         }
 
         fun getClipVolume(clipId: String): Float = RenderStateStore.getClipVolume(clipId)
@@ -247,9 +285,9 @@ class ClipAudioContributor(
                         if (remainingUs in 0L..LOOKAHEAD_PREWARM_US) {
                             val targetInUs = nextClip.map().inUs
                             val nextKey = clipDecoderKey(nextClip)
-                            val prewarmKey = "$nextKey:$targetInUs"
-                            if (lastPrewarmedKey != prewarmKey) {
-                                lastPrewarmedKey = prewarmKey
+                            if (lastPrewarmedClipKey != nextKey || lastPrewarmedInUs != targetInUs) {
+                                lastPrewarmedClipKey = nextKey
+                                lastPrewarmedInUs = targetInUs
                                 prewarmClip(nextClip, targetInUs)
                             }
                         }
@@ -783,7 +821,8 @@ class ClipAudioContributor(
         isFirstBlockAfterStop = true
         lastAIndex = -1
         lastBIndex = -1
-        lastPrewarmedKey = null
+        lastPrewarmedClipKey = null
+        lastPrewarmedInUs = Long.MIN_VALUE
         for (d in overlayDecoders.values) {
             d.lastReadEndSourceFrame = -1L
         }
@@ -796,8 +835,21 @@ class ClipAudioContributor(
         val currentSeq = renderBlockSeq
         val existing = overlayDecoders[key]
         if (existing != null) {
-            overlayDecoderLastUsedBlock[key] = currentSeq
-            return existing
+            if (existing.filePath == path) {
+                overlayDecoderLastUsedBlock[key] = currentSeq
+                return existing
+            }
+            // Item's media path was replaced while preserving item ID; release stale decoder.
+            if (overlayDecoders.remove(key, existing)) {
+                overlayDecoderLastUsedBlock.remove(key)
+                try {
+                    prewarmExecutor.execute {
+                        try { existing.release() } catch (_: Throwable) {}
+                    }
+                } catch (_: Throwable) {
+                    try { existing.release() } catch (_: Throwable) {}
+                }
+            }
         }
         val cap = (exportMaxOverlayDecoders ?: maxOverlayDecoders).coerceAtLeast(2)
         if (overlayDecoders.size >= cap) {
@@ -855,19 +907,29 @@ class ClipAudioContributor(
                                 oldDec.release()
                             } catch (_: Throwable) {}
                         }
-                    } catch (_: Throwable) {}
+                    } catch (_: Throwable) {
+                        try { oldDec.release() } catch (_: Throwable) {}
+                    }
                 }
             }
         }
     }
 
     private fun prewarmClip(clip: Clip, targetSourceUs: Long) {
+        if (isReleased) return
         val key = clipDecoderKey(clip)
         try {
             prewarmExecutor.execute {
+                if (isReleased) return@execute
                 try {
                     val dec = decoders.computeIfAbsent(key) {
                         ClipAudioDecoder(clip)
+                    }
+                    if (isReleased) {
+                        if (decoders.remove(key, dec)) {
+                            try { dec.release() } catch (_: Throwable) {}
+                        }
+                        return@execute
                     }
                     if (dec.isPrepared) {
                         val targetFrame = usToAudioFrames(targetSourceUs)
@@ -908,6 +970,7 @@ class ClipAudioContributor(
     }
 
     fun release() {
+        isReleased = true
         try {
             prewarmExecutor.shutdownNow()
         } catch (_: Throwable) {}
@@ -927,7 +990,8 @@ class ClipAudioContributor(
 
         lastAIndex = -1
         lastBIndex = -1
-        lastPrewarmedKey = null
+        lastPrewarmedClipKey = null
+        lastPrewarmedInUs = Long.MIN_VALUE
         isFirstBlockAfterStop = true
 
         if (toRelease.isEmpty()) return

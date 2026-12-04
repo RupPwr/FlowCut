@@ -704,7 +704,9 @@ private fun DraftGridTile(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var thumbBitmap by remember(draft.id, draft.coverPath, draft.coverTimeUs) {
-        mutableStateOf<Bitmap?>(null)
+        mutableStateOf(
+            draft.coverPath?.let { DraftThumbnailCache.get(it, draft.coverTimeUs) }
+        )
     }
 
     LaunchedEffect(isSelectionMode) {
@@ -713,8 +715,12 @@ private fun DraftGridTile(
 
     LaunchedEffect(draft.id, draft.coverPath, draft.coverTimeUs) {
         val path = draft.coverPath ?: return@LaunchedEffect
-        thumbBitmap = withContext(Dispatchers.IO) {
+        if (thumbBitmap != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
             decodeDraftThumbnail(path, draft.coverTimeUs)
+        }
+        if (decoded != null) {
+            thumbBitmap = decoded
         }
     }
 
@@ -843,7 +849,9 @@ private fun DraftListRow(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var thumbBitmap by remember(draft.id, draft.coverPath, draft.coverTimeUs) {
-        mutableStateOf<Bitmap?>(null)
+        mutableStateOf(
+            draft.coverPath?.let { DraftThumbnailCache.get(it, draft.coverTimeUs) }
+        )
     }
 
     LaunchedEffect(isSelectionMode) {
@@ -852,8 +860,12 @@ private fun DraftListRow(
 
     LaunchedEffect(draft.id, draft.coverPath, draft.coverTimeUs) {
         val path = draft.coverPath ?: return@LaunchedEffect
-        thumbBitmap = withContext(Dispatchers.IO) {
+        if (thumbBitmap != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
             decodeDraftThumbnail(path, draft.coverTimeUs)
+        }
+        if (decoded != null) {
+            thumbBitmap = decoded
         }
     }
 
@@ -1089,7 +1101,38 @@ private fun DraftOptionsMenu(
     }
 }
 
+internal object DraftThumbnailCache {
+    private const val MAX_BYTES = 8 * 1024 * 1024 // 8 MB cap across HomeScreen draft covers
+    private val cache = object : android.util.LruCache<String, Bitmap>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return value.allocationByteCount.coerceAtLeast(1)
+        }
+    }
+
+    fun keyFor(path: String, coverTimeUs: Long): String {
+        val file = File(path)
+        val mtime = if (file.exists()) file.lastModified() else 0L
+        return "$path|$coverTimeUs|$mtime"
+    }
+
+    fun get(path: String, coverTimeUs: Long): Bitmap? {
+        val bmp = cache.get(keyFor(path, coverTimeUs))
+        return if (bmp != null && !bmp.isRecycled) bmp else null
+    }
+
+    fun put(path: String, coverTimeUs: Long, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            cache.put(keyFor(path, coverTimeUs), bitmap)
+        }
+    }
+
+    fun clear() {
+        cache.evictAll()
+    }
+}
+
 private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
+    DraftThumbnailCache.get(path, coverTimeUs)?.let { return it }
     val file = File(path)
     if (!file.exists() || !file.canRead()) return null
     try {
@@ -1105,7 +1148,7 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
         lower.endsWith(".png") || lower.endsWith(".webp")
     if (isImage) {
-        return try {
+        val decoded = try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, opts)
             if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
@@ -1122,10 +1165,12 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
         } catch (_: Exception) {
             null
         }
+        if (decoded != null) DraftThumbnailCache.put(path, coverTimeUs, decoded)
+        return decoded
     }
 
     val retriever = MediaMetadataRetriever()
-    return try {
+    val result = try {
         retriever.setDataSource(path)
         val safeUs = coverTimeUs.coerceAtLeast(0L)
         val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -1176,4 +1221,6 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     } finally {
         try { retriever.release() } catch (_: Exception) {}
     }
+    if (result != null) DraftThumbnailCache.put(path, coverTimeUs, result)
+    return result
 }

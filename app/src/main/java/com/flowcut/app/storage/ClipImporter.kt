@@ -296,6 +296,7 @@ class ClipImporter(private val context: Context) {
                     videoMime = mime,
                     targetW = targetW,
                     targetH = targetH,
+                    sourceRotation = candidate.rotation,
                     durationUs = msToUs(candidate.durationMs),
                     isCancelled = isCancelled,
                     onProgressFraction = { frac ->
@@ -1272,6 +1273,7 @@ class ClipImporter(private val context: Context) {
                     videoMime = mime,
                     targetW = targetW,
                     targetH = targetH,
+                    sourceRotation = canonicalRotation,
                     durationUs = msToUs(durationMs),
                     isCancelled = isCancelled,
                     onProgressFraction = { frac ->
@@ -1380,6 +1382,7 @@ class ClipImporter(private val context: Context) {
         videoMime: String,
         targetW: Int,
         targetH: Int,
+        sourceRotation: Int = 0,
         durationUs: Long = 0L,
         isCancelled: () -> Boolean = { false },
         onProgressFraction: (Float) -> Unit = {}
@@ -1429,6 +1432,7 @@ class ClipImporter(private val context: Context) {
             ext.selectTrack(videoTrackIdx)
 
             // 1. Configure video encoder (AVC, target dimensions, 8 Mbps, 30 fps)
+            // Fall back to c2.android.avc.encoder if hardware AVC encoder is busy/unavailable.
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, targetW, targetH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
@@ -1438,12 +1442,33 @@ class ClipImporter(private val context: Context) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
             }
-            val vEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder = vEnc
-            vEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = vEnc.createInputSurface()
-            encoderInputSurface = inputSurface
-            vEnc.start()
+            var vEncOpt: MediaCodec? = null
+            var inputSurfaceOpt: Surface? = null
+            try {
+                val hwEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                vEncOpt = hwEnc
+                encoder = hwEnc
+                hwEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurfaceOpt = hwEnc.createInputSurface()
+                encoderInputSurface = inputSurfaceOpt
+                hwEnc.start()
+            } catch (_: Throwable) {
+                try { inputSurfaceOpt?.release() } catch (_: Throwable) {}
+                inputSurfaceOpt = null
+                encoderInputSurface = null
+                try { vEncOpt?.release() } catch (_: Throwable) {}
+                vEncOpt = null
+                encoder = null
+                val swEnc = MediaCodec.createByCodecName("c2.android.avc.encoder")
+                vEncOpt = swEnc
+                encoder = swEnc
+                swEnc.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurfaceOpt = swEnc.createInputSurface()
+                encoderInputSurface = inputSurfaceOpt
+                swEnc.start()
+            }
+            val vEnc = vEncOpt ?: return false
+            val inputSurface = inputSurfaceOpt ?: return false
 
             // 2. EGL setup for encoder inputSurface
             val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -1528,11 +1553,13 @@ class ClipImporter(private val context: Context) {
             val decSurf = Surface(st)
             decoderSurface = decSurf
 
-            // 4. Configure video decoder
-            val vDec = MediaCodec.createDecoderByType(videoMime)
+            // 4. Configure video decoder (propagate rotation metadata if container omitted it,
+            // and fall back to software decoder when hardware decoder rejects 2K/4K resolution).
+            if (sourceRotation != 0 && !videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                try { videoFormat.setInteger(MediaFormat.KEY_ROTATION, sourceRotation) } catch (_: Throwable) {}
+            }
+            val vDec = createImportDecoderWithSwFallback(videoMime, videoFormat, decSurf) ?: return false
             decoder = vDec
-            vDec.configure(videoFormat, decSurf, null, 0)
-            vDec.start()
 
             // 5. MediaMuxer & interleaved audio extractor setup
             val mux = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -1662,6 +1689,7 @@ class ClipImporter(private val context: Context) {
 
                 // Drain encoder
                 while (true) {
+                    if (isCancelled()) throw CancellationException("Import cancelled")
                     val encStatus = vEnc.dequeueOutputBuffer(encBufferInfo, 10_000L)
                     if (encStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         break
@@ -1734,7 +1762,13 @@ class ClipImporter(private val context: Context) {
                 drainAudioUpTo(Long.MAX_VALUE)
             }
 
-            return muxerStarted
+            if (!muxerStarted || lastMuxedVideoPtsUs < 0L) {
+                return false
+            }
+            // Finalize MP4 container inside try block so muxer.stop() errors fail cleanly.
+            mux.stop()
+            muxerStarted = false
+            return true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -1772,6 +1806,53 @@ class ClipImporter(private val context: Context) {
                 try { muxer?.stop() } catch (_: Throwable) {}
             }
             try { muxer?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun createImportDecoderWithSwFallback(
+        mime: String,
+        format: MediaFormat,
+        surface: Surface
+    ): MediaCodec? {
+        var dec: MediaCodec? = null
+        try {
+            dec = MediaCodec.createDecoderByType(mime)
+            dec.configure(format, surface, null, 0)
+            dec.start()
+            return dec
+        } catch (_: Throwable) {
+            try { dec?.release() } catch (_: Throwable) {}
+            dec = null
+        }
+
+        val swName = findSoftwareDecoderName(mime) ?: return null
+        return try {
+            val swDec = MediaCodec.createByCodecName(swName)
+            dec = swDec
+            swDec.configure(format, surface, null, 0)
+            swDec.start()
+            swDec
+        } catch (_: Throwable) {
+            try { dec?.release() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    private fun findSoftwareDecoderName(mime: String): String? {
+        return try {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            infos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                val isSw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly
+                } else {
+                    info.name.startsWith("omx.google.", ignoreCase = true) ||
+                        info.name.startsWith("c2.android.", ignoreCase = true)
+                }
+                isSw && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+            }?.name
+        } catch (_: Throwable) {
+            null
         }
     }
 

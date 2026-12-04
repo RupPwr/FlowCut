@@ -262,8 +262,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     var previewEngine: PreviewEngine? = null
 
     private var autoSaveJob: Job? = null
+    @Volatile
+    private var isImmediateFlushInFlight: Boolean = false
     private var isNewerProjectBlocked = false
     private var exportJob: Job? = null
+    private var pendingExportLaunchJob: Job? = null
     private var autoPlayJob: Job? = null
     private var activeImportJob: Job? = null
     private val hydratingDurationPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -5157,7 +5160,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val summaries = projectStore.listDrafts()
                 val draft = projectStore.loadFull()
-                projectStore.cleanupOrphanClipsAcrossAllDrafts(draft.project)
+                projectStore.cleanupOrphanClipsAcrossAllDrafts(
+                    extraActiveProject = draft.project,
+                    extraActiveDraft = draft
+                )
                 applyLoadedDraft(draft = draft, summaries = summaries, navigateToEditor = false)
             } catch (e: NewerProjectException) {
                 isNewerProjectBlocked = true
@@ -5532,10 +5538,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             preSheetTransitions = null
             preSheetJunctionModes = null
             RenderStateStore.resetAll()
+            ClipAudioContributor.releaseSharedOverlayDecoders()
+            com.flowcut.app.ui.DraftThumbnailCache.clear()
             syncLayerPlan()
             _uiState.update {
                 it.copy(
                     project = Project(),
+                    activeDraftId = null,
+                    activeProjectTitle = "Project 1",
+                    savedDrafts = emptyList(),
+                    focusMode = TimelineFocusState.S0_NONE,
                     currentMs = 0L,
                     selectedClipIndex = null,
                     selectedJunctionIndex = null,
@@ -6789,13 +6801,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         // Probe codec capabilities strictly off the Main Thread to eliminate UI stalls/ANRs
         val appContext = getApplication<Application>()
-        viewModelScope.launch(Dispatchers.Default) {
+        pendingExportLaunchJob?.cancel()
+        pendingExportLaunchJob = viewModelScope.launch(Dispatchers.Default) {
             val preferredCodec = ExportCapabilitiesCache.selectPreferredCodecCached(
                 aspect = aspect,
                 shortSide = resolution,
                 fps = fps,
                 quality = quality
             )
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it == true }) {
+                return@launch
+            }
             val spec = OutputSpec(
                 aspect = aspect,
                 shortSide = resolution,
@@ -6809,6 +6825,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 explicitBitrateBps = if (bitrateBps > 0) bitrateBps else null,
                 renderState = exportRenderState
             )
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it == true }) {
+                return@launch
+            }
             ExportCoordinator.start(appContext, request)
         }
     }
@@ -6835,6 +6854,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelExport(reason: String = "Export cancelled by user") {
+        pendingExportLaunchJob?.cancel()
+        pendingExportLaunchJob = null
         ExportCoordinator.cancel(reason)
         _uiState.update {
             it.copy(
@@ -6847,6 +6868,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun returnToEditorFromExport() {
+        pendingExportLaunchJob?.cancel()
+        pendingExportLaunchJob = null
         val currentExport = _uiState.value.exportState
         if (currentExport is ExportState.Exporting || currentExport is ExportState.Paused) {
             cancelExport("Export cancelled by user")
@@ -6866,14 +6889,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun flushAutoSaveNow() {
         if (isNewerProjectBlocked) return
+        // Avoid cancelling an immediate flush that onAppBackground() just started milliseconds before onAppStop()
+        if (isImmediateFlushInFlight && autoSaveJob?.isActive == true) return
         val hadPending = autoSaveJob?.isActive == true
         autoSaveJob?.cancel()
         autoSaveJob = null
         if (hadPending || _uiState.value.project.clips.isNotEmpty()) {
+            isImmediateFlushInFlight = true
             autoSaveJob = viewModelScope.launch {
                 try {
                     persistActiveDraftNow()
-                } catch (_: Throwable) {}
+                } catch (_: Throwable) {
+                } finally {
+                    isImmediateFlushInFlight = false
+                }
             }
         }
     }
@@ -6953,12 +6982,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        pendingExportLaunchJob?.cancel()
+        pendingExportLaunchJob = null
         try {
             thermalMonitor.stop()
             perfExecutor.shutdownNow()
         } catch (_: Throwable) {}
         try {
             clipImporter.release()
+        } catch (_: Throwable) {}
+        try {
+            ClipAudioContributor.releaseSharedOverlayDecoders()
+        } catch (_: Throwable) {}
+        try {
+            GalleryThumbnailCache.clear()
+            com.flowcut.app.ui.DraftThumbnailCache.clear()
         } catch (_: Throwable) {}
         pipProxyGenerator.release()
         previewEngine?.release()
