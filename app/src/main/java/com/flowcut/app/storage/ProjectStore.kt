@@ -76,7 +76,12 @@ data class ClipTransformDraft(
     val panX: Float = 0.0f,
     val panY: Float = 0.0f,
     val opacity: Float = 1.0f,
-    val cropAspectMode: String = AspectRatioMode.ORIGINAL.name
+    val cropAspectMode: String = AspectRatioMode.ORIGINAL.name,
+    val customCropEnabled: Boolean = false,
+    val cropLeft: Float = 0.0f,
+    val cropTop: Float = 0.0f,
+    val cropRight: Float = 1.0f,
+    val cropBottom: Float = 1.0f
 )
 
 @Serializable
@@ -191,6 +196,8 @@ data class OverlayItemDraft(
     val adjustBrightness: Float = 0.0f,
     val adjustContrast: Float = 1.0f,
     val adjustSaturation: Float = 1.0f,
+    val adjustClarity: Float = 0.0f,
+    val adjustUhd: Float = 0.0f,
     val mosaicStyle: Int = 0,
     val mosaicIntensity: Float = 0.5f,
     val mosaicFeather: Float = 0.05f
@@ -354,7 +361,12 @@ fun ClipTransformDraft.toDomain(): ClipTransform = ClipTransform(
     panX = panX,
     panY = panY,
     opacity = opacity,
-    cropAspectMode = AspectRatioMode.entries.firstOrNull { it.name == cropAspectMode } ?: AspectRatioMode.ORIGINAL
+    cropAspectMode = AspectRatioMode.entries.firstOrNull { it.name == cropAspectMode } ?: AspectRatioMode.ORIGINAL,
+    customCropEnabled = customCropEnabled,
+    cropLeft = cropLeft.coerceIn(0f, 0.9f),
+    cropTop = cropTop.coerceIn(0f, 0.9f),
+    cropRight = cropRight.coerceIn(0.1f, 1f),
+    cropBottom = cropBottom.coerceIn(0.1f, 1f)
 )
 
 fun ClipTransform.toDraft(): ClipTransformDraft = ClipTransformDraft(
@@ -364,7 +376,12 @@ fun ClipTransform.toDraft(): ClipTransformDraft = ClipTransformDraft(
     panX = panX,
     panY = panY,
     opacity = opacity,
-    cropAspectMode = cropAspectMode.name
+    cropAspectMode = cropAspectMode.name,
+    customCropEnabled = customCropEnabled,
+    cropLeft = cropLeft,
+    cropTop = cropTop,
+    cropRight = cropRight,
+    cropBottom = cropBottom
 )
 
 fun ClipColorAdjustDraft.toDomain(): ClipColorAdjust = ClipColorAdjust(
@@ -508,6 +525,8 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         adjustBrightness = adjustBrightness,
         adjustContrast = adjustContrast,
         adjustSaturation = adjustSaturation,
+        adjustClarity = adjustClarity.coerceIn(-1.0f, 1.0f),
+        adjustUhd = adjustUhd.coerceIn(0.0f, 1.0f),
         mosaicStyle = mosaicStyle,
         mosaicIntensity = mosaicIntensity,
         mosaicFeather = mosaicFeather
@@ -577,6 +596,8 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     adjustBrightness = adjustBrightness,
     adjustContrast = adjustContrast,
     adjustSaturation = adjustSaturation,
+    adjustClarity = adjustClarity,
+    adjustUhd = adjustUhd,
     mosaicStyle = mosaicStyle,
     mosaicIntensity = mosaicIntensity,
     mosaicFeather = mosaicFeather

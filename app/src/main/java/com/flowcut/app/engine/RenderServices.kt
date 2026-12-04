@@ -54,7 +54,9 @@ interface QuadDrawer {
         chromaBlend: Float = 0.10f,
         adjustBrightness: Float = 0.0f,
         adjustContrast: Float = 1.0f,
-        adjustSaturation: Float = 1.0f
+        adjustSaturation: Float = 1.0f,
+        adjustClarity: Float = 0.0f,
+        adjustUhd: Float = 0.0f
     )
 }
 

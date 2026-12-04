@@ -572,7 +572,7 @@ private fun GalleryMediaTile(
                 cacheKey = item.cacheKey,
                 uriString = item.uriString,
                 kind = item.kind,
-                sizePx = 240
+                sizePx = 0
             )
             if (loaded != null) {
                 thumbnail = loaded

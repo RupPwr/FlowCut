@@ -1,6 +1,15 @@
 package com.flowcut.app.ui
 
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -18,11 +27,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -37,10 +45,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +64,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -64,15 +75,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Pure Kotlin color conversion and formatting helpers for [FlowCutRgbColorControl] and
- * [FlowCutTopColorPaletteDialog]. Zero Android framework dependencies for deterministic JVM testing.
+ * [FlowCutColorPaletteBottomSheet]. Zero Android framework dependencies for deterministic JVM testing.
  */
 object FlowCutColorMath {
 
@@ -190,7 +204,7 @@ private val HueRainbowColors = listOf(
 /**
  * Unified FlowCut RGB Color Control matching the Text Bottom Sheet Color Design:
  * - Live Mixed Color Preview Card with a clickable applied-color swatch before RGB values & Hex code.
- * - Clicking the applied-color swatch opens [FlowCutTopColorPaletteDialog] at the top of the screen.
+ * - Clicking the applied-color swatch opens [FlowCutColorPaletteBottomSheet] from bottom to top.
  * - 3 dynamic gradient RGB sliders (R / G / B, 0..255) with editable numeric input fields.
  */
 @Composable
@@ -216,7 +230,7 @@ fun FlowCutRgbColorControl(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(verticalSpacing)
     ) {
-        // Live Mixed Color Preview Card — clicking the color swatch opens the Top Color Palette
+        // Live Mixed Color Preview Card — clicking the color swatch opens the Color Palette Bottom Sheet
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -307,7 +321,7 @@ fun FlowCutRgbColorControl(
     }
 
     if (isPaletteDialogOpen) {
-        FlowCutTopColorPaletteDialog(
+        FlowCutColorPaletteBottomSheet(
             initialColorArgb = opaqueColor,
             onConfirm = { pickedArgb ->
                 onColorChange(FlowCutColorMath.opaqueArgb(pickedArgb))
@@ -455,10 +469,11 @@ private fun FlowCutRgbChannelSliderRow(
     }
 }
 
+private const val PALETTE_ENTER_DURATION_MS = 240
+private const val PALETTE_EXIT_DURATION_MS = 190
+
 /**
- * Top-anchored Modal Color Palette Overlay matching FlowCut's dark studio theme and Text Bottom
- * Sheet color design. Dims the entire rest of the screen behind a modal scrim so only the Color
- * Palette and its controls appear in front; pressing Done commits the chosen color.
+ * Compatibility alias forwarding to [FlowCutColorPaletteBottomSheet].
  */
 @Composable
 fun FlowCutTopColorPaletteDialog(
@@ -466,7 +481,26 @@ fun FlowCutTopColorPaletteDialog(
     onConfirm: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    FlowCutColorPaletteBottomSheet(
+        initialColorArgb = initialColorArgb,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss
+    )
+}
+
+/**
+ * Bottom-anchored Color Palette Bottom Sheet matching FlowCut's dark studio theme and
+ * [EditorBottomSheet] styling. Slides smoothly upward from the bottom edge on open and slides
+ * downward on close without shifting the underlying Editor Preview or Timeline layout.
+ */
+@Composable
+fun FlowCutColorPaletteBottomSheet(
+    initialColorArgb: Int,
+    onConfirm: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
     val colors = FlowCutTheme.colors
+    val scope = rememberCoroutineScope()
     val startOpaque = remember(initialColorArgb) { FlowCutColorMath.opaqueArgb(initialColorArgb) }
     val initialHsv = remember(startOpaque) { FlowCutColorMath.argbToHsv(startOpaque) }
 
@@ -476,8 +510,30 @@ fun FlowCutTopColorPaletteDialog(
 
     val draftColorArgb = FlowCutColorMath.hsvToArgb(hue, saturation, brightness)
 
+    var isSheetVisible by remember { mutableStateOf(false) }
+    var isClosing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        isSheetVisible = true
+    }
+
+    fun closeSheet(commit: Boolean) {
+        if (isClosing) return
+        isClosing = true
+        isSheetVisible = false
+        val committedColor = draftColorArgb
+        scope.launch {
+            delay(PALETTE_EXIT_DURATION_MS.toLong())
+            if (commit) {
+                onConfirm(committedColor)
+            } else {
+                onDismiss()
+            }
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { closeSheet(commit = false) },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -485,215 +541,255 @@ fun FlowCutTopColorPaletteDialog(
             dismissOnClickOutside = true
         )
     ) {
-        BackHandler { onDismiss() }
+        // Strip default Dialog dim/animations and lock soft-input behavior so only the smooth
+        // Compose bottom-to-top sheet transition plays without perturbing the underlying Editor.
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.let { window ->
+                window.setDimAmount(0f)
+                window.setWindowAnimations(0)
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            }
+        }
 
-        // Full-screen dimmed background scrim keeping the rest of the screen in the background
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.72f))
-                .clickable(
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onDismiss() }
-                .statusBarsPadding()
-                .padding(top = 10.dp, start = 12.dp, end = 12.dp),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() }
-                    ) { /* Consume touches inside palette */ },
-                shape = FlowCutShapes.Dialog,
-                color = colors.surface1,
-                tonalElevation = 0.dp,
-                shadowElevation = 16.dp,
-                border = BorderStroke(1.dp, colors.borderStrong)
+        BackHandler { closeSheet(commit = false) }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Subtle background scrim keeping the Video Preview visible and stationary above
+            AnimatedVisibility(
+                visible = isSheetVisible,
+                enter = fadeIn(animationSpec = tween(durationMillis = PALETTE_ENTER_DURATION_MS)),
+                exit = fadeOut(animationSpec = tween(durationMillis = PALETTE_EXIT_DURATION_MS)),
+                modifier = Modifier.fillMaxSize()
             ) {
-                Column(
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() }
+                        ) { closeSheet(commit = false) }
+                )
+            }
+
+            // Bottom-to-top animated Color Palette Bottom Sheet
+            AnimatedVisibility(
+                visible = isSheetVisible,
+                enter = slideInVertically(
+                    animationSpec = tween(
+                        durationMillis = PALETTE_ENTER_DURATION_MS,
+                        easing = FastOutSlowInEasing
+                    ),
+                    initialOffsetY = { fullHeight -> fullHeight }
+                ),
+                exit = slideOutVertically(
+                    animationSpec = tween(
+                        durationMillis = PALETTE_EXIT_DURATION_MS,
+                        easing = FastOutLinearInEasing
+                    ),
+                    targetOffsetY = { fullHeight -> fullHeight }
+                ),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+            ) {
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() }
+                        ) { /* Consume touches inside palette */ },
+                    shape = EditorBottomSheetTokens.Shape,
+                    color = colors.surface1,
+                    tonalElevation = 0.dp,
+                    shadowElevation = EditorBottomSheetTokens.ShadowElevation,
+                    border = BorderStroke(EditorBottomSheetTokens.BorderWidth, colors.borderStrong)
                 ) {
-                    // Header: Cancel (✕) | Color Palette | Done
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(36.dp)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        IconButton(
-                            onClick = onDismiss,
+                        // Header: Cancel (✕) | Color Palette | Done
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .size(34.dp)
+                                .fillMaxWidth()
+                                .height(36.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Cancel",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
+                            IconButton(
+                                onClick = { closeSheet(commit = false) },
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Cancel",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Text(
+                                text = "Color Palette",
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.align(Alignment.Center)
                             )
+
+                            FlowCutGradientButton(
+                                onClick = { closeSheet(commit = true) },
+                                shape = FlowCutShapes.Control,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Done",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Done",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
 
-                        Text(
-                            text = "Color Palette",
-                            color = colors.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.align(Alignment.Center)
+                        // Live Selected Color Preview Card (Matches Text Bottom Sheet Color Design)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(38.dp),
+                            shape = FlowCutShapes.Control,
+                            color = DARK_CARD_BG,
+                            border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(Color(draftColorArgb))
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
+                                )
+                                Text(
+                                    text = FlowCutColorMath.formatRgbLabel(draftColorArgb),
+                                    color = Color.White.copy(alpha = 0.82f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Text(
+                                    text = FlowCutColorMath.formatHexLabel(draftColorArgb),
+                                    color = PINK_RED_ACCENT,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        // Interactive 2D Saturation-Value Spectrum Field
+                        SaturationValueSpectrumPanel(
+                            hue = hue,
+                            saturation = saturation,
+                            brightness = brightness,
+                            onChange = { nextSat, nextVal ->
+                                saturation = nextSat
+                                brightness = nextVal
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(152.dp)
                         )
 
-                        FlowCutGradientButton(
-                            onClick = { onConfirm(draftColorArgb) },
-                            shape = FlowCutShapes.Control,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        // Interactive Full-Spectrum Hue Slider Bar
+                        HueSpectrumBar(
+                            hue = hue,
+                            onHueChange = { nextHue ->
+                                val adjusted = FlowCutColorMath.applyHueSelection(
+                                    newHue = nextHue,
+                                    currentSaturation = saturation,
+                                    currentValue = brightness
+                                )
+                                hue = adjusted[0]
+                                saturation = adjusted[1]
+                                brightness = adjusted[2]
+                            },
                             modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .height(30.dp)
+                                .fillMaxWidth()
+                                .height(24.dp)
+                        )
+
+                        // Quick-Pick Studio Swatches (2 balanced rows of 8)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Done",
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Done",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
-                    // Live Selected Color Preview Card (Matches Text Bottom Sheet Color Design)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp),
-                        shape = FlowCutShapes.Control,
-                        color = DARK_CARD_BG,
-                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(Color(draftColorArgb))
-                                    .border(0.75.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
-                            )
-                            Text(
-                                text = FlowCutColorMath.formatRgbLabel(draftColorArgb),
-                                color = Color.White.copy(alpha = 0.82f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            Text(
-                                text = FlowCutColorMath.formatHexLabel(draftColorArgb),
-                                color = PINK_RED_ACCENT,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-
-                    // Interactive 2D Saturation-Value Spectrum Field
-                    SaturationValueSpectrumPanel(
-                        hue = hue,
-                        saturation = saturation,
-                        brightness = brightness,
-                        onChange = { nextSat, nextVal ->
-                            saturation = nextSat
-                            brightness = nextVal
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(152.dp)
-                    )
-
-                    // Interactive Full-Spectrum Hue Slider Bar
-                    HueSpectrumBar(
-                        hue = hue,
-                        onHueChange = { nextHue ->
-                            val adjusted = FlowCutColorMath.applyHueSelection(
-                                newHue = nextHue,
-                                currentSaturation = saturation,
-                                currentValue = brightness
-                            )
-                            hue = adjusted[0]
-                            saturation = adjusted[1]
-                            brightness = adjusted[2]
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(24.dp)
-                    )
-
-                    // Quick-Pick Studio Swatches (2 balanced rows of 8)
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        FlowCutColorMath.PALETTE_QUICK_SWATCHES.chunked(8).forEach { rowColors ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                rowColors.forEach { swatchArgb ->
-                                    val isSelected = draftColorArgb == swatchArgb
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(26.dp)
-                                            .clip(FlowCutShapes.Control)
-                                            .background(Color(swatchArgb))
-                                            .border(
-                                                width = if (isSelected) 2.dp else 0.75.dp,
-                                                color = if (isSelected) {
-                                                    PINK_RED_ACCENT
-                                                } else {
-                                                    Color.White.copy(alpha = 0.25f)
+                            FlowCutColorMath.PALETTE_QUICK_SWATCHES.chunked(8).forEach { rowColors ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    rowColors.forEach { swatchArgb ->
+                                        val isSelected = draftColorArgb == swatchArgb
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(26.dp)
+                                                .clip(FlowCutShapes.Control)
+                                                .background(Color(swatchArgb))
+                                                .border(
+                                                    width = if (isSelected) 2.dp else 0.75.dp,
+                                                    color = if (isSelected) {
+                                                        PINK_RED_ACCENT
+                                                    } else {
+                                                        Color.White.copy(alpha = 0.25f)
+                                                    },
+                                                    shape = FlowCutShapes.Control
+                                                )
+                                                .clickable {
+                                                    val hsv = FlowCutColorMath.argbToHsv(swatchArgb)
+                                                    hue = hsv[0]
+                                                    saturation = hsv[1]
+                                                    brightness = hsv[2]
                                                 },
-                                                shape = FlowCutShapes.Control
-                                            )
-                                            .clickable {
-                                                val hsv = FlowCutColorMath.argbToHsv(swatchArgb)
-                                                hue = hsv[0]
-                                                saturation = hsv[1]
-                                                brightness = hsv[2]
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = "Selected Color",
-                                                tint = if (FlowCutColorMath.isLightColor(swatchArgb)) {
-                                                    Color(0xFF141416)
-                                                } else {
-                                                    Color.White
-                                                },
-                                                modifier = Modifier.size(14.dp)
-                                            )
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = "Selected Color",
+                                                    tint = if (FlowCutColorMath.isLightColor(swatchArgb)) {
+                                                        Color(0xFF141416)
+                                                    } else {
+                                                        Color.White
+                                                    },
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }

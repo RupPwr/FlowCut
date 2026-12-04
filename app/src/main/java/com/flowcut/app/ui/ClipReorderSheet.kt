@@ -299,11 +299,34 @@ private object ClipReorderThumbnailCache {
     }
 
     private fun decodeVideoFrame(path: String, sourceInUs: Long): Bitmap? {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        } catch (_: Throwable) {}
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(path)
             val safeTimeUs = sourceInUs.coerceAtLeast(0L)
-            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val params = MediaMetadataRetriever.BitmapParams().apply {
+                        preferredConfig = Bitmap.Config.RGB_565
+                    }
+                    retriever.getScaledFrameAtTime(
+                        safeTimeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        TARGET_SIZE_PX,
+                        TARGET_SIZE_PX,
+                        params
+                    )
+                } catch (_: Throwable) {
+                    null
+                } ?: retriever.getScaledFrameAtTime(
+                    safeTimeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    TARGET_SIZE_PX,
+                    TARGET_SIZE_PX
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     safeTimeUs,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,

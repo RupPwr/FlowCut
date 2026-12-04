@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -173,6 +175,27 @@ object EditorBottomSheetMath {
         val safeMin = minImeContentHeightDp.coerceIn(120f, baseContentHeightDp)
         return remainingAboveImeDp.coerceIn(safeMin, baseContentHeightDp)
     }
+
+    /**
+     * Ensures a bottom sheet positioned directly above the soft keyboard never overflows
+     * into the top status bar on compact displays while preserving full sheet height on
+     * standard displays.
+     */
+    fun clampHeightAboveImeDp(
+        desiredHeightDp: Float,
+        containerHeightPx: Float,
+        imeBottomPx: Float,
+        statusBarTopPx: Float,
+        density: Float
+    ): Float {
+        if (imeBottomPx <= 0f || containerHeightPx <= 0f || density <= 0f) {
+            return desiredHeightDp
+        }
+        val availableAboveImeDp = ((containerHeightPx - imeBottomPx - statusBarTopPx.coerceAtLeast(0f)) / density) - 8f
+        if (availableAboveImeDp <= 0f) return desiredHeightDp
+        val maxAllowedDp = availableAboveImeDp.coerceAtLeast(140f)
+        return desiredHeightDp.coerceAtMost(maxAllowedDp)
+    }
 }
 
 @Immutable
@@ -291,6 +314,7 @@ fun EditorBottomSheet(
     var localContainerHeightPx by remember { mutableFloatStateOf(0f) }
     val localNavBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
     val localImeBottomPx = WindowInsets.ime.getBottom(localDensity).toFloat()
+    val localStatusBarTopPx = WindowInsets.statusBars.getTop(localDensity).toFloat()
 
     // Account for Dialog windows whose local navigationBars inset may differ from EditorScreen's root.
     val effectiveLargeHeightDp = if (
@@ -329,7 +353,7 @@ fun EditorBottomSheet(
         measuredControlBarHeightDp = effectiveControlBarHeightDp
     )
 
-    val resolvedHeightDp = if (
+    val imeAdjustedHeightFloat = if (
         applyImePadding &&
         imeCompactMinHeight != null &&
         localImeBottomPx > 0f &&
@@ -340,9 +364,29 @@ fun EditorBottomSheet(
             navBarBottomDp = localNavBarBottomPx / densityValue,
             imeBottomDp = localImeBottomPx / densityValue,
             minImeContentHeightDp = imeCompactMinHeight.value
+        )
+    } else {
+        baseResolvedHeightDp
+    }
+
+    val effectiveContainerPx = if (localContainerHeightPx > 0f) localContainerHeightPx else metrics.editorRootBottomPx
+    val resolvedHeightDp = if (applyImePadding && localImeBottomPx > 0f) {
+        EditorBottomSheetMath.clampHeightAboveImeDp(
+            desiredHeightDp = imeAdjustedHeightFloat,
+            containerHeightPx = effectiveContainerPx,
+            imeBottomPx = localImeBottomPx,
+            statusBarTopPx = localStatusBarTopPx,
+            density = densityValue
         ).dp
     } else {
-        baseResolvedHeightDp.dp
+        imeAdjustedHeightFloat.dp
+    }
+
+    val bottomSystemBarInsets = if (applyImePadding) {
+        // When keyboard opens, exclude IME from navigationBars so the sheet rests flush on top of the keyboard
+        WindowInsets.navigationBars.exclude(WindowInsets.ime)
+    } else {
+        WindowInsets.navigationBars
     }
 
     Box(
@@ -387,7 +431,7 @@ fun EditorBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
                         when {
                             wrapContentHeight -> Modifier

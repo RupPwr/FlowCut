@@ -75,7 +75,9 @@ class ImageLayerRenderer(
                 chromaBlend = item.chromaBlend,
                 adjustBrightness = item.adjustBrightness,
                 adjustContrast = item.adjustContrast,
-                adjustSaturation = item.adjustSaturation
+                adjustSaturation = item.adjustSaturation,
+                adjustClarity = item.adjustClarity,
+                adjustUhd = item.adjustUhd
             )
         }
     }

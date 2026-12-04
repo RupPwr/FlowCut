@@ -89,7 +89,8 @@ class MosaicLayerRendererTest {
             cropTop: Float, cropRight: Float, cropBottom: Float, maskType: Int,
             maskFeather: Float, maskInvert: Boolean, chromaEnabled: Boolean,
             chromaColorArgb: Int, chromaThreshold: Float, chromaBlend: Float,
-            adjustBrightness: Float, adjustContrast: Float, adjustSaturation: Float
+            adjustBrightness: Float, adjustContrast: Float, adjustSaturation: Float,
+            adjustClarity: Float, adjustUhd: Float
         ) {}
     }
 

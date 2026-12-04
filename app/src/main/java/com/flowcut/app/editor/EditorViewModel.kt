@@ -100,6 +100,8 @@ import com.flowcut.app.storage.VideoSettings
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.ui.media.PipThumbLoader
+import com.flowcut.app.ui.media.ThumbnailCapabilityPolicy
 import com.flowcut.app.ui.media.ThumbnailService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1504,7 +1506,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun commitClipCropAndRotation(
         clipIndex: Int,
         mode: AspectRatioMode,
-        rotationDeg: Float
+        rotationDeg: Float,
+        customCropEnabled: Boolean = false,
+        cropLeft: Float = 0.0f,
+        cropTop: Float = 0.0f,
+        cropRight: Float = 1.0f,
+        cropBottom: Float = 1.0f
     ): Boolean {
         val currentProject = _uiState.value.project
         val clip = currentProject.clips.getOrNull(clipIndex) ?: return false
@@ -1512,14 +1519,34 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val cleanRotation = if (rotationDeg.isFinite()) rotationDeg else originalTransform.rotationDeg
         var angleDiff = (cleanRotation - originalTransform.rotationDeg) % 360f
         if (angleDiff > 180f) angleDiff -= 360f else if (angleDiff < -180f) angleDiff += 360f
-        val cropChanged = mode != originalTransform.cropAspectMode
+        val safeLeft = if (customCropEnabled) cropLeft.coerceIn(0f, 0.85f) else 0.0f
+        val safeTop = if (customCropEnabled) cropTop.coerceIn(0f, 0.85f) else 0.0f
+        val safeRight = if (customCropEnabled) cropRight.coerceIn(safeLeft + 0.15f, 1.0f) else 1.0f
+        val safeBottom = if (customCropEnabled) cropBottom.coerceIn(safeTop + 0.15f, 1.0f) else 1.0f
+        val effectiveCustom = customCropEnabled &&
+            (safeLeft > 0.0005f || safeTop > 0.0005f || safeRight < 0.9995f || safeBottom < 0.9995f)
+        val finalMode = if (effectiveCustom) AspectRatioMode.ORIGINAL else mode
+
+        val cropChanged = finalMode != originalTransform.cropAspectMode ||
+            effectiveCustom != originalTransform.customCropEnabled ||
+            (effectiveCustom && (
+                kotlin.math.abs(safeLeft - originalTransform.cropLeft) >= 0.0005f ||
+                    kotlin.math.abs(safeTop - originalTransform.cropTop) >= 0.0005f ||
+                    kotlin.math.abs(safeRight - originalTransform.cropRight) >= 0.0005f ||
+                    kotlin.math.abs(safeBottom - originalTransform.cropBottom) >= 0.0005f
+                ))
         val rotationChanged = kotlin.math.abs(angleDiff) >= 0.001f
 
         if (cropChanged || rotationChanged) {
             pushUndoState(projectSnapshot = currentProject)
             val updatedTransform = originalTransform.copy(
                 rotationDeg = cleanRotation,
-                cropAspectMode = mode
+                cropAspectMode = finalMode,
+                customCropEnabled = effectiveCustom,
+                cropLeft = if (effectiveCustom) safeLeft else 0.0f,
+                cropTop = if (effectiveCustom) safeTop else 0.0f,
+                cropRight = if (effectiveCustom) safeRight else 1.0f,
+                cropBottom = if (effectiveCustom) safeBottom else 1.0f
             )
             clipTransforms[clip.id] = updatedTransform
             PreviewRenderer.setClipTransform(clip.id, updatedTransform)
@@ -2329,6 +2356,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         brightness: Float,
         contrast: Float,
         saturation: Float,
+        clarity: Float = 0.0f,
+        uhd: Float = 0.0f,
         playheadUs: Long? = null
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
@@ -2338,7 +2367,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _layerItems[idx] = itemWithUpdatedOpacity(cur, opacity, playheadUs).copy(
             adjustBrightness = brightness.coerceIn(-0.5f, 0.5f),
             adjustContrast = contrast.coerceIn(0.5f, 1.8f),
-            adjustSaturation = saturation.coerceIn(0.0f, 2.0f)
+            adjustSaturation = saturation.coerceIn(0.0f, 2.0f),
+            adjustClarity = clarity.coerceIn(-1.0f, 1.0f),
+            adjustUhd = uhd.coerceIn(0.0f, 1.0f)
         )
         syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
@@ -2349,13 +2380,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         brightness: Float,
         contrast: Float,
         saturation: Float,
+        clarity: Float = 0.0f,
+        uhd: Float = 0.0f,
         playheadUs: Long? = null
     ): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
         return updateLayerItem(itemWithUpdatedOpacity(item, opacity, playheadUs).copy(
             adjustBrightness = brightness.coerceIn(-0.5f, 0.5f),
             adjustContrast = contrast.coerceIn(0.5f, 1.8f),
-            adjustSaturation = saturation.coerceIn(0.0f, 2.0f)
+            adjustSaturation = saturation.coerceIn(0.0f, 2.0f),
+            adjustClarity = clarity.coerceIn(-1.0f, 1.0f),
+            adjustUhd = uhd.coerceIn(0.0f, 1.0f)
         ))
     }
 
@@ -3439,7 +3474,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 panY = sourceTransform.panY,
                 rotationDeg = sourceTransform.rotationDeg,
                 isFlippedH = sourceTransform.isFlippedH,
-                cropAspectMode = sourceTransform.cropAspectMode
+                cropAspectMode = sourceTransform.cropAspectMode,
+                customCropEnabled = sourceTransform.customCropEnabled,
+                cropLeft = sourceTransform.cropLeft,
+                cropTop = sourceTransform.cropTop,
+                cropRight = sourceTransform.cropRight,
+                cropBottom = sourceTransform.cropBottom
             )
             clipTransforms[c.id] = newTransform
             PreviewRenderer.setClipTransform(c.id, newTransform)
@@ -3912,15 +3952,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return (sourceSpanUs.toFloat() / 200_000f).coerceIn(0.2f, 4.0f)
     }
 
-    fun setLiveClipSpeed(clipIndex: Int, speed: Float) {
+    fun setLiveClipSpeed(clipIndex: Int, speed: Float, scheduleSave: Boolean = false) {
         val currentProject = _uiState.value.project
         if (clipIndex !in currentProject.clips.indices) return
         val oldClip = currentProject.clips[clipIndex]
         val oldMap = clipTimeMaps[oldClip.id] ?: TimeMap(0L, msToUs(oldClip.durationMs))
+        if (oldMap.speedNum == 0) return // Preserve freeze-frame clips untouched
         val sourceSpanUs = oldMap.outUs - oldMap.inUs
+        if (sourceSpanUs <= 0L) return
 
         val maxSpeed = (sourceSpanUs.toFloat() / 200_000f).coerceIn(0.2f, 4.0f)
-        val clampedSpeed = speed.coerceIn(0.2f, maxSpeed)
+        val clampedSpeed = if (speed.isFinite()) speed.coerceIn(0.2f, maxSpeed) else 1.0f
         val rawSpeedNum = maxOf(1, (clampedSpeed * 100f).roundToInt())
         val speedDen = 100
 
@@ -3946,6 +3988,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val newDurMs = maxOf(200L, usToMs(effectiveTimelineDurUs))
 
+        // Skip redundant project rebuilds if neither speed nor duration changed
+        if (oldMap.speedNum == finalSpeedNum && oldMap.speedDen == speedDen && oldClip.durationMs == newDurMs) {
+            if (scheduleSave) scheduleAutoSave()
+            return
+        }
+
         val newClip = oldClip.copy(durationMs = newDurMs)
         val newClips = currentProject.clips.toMutableList()
         newClips[clipIndex] = newClip
@@ -3955,7 +4003,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         clipTimeMaps[oldClip.id] = TimeMap(oldMap.inUs, oldMap.outUs, finalSpeedNum, speedDen)
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
-        updateProject(newProject, recordUndo = false)
+        updateProject(newProject, recordUndo = false, scheduleSave = scheduleSave)
     }
 
     fun commitClipSpeed(
@@ -3966,14 +4014,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val currentProject = _uiState.value.project
         if (clipIndex !in currentProject.clips.indices) return
-
+        val targetClip = currentProject.clips[clipIndex]
         val snapProject = initialProject ?: currentProject
         val snapTimeMaps = initialTimeMaps ?: HashMap(clipTimeMaps)
+        val origMap = snapTimeMaps[targetClip.id] ?: TimeMap(0L, msToUs(targetClip.durationMs))
+        if (origMap.speedNum == 0) return // Freeze-frame clip is immutable for speed
 
-        pushUndoState(projectSnapshot = snapProject, timeMapsSnapshot = snapTimeMaps)
+        val sourceSpanUs = origMap.outUs - origMap.inUs
+        val maxSpeed = (sourceSpanUs.toFloat() / 200_000f).coerceIn(0.2f, 4.0f)
+        val clampedSpeed = if (speed.isFinite()) speed.coerceIn(0.2f, maxSpeed) else 1.0f
+        val targetSpeedNum = maxOf(1, (clampedSpeed * 100f).roundToInt())
+        val origSpeedNum = if (origMap.speedDen > 0) ((origMap.speedNum * 100L) / origMap.speedDen).toInt() else 100
 
-        setLiveClipSpeed(clipIndex, speed)
-        reconcileLayerItemsToProject(_uiState.value.project)
+        if (targetSpeedNum != origSpeedNum) {
+            pushUndoState(projectSnapshot = snapProject, timeMapsSnapshot = snapTimeMaps)
+            setLiveClipSpeed(clipIndex, clampedSpeed, scheduleSave = true)
+            reconcileLayerItemsToProject(_uiState.value.project)
+        } else {
+            // Ensure project state cleanly matches original snapshot with no redundant undo step
+            clipTimeMaps.clear()
+            clipTimeMaps.putAll(snapTimeMaps)
+            updateProject(snapProject, recordUndo = false, scheduleSave = false)
+        }
     }
 
     fun commitApplySpeedToAll(
@@ -3987,20 +4049,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val snapProject = initialProject ?: currentProject
         val snapTimeMaps = initialTimeMaps ?: HashMap(clipTimeMaps)
 
-        pushUndoState(projectSnapshot = snapProject, timeMapsSnapshot = snapTimeMaps)
-
         val speedDen = 100
-        val newClips = currentProject.clips.toMutableList()
+        val newClips = snapProject.clips.toMutableList()
         val tempMaps = mutableMapOf<String, TimeMap>()
         var accumulatedUs = 0L
         var hitCap = false
+        var anyModified = false
 
         for (i in newClips.indices) {
             val clip = newClips[i]
-            val oldMap = clipTimeMaps[clip.id] ?: TimeMap(0L, msToUs(clip.durationMs))
+            val oldMap = snapTimeMaps[clip.id] ?: TimeMap(0L, msToUs(clip.durationMs))
+            // Preserve freeze-frame clips untouched
+            if (oldMap.speedNum == 0) {
+                tempMaps[clip.id] = oldMap
+                accumulatedUs += msToUs(clip.durationMs)
+                continue
+            }
             val sourceSpanUs = oldMap.outUs - oldMap.inUs
+            if (sourceSpanUs <= 0L) {
+                tempMaps[clip.id] = oldMap
+                accumulatedUs += msToUs(clip.durationMs)
+                continue
+            }
             val maxSpeed = (sourceSpanUs.toFloat() / 200_000f).coerceIn(0.2f, 4.0f)
-            val clampedSpeed = speed.coerceIn(0.2f, maxSpeed)
+            val clampedSpeed = if (speed.isFinite()) speed.coerceIn(0.2f, maxSpeed) else 1.0f
             val rawSpeedNum = maxOf(1, (clampedSpeed * 100f).roundToInt())
 
             val timelineDurUs = (sourceSpanUs * speedDen.toLong()) / rawSpeedNum.toLong()
@@ -4008,7 +4080,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (accumulatedUs + timelineDurUs <= MAX_TIMELINE_DURATION_US) {
                 val newDurMs = maxOf(200L, usToMs(timelineDurUs))
                 newClips[i] = clip.copy(durationMs = newDurMs)
-                tempMaps[clip.id] = TimeMap(oldMap.inUs, oldMap.outUs, rawSpeedNum, speedDen)
+                val nextMap = TimeMap(oldMap.inUs, oldMap.outUs, rawSpeedNum, speedDen)
+                tempMaps[clip.id] = nextMap
+                if (nextMap != oldMap || newDurMs != clip.durationMs) anyModified = true
                 accumulatedUs += timelineDurUs
             } else {
                 val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
@@ -4016,7 +4090,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     val newDurMs = usToMs(remainingUs)
                     newClips[i] = clip.copy(durationMs = newDurMs)
                     val adjustedSpeedNum = maxOf(1, ((sourceSpanUs * speedDen.toLong()) / remainingUs).toInt())
-                    tempMaps[clip.id] = TimeMap(oldMap.inUs, oldMap.outUs, adjustedSpeedNum, speedDen)
+                    val nextMap = TimeMap(oldMap.inUs, oldMap.outUs, adjustedSpeedNum, speedDen)
+                    tempMaps[clip.id] = nextMap
+                    if (nextMap != oldMap || newDurMs != clip.durationMs) anyModified = true
                     accumulatedUs = MAX_TIMELINE_DURATION_US
                 } else {
                     tempMaps[clip.id] = oldMap
@@ -4026,24 +4102,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
+        if (!anyModified) {
+            clipTimeMaps.clear()
+            clipTimeMaps.putAll(snapTimeMaps)
+            updateProject(snapProject, recordUndo = false, scheduleSave = false)
+            return
+        }
+
+        pushUndoState(projectSnapshot = snapProject, timeMapsSnapshot = snapTimeMaps)
+
         if (hitCap) {
             showToast("Maximum timeline duration is 15 minutes")
         }
 
+        clipTimeMaps.clear()
+        clipTimeMaps.putAll(snapTimeMaps)
         clipTimeMaps.putAll(tempMaps)
 
-        val newTransitions = currentProject.transitions.toMutableList()
+        val newTransitions = snapProject.transitions.toMutableList()
         clampAdjacentTransitionDurations(newClips, newTransitions)
 
-        val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
+        val newProject = snapProject.copy(clips = newClips, transitions = newTransitions)
         reconcileLayerItemsToProject(newProject)
-        updateProject(newProject, recordUndo = false)
+        updateProject(newProject, recordUndo = false, scheduleSave = true)
     }
 
     fun revertSpeedEdit(originalProject: Project, originalTimeMaps: Map<String, TimeMap>) {
         clipTimeMaps.clear()
         clipTimeMaps.putAll(originalTimeMaps)
-        updateProject(originalProject, recordUndo = false)
+        updateProject(originalProject, recordUndo = false, scheduleSave = false)
     }
 
     fun splitAtPlayhead(playheadUs: Long, preferredClipIndex: Int? = null): SplitResult? {
@@ -4616,10 +4703,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
         OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
         ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
-        ThumbnailService.defaultMaxMemEntries = qualityBudget.thumbnailMemEntries
-        ThumbnailService.defaultMaxMemBytes = (qualityBudget.thumbnailMemEntries.toLong() * 32L * 1024L)
-            .coerceIn(3L * 1024L * 1024L, 12L * 1024L * 1024L)
-        ThumbnailService.defaultMaxDecodeWorkers = qualityBudget.pipDecodeThreads.coerceIn(1, 2)
+        val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(deviceProfile)
+        ThumbnailService.applyGlobalProfile(initialThumbProfile)
 
         // Load persisted app settings and apply either user-configured or device-recommended export defaults
         val loadedSettings = settingsStore.load()
@@ -4676,10 +4761,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 OverlayTextureCache.defaultPipUpdateFps = targetFps
 
+                val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
+                    device = deviceProfile,
+                    governorLevel = level,
+                    isThermalThrottling = thermalMonitor.isModerate || thermalMonitor.isSevere,
+                    isMemoryLow = isMemoryPressureActive.get()
+                )
+                if (liveThumbProfile != ThumbnailService.activeProfile) {
+                    ThumbnailService.applyGlobalProfile(liveThumbProfile)
+                }
+
                 if (level != Level.FULL) {
                     OverlayTextureCache.pruneDefaultCache()
-                    val thumbCap = if (level == Level.MINIMAL) 32 else (qualityBudget.thumbnailMemEntries / 2).coerceAtLeast(48)
-                    ThumbnailService.trimActiveMemory(thumbCap)
+                    ThumbnailService.trimActiveMemory(liveThumbProfile.maxMemEntries)
+                    PipThumbLoader.trimActiveMemory(liveThumbProfile.pipThumbMaxEntries / 2)
                 }
             } catch (_: Throwable) {}
         }, 2, 3, TimeUnit.SECONDS)
@@ -5175,7 +5270,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return if (changed) project.copy(transitions = sanitizedTransitions) else project
     }
 
-    private fun updateProject(newProject: Project, recordUndo: Boolean = true) {
+    private fun updateProject(
+        newProject: Project,
+        recordUndo: Boolean = true,
+        scheduleSave: Boolean = true
+    ) {
         if (recordUndo) {
             pushUndoState(projectSnapshot = _uiState.value.project)
         }
@@ -5202,8 +5301,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             engine.seekTo(clampedMs)
         }
 
-        // Debounced 500ms auto-save
-        scheduleAutoSave()
+        if (scheduleSave) {
+            // Debounced 500ms auto-save
+            scheduleAutoSave()
+        }
     }
 
     fun onPlayheadUpdate(newMs: Long) {
@@ -6921,11 +7022,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 memLow = true
             )
             OverlayTextureCache.pruneDefaultCache()
+            val emergencyProfile = ThumbnailCapabilityPolicy.resolve(
+                device = deviceProfile,
+                governorLevel = Level.MINIMAL,
+                isThermalThrottling = thermalMonitor.isSevere,
+                isMemoryLow = true
+            )
+            ThumbnailService.applyGlobalProfile(emergencyProfile)
             ThumbnailService.trimActiveMemory(32)
+            PipThumbLoader.trimActiveMemory(24)
             GalleryThumbnailCache.trimMemory()
         } else if (isUiHiddenOrBg) {
             // Normal backgrounding: gently trim caches without downgrading preview quality.
             ThumbnailService.trimActiveMemory(64)
+            PipThumbLoader.trimActiveMemory(48)
             GalleryThumbnailCache.trimMemory()
         }
     }

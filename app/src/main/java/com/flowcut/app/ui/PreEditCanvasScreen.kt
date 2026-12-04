@@ -301,9 +301,16 @@ fun PreEditCanvasScreen(
         if (isImporting) return@LaunchedEffect
         val cand = activeCandidate ?: return@LaunchedEffect
         val key = cand.uriString
-        if (filmstripCache.containsKey(key)) return@LaunchedEffect
+        val existingStrip = filmstripCache[key]
+        if (existingStrip != null && existingStrip.all { it != null }) return@LaunchedEffect
 
-        filmstripCache[key] = List(FILMSTRIP_FRAME_COUNT) { null }
+        val thumbProfile = com.flowcut.app.ui.media.ThumbnailService.activeProfile
+        val frameCount = thumbProfile.preEditFilmstripCount.coerceIn(6, 12)
+        val thumbW = thumbProfile.preEditThumbWidthPx
+        val thumbH = thumbProfile.preEditThumbHeightPx
+
+        val liveFrames = MutableList<ImageBitmap?>(frameCount) { null }
+        filmstripCache[key] = liveFrames.toList()
         filmstripOrder.remove(key)
         filmstripOrder.add(key)
         while (filmstripOrder.size > FILMSTRIP_CACHE_MAX_VIDEOS) {
@@ -311,35 +318,43 @@ fun PreEditCanvasScreen(
             if (oldest != key) filmstripCache.remove(oldest)
         }
 
-        val decoded = withContext(Dispatchers.IO) {
-            decodeFilmstripThumbnails(
+        val completed = withContext(Dispatchers.IO) {
+            decodeFilmstripThumbnailsProgressive(
                 context = context,
                 uri = Uri.parse(key),
                 durationMs = cand.durationMs,
-                count = FILMSTRIP_FRAME_COUNT,
-                thumbW = 112,
-                thumbH = 68,
-                shouldCancel = { !isActive }
+                count = frameCount,
+                thumbW = thumbW,
+                thumbH = thumbH,
+                shouldCancel = { !isActive },
+                onFrameDecoded = { idx, bmp ->
+                    liveFrames[idx] = bmp
+                    val snapshot = liveFrames.toList()
+                    withContext(Dispatchers.Main) {
+                        if (isActive) {
+                            filmstripCache[key] = snapshot
+                            if (idx == 0 && !queueThumbCache.containsKey(key)) {
+                                queueThumbCache[key] = bmp
+                            }
+                        }
+                    }
+                }
             )
         }
-        if (isActive && decoded.any { it != null }) {
-            filmstripCache[key] = decoded
-            decoded.firstOrNull()?.let { first ->
-                if (!queueThumbCache.containsKey(key)) {
-                    queueThumbCache[key] = first
-                }
-            }
+        if (!completed && liveFrames.none { it != null }) {
+            filmstripCache.remove(key)
         }
     }
 
     LaunchedEffect(session.items.map { it.candidate.uriString }, isImporting) {
         if (isImporting || session.items.size <= 1) return@LaunchedEffect
+        val thumbSize = com.flowcut.app.ui.media.ThumbnailService.activeProfile.pipThumbSizePx
         for (item in session.items) {
             if (!isActive) break
             val key = item.candidate.uriString
             if (queueThumbCache.containsKey(key)) continue
             val thumb = withContext(Dispatchers.IO) {
-                decodeSingleThumbnail(context, Uri.parse(key), thumbW = 96, thumbH = 96)
+                decodeSingleThumbnail(context, Uri.parse(key), thumbW = thumbSize, thumbH = thumbSize)
             }
             if (isActive && thumb != null) {
                 queueThumbCache[key] = thumb
@@ -603,16 +618,12 @@ private fun PreEditPreviewStage(
                     .padding(bottom = 44.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
-                val videoModifier = if (aspect >= containerAspect) {
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(aspect)
-                } else {
-                    Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(aspect)
-                }
+                val videoBox = com.flowcut.app.engine.PreviewAspectFitMath.computeCanvasBoxSize(
+                    containerWidth = maxWidth.value,
+                    containerHeight = maxHeight.value,
+                    targetAspect = aspect
+                )
+                val videoModifier = Modifier.size(videoBox.width.dp, videoBox.height.dp)
 
                 Box(
                     modifier = videoModifier.background(Color.Black),
@@ -1087,48 +1098,44 @@ private fun PreEditVideoQueueStrip(
     }
 }
 
-private fun decodeFilmstripThumbnails(
+private suspend fun decodeFilmstripThumbnailsProgressive(
     context: android.content.Context,
     uri: Uri,
     durationMs: Long,
     count: Int,
     thumbW: Int,
     thumbH: Int,
-    shouldCancel: () -> Boolean = { false }
-): List<ImageBitmap?> {
-    val result = MutableList<ImageBitmap?>(count) { null }
-    if (shouldCancel()) return result
+    shouldCancel: () -> Boolean = { false },
+    onFrameDecoded: suspend (Int, ImageBitmap) -> Unit
+): Boolean {
+    if (shouldCancel()) return false
+    try {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+    } catch (_: Throwable) {}
+
     val retriever = MediaMetadataRetriever()
+    var completedAll = true
     try {
         retriever.setDataSource(context, uri)
         val safeDurUs = maxOf(1_000_000L, durationMs * 1000L)
         for (i in 0 until count) {
-            if (shouldCancel()) break
+            if (shouldCancel()) {
+                completedAll = false
+                break
+            }
             val frac = (i.toDouble() + 0.5) / count.toDouble()
             val timeUs = (safeDurUs * frac).toLong().coerceIn(0L, safeDurUs - 1L)
-            val bmp: Bitmap? = try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(
-                        timeUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        thumbW,
-                        thumbH
-                    )
-                } else {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                }
-            } catch (_: Throwable) {
-                null
-            }
+            val bmp = retrieveRgb565ScaledFrame(retriever, timeUs, thumbW, thumbH)
             if (bmp != null) {
-                result[i] = bmp.asImageBitmap()
+                onFrameDecoded(i, bmp.asImageBitmap())
             }
         }
     } catch (_: Throwable) {
+        completedAll = false
     } finally {
         try { retriever.release() } catch (_: Throwable) {}
     }
-    return result
+    return completedAll
 }
 
 private fun decodeSingleThumbnail(
@@ -1137,18 +1144,55 @@ private fun decodeSingleThumbnail(
     thumbW: Int,
     thumbH: Int
 ): ImageBitmap? {
+    try {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+    } catch (_: Throwable) {}
+
     val retriever = MediaMetadataRetriever()
     return try {
         retriever.setDataSource(context, uri)
-        val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, thumbW, thumbH)
-        } else {
-            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        }
-        bmp?.asImageBitmap()
+        retrieveRgb565ScaledFrame(retriever, 0L, thumbW, thumbH)?.asImageBitmap()
     } catch (_: Throwable) {
         null
     } finally {
         try { retriever.release() } catch (_: Throwable) {}
+    }
+}
+
+private fun retrieveRgb565ScaledFrame(
+    retriever: MediaMetadataRetriever,
+    timeUs: Long,
+    thumbW: Int,
+    thumbH: Int
+): Bitmap? {
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val params = MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.RGB_565
+                }
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    thumbW,
+                    thumbH,
+                    params
+                )?.let { return it }
+            } catch (_: Throwable) {
+                // Fall back on vendor HAL quirks
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(
+                timeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                thumbW,
+                thumbH
+            )
+        } else {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
+    } catch (_: Throwable) {
+        null
     }
 }

@@ -200,8 +200,21 @@ data class ClipTransform(
     var panX: Float = 0.0f,  // normalized screen offset
     var panY: Float = 0.0f,  // normalized screen offset
     var opacity: Float = 1.0f, // 0.0f to 1.0f, default 1.0f = 100%
-    var cropAspectMode: AspectRatioMode = AspectRatioMode.ORIGINAL
+    var cropAspectMode: AspectRatioMode = AspectRatioMode.ORIGINAL,
+    var customCropEnabled: Boolean = false,
+    var cropLeft: Float = 0.0f,
+    var cropTop: Float = 0.0f,
+    var cropRight: Float = 1.0f,
+    var cropBottom: Float = 1.0f
 ) {
+    val hasActiveCustomCrop: Boolean
+        get() = customCropEnabled && (
+            cropLeft > 0.001f ||
+            cropTop > 0.001f ||
+            cropRight < 0.999f ||
+            cropBottom < 0.999f
+        )
+
     companion object {
         val DEFAULT = ClipTransform(0f, false, 1.0f, 0.0f, 0.0f, 1.0f, AspectRatioMode.ORIGINAL)
     }
@@ -816,7 +829,6 @@ class PreviewRenderer(
             _canvasAspectRatio = aspect
             Companion.setCanvasAspectRatio(aspect)
             TransitionRenderer.canvasAspect = aspect
-            glSurfaceView?.holder?.setSizeFromLayout()
             requestRender()
             onRenderRequested?.invoke()
         }
@@ -1812,28 +1824,28 @@ class PreviewRenderer(
                     val bgA = getClipBackground(clipA.id)
                     var bgModeA = packBackground(bgA, bgParamsA)
                     val videoAspectA = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
-                    if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+                    if (shouldUseAutoBlurBackground(bgModeA, transformA, videoAspectA, aScreen)) {
                         bgModeA = 2
                         bgParamsA[0] = 0f
                         bgParamsA[1] = 0f
                         bgParamsA[2] = 0f
                         bgParamsA[3] = if (bgA.blurLevel > 0.01f) bgA.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                     }
-                    if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight)) {
+                    if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
                         bgModeA = 0
                     }
 
                     val bgB = getClipBackground(clipB.id)
                     var bgModeB = packBackground(bgB, bgParamsB)
                     val videoAspectB = computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
-                    if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+                    if (shouldUseAutoBlurBackground(bgModeB, transformB, videoAspectB, aScreen)) {
                         bgModeB = 2
                         bgParamsB[0] = 0f
                         bgParamsB[1] = 0f
                         bgParamsB[2] = 0f
                         bgParamsB[3] = if (bgB.blurLevel > 0.01f) bgB.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                     }
-                    if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight)) {
+                    if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight, aScreen)) {
                         bgModeB = 0
                     }
 
@@ -2232,19 +2244,19 @@ class PreviewRenderer(
             var bgModeA = packBackground(bgA, bgParamsA)
             val videoAspectA = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
             val aScreen = if (canvasAspectRatio > 0f) canvasAspectRatio else (9f / 16f)
-            if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+            if (shouldUseAutoBlurBackground(bgModeA, transformA, videoAspectA, aScreen)) {
                 bgModeA = 2
                 bgParamsA[0] = 0f
                 bgParamsA[1] = 0f
                 bgParamsA[2] = 0f
                 bgParamsA[3] = if (bgA.blurLevel > 0.01f) bgA.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
             }
-            if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight)) {
+            if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
                 bgModeA = 0
             }
 
             val needsScissor = (bgModeA == 0) &&
-                computeScissorRect(viewportWidth, viewportHeight, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
+                computeScissorRect(viewportWidth, viewportHeight, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect, aScreen)
             val baseStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
             GlPassScope.runPass(
                 passName = "BaseVideoPassSlotA",
@@ -2499,19 +2511,19 @@ class PreviewRenderer(
             var bgModeB = packBackground(bgB, bgParamsB)
             val videoAspectB = computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformB)
             val aScreen = if (canvasAspectRatio > 0f) canvasAspectRatio else (9f / 16f)
-            if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+            if (shouldUseAutoBlurBackground(bgModeB, transformB, videoAspectB, aScreen)) {
                 bgModeB = 2
                 bgParamsB[0] = 0f
                 bgParamsB[1] = 0f
                 bgParamsB[2] = 0f
                 bgParamsB[3] = if (bgB.blurLevel > 0.01f) bgB.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
             }
-            if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipA.displayWidth, clipA.displayHeight)) {
+            if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipA.displayWidth, clipA.displayHeight, aScreen)) {
                 bgModeB = 0
             }
 
             val needsScissor = (bgModeB == 0) &&
-                computeScissorRect(viewportWidth, viewportHeight, transformB, clipA.displayWidth, clipA.displayHeight, scissorRect)
+                computeScissorRect(viewportWidth, viewportHeight, transformB, clipA.displayWidth, clipA.displayHeight, scissorRect, aScreen)
             val baseStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
             GlPassScope.runPass(
                 passName = "BaseVideoPassSlotB",
@@ -3194,6 +3206,28 @@ class PreviewRenderer(
             transform: ClipTransform,
             scratchCropMat: FloatArray
         ) {
+            if (transform.customCropEnabled) {
+                val left = transform.cropLeft.coerceIn(0f, 0.9f)
+                val top = transform.cropTop.coerceIn(0f, 0.9f)
+                val right = transform.cropRight.coerceIn(left + 0.1f, 1f)
+                val bottom = transform.cropBottom.coerceIn(top + 0.1f, 1f)
+                val cw = (right - left).coerceIn(0.05f, 1.0f)
+                val ch = (bottom - top).coerceIn(0.05f, 1.0f)
+                if (kotlin.math.abs(cw - 1.0f) < 0.0001f && kotlin.math.abs(ch - 1.0f) < 0.0001f) {
+                    System.arraycopy(rawMat, 0, outMat, 0, 16)
+                    return
+                }
+                for (i in 0 until 16) scratchCropMat[i] = 0f
+                scratchCropMat[0] = cw
+                scratchCropMat[5] = ch
+                scratchCropMat[10] = 1.0f
+                // GL display UV has y=0 at bottom and y=1 at top while cropTop/cropBottom are top-down.
+                scratchCropMat[12] = left
+                scratchCropMat[13] = 1.0f - bottom
+                scratchCropMat[15] = 1.0f
+                Matrix.multiplyMM(outMat, 0, rawMat, 0, scratchCropMat, 0)
+                return
+            }
             val mode = transform.cropAspectMode
             if (mode == AspectRatioMode.ORIGINAL) {
                 System.arraycopy(rawMat, 0, outMat, 0, 16)
@@ -3243,7 +3277,16 @@ class PreviewRenderer(
             val rawH = if (displayHeight > 0) displayHeight.toFloat() else 1920f
             var cropW = (cropRight - cropLeft).coerceIn(0.05f, 1.0f)
             var cropH = (cropBottom - cropTop).coerceIn(0.05f, 1.0f)
-            if (transform.cropAspectMode != AspectRatioMode.ORIGINAL &&
+            if (transform.customCropEnabled &&
+                cropLeft == 0.0f && cropTop == 0.0f && cropRight == 1.0f && cropBottom == 1.0f
+            ) {
+                val left = transform.cropLeft.coerceIn(0f, 0.9f)
+                val top = transform.cropTop.coerceIn(0f, 0.9f)
+                val right = transform.cropRight.coerceIn(left + 0.1f, 1f)
+                val bottom = transform.cropBottom.coerceIn(top + 0.1f, 1f)
+                cropW = (right - left).coerceIn(0.05f, 1.0f)
+                cropH = (bottom - top).coerceIn(0.05f, 1.0f)
+            } else if (transform.cropAspectMode != AspectRatioMode.ORIGINAL &&
                 cropLeft == 0.0f && cropTop == 0.0f && cropRight == 1.0f && cropBottom == 1.0f
             ) {
                 val srcAspect = (rawW / rawH).coerceIn(0.01f, 100f)
@@ -3259,6 +3302,21 @@ class PreviewRenderer(
                 }
             }
             return ((rawW * cropW) / (rawH * cropH)).coerceIn(0.01f, 100f)
+        }
+
+        fun shouldUseAutoBlurBackground(
+            bgMode: Int,
+            transform: ClipTransform,
+            videoAspect: Float,
+            canvasAspect: Float
+        ): Boolean {
+            if (bgMode != 0) return false
+            if (transform.hasActiveCustomCrop || transform.cropAspectMode != AspectRatioMode.ORIGINAL) return false
+            if (transform.scale < 0.999f) return true
+            if (PreviewAspectFitMath.shouldSnapCoverMicroMismatch(videoAspect, canvasAspect, transform.rotationDeg)) {
+                return false
+            }
+            return kotlin.math.abs(videoAspect - canvasAspect) > 0.01f
         }
 
         fun isForegroundCoveringCanvas(
@@ -3281,7 +3339,8 @@ class PreviewRenderer(
 
             val maxBaseW = (0.5f * aScreen) / (videoAspect * cos + sin).coerceAtLeast(0.0001f)
             val maxBaseH = 0.5f / (videoAspect * sin + cos).coerceAtLeast(0.0001f)
-            val baseSize = minOf(maxBaseW, maxBaseH)
+            val snapCover = PreviewAspectFitMath.shouldSnapCoverMicroMismatch(videoAspect, aScreen, transform.rotationDeg)
+            val baseSize = if (snapCover) maxOf(maxBaseW, maxBaseH) else minOf(maxBaseW, maxBaseH)
 
             val w_v = baseSize * videoAspect
             val h_v = baseSize
@@ -3289,11 +3348,12 @@ class PreviewRenderer(
             val scale = transform.scale.coerceIn(0.1f, 10.0f)
             val hw = ((w_v * cos + h_v * sin) / aScreen) * scale
             val hh = (w_v * sin + h_v * cos) * scale
+            val eps = 1e-4f
 
-            return (transform.panX - hw <= -0.5f) &&
-                   (transform.panX + hw >= 0.5f) &&
-                   (transform.panY - hh <= -0.5f) &&
-                   (transform.panY + hh >= 0.5f)
+            return (transform.panX - hw <= -0.5f + eps) &&
+                   (transform.panX + hw >= 0.5f - eps) &&
+                   (transform.panY - hh <= -0.5f + eps) &&
+                   (transform.panY + hh >= 0.5f - eps)
         }
 
         fun computeFgNormMatrix(
@@ -3315,13 +3375,12 @@ class PreviewRenderer(
             val cos = Math.abs(Math.cos(rad)).toFloat()
             val sin = Math.abs(Math.sin(rad)).toFloat()
 
-            // To fit the video inside the canvas with NO cropping:
-            // Bounding box of rotated video in isotropic space must fit within canvas half-width (0.5 * aScreen) and half-height (0.5):
-            // bbox_w = baseSize * (videoAspect * cos + 1.0f * sin) <= 0.5 * aScreen
-            // bbox_h = baseSize * (videoAspect * sin + 1.0f * cos) <= 0.5
+            // Fit rotated video inside canvas; snap edge-to-edge on <=2.5% codec padding mismatches
+            // so no thin gap or hairline blur bar appears around matching aspect ratios.
             val maxBaseW = (0.5f * aScreen) / (videoAspect * cos + sin).coerceAtLeast(0.0001f)
             val maxBaseH = 0.5f / (videoAspect * sin + cos).coerceAtLeast(0.0001f)
-            val baseSize = minOf(maxBaseW, maxBaseH)
+            val snapCover = PreviewAspectFitMath.shouldSnapCoverMicroMismatch(videoAspect, aScreen, transform.rotationDeg)
+            val baseSize = if (snapCover) maxOf(maxBaseW, maxBaseH) else minOf(maxBaseW, maxBaseH)
 
             val w_v = baseSize * videoAspect
             val h_v = baseSize
@@ -3448,9 +3507,10 @@ class PreviewRenderer(
             transform: ClipTransform,
             displayWidth: Int = 1080,
             displayHeight: Int = 1920,
-            out: IntArray
+            out: IntArray,
+            canvasAspect: Float = canvasAspectRatio
         ): Boolean {
-            val aScreen = if (height > 0) width.toFloat() / height.toFloat() else if (canvasAspectRatio > 0f) canvasAspectRatio else (9.0f / 16.0f)
+            val aScreen = if (canvasAspect > 0f) canvasAspect else if (height > 0) width.toFloat() / height.toFloat() else (9.0f / 16.0f)
             val videoAspect = computeVideoAspect(displayWidth, displayHeight, transform)
 
             val rad = Math.toRadians(transform.rotationDeg.toDouble())
@@ -3459,12 +3519,13 @@ class PreviewRenderer(
 
             val maxBaseW = (0.5f * aScreen) / (videoAspect * cos + sin).coerceAtLeast(0.0001f)
             val maxBaseH = 0.5f / (videoAspect * sin + cos).coerceAtLeast(0.0001f)
-            val baseSize = minOf(maxBaseW, maxBaseH)
+            val snapCover = PreviewAspectFitMath.shouldSnapCoverMicroMismatch(videoAspect, aScreen, transform.rotationDeg)
+            val baseSize = if (snapCover) maxOf(maxBaseW, maxBaseH) else minOf(maxBaseW, maxBaseH)
 
             val w_v = baseSize * videoAspect
             val h_v = baseSize
 
-            val scale = transform.scale.coerceIn(0.25f, 5.0f)
+            val scale = transform.scale.coerceIn(0.1f, 10.0f)
             val rx = ((w_v * cos + h_v * sin) / aScreen) * scale
             val ry = (w_v * sin + h_v * cos) * scale
 
@@ -3472,8 +3533,9 @@ class PreviewRenderer(
             val rightNorm = 0.5f + transform.panX + rx
             val bottomNorm = 0.5f + transform.panY - ry
             val topNorm = 0.5f + transform.panY + ry
+            val eps = 1e-4f
 
-            if (leftNorm <= 0f && rightNorm >= 1f && bottomNorm <= 0f && topNorm >= 1f) {
+            if (leftNorm <= eps && rightNorm >= 1f - eps && bottomNorm <= eps && topNorm >= 1f - eps) {
                 out[0] = 0
                 out[1] = 0
                 out[2] = width
@@ -3481,10 +3543,10 @@ class PreviewRenderer(
                 return false
             }
 
-            val xMin = (leftNorm * width).toInt().coerceIn(0, width)
-            val xMax = (rightNorm * width).toInt().coerceIn(0, width)
-            val yMin = (bottomNorm * height).toInt().coerceIn(0, height)
-            val yMax = (topNorm * height).toInt().coerceIn(0, height)
+            val xMin = kotlin.math.floor((leftNorm * width).toDouble()).toInt().coerceIn(0, width)
+            val xMax = kotlin.math.ceil((rightNorm * width).toDouble()).toInt().coerceIn(0, width)
+            val yMin = kotlin.math.floor((bottomNorm * height).toDouble()).toInt().coerceIn(0, height)
+            val yMax = kotlin.math.ceil((topNorm * height).toDouble()).toInt().coerceIn(0, height)
 
             val scissorW = (xMax - xMin).coerceAtLeast(0)
             val scissorH = (yMax - yMin).coerceAtLeast(0)

@@ -1000,7 +1000,7 @@ class ExportEngine(private val context: Context) {
                 val bgA = cachedBackgrounds[res.clipAIndex]
                 var bgModeA = PreviewRenderer.packBackground(bgA, bgParamsA)
                 val videoAspectA = PreviewRenderer.computeVideoAspect(clipA.displayWidth, clipA.displayHeight, transformA)
-                if (bgModeA == 0 && transformA.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectA - aScreen) > 0.01f || transformA.scale < 0.999f)) {
+                if (PreviewRenderer.shouldUseAutoBlurBackground(bgModeA, transformA, videoAspectA, aScreen)) {
                     bgModeA = 2
                     bgParamsA[0] = 0f
                     bgParamsA[1] = 0f
@@ -1072,7 +1072,7 @@ class ExportEngine(private val context: Context) {
                     bgB = cachedBackgrounds[res.clipBIndex]
                     bgModeB = PreviewRenderer.packBackground(bgB, bgParamsB)
                     val videoAspectB = PreviewRenderer.computeVideoAspect(clipB.displayWidth, clipB.displayHeight, transformB)
-                    if (bgModeB == 0 && transformB.cropAspectMode == AspectRatioMode.ORIGINAL && (kotlin.math.abs(videoAspectB - aScreen) > 0.01f || transformB.scale < 0.999f)) {
+                    if (PreviewRenderer.shouldUseAutoBlurBackground(bgModeB, transformB, videoAspectB, aScreen)) {
                         bgModeB = 2
                         bgParamsB[0] = 0f
                         bgParamsB[1] = 0f
@@ -1253,7 +1253,9 @@ class ExportEngine(private val context: Context) {
                                 chromaBlend = item.chromaBlend,
                                 adjustBrightness = item.adjustBrightness,
                                 adjustContrast = item.adjustContrast,
-                                adjustSaturation = item.adjustSaturation
+                                adjustSaturation = item.adjustSaturation,
+                                adjustClarity = item.adjustClarity,
+                                adjustUhd = item.adjustUhd
                             )
                         } catch (e: Throwable) {
                             skippedOverlays++

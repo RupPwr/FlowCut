@@ -2,11 +2,14 @@ package com.flowcut.app.ui.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
+import android.os.Build
 import android.os.Process
 import android.util.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,10 +19,19 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
+/**
+ * Hardware-adaptive asynchronous thumbnail loader for PIP video & image timeline rows.
+ *
+ * - Respects [BackgroundWorkGate] so PIP decoding never contends with active scrubbing/playback.
+ * - Uses Android 11+ `MediaMetadataRetriever.BitmapParams(RGB_565)` for 50% lower RAM footprint
+ *   and preserves original aspect ratio without distortion.
+ * - Adapts concurrency, resolution, and LRU bounds to [ThumbnailService.activeProfile].
+ */
 class PipThumbLoader(
     private val scope: CoroutineScope,
-    private val maxEntries: Int = 256
+    @Volatile private var maxEntries: Int = ThumbnailService.activeProfile.pipThumbMaxEntries
 ) {
     // Copy-on-write: draw-phase reads lock-free (Rule R10). Published only via synchronized path.
     @Volatile
@@ -28,22 +40,39 @@ class PipThumbLoader(
     private val failed = ConcurrentHashMap.newKeySet<String>()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
+    init {
+        activeInstance = this
+    }
+
     /** Hot-path safe read (Rule R10): strictly lock-free, zero allocation, zero I/O. */
     fun peek(path: String): ImageBitmap? = ready[path]
 
     fun ensure(paths: Collection<String>, onChanged: () -> Unit) {
+        val currentProfile = ThumbnailService.activeProfile
+        maxEntries = currentProfile.pipThumbMaxEntries
+
         for (p in paths) {
             if (p.isEmpty() || ready.containsKey(p) || failed.contains(p) || !inFlight.add(p)) {
                 continue
             }
             scope.launch(Dispatchers.IO) {
                 try {
-                    val bmp = decodeSemaphore.withPermit {
+                    // Never compete with active timeline scrubbing, flinging, or playback
+                    BackgroundWorkGate.awaitIdle(pollMs = 40L)
+
+                    val activeSem = if (ThumbnailService.activeProfile.pipDecodeParallelism <= 1) {
+                        singleLaneSemaphore
+                    } else {
+                        dualLaneSemaphore
+                    }
+                    val targetPx = ThumbnailService.activeProfile.pipThumbSizePx.coerceIn(64, 160)
+
+                    val bmp = activeSem.withPermit {
                         try {
                             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                         } catch (_: Throwable) {}
                         try {
-                            decode(p)
+                            decode(p, targetPx)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
@@ -72,54 +101,170 @@ class PipThumbLoader(
     }
 
     @Synchronized
-    private fun publish(path: String, img: ImageBitmap) {
+    fun trimMemory(maxKeepEntries: Int) {
+        val target = maxKeepEntries.coerceAtLeast(0)
+        if (ready.size <= target) return
+        if (target == 0) {
+            ready = emptyMap()
+            return
+        }
         val next = LinkedHashMap(ready)
+        while (next.size > target) {
+            val oldest = next.keys.firstOrNull() ?: break
+            next.remove(oldest)
+        }
+        ready = next
+    }
+
+    @Synchronized
+    fun clearMemory() {
+        ready = emptyMap()
+        failed.clear()
+        inFlight.clear()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+    }
+
+    @Synchronized
+    private fun publish(path: String, img: ImageBitmap) {
+        val cap = maxEntries.coerceAtLeast(16)
+        val next = LinkedHashMap(ready)
+        next.remove(path)
         next[path] = img
-        while (next.size > maxEntries) {
+        while (next.size > cap) {
             val oldestKey = next.keys.firstOrNull() ?: break
             next.remove(oldestKey)
         }
         ready = next
     }
 
-    private fun decode(path: String): Bitmap? {
+    private fun decode(path: String, targetPx: Int): Bitmap? {
         val file = File(path)
         if (!file.exists()) return null
         val isVideo = path.endsWith(".mp4", ignoreCase = true) ||
-                path.endsWith(".mkv", ignoreCase = true) ||
-                path.endsWith(".mov", ignoreCase = true) ||
-                path.contains("overlay_vid_")
+            path.endsWith(".mkv", ignoreCase = true) ||
+            path.endsWith(".mov", ignoreCase = true) ||
+            path.contains("overlay_vid_")
 
         return if (isVideo) {
-            try {
-                ThumbnailUtils.createVideoThumbnail(file, Size(96, 96), null)
-            } catch (_: Throwable) {
-                null
-            }
+            decodeVideoThumb(file, targetPx)
         } else {
-            try {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(path, opts)
-                var sample = 1
-                while (opts.outWidth / (sample * 2) >= 96 && opts.outHeight / (sample * 2) >= 96) {
-                    sample *= 2
-                }
-                opts.inJustDecodeBounds = false
-                opts.inSampleSize = sample
-                opts.inPreferredConfig = Bitmap.Config.RGB_565
-                val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-                val scaled = Bitmap.createScaledBitmap(raw, 96, 96, true)
-                if (scaled != raw) {
-                    raw.recycle()
-                }
-                scaled
-            } catch (_: Throwable) {
-                null
-            }
+            decodeImageThumb(path, targetPx)
         }
     }
 
+    private fun decodeVideoThumb(file: File, targetPx: Int): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val params = MediaMetadataRetriever.BitmapParams().apply {
+                        preferredConfig = Bitmap.Config.RGB_565
+                    }
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        targetPx,
+                        targetPx,
+                        params
+                    )
+                } catch (_: Throwable) {
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        targetPx,
+                        targetPx
+                    )
+                }
+            } else {
+                retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetPx,
+                    targetPx
+                )
+            }
+            if (raw != null) {
+                return ensureRgb565PreservingAspect(raw, targetPx)
+            }
+        } catch (_: Throwable) {
+            // Fall through to ThumbnailUtils
+        } finally {
+            try { retriever.release() } catch (_: Throwable) {}
+        }
+
+        return try {
+            val raw = ThumbnailUtils.createVideoThumbnail(file, Size(targetPx, targetPx), null)
+            raw?.let { ensureRgb565PreservingAspect(it, targetPx) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeImageThumb(path: String, targetPx: Int): Bitmap? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, opts)
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+            var sample = 1
+            while (opts.outWidth / (sample * 2) >= targetPx && opts.outHeight / (sample * 2) >= targetPx) {
+                sample *= 2
+            }
+            opts.inJustDecodeBounds = false
+            opts.inSampleSize = sample
+            opts.inPreferredConfig = Bitmap.Config.RGB_565
+            val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+            ensureRgb565PreservingAspect(raw, targetPx)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun ensureRgb565PreservingAspect(raw: Bitmap, maxDimPx: Int): Bitmap {
+        var working = raw
+        val w = working.width
+        val h = working.height
+        val maxSide = maxOf(w, h)
+        if (maxSide > maxDimPx && w > 0 && h > 0) {
+            val scale = maxDimPx.toFloat() / maxSide.toFloat()
+            val outW = (w * scale).roundToInt().coerceAtLeast(1)
+            val outH = (h * scale).roundToInt().coerceAtLeast(1)
+            val scaled = try {
+                Bitmap.createScaledBitmap(working, outW, outH, true)
+            } catch (_: Throwable) {
+                working
+            }
+            if (scaled !== working) {
+                working.recycle()
+                working = scaled
+            }
+        }
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && working.config == Bitmap.Config.HARDWARE
+        if (isHardware || working.config != Bitmap.Config.RGB_565) {
+            val copy = try {
+                working.copy(Bitmap.Config.RGB_565, false)
+            } catch (_: Throwable) {
+                null
+            }
+            if (copy != null && copy !== working) {
+                working.recycle()
+                working = copy
+            }
+        }
+        return working
+    }
+
     companion object {
-        private val decodeSemaphore = Semaphore(2)
+        private val singleLaneSemaphore = Semaphore(1)
+        private val dualLaneSemaphore = Semaphore(2)
+
+        @Volatile
+        var activeInstance: PipThumbLoader? = null
+
+        fun trimActiveMemory(maxKeepEntries: Int) {
+            activeInstance?.trimMemory(maxKeepEntries)
+        }
     }
 }

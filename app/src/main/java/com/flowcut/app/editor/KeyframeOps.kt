@@ -167,7 +167,12 @@ object KeyframeOps {
         return item.copy(
             transform = item.transform.copy(
                 isFlippedH = transform.isFlippedH,
-                cropAspectMode = transform.cropAspectMode
+                cropAspectMode = transform.cropAspectMode,
+                customCropEnabled = transform.customCropEnabled,
+                cropLeft = transform.cropLeft,
+                cropTop = transform.cropTop,
+                cropRight = transform.cropRight,
+                cropBottom = transform.cropBottom
             ),
             keyframes = list
         )

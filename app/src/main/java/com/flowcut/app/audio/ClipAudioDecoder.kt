@@ -70,6 +70,7 @@ class ClipAudioDecoder(val filePath: String) {
 
     // Sample-continuous tracking to eliminate click/pop artifacts across split audio segments
     @Volatile var lastReadEndSourceFrame: Long = -1L
+    @Volatile private var lastReadEndSourceFrameExact: Double = -1.0
 
     // Bounded pre-allocated circular ring buffer
     private val pcmBuffer = FloatArray(BUFFER_SAMPLES)
@@ -241,6 +242,7 @@ class ClipAudioDecoder(val filePath: String) {
         if (raf != null && meta != null) {
             try {
                 lastReadEndSourceFrame = -1L
+                lastReadEndSourceFrameExact = -1.0
                 val clampedTargetFrame = maxOf(0L, targetFrame)
                 val srcFrame = if (meta.sampleRate == TARGET_SAMPLE_RATE) {
                     clampedTargetFrame
@@ -277,6 +279,7 @@ class ClipAudioDecoder(val filePath: String) {
 
         try {
             lastReadEndSourceFrame = -1L
+            lastReadEndSourceFrameExact = -1.0
             val clampedTargetFrame = maxOf(0L, targetFrame)
             val seekTargetUs = framesToUs(clampedTargetFrame)
 
@@ -350,6 +353,7 @@ class ClipAudioDecoder(val filePath: String) {
                 dstIdx += TARGET_CHANNELS
             }
             lastReadEndSourceFrame = actualSourceFrame + count
+            lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
             return
         }
 
@@ -386,6 +390,7 @@ class ClipAudioDecoder(val filePath: String) {
                 dstIdx += TARGET_CHANNELS
             }
             lastReadEndSourceFrame = actualSourceFrame + count
+            lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
         } finally {
             codecLock.unlock()
         }
@@ -407,19 +412,20 @@ class ClipAudioDecoder(val filePath: String) {
             return
         }
 
-        // Snap to lastReadEndSourceFrame if within ±96 frames (±2ms) to eliminate split boundary clicks
-        val actualStartFrame = if (lastReadEndSourceFrame >= 0L && kotlin.math.abs(sourceStartFrame - lastReadEndSourceFrame) <= 96L) {
-            lastReadEndSourceFrame
+        // Snap to exact double position if within ±96 frames (±2ms) to eliminate phase drift and boundary clicks
+        val exactStartFrame = if (lastReadEndSourceFrameExact >= 0.0 && kotlin.math.abs(sourceStartFrame.toDouble() - lastReadEndSourceFrameExact) <= 96.0) {
+            lastReadEndSourceFrameExact
         } else {
-            sourceStartFrame
+            sourceStartFrame.toDouble()
         }
+        val actualStartFrame = kotlin.math.floor(exactStartFrame).toLong()
 
         val pcm = wavPcmData
         if (pcm != null) {
             val totalFrames = wavTotalFrames
             var dstIdx = outOffset
             for (i in 0 until count) {
-                val exactSrcPos = actualStartFrame.toDouble() + i.toDouble() * speed.toDouble()
+                val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
                 val f0 = exactSrcPos.toLong()
                 val f1 = f0 + 1L
                 val frac = (exactSrcPos - f0.toDouble()).toFloat()
@@ -447,8 +453,9 @@ class ClipAudioDecoder(val filePath: String) {
                 }
                 dstIdx += TARGET_CHANNELS
             }
-            val consumedSrcFrames = (count.toDouble() * speed.toDouble()).toLong()
-            lastReadEndSourceFrame = actualStartFrame + consumedSrcFrames
+            val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
+            lastReadEndSourceFrameExact = exactEndFrame
+            lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
             return
         }
 
@@ -496,7 +503,7 @@ class ClipAudioDecoder(val filePath: String) {
 
             var dstIdx = outOffset
             for (i in 0 until count) {
-                val exactSrcPos = actualStartFrame.toDouble() + i.toDouble() * speed.toDouble()
+                val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
                 val f0 = exactSrcPos.toLong()
                 val f1 = f0 + 1L
                 val frac = (exactSrcPos - f0.toDouble()).toFloat()
@@ -524,8 +531,9 @@ class ClipAudioDecoder(val filePath: String) {
                 }
                 dstIdx += TARGET_CHANNELS
             }
-            val consumedSrcFrames = (count.toDouble() * speed.toDouble()).toLong()
-            lastReadEndSourceFrame = actualStartFrame + consumedSrcFrames
+            val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
+            lastReadEndSourceFrameExact = exactEndFrame
+            lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
         } finally {
             codecLock.unlock()
         }
@@ -546,11 +554,12 @@ class ClipAudioDecoder(val filePath: String) {
         }
         codecLock.lock()
         try {
-            val actualStartFrame = if (lastReadEndSourceFrame >= 0L && kotlin.math.abs(sourceStartFrame - lastReadEndSourceFrame) <= 96L) {
-                lastReadEndSourceFrame
+            val exactStartFrame = if (lastReadEndSourceFrameExact >= 0.0 && kotlin.math.abs(sourceStartFrame.toDouble() - lastReadEndSourceFrameExact) <= 96.0) {
+                lastReadEndSourceFrameExact
             } else {
-                sourceStartFrame
+                sourceStartFrame.toDouble()
             }
+            val actualStartFrame = kotlin.math.floor(exactStartFrame).toLong()
             val totalNeededSrcFrames = (count * speed).toInt() + 2
             val targetEnd = actualStartFrame + totalNeededSrcFrames
             if (actualStartFrame < bufferStartFrame || actualStartFrame >= bufferStartFrame + bufferedFrames) {
@@ -581,7 +590,7 @@ class ClipAudioDecoder(val filePath: String) {
 
             var dstIdx = outOffset
             for (i in 0 until count) {
-                val exactSrcPos = actualStartFrame.toDouble() + i.toDouble() * speed.toDouble()
+                val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
                 val f0 = exactSrcPos.toLong()
                 val f1 = f0 + 1L
                 val frac = (exactSrcPos - f0.toDouble()).toFloat()
@@ -609,8 +618,9 @@ class ClipAudioDecoder(val filePath: String) {
                 }
                 dstIdx += TARGET_CHANNELS
             }
-            val consumedSrcFrames = (count.toDouble() * speed.toDouble()).toLong()
-            lastReadEndSourceFrame = actualStartFrame + consumedSrcFrames
+            val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
+            lastReadEndSourceFrameExact = exactEndFrame
+            lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
         } finally {
             codecLock.unlock()
         }
@@ -671,6 +681,7 @@ class ClipAudioDecoder(val filePath: String) {
                 dstIdx += TARGET_CHANNELS
             }
             lastReadEndSourceFrame = actualSourceFrame + count
+            lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
         } finally {
             codecLock.unlock()
         }
@@ -1013,5 +1024,6 @@ class ClipAudioDecoder(val filePath: String) {
         wavPcmData = null
         wavTotalFrames = 0
         lastReadEndSourceFrame = -1L
+        lastReadEndSourceFrameExact = -1.0
     }
 }

@@ -169,9 +169,115 @@ class ClipCropMathTest {
             panX = 0.1f,
             panY = -0.05f,
             opacity = 0.9f,
-            cropAspectMode = AspectRatioMode.RATIO_4_5
+            cropAspectMode = AspectRatioMode.RATIO_4_5,
+            customCropEnabled = true,
+            cropLeft = 0.12f,
+            cropTop = 0.08f,
+            cropRight = 0.86f,
+            cropBottom = 0.92f
         )
         val restored = original.toDraft().toDomain()
         assertEquals(original, restored)
+        assertTrue(restored.hasActiveCustomCrop)
+    }
+
+    @Test
+    fun clampCustomCropRect_enforcesNormalizedBoundsAndMinimumSpan() {
+        val collapsed = ClipCropMath.clampCustomCropRect(0.6f, 0.7f, 0.62f, 0.71f)
+        assertTrue(collapsed.width >= ClipCropMath.MIN_CUSTOM_CROP_SPAN - 0.0001f)
+        assertTrue(collapsed.height >= ClipCropMath.MIN_CUSTOM_CROP_SPAN - 0.0001f)
+        assertTrue(collapsed.left in 0f..1f && collapsed.right in 0f..1f)
+        assertTrue(collapsed.top in 0f..1f && collapsed.bottom in 0f..1f)
+
+        val nonFinite = ClipCropMath.clampCustomCropRect(Float.NaN, -5f, Float.POSITIVE_INFINITY, 2f)
+        assertEquals(0f, nonFinite.left, 0.0001f)
+        assertEquals(0f, nonFinite.top, 0.0001f)
+        assertEquals(1f, nonFinite.right, 0.0001f)
+        assertEquals(1f, nonFinite.bottom, 0.0001f)
+    }
+
+    @Test
+    fun customCropHandles_hitTestAndDragCornersEdgesAndInterior() {
+        val rect = ClipCropMath.CustomCropRect(0.2f, 0.2f, 0.8f, 0.8f)
+
+        assertEquals(
+            ClipCropMath.CustomCropHandle.TOP_LEFT,
+            ClipCropMath.hitTestCustomCropHandle(0.21f, 0.19f, rect)
+        )
+        assertEquals(
+            ClipCropMath.CustomCropHandle.BOTTOM_RIGHT,
+            ClipCropMath.hitTestCustomCropHandle(0.79f, 0.81f, rect)
+        )
+        assertEquals(
+            ClipCropMath.CustomCropHandle.LEFT,
+            ClipCropMath.hitTestCustomCropHandle(0.2f, 0.5f, rect)
+        )
+        assertEquals(
+            ClipCropMath.CustomCropHandle.MOVE,
+            ClipCropMath.hitTestCustomCropHandle(0.5f, 0.5f, rect)
+        )
+        assertEquals(
+            ClipCropMath.CustomCropHandle.NONE,
+            ClipCropMath.hitTestCustomCropHandle(0.01f, 0.01f, rect)
+        )
+
+        val resized = ClipCropMath.dragCustomCropHandle(
+            rect,
+            ClipCropMath.CustomCropHandle.TOP_LEFT,
+            deltaNormX = 0.1f,
+            deltaNormY = 0.05f
+        )
+        assertEquals(0.3f, resized.left, 0.0001f)
+        assertEquals(0.25f, resized.top, 0.0001f)
+        assertEquals(0.8f, resized.right, 0.0001f)
+        assertEquals(0.8f, resized.bottom, 0.0001f)
+
+        // Interior move preserves exact width & height while clamping to [0, 1]
+        val moved = ClipCropMath.dragCustomCropHandle(
+            rect,
+            ClipCropMath.CustomCropHandle.MOVE,
+            deltaNormX = 0.5f,
+            deltaNormY = -0.5f
+        )
+        assertEquals(0.4f, moved.left, 0.0001f)
+        assertEquals(1.0f, moved.right, 0.0001f)
+        assertEquals(0.0f, moved.top, 0.0001f)
+        assertEquals(0.6f, moved.bottom, 0.0001f)
+    }
+
+    @Test
+    fun initialCustomCropRectForMode_andComputeVideoAspect_honorCustomRect() {
+        val seededSquare = ClipCropMath.initialCustomCropRectForMode(1920, 1080, AspectRatioMode.RATIO_1_1)
+        assertEquals(9f / 16f, seededSquare.width, 0.001f)
+        assertEquals(1.0f, seededSquare.height, 0.001f)
+
+        val customTransform = ClipTransform(
+            customCropEnabled = true,
+            cropLeft = 0.25f,
+            cropTop = 0.0f,
+            cropRight = 0.75f,
+            cropBottom = 1.0f
+        )
+        // Half-width crop of 1920x1080 => 960x1080 = 8:9 aspect
+        val customAspect = PreviewRenderer.computeVideoAspect(1920, 1080, customTransform)
+        assertEquals(960f / 1080f, customAspect, 0.002f)
+
+        assertTrue(
+            ClipCropMath.isModified(
+                selectedMode = AspectRatioMode.ORIGINAL,
+                rotationDeg = 0f,
+                customCropEnabled = true,
+                customRect = ClipCropMath.CustomCropRect(0.1f, 0f, 0.9f, 1f)
+            )
+        )
+        assertFalse(
+            ClipCropMath.isModified(
+                selectedMode = AspectRatioMode.ORIGINAL,
+                rotationDeg = 0f,
+                customCropEnabled = true,
+                customRect = ClipCropMath.CustomCropRect.FULL
+            )
+        )
     }
 }
+

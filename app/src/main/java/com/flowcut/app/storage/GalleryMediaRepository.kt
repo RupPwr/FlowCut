@@ -8,14 +8,17 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Process
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.flowcut.app.ui.media.ThumbnailService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 
@@ -137,17 +140,22 @@ object GalleryMediaRepository {
  */
 object GalleryThumbnailCache {
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val decodeDispatcher = Dispatchers.IO.limitedParallelism(3)
+    // Hardware-adaptive concurrency gates selected dynamically from ThumbnailService.activeProfile
+    private val decodeSemaphores = arrayOf(
+        Semaphore(1),
+        Semaphore(2),
+        Semaphore(3),
+        Semaphore(4)
+    )
 
     private val maxCacheKb: Int = run {
         val heapKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
-        (heapKb / 10).coerceIn(12 * 1024, 32 * 1024)
+        (heapKb / 10).coerceIn(10 * 1024, 36 * 1024)
     }
 
     private val lru = object : LruCache<String, ImageBitmap>(maxCacheKb) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
-            val bytes = value.width.toLong() * value.height.toLong() * 4L
+            val bytes = value.width.toLong() * value.height.toLong() * 2L
             return (bytes / 1024L).toInt().coerceAtLeast(1)
         }
     }
@@ -167,29 +175,44 @@ object GalleryThumbnailCache {
         cacheKey: String,
         uriString: String,
         kind: GalleryMediaKind,
-        sizePx: Int = 240
+        sizePx: Int = 0
     ): ImageBitmap? {
         lru.get(cacheKey)?.let { return it }
+
+        val profile = ThumbnailService.activeProfile
+        val effectiveSizePx = if (sizePx <= 0) {
+            profile.galleryThumbSizePx
+        } else {
+            minOf(sizePx, profile.galleryThumbSizePx)
+        }.coerceIn(120, 320)
+        val sem = decodeSemaphores[(profile.galleryDecodeParallelism - 1).coerceIn(0, decodeSemaphores.lastIndex)]
 
         val appCtx = context.applicationContext
         val uri = Uri.parse(uriString)
         val signal = CancellationSignal()
 
-        return withContext(decodeDispatcher) {
+        return withContext(Dispatchers.IO) {
             lru.get(cacheKey)?.let { return@withContext it }
 
-            suspendCancellableCoroutine<ImageBitmap?> { cont ->
-                cont.invokeOnCancellation {
-                    try { signal.cancel() } catch (_: Throwable) {}
-                }
+            sem.withPermit {
+                lru.get(cacheKey)?.let { return@withPermit it }
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Throwable) {}
 
-                val bmp = decodeScaledBitmap(appCtx, uri, kind, sizePx, signal)
-                val img = bmp?.asImageBitmap()
-                if (img != null) {
-                    lru.put(cacheKey, img)
-                }
-                if (cont.isActive) {
-                    cont.resume(img)
+                suspendCancellableCoroutine<ImageBitmap?> { cont ->
+                    cont.invokeOnCancellation {
+                        try { signal.cancel() } catch (_: Throwable) {}
+                    }
+
+                    val bmp = decodeScaledBitmap(appCtx, uri, kind, effectiveSizePx, signal)
+                    val img = bmp?.asImageBitmap()
+                    if (img != null) {
+                        lru.put(cacheKey, img)
+                    }
+                    if (cont.isActive) {
+                        cont.resume(img)
+                    }
                 }
             }
         }
@@ -249,6 +272,22 @@ object GalleryThumbnailCache {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val params = MediaMetadataRetriever.BitmapParams().apply {
+                        preferredConfig = Bitmap.Config.RGB_565
+                    }
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        targetPx,
+                        targetPx,
+                        params
+                    )?.let { return it }
+                } catch (_: Throwable) {
+                    // Fall back on vendor HAL quirks
+                }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     0L,

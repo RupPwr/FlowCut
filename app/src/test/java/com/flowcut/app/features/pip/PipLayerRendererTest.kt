@@ -89,6 +89,8 @@ class PipLayerRendererTest {
         var lastAdjustBrightness: Float = 0f
         var lastAdjustContrast: Float = 1f
         var lastAdjustSaturation: Float = 1f
+        var lastAdjustClarity: Float = 0f
+        var lastAdjustUhd: Float = 0f
 
         override fun drawOverlayQuad(
             texId: Int,
@@ -111,7 +113,9 @@ class PipLayerRendererTest {
             chromaBlend: Float,
             adjustBrightness: Float,
             adjustContrast: Float,
-            adjustSaturation: Float
+            adjustSaturation: Float,
+            adjustClarity: Float,
+            adjustUhd: Float
         ) {
             drawCallCount++
             lastTexId = texId
@@ -133,6 +137,8 @@ class PipLayerRendererTest {
             lastChromaThreshold = chromaThreshold
             lastChromaBlend = chromaBlend
             lastAdjustBrightness = adjustBrightness
+            lastAdjustClarity = adjustClarity
+            lastAdjustUhd = adjustUhd
             lastAdjustContrast = adjustContrast
             lastAdjustSaturation = adjustSaturation
         }

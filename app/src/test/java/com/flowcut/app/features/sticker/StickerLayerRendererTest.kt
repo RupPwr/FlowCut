@@ -88,7 +88,9 @@ class StickerLayerRendererTest {
             chromaBlend: Float,
             adjustBrightness: Float,
             adjustContrast: Float,
-            adjustSaturation: Float
+            adjustSaturation: Float,
+            adjustClarity: Float,
+            adjustUhd: Float
         ) {
             drawCallCount++
             lastTexId = texId

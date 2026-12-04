@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Process
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.flowcut.app.engine.perf.Level
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,44 +24,48 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
 /**
- * ThumbnailService provides real-time, resource-conscious background-decoded filmstrip
- * tile thumbnails for main-track video and image clips on TimelineCanvas.
+ * ThumbnailService provides hardware-adaptive, real-time background-decoded filmstrip
+ * tile thumbnails for main-track video and image clips across Android 11–16 devices.
  *
  * Architecture:
- * - Priority Worker Engine: 1 fast disk-cache lane (never paused) + up to 2 adaptive
- *   hardware-decode workers pulling from a single prioritized queue (zero coroutine storms).
- * - Two-stage progressive rendering: coarse clip anchor prewarm + fine visible tiles
- *   with adaptive per-clip OPTION_CLOSEST vs OPTION_CLOSEST_SYNC selection.
- * - Strict memory & codec stewardship: RGB_565 bitmaps, byte-budgeted + count-budgeted LRU,
- *   async bounded disk writer, max 2 MediaMetadataRetriever slots with 3s idle auto-release.
- * - Enforces Rule R10: lock-free, zero-allocation O(log n) peek() with nearest-tile fallback.
+ * - Hardware-Adaptive Profile Engine: scales tile resolution, worker count (1..3),
+ *   retriever slots, RAM/disk budgets, JPEG quality, and accurate-seek budgets from
+ *   [ThumbnailCapabilityPolicy] + live QualityGovernor thermal/memory telemetry.
+ * - Direct Android 11+ (API 30+) RGB_565 Hardware Decode: uses `MediaMetadataRetriever.BitmapParams`
+ *   to avoid double ARGB_8888 allocation and CPU copy on every single frame.
+ * - Two-Pass Progressive Rendering: instant `OPTION_CLOSEST_SYNC` anchors & live-scroll fill
+ *   followed by seamless `OPTION_CLOSEST` refinement when settled, without poisoning the disk
+ *   cache with coarse keyframes.
+ * - GOP-Friendly Sequential Task Selection: clusters same-clip tiles in ascending timestamp
+ *   order inside each priority band to prevent decoder thrashing and backwards GOP flushes.
+ * - Enforces Rule R10: strictly lock-free, zero-allocation O(log n) [peek] with nearest-tile fallback.
  */
 class ThumbnailService(
     val diskDir: File,
     private val scope: CoroutineScope,
-    @Volatile private var maxMemEntries: Int = defaultMaxMemEntries,
-    private val maxDiskBytes: Long = DEFAULT_MAX_DISK_BYTES,
-    @Volatile private var maxMemBytes: Long = defaultMaxMemBytes
+    @Volatile private var maxMemEntries: Int = activeProfile.maxMemEntries,
+    @Volatile private var maxDiskBytes: Long = activeProfile.maxDiskBytes,
+    @Volatile private var maxMemBytes: Long = activeProfile.maxMemBytes
 ) {
     constructor(
         context: Context,
         scope: CoroutineScope,
-        maxMemEntries: Int = defaultMaxMemEntries,
-        maxDiskBytes: Long = DEFAULT_MAX_DISK_BYTES
+        maxMemEntries: Int = activeProfile.maxMemEntries,
+        maxDiskBytes: Long = activeProfile.maxDiskBytes
     ) : this(
         context.noBackupFilesDir.resolve("main_thumbnails"),
         scope,
         maxMemEntries,
         maxDiskBytes,
-        defaultMaxMemBytes
+        activeProfile.maxMemBytes
     )
 
     enum class ThrottleMode {
-        /** Playhead idle/settled: 2 decode workers + adaptive accurate seeking. */
+        /** Playhead idle/settled: adaptive workers (1..3) + accurate refinement. */
         FULL,
-        /** Active scrubbing / playing: 1 background keyframe worker + live disk cache. */
+        /** Gentle scrub / capable playback: 1 background keyframe worker + live disk cache. */
         SINGLE_LANE,
-        /** Ultra-fast fling: serve disk cache live, pause hardware decode until speed drops. */
+        /** Fast fling / constrained playback / export: serve disk cache live, zero HW decode. */
         DISK_ONLY
     }
 
@@ -79,7 +84,8 @@ class ThumbnailService(
         val path: String,
         val bucketUs: Long,
         val bitmap: ImageBitmap,
-        val byteSize: Long
+        val byteSize: Long,
+        val isAccurate: Boolean
     )
 
     private class PendingTask(
@@ -89,12 +95,19 @@ class ThumbnailService(
         var priority: Int,
         var order: Int,
         var onChanged: () -> Unit,
-        var diskChecked: Boolean = false
+        var diskChecked: Boolean = false,
+        var isRefinement: Boolean = false
     )
 
     private class DiskWriteItem(
         val key: String,
-        val bitmap: Bitmap
+        val bitmap: Bitmap,
+        val jpegQuality: Int
+    )
+
+    private class DecodedFrame(
+        val bitmap: Bitmap,
+        val isAccurate: Boolean
     )
 
     private class LongBitmapTable(
@@ -105,6 +118,40 @@ class ThumbnailService(
             val idx = findNearestBucketIndex(buckets, bucketUs, maxDeltaUs)
             return if (idx >= 0) bitmaps[idx] else null
         }
+
+        fun upsertSorted(bucketUs: Long, bitmap: ImageBitmap): LongBitmapTable {
+            val size = buckets.size
+            var lo = 0
+            var hi = size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val v = buckets[mid]
+                if (v < bucketUs) {
+                    lo = mid + 1
+                } else if (v > bucketUs) {
+                    hi = mid - 1
+                } else {
+                    val newBitmaps = bitmaps.copyOf()
+                    newBitmaps[mid] = bitmap
+                    return LongBitmapTable(buckets, newBitmaps)
+                }
+            }
+            val insertAt = lo
+            val newBuckets = LongArray(size + 1)
+            val newBitmaps = arrayOfNulls<ImageBitmap>(size + 1)
+            if (insertAt > 0) {
+                System.arraycopy(buckets, 0, newBuckets, 0, insertAt)
+                System.arraycopy(bitmaps, 0, newBitmaps, 0, insertAt)
+            }
+            newBuckets[insertAt] = bucketUs
+            newBitmaps[insertAt] = bitmap
+            if (insertAt < size) {
+                System.arraycopy(buckets, insertAt, newBuckets, insertAt + 1, size - insertAt)
+                System.arraycopy(bitmaps, insertAt, newBitmaps, insertAt + 1, size - insertAt)
+            }
+            @Suppress("UNCHECKED_CAST")
+            return LongBitmapTable(newBuckets, newBitmaps as Array<ImageBitmap>)
+        }
     }
 
     private class RetrieverSlot(
@@ -113,6 +160,9 @@ class ThumbnailService(
         var lastUsedMs: Long,
         var inUse: Boolean = false
     )
+
+    @Volatile
+    private var profile: ThumbnailProfile = activeProfile
 
     // Copy-on-write memory cache: reads in peek() are strictly lock-free and zero-allocation (Rule R10)
     @Volatile
@@ -136,12 +186,12 @@ class ThumbnailService(
     private var diskWriterJob: Job? = null
 
     private val failureCounts = ConcurrentHashMap<String, Int>()
-    private val clipFastAccurate = ConcurrentHashMap<String, Boolean>()
+    private val latencyTracker = ClipDecodeLatencyTracker()
 
     /** Legacy binary pause hook (preserved for compatibility when throttleMode is unset). */
     var isPaused: () -> Boolean = { false }
 
-    /** Velocity-adaptive throttle hook (FULL / SINGLE_LANE / DISK_ONLY). */
+    /** Velocity- and hardware-adaptive throttle hook (FULL / SINGLE_LANE / DISK_ONLY). */
     var throttleMode: (() -> ThrottleMode)? = null
 
     private fun currentThrottleMode(): ThrottleMode {
@@ -160,6 +210,25 @@ class ThumbnailService(
     private var idleReleaseJob: Job? = null
     private val idleReleaseLock = Any()
 
+    /**
+     * Dynamically applies a new hardware/thermal [ThumbnailProfile] at runtime without clearing
+     * currently visible filmstrip tiles. Immediately releases excess HW decoders and trims memory
+     * if pressure increases.
+     */
+    fun applyProfile(newProfile: ThumbnailProfile) {
+        profile = newProfile
+        maxMemEntries = newProfile.maxMemEntries
+        maxMemBytes = newProfile.maxMemBytes
+        maxDiskBytes = newProfile.maxDiskBytes
+
+        if (newProfile.governorLevel != Level.FULL) {
+            trimMemory(newProfile.maxMemEntries)
+            releaseUnusedRetrievers()
+        } else {
+            trimRetrieversToLimit(newProfile.maxRetrieverSlots)
+        }
+    }
+
     private fun cancelIdleRelease() {
         synchronized(idleReleaseLock) {
             idleReleaseJob?.cancel()
@@ -167,15 +236,17 @@ class ThumbnailService(
         }
     }
 
-    private fun scheduleIdleRelease() {
+    private fun scheduleIdleRelease(customDelayMs: Long? = null) {
+        val delayMs = (customDelayMs ?: profile.idleRetrieverReleaseMs).coerceIn(300L, 6_000L)
         synchronized(idleReleaseLock) {
             idleReleaseJob?.cancel()
             idleReleaseJob = scope.launch(Dispatchers.IO) {
-                delay(IDLE_RETRIEVER_RELEASE_MS)
-                val idle = synchronized(queueLock) {
-                    pendingQueue.isEmpty() && activeKeys.isEmpty()
+                delay(delayMs)
+                val idleOrDeferred = synchronized(queueLock) {
+                    (pendingQueue.isEmpty() && activeKeys.isEmpty()) ||
+                        currentThrottleMode() == ThrottleMode.DISK_ONLY
                 }
-                if (idle) {
+                if (idleOrDeferred) {
                     releaseUnusedRetrievers()
                 }
             }
@@ -199,6 +270,20 @@ class ThumbnailService(
         }
     }
 
+    private fun trimRetrieversToLimit(maxSlots: Int) {
+        val toRelease = ArrayList<MediaMetadataRetriever>()
+        synchronized(retrieverPoolLock) {
+            while (retrieverPool.size > maxSlots) {
+                val victim = retrieverPool.filter { !it.inUse }.minByOrNull { it.lastUsedMs } ?: break
+                retrieverPool.remove(victim)
+                toRelease.add(victim.retriever)
+            }
+        }
+        for (r in toRelease) {
+            try { r.release() } catch (_: Throwable) {}
+        }
+    }
+
     /**
      * Checks out an exclusive RetrieverSlot for [path].
      * Slow MediaMetadataRetriever.setDataSource() calls run OUTSIDE retrieverPoolLock
@@ -210,6 +295,11 @@ class ThumbnailService(
         var recycled: RetrieverSlot? = null
         var shouldCreateNew = false
 
+        val maxSlots = minOf(
+            profile.maxRetrieverSlots,
+            defaultMaxDecodeWorkers
+        ).coerceIn(1, MAX_RETRIEVER_SLOTS)
+
         synchronized(retrieverPoolLock) {
             if (poolCleared) return null
             val exact = retrieverPool.firstOrNull { !it.inUse && it.path == path }
@@ -218,7 +308,6 @@ class ThumbnailService(
                 exact.lastUsedMs = now
                 return exact
             }
-            val maxSlots = defaultMaxDecodeWorkers.coerceIn(1, MAX_RETRIEVER_SLOTS)
             if (retrieverPool.size < maxSlots) {
                 shouldCreateNew = true
             } else {
@@ -269,8 +358,9 @@ class ThumbnailService(
 
     private fun returnRetrieverSlot(slot: RetrieverSlot, broken: Boolean) {
         var releaseNow = false
+        val maxSlots = minOf(profile.maxRetrieverSlots, defaultMaxDecodeWorkers).coerceIn(1, MAX_RETRIEVER_SLOTS)
         synchronized(retrieverPoolLock) {
-            if (broken || poolCleared) {
+            if (broken || poolCleared || retrieverPool.size > maxSlots) {
                 retrieverPool.remove(slot)
                 releaseNow = true
             } else {
@@ -380,7 +470,7 @@ class ThumbnailService(
      * Hot-path safe lookup for TimelineCanvas onDraw (Rule R10).
      * Strictly lock-free, zero heap allocation, and zero disk/network I/O.
      * Returns exact bucket hit when ready, or nearest cached/anchor tile within
-     * MAX_FALLBACK_DELTA_US so filmstrips display real frames immediately while scrolling.
+     * [MAX_FALLBACK_DELTA_US] so filmstrips never flash empty while scrolling.
      */
     fun peek(path: String, timeUs: Long): ImageBitmap? {
         if (path.isEmpty()) return null
@@ -391,7 +481,10 @@ class ThumbnailService(
     /**
      * Enqueues prioritized visible + directional prefetch tiles in O(n) without spawning
      * per-tile coroutines or aborting already-running hardware decodes.
-     * Caller order defines priority (tiles closest to playhead first).
+     *
+     * Supports two-pass progressive rendering: if a visible tile currently holds a coarse
+     * sync anchor frame (`isAccurate == false`), schedules a background [PRIORITY_REFINE]
+     * upgrade so the filmstrip sharpens seamlessly to exact frames once settled.
      */
     fun requestTiles(requests: List<TileRequest>, onChanged: () -> Unit) {
         if (requests.isEmpty()) {
@@ -399,8 +492,10 @@ class ThumbnailService(
             return
         }
 
-        val capped = if (requests.size > MAX_BATCH_REQUESTS) {
-            requests.subList(0, MAX_BATCH_REQUESTS)
+        val currentProfile = profile
+        val batchLimit = currentProfile.maxBatchRequests.coerceIn(16, MAX_BATCH_REQUESTS_CEILING)
+        val capped = if (requests.size > batchLimit) {
+            requests.subList(0, batchLimit)
         } else {
             requests
         }
@@ -414,7 +509,7 @@ class ThumbnailService(
 
         val currentReady = ready
         synchronized(queueLock) {
-            // Drop stale visible/prefetch entries that scrolled out of view; keep low-priority anchors
+            // Drop stale visible/prefetch/refinement entries that scrolled out of view; preserve anchors
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
@@ -427,19 +522,58 @@ class ThumbnailService(
             for (req in capped) {
                 if (req.path.isEmpty()) continue
                 val key = req.key
-                if (currentReady.containsKey(key) || activeKeys.contains(key)) continue
-                if ((failureCounts[key] ?: 0) >= MAX_FAILURES_PER_TILE) continue
-
-                val priority = if (orderCounter < HIGH_PRIORITY_VISIBLE_COUNT) {
-                    PRIORITY_VISIBLE
-                } else {
-                    PRIORITY_PREFETCH
+                if (activeKeys.contains(key)) {
+                    orderCounter++
+                    continue
                 }
+                if ((failureCounts[key] ?: 0) >= MAX_FAILURES_PER_TILE) {
+                    orderCounter++
+                    continue
+                }
+
+                val isVisibleBand = orderCounter < HIGH_PRIORITY_VISIBLE_COUNT
+                val existingReady = currentReady[key]
+                if (existingReady != null) {
+                    // Already accurate -> nothing to do!
+                    if (existingReady.isAccurate) {
+                        orderCounter++
+                        continue
+                    }
+                    // Coarse sync tile on screen -> schedule seamless accurate refinement if hardware allows
+                    val canRefine = isVisibleBand &&
+                        currentProfile.allowAccurateRefinement &&
+                        !isStaticImagePath(req.path) &&
+                        latencyTracker.shouldUseAccurateSeek(req.path, currentProfile)
+                    if (!canRefine) {
+                        orderCounter++
+                        continue
+                    }
+                    val existingPending = pendingQueue[key]
+                    if (existingPending == null) {
+                        pendingQueue[key] = PendingTask(
+                            key = key,
+                            path = req.path,
+                            bucketUs = req.bucketUs,
+                            priority = PRIORITY_REFINE,
+                            order = orderCounter,
+                            onChanged = onChanged,
+                            diskChecked = false,
+                            isRefinement = true
+                        )
+                    } else {
+                        existingPending.onChanged = onChanged
+                    }
+                    orderCounter++
+                    continue
+                }
+
+                val priority = if (isVisibleBand) PRIORITY_VISIBLE else PRIORITY_PREFETCH
                 val existing = pendingQueue[key]
                 if (existing != null) {
                     if (priority < existing.priority || (priority == existing.priority && orderCounter < existing.order)) {
                         existing.priority = priority
                         existing.order = orderCounter
+                        existing.isRefinement = false
                     }
                     existing.onChanged = onChanged
                 } else {
@@ -449,7 +583,8 @@ class ThumbnailService(
                         bucketUs = req.bucketUs,
                         priority = priority,
                         order = orderCounter,
-                        onChanged = onChanged
+                        onChanged = onChanged,
+                        isRefinement = false
                     )
                 }
                 orderCounter++
@@ -465,11 +600,15 @@ class ThumbnailService(
      */
     fun prewarmClipAnchors(clips: List<ClipAnchorSpec>, onChanged: () -> Unit) {
         if (clips.isEmpty()) return
+        val currentProfile = profile
+        if (currentProfile.governorLevel == Level.MINIMAL) return
+
         val currentReady = ready
         var orderCounter = 0
+        val maxPerClip = currentProfile.maxAnchorsPerClip
+        val maxTotal = currentProfile.maxTotalAnchors
 
         synchronized(queueLock) {
-            // Replace previous anchor tasks with current project's anchor plan
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 if (iter.next().value.priority >= PRIORITY_ANCHOR) {
@@ -479,14 +618,14 @@ class ThumbnailService(
 
             var totalQueued = 0
             for (clip in clips) {
-                if (clip.path.isEmpty() || totalQueued >= MAX_TOTAL_ANCHORS) continue
+                if (clip.path.isEmpty() || totalQueued >= maxTotal) continue
                 val timestamps = planAnchorTimestampsUs(
                     sourceInUs = clip.sourceInUs,
                     sourceOutUs = clip.sourceOutUs,
-                    maxAnchors = MAX_ANCHORS_PER_CLIP
+                    maxAnchors = maxPerClip
                 )
                 for (tUs in timestamps) {
-                    if (totalQueued >= MAX_TOTAL_ANCHORS) break
+                    if (totalQueued >= maxTotal) break
                     val bucketUs = bucketTimeUs(tUs)
                     val key = tileKey(clip.path, bucketUs)
                     if (currentReady.containsKey(key) || activeKeys.contains(key) || pendingQueue.containsKey(key)) {
@@ -499,7 +638,8 @@ class ThumbnailService(
                         bucketUs = bucketUs,
                         priority = PRIORITY_ANCHOR,
                         order = orderCounter++,
-                        onChanged = onChanged
+                        onChanged = onChanged,
+                        isRefinement = false
                     )
                     totalQueued++
                 }
@@ -512,7 +652,7 @@ class ThumbnailService(
     }
 
     /**
-     * Cancels queued visible/prefetch tasks that scrolled out of view.
+     * Cancels queued visible/prefetch/refinement tasks that scrolled out of view.
      */
     fun cancelStaleRequests(activeVisibleKeys: Set<String>) {
         synchronized(queueLock) {
@@ -553,7 +693,7 @@ class ThumbnailService(
             diskWriterJob = null
         }
         failureCounts.clear()
-        clipFastAccurate.clear()
+        latencyTracker.clear()
         val toRelease = ArrayList<MediaMetadataRetriever>()
         synchronized(retrieverPoolLock) {
             for (slot in retrieverPool) {
@@ -619,7 +759,8 @@ class ThumbnailService(
         if (diskWorkerJob == null || diskWorkerJob?.isActive != true) {
             diskWorkerJob = scope.launch(Dispatchers.IO) { runDiskWorker() }
         }
-        val activeLimit = defaultMaxDecodeWorkers.coerceIn(1, MAX_DECODE_WORKERS)
+        val activeLimit = minOf(profile.maxDecodeWorkers, defaultMaxDecodeWorkers)
+            .coerceIn(1, MAX_DECODE_WORKERS)
         for (i in 0 until activeLimit) {
             if (decodeWorkerJobs[i] == null || decodeWorkerJobs[i]?.isActive != true) {
                 val workerIdx = i
@@ -629,8 +770,8 @@ class ThumbnailService(
     }
 
     /**
-     * Fast Disk-Cache Lane: serves cached JPEG tiles (<1ms) continuously even during rapid
-     * scrolling/flinging without ever acquiring a hardware decoder.
+     * Fast Disk-Cache Lane: serves cached accurate JPEG tiles (<1ms) continuously even during
+     * rapid scrolling/flinging without ever acquiring a hardware video decoder.
      */
     private suspend fun runDiskWorker() {
         try {
@@ -660,7 +801,6 @@ class ThumbnailService(
                 continue
             }
 
-            // Claim the key before decoding disk JPEG so decode workers don't duplicate it
             val claimed = synchronized(queueLock) {
                 if (pendingQueue.remove(candidate.key) != null) {
                     activeKeys.add(candidate.key)
@@ -680,11 +820,11 @@ class ThumbnailService(
                         path = candidate.path,
                         bucketUs = candidate.bucketUs,
                         img = cachedBmp.asImageBitmap(),
-                        byteSize = cachedBmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+                        byteSize = cachedBmp.allocationByteCount.toLong().coerceAtLeast(1024L),
+                        isAccurate = true
                     )
                     notifyChangeThrottled(candidate.onChanged)
                 } else {
-                    // Corrupt disk file: delete and re-queue for hardware decode
                     try { diskFile.delete() } catch (_: Throwable) {}
                     synchronized(queueLock) {
                         if (!poolCleared && !ready.containsKey(candidate.key)) {
@@ -707,17 +847,31 @@ class ThumbnailService(
     }
 
     /**
-     * Adaptive Decode Worker:
-     * - Worker 0 runs in FULL and SINGLE_LANE (live real-time decoding while scrolling!).
-     * - Worker 1 runs ONLY in FULL (burst fill when settled without starving PreviewRenderer).
+     * Hardware-Adaptive Decode Worker with GOP-Friendly Sequential Selection:
+     * - Worker 0 runs in FULL and SINGLE_LANE.
+     * - Workers 1..2 run ONLY in FULL (within hardware-safe `profile.maxDecodeWorkers`).
+     * - Prefers same-clip ascending timestamps inside the top priority band to avoid
+     *   setDataSource() thrashing and backwards GOP flushes.
      */
     private suspend fun runDecodeWorker(workerIndex: Int) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         } catch (_: Throwable) {}
 
+        var lastPath: String? = null
+        var lastBucketUs: Long = Long.MIN_VALUE
+
         while (!poolCleared) {
             coroutineContext.ensureActive()
+
+            val currentProfile = profile
+            val allowedLimit = minOf(currentProfile.maxDecodeWorkers, defaultMaxDecodeWorkers)
+                .coerceIn(1, MAX_DECODE_WORKERS)
+            if (workerIndex >= allowedLimit) {
+                synchronized(queueLock) { decodeWorkerJobs[workerIndex] = null }
+                checkGeneratingState()
+                return
+            }
 
             val mode = currentThrottleMode()
             val allowedToDecode = when (mode) {
@@ -727,6 +881,9 @@ class ThumbnailService(
             }
 
             if (!allowedToDecode) {
+                if (mode == ThrottleMode.DISK_ONLY && workerIndex == 0) {
+                    scheduleIdleRelease(customDelayMs = 450L)
+                }
                 val hasWork = synchronized(queueLock) { pendingQueue.isNotEmpty() }
                 if (!hasWork) {
                     synchronized(queueLock) { decodeWorkerJobs[workerIndex] = null }
@@ -738,18 +895,16 @@ class ThumbnailService(
             }
 
             val task: PendingTask? = synchronized(queueLock) {
-                var best: PendingTask? = null
+                var bestPriority = Int.MAX_VALUE
                 for (candidate in pendingQueue.values) {
-                    // During active scroll/play (SINGLE_LANE), skip low-priority anchor prewarm
-                    if (mode == ThrottleMode.SINGLE_LANE && candidate.priority >= PRIORITY_ANCHOR) {
+                    if (mode == ThrottleMode.SINGLE_LANE && candidate.priority >= PRIORITY_REFINE) {
                         continue
                     }
-                    if (best == null || compareTasks(candidate, best) < 0) {
-                        best = candidate
+                    if (candidate.priority < bestPriority) {
+                        bestPriority = candidate.priority
                     }
                 }
-                if (best == null) {
-                    // If only anchor tasks remain during SINGLE_LANE, pause briefly rather than spinning
+                if (bestPriority == Int.MAX_VALUE) {
                     if (mode == ThrottleMode.SINGLE_LANE && pendingQueue.isNotEmpty()) {
                         null
                     } else {
@@ -757,9 +912,38 @@ class ThumbnailService(
                         return
                     }
                 } else {
-                    pendingQueue.remove(best.key)
-                    activeKeys.add(best.key)
-                    best
+                    var best: PendingTask? = null
+                    var bestIsSameClipForward = false
+                    var bestIsSameClip = false
+                    for (candidate in pendingQueue.values) {
+                        if (candidate.priority != bestPriority) continue
+                        val sameClip = (lastPath != null && candidate.path == lastPath)
+                        val forward = sameClip && candidate.bucketUs >= lastBucketUs
+
+                        val better = when {
+                            best == null -> true
+                            // Within visible/prefetch/refine/anchor band, prefer forward sequential tiles on active clip
+                            forward && !bestIsSameClipForward -> true
+                            !forward && bestIsSameClipForward -> false
+                            forward && bestIsSameClipForward -> candidate.bucketUs < best.bucketUs
+                            sameClip && !bestIsSameClip -> true
+                            !sameClip && bestIsSameClip -> false
+                            sameClip && bestIsSameClip -> candidate.bucketUs < best.bucketUs
+                            else -> candidate.order < best.order
+                        }
+                        if (better) {
+                            best = candidate
+                            bestIsSameClipForward = forward
+                            bestIsSameClip = sameClip
+                        }
+                    }
+                    val chosen = best ?: run {
+                        decodeWorkerJobs[workerIndex] = null
+                        return
+                    }
+                    pendingQueue.remove(chosen.key)
+                    activeKeys.add(chosen.key)
+                    chosen
                 }
             }
             if (task == null) {
@@ -768,22 +952,39 @@ class ThumbnailService(
             }
 
             try {
-                if (ready.containsKey(task.key)) {
+                val existingReady = ready[task.key]
+                if (existingReady != null && (!task.isRefinement || existingReady.isAccurate)) {
                     continue
                 }
-                val preferAccurate = (mode == ThrottleMode.FULL && task.priority <= PRIORITY_VISIBLE)
-                val decoded = decodeTileBitmap(task.path, task.bucketUs, task.key, preferAccurate)
+                val preferAccurate = when {
+                    task.isRefinement -> mode == ThrottleMode.FULL && currentProfile.allowAccurateRefinement
+                    mode == ThrottleMode.FULL && task.priority <= PRIORITY_VISIBLE -> currentProfile.allowAccurateRefinement
+                    else -> false
+                }
+                val decoded = decodeTileBitmap(task.path, task.bucketUs, task.key, preferAccurate, currentProfile)
                 if (decoded != null) {
+                    lastPath = task.path
+                    lastBucketUs = task.bucketUs
                     failureCounts.remove(task.key)
+                    val bitmap = decoded.bitmap
                     publish(
                         key = task.key,
                         path = task.path,
                         bucketUs = task.bucketUs,
-                        img = decoded.asImageBitmap(),
-                        byteSize = decoded.allocationByteCount.toLong().coerceAtLeast(1024L)
+                        img = bitmap.asImageBitmap(),
+                        byteSize = bitmap.allocationByteCount.toLong().coerceAtLeast(1024L),
+                        isAccurate = decoded.isAccurate
                     )
                     notifyChangeThrottled(task.onChanged)
-                    enqueueDiskWrite(task.key, decoded)
+
+                    // Only persist accurate frames (or clips explicitly cooling down to sync-only)
+                    // so coarse anchor/scroll sync frames never permanently poison disk cache!
+                    val shouldPersist = decoded.isAccurate ||
+                        !currentProfile.allowAccurateRefinement ||
+                        latencyTracker.isCoolingDown(task.path)
+                    if (shouldPersist) {
+                        enqueueDiskWrite(task.key, bitmap, currentProfile.jpegQuality)
+                    }
                 } else if (!poolCleared) {
                     val count = (failureCounts[task.key] ?: 0) + 1
                     failureCounts[task.key] = count
@@ -823,15 +1024,16 @@ class ThumbnailService(
         path: String,
         bucketUs: Long,
         key: String,
-        preferAccurate: Boolean
-    ): Bitmap? {
+        preferAccurate: Boolean,
+        currentProfile: ThumbnailProfile
+    ): DecodedFrame? {
         coroutineContext.ensureActive()
 
         // Fast disk check in case diskWorker hadn't reached this task yet
         val diskFile = File(diskDir, "$key.jpg")
         if (diskFile.exists() && diskFile.length() > 0L) {
             val cached = decodeDiskCacheBitmap(diskFile)
-            if (cached != null) return cached
+            if (cached != null) return DecodedFrame(cached, isAccurate = true)
         }
 
         val srcFile = File(path)
@@ -841,56 +1043,74 @@ class ThumbnailService(
         }
 
         if (isStaticImagePath(path)) {
-            return decodeStaticImageTile(path)
+            val img = decodeStaticImageTile(path, currentProfile.tileWidthPx, currentProfile.tileHeightPx)
+            return img?.let { DecodedFrame(it, isAccurate = true) }
         }
 
         val slot = checkoutRetrieverSlot(path) ?: return null
         var broken = false
+        val targetW = currentProfile.tileWidthPx
+        val targetH = currentProfile.tileHeightPx
+
         return try {
             coroutineContext.ensureActive()
             val targetUs = bucketUs.coerceAtLeast(0L)
-            val useAccurate = preferAccurate && (clipFastAccurate[path] != false)
-            val rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                if (useAccurate) {
-                    val t0Ns = System.nanoTime()
-                    val accurateBmp = slot.retriever.getScaledFrameAtTime(
-                        targetUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST,
-                        TILE_WIDTH_PX,
-                        TILE_HEIGHT_PX
-                    )
-                    val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
-                    if (elapsedMs > ACCURATE_DECODE_BUDGET_MS) {
-                        clipFastAccurate[path] = false
-                    } else if (accurateBmp != null) {
-                        clipFastAccurate.putIfAbsent(path, true)
-                    }
-                    accurateBmp ?: slot.retriever.getScaledFrameAtTime(
-                        targetUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        TILE_WIDTH_PX,
-                        TILE_HEIGHT_PX
-                    )
+            val useAccurate = preferAccurate && latencyTracker.shouldUseAccurateSeek(path, currentProfile)
+            var frameIsAccurate = false
+
+            val rawBmp: Bitmap? = if (useAccurate) {
+                val t0Ns = System.nanoTime()
+                val accurateBmp = retrieveScaledRgb565Frame(
+                    retriever = slot.retriever,
+                    timeUs = targetUs,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST,
+                    dstWidth = targetW,
+                    dstHeight = targetH
+                )
+                val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
+                latencyTracker.recordAccurateDecode(
+                    path = path,
+                    elapsedMs = elapsedMs,
+                    succeeded = accurateBmp != null,
+                    profile = currentProfile
+                )
+                if (accurateBmp != null) {
+                    frameIsAccurate = true
+                    accurateBmp
                 } else {
-                    slot.retriever.getScaledFrameAtTime(
-                        targetUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        TILE_WIDTH_PX,
-                        TILE_HEIGHT_PX
-                    ) ?: slot.retriever.getScaledFrameAtTime(
-                        targetUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST,
-                        TILE_WIDTH_PX,
-                        TILE_HEIGHT_PX
+                    retrieveScaledRgb565Frame(
+                        retriever = slot.retriever,
+                        timeUs = targetUs,
+                        option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        dstWidth = targetW,
+                        dstHeight = targetH
                     )
                 }
             } else {
-                slot.retriever.getFrameAtTime(
-                    targetUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                val syncBmp = retrieveScaledRgb565Frame(
+                    retriever = slot.retriever,
+                    timeUs = targetUs,
+                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    dstWidth = targetW,
+                    dstHeight = targetH
                 )
+                if (syncBmp != null) {
+                    syncBmp
+                } else {
+                    val fallbackBmp = retrieveScaledRgb565Frame(
+                        retriever = slot.retriever,
+                        timeUs = targetUs,
+                        option = MediaMetadataRetriever.OPTION_CLOSEST,
+                        dstWidth = targetW,
+                        dstHeight = targetH
+                    )
+                    if (fallbackBmp != null) frameIsAccurate = true
+                    fallbackBmp
+                }
             }
-            normalizeVideoTileBitmap(rawBmp)
+
+            val normalized = normalizeVideoTileBitmap(rawBmp, targetW, targetH)
+            normalized?.let { DecodedFrame(it, isAccurate = frameIsAccurate) }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -901,14 +1121,45 @@ class ThumbnailService(
         }
     }
 
-    private fun normalizeVideoTileBitmap(raw: Bitmap?): Bitmap? {
+    /**
+     * Android 11+ (API 30+) zero-copy RGB_565 scaled frame extraction using
+     * `MediaMetadataRetriever.BitmapParams`, falling back cleanly on any vendor quirk.
+     */
+    private fun retrieveScaledRgb565Frame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        option: Int,
+        dstWidth: Int,
+        dstHeight: Int
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val params = MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.RGB_565
+                }
+                val bmp = retriever.getScaledFrameAtTime(timeUs, option, dstWidth, dstHeight, params)
+                if (bmp != null) return bmp
+            } catch (_: Throwable) {
+                // Fall through to standard getScaledFrameAtTime on quirky vendor HALs
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(timeUs, option, dstWidth, dstHeight)
+        } else {
+            retriever.getFrameAtTime(timeUs, option)
+        }
+    }
+
+    private fun normalizeVideoTileBitmap(raw: Bitmap?, maxW: Int, maxH: Int): Bitmap? {
         if (raw == null) return null
         val w = raw.width
         val h = raw.height
         if (w <= 0 || h <= 0) return null
         var working = raw
-        if (w > TILE_WIDTH_PX * 2 || h > TILE_HEIGHT_PX * 2) {
-            val scale = minOf(TILE_WIDTH_PX.toFloat() / w, TILE_HEIGHT_PX.toFloat() / h)
+
+        // Handle oversized frames (some vendor decoders ignore scaled hints on certain codecs)
+        if (w > maxW * 2 || h > maxH * 2) {
+            val scale = minOf(maxW.toFloat() / w, maxH.toFloat() / h)
             val outW = (w * scale).toInt().coerceAtLeast(1)
             val outH = (h * scale).toInt().coerceAtLeast(1)
             val scaled = try {
@@ -921,7 +1172,10 @@ class ThumbnailService(
                 working = scaled
             }
         }
-        if (working.config != Bitmap.Config.RGB_565) {
+
+        // Convert to software RGB_565 only if HAL didn't already honor BitmapParams(RGB_565)
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && working.config == Bitmap.Config.HARDWARE
+        if (isHardware || working.config != Bitmap.Config.RGB_565) {
             val rgb565 = try {
                 working.copy(Bitmap.Config.RGB_565, false)
             } catch (_: Throwable) {
@@ -937,7 +1191,7 @@ class ThumbnailService(
         return working
     }
 
-    private fun decodeStaticImageTile(path: String): Bitmap? {
+    private fun decodeStaticImageTile(path: String, targetW: Int, targetH: Int): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
@@ -945,7 +1199,7 @@ class ThumbnailService(
             val srcH = bounds.outHeight
             if (srcW <= 0 || srcH <= 0) return null
             var sample = 1
-            while (srcW / (sample * 2) >= TILE_WIDTH_PX && srcH / (sample * 2) >= TILE_HEIGHT_PX) {
+            while (srcW / (sample * 2) >= targetW && srcH / (sample * 2) >= targetH) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply {
@@ -953,19 +1207,19 @@ class ThumbnailService(
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-            normalizeVideoTileBitmap(raw)
+            normalizeVideoTileBitmap(raw, targetW, targetH)
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun enqueueDiskWrite(key: String, bmp: Bitmap) {
+    private fun enqueueDiskWrite(key: String, bmp: Bitmap, jpegQuality: Int) {
         if (poolCleared) return
         synchronized(diskWriteLock) {
             if (diskWriteQueue.size >= MAX_PENDING_DISK_WRITES) {
                 diskWriteQueue.removeFirst()
             }
-            diskWriteQueue.addLast(DiskWriteItem(key, bmp))
+            diskWriteQueue.addLast(DiskWriteItem(key, bmp, jpegQuality))
             if (diskWriterJob == null || diskWriterJob?.isActive != true) {
                 diskWriterJob = scope.launch(Dispatchers.IO) { runDiskWriter() }
             }
@@ -997,18 +1251,17 @@ class ThumbnailService(
                 }
                 diskWriteQueue.removeFirst()
             }
-            persistTileToDisk(item.key, item.bitmap)
+            persistTileToDisk(item.key, item.bitmap, item.jpegQuality)
         }
     }
 
-    private fun persistTileToDisk(key: String, bmp: Bitmap) {
+    private fun persistTileToDisk(key: String, bmp: Bitmap, jpegQuality: Int) {
         try {
             if (bmp.isRecycled) return
             val diskFile = File(diskDir, "$key.jpg")
-            if (diskFile.exists() && diskFile.length() > 0L) return
             val temp = File(diskDir, "$key.jpg.tmp")
             FileOutputStream(temp).use { fos ->
-                bmp.compress(Bitmap.CompressFormat.JPEG, 76, fos)
+                bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(60, 90), fos)
             }
             if (diskFile.exists()) diskFile.delete()
             if (temp.renameTo(diskFile)) {
@@ -1024,23 +1277,39 @@ class ThumbnailService(
     }
 
     @Synchronized
-    private fun publish(key: String, path: String, bucketUs: Long, img: ImageBitmap, byteSize: Long) {
+    private fun publish(
+        key: String,
+        path: String,
+        bucketUs: Long,
+        img: ImageBitmap,
+        byteSize: Long,
+        isAccurate: Boolean
+    ) {
+        val prevExisting = ready[key]
+        // Never overwrite an already-accurate tile with a coarse sync frame
+        if (prevExisting != null && prevExisting.isAccurate && !isAccurate) {
+            return
+        }
+
         val next = LinkedHashMap(ready)
         var bytes = totalMemBytes
         val prev = next.remove(key)
         if (prev != null) {
             bytes = (bytes - prev.byteSize).coerceAtLeast(0L)
         }
-        next[key] = CachedTile(path, bucketUs, img, byteSize)
+        next[key] = CachedTile(path, bucketUs, img, byteSize, isAccurate)
         bytes += byteSize
 
         var evictedPaths: HashSet<String>? = null
+        var pathHadEviction = false
         while (next.size > maxMemEntries || (bytes > maxMemBytes && next.size > MIN_KEEP_ENTRIES)) {
             val oldestEntry = next.entries.firstOrNull() ?: break
             next.remove(oldestEntry.key)
             bytes = (bytes - oldestEntry.value.byteSize).coerceAtLeast(0L)
             val evictedPath = oldestEntry.value.path
-            if (evictedPath != path) {
+            if (evictedPath == path) {
+                pathHadEviction = true
+            } else {
                 if (evictedPaths == null) evictedPaths = HashSet(2)
                 evictedPaths.add(evictedPath)
             }
@@ -1048,9 +1317,14 @@ class ThumbnailService(
         ready = next
         totalMemBytes = bytes
 
-        // Incremental index update: only rebuild LongBitmapTable for affected path(s)
+        // Fast incremental index update: O(k) sorted array upsert when no eviction touched this path
         val nextByPath = HashMap(readyByPath)
-        val updatedTable = buildPathTable(next, path)
+        val existingTable = nextByPath[path]
+        val updatedTable = if (!pathHadEviction && existingTable != null) {
+            existingTable.upsertSorted(bucketUs, img)
+        } else {
+            buildPathTable(next, path)
+        }
         if (updatedTable != null) {
             nextByPath[path] = updatedTable
         } else {
@@ -1073,39 +1347,38 @@ class ThumbnailService(
         try {
             val files = diskDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") } ?: return
             var totalBytes = files.sumOf { it.length() }
-            if (totalBytes <= maxDiskBytes) return
+            val cap = maxDiskBytes
+            if (totalBytes <= cap) return
 
             val oldestFirst = files.sortedBy { it.lastModified() }
             for (f in oldestFirst) {
                 val len = f.length()
                 if (f.delete()) {
                     totalBytes -= len
-                    if (totalBytes <= maxDiskBytes) break
+                    if (totalBytes <= cap) break
                 }
             }
         } catch (_: Throwable) {}
     }
 
     companion object {
-        private const val MAX_DECODE_WORKERS = 2
-        private const val MAX_RETRIEVER_SLOTS = 2
-        private const val MAX_BATCH_REQUESTS = 64
-        private const val HIGH_PRIORITY_VISIBLE_COUNT = 18
+        private const val MAX_DECODE_WORKERS = 3
+        private const val MAX_RETRIEVER_SLOTS = 3
+        private const val MAX_BATCH_REQUESTS_CEILING = 96
+        private const val HIGH_PRIORITY_VISIBLE_COUNT = 20
         private const val MAX_ANCHORS_PER_CLIP = 20
-        private const val MAX_TOTAL_ANCHORS = 80
-        private const val MAX_PENDING_DISK_WRITES = 32
+        private const val MAX_PENDING_DISK_WRITES = 36
         private const val MAX_FAILURES_PER_TILE = 2
         private const val DISK_PRUNE_INTERVAL = 24
-        private const val NOTIFY_THROTTLE_MS = 45L
+        private const val NOTIFY_THROTTLE_MS = 40L
         private const val PAUSE_POLL_MS = 24L
-        private const val IDLE_RETRIEVER_RELEASE_MS = 3_000L
-        private const val ACCURATE_DECODE_BUDGET_MS = 55L
-        private const val MAX_FALLBACK_DELTA_US = 6_000_000L
+        private const val MAX_FALLBACK_DELTA_US = 12_000_000L
         private const val MIN_KEEP_ENTRIES = 16
 
         private const val PRIORITY_VISIBLE = 0
         private const val PRIORITY_PREFETCH = 1
-        private const val PRIORITY_ANCHOR = 2
+        private const val PRIORITY_REFINE = 2
+        private const val PRIORITY_ANCHOR = 3
 
         private val HEX_CHARS = charArrayOf(
             '0', '1', '2', '3', '4', '5', '6', '7',
@@ -1116,16 +1389,31 @@ class ThumbnailService(
         const val DEFAULT_MAX_DISK_BYTES = 100L * 1024L * 1024L // 100 MB
 
         @Volatile
-        var defaultMaxMemEntries: Int = 256
+        var activeProfile: ThumbnailProfile = ThumbnailProfile.DEFAULT_MID
 
         @Volatile
-        var defaultMaxMemBytes: Long = 8L * 1024L * 1024L // 8 MB (~320 RGB_565 128x96 tiles)
+        var defaultMaxMemEntries: Int = ThumbnailProfile.DEFAULT_MID.maxMemEntries
 
         @Volatile
-        var defaultMaxDecodeWorkers: Int = MAX_DECODE_WORKERS
+        var defaultMaxMemBytes: Long = ThumbnailProfile.DEFAULT_MID.maxMemBytes
+
+        @Volatile
+        var defaultMaxDecodeWorkers: Int = ThumbnailProfile.DEFAULT_MID.maxDecodeWorkers
 
         @Volatile
         var activeInstance: ThumbnailService? = null
+
+        /**
+         * Updates the process-wide hardware/thermal thumbnail profile and notifies any live
+         * [ThumbnailService] instance immediately.
+         */
+        fun applyGlobalProfile(newProfile: ThumbnailProfile) {
+            activeProfile = newProfile
+            defaultMaxMemEntries = newProfile.maxMemEntries
+            defaultMaxMemBytes = newProfile.maxMemBytes
+            defaultMaxDecodeWorkers = newProfile.maxDecodeWorkers
+            activeInstance?.applyProfile(newProfile)
+        }
 
         fun trimActiveMemory(maxKeepEntries: Int) {
             activeInstance?.trimMemory(maxKeepEntries)
@@ -1138,7 +1426,7 @@ class ThumbnailService(
 
         /**
          * Plans evenly-spaced coarse anchor timestamps across a clip's active source range
-         * so fast scrolling always finds a nearby real frame within MAX_FALLBACK_DELTA_US.
+         * so fast scrolling always finds a nearby real frame within [MAX_FALLBACK_DELTA_US].
          * Pure Kotlin for JVM unit testing without Android dependencies.
          */
         internal fun planAnchorTimestampsUs(

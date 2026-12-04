@@ -86,6 +86,8 @@ data class OverlayItem(
     val adjustBrightness: Float = 0.0f, // -0.5f..0.5f
     val adjustContrast: Float = 1.0f, // 0.5f..1.8f
     val adjustSaturation: Float = 1.0f, // 0.0f..2.0f
+    val adjustClarity: Float = 0.0f, // -1.0f..1.0f
+    val adjustUhd: Float = 0.0f, // 0.0f..1.0f
     // Phase 9: Mosaic / Privacy Blur Layer
     val mosaicStyle: Int = 0, // 0 = Pixelate Grid, 1 = Frost/Box Blur, 2 = Halftone/Dot Matrix, 3 = Solid Blackout Censor Bar
     val mosaicIntensity: Float = 0.5f, // 0.1f..1.0f controlling pixel block size / blur radius

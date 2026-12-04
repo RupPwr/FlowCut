@@ -170,6 +170,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var uAdjustBrightnessLoc = -1
     private var uAdjustContrastLoc = -1
     private var uAdjustSaturationLoc = -1
+    private var uAdjustClarityLoc = -1
+    private var uAdjustUhdLoc = -1
+    private var uOverlayTexelSizeLoc = -1
     private val overlayMvp = FloatArray(16)
 
     // Mosaic Pass Program and Uniforms (Phase 9)
@@ -243,13 +246,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (vUV - 0.5) * uCropA + 0.5;
             vec2 fgCoord = (uFgNormMatA * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.5;
-            if (feather < 0.001) feather = 0.001;
-            float fgAlpha = smoothstep(0.0, feather, edgeDist);
+            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
+            if (feather < 0.0005) feather = 0.0005;
+            // Inside [0,1] stays full 1.0 opacity (zero border seam when flush with canvas); smooth AA just outside.
+            float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
             if (fgAlpha >= 0.999) {
-                vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
+                vec2 texUv = (uMatA * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 outColor = texture(uTexA, texUv);
                 return;
             }
@@ -331,7 +335,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         vec4 applyColorAdjust(samplerExternalOES tex, vec2 uv, vec4 adj0, vec4 adj1, vec4 adj2, vec2 texelSize) {
             if (dot(abs(adj0), vec4(1.0)) == 0.0 &&
                 dot(abs(adj1), vec4(1.0)) == 0.0 &&
-                dot(abs(adj2.xy), vec2(1.0)) == 0.0) {
+                dot(abs(adj2), vec4(1.0)) == 0.0) {
                 return texture(tex, uv);
             }
 
@@ -347,6 +351,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
             float sharpness  = adj2.x;
             float vignette   = adj2.y;
+            float clarity    = adj2.z;
+            float uhd        = adj2.w;
 
             vec4 color = texture(tex, uv);
 
@@ -357,6 +363,43 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 vec3 nUp    = texture(tex, uv + vec2(0.0, texelSize.y)).rgb;
                 vec3 neighbors = nLeft + nRight + nDown + nUp;
                 color.rgb += (color.rgb * 4.0 - neighbors) * (sharpness * 1.2);
+            }
+
+            if (abs(clarity) > 0.001) {
+                vec2 cStep = texelSize * 2.2;
+                vec3 cAvg = (
+                    texture(tex, uv + vec2( cStep.x,  cStep.y)).rgb +
+                    texture(tex, uv + vec2(-cStep.x,  cStep.y)).rgb +
+                    texture(tex, uv + vec2( cStep.x, -cStep.y)).rgb +
+                    texture(tex, uv + vec2(-cStep.x, -cStep.y)).rgb
+                ) * 0.25;
+                float cLuma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                vec3 localDetail = clamp(color.rgb - cAvg, -0.35, 0.35);
+                color.rgb += localDetail * (clarity * 0.85 * midWeight);
+            }
+
+            if (uhd > 0.001) {
+                vec3 uL = texture(tex, uv - vec2(texelSize.x, 0.0)).rgb;
+                vec3 uR = texture(tex, uv + vec2(texelSize.x, 0.0)).rgb;
+                vec3 uD = texture(tex, uv - vec2(0.0, texelSize.y)).rgb;
+                vec3 uU = texture(tex, uv + vec2(0.0, texelSize.y)).rgb;
+                vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                vec3 fineDetail = clamp(color.rgb - fineAvg, -0.22, 0.22);
+
+                vec2 uStep2 = texelSize * 2.0;
+                vec3 wideAvg = (
+                    texture(tex, uv + vec2( uStep2.x,  uStep2.y)).rgb +
+                    texture(tex, uv + vec2(-uStep2.x,  uStep2.y)).rgb +
+                    texture(tex, uv + vec2( uStep2.x, -uStep2.y)).rgb +
+                    texture(tex, uv + vec2(-uStep2.x, -uStep2.y)).rgb
+                ) * 0.25;
+                vec3 structDetail = clamp(color.rgb - wideAvg, -0.20, 0.20);
+
+                color.rgb += fineDetail * (uhd * 1.15) + structDetail * (uhd * 0.42);
+                color.rgb = (color.rgb - 0.5) * (1.0 + uhd * 0.14) + 0.5;
+                float uLuma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+                color.rgb = mix(vec3(uLuma), color.rgb, 1.0 + uhd * 0.12);
             }
 
             color.rgb *= exp2(exposure * 1.2);
@@ -406,15 +449,15 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (uv - 0.5) * uCropA + 0.5;
             vec2 fgCoord = (uFgNormMatA * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.5;
-            if (feather < 0.001) feather = 0.001;
-            float fgAlpha = smoothstep(0.0, feather, edgeDist);
+            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
+            if (feather < 0.0005) feather = 0.0005;
+            float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
             // Compute foreground color once so GLSL compilers inline applyColorAdjust once per clip sample.
             vec4 fg = vec4(0.0);
             if (fgAlpha > 0.0) {
-                vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
+                vec2 texUv = (uMatA * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
             }
             if (fgAlpha >= 0.999) {
@@ -625,7 +668,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         vec4 applyColorAdjust(samplerExternalOES tex, vec2 uv, vec4 adj0, vec4 adj1, vec4 adj2, vec2 texelSize) {
             if (dot(abs(adj0), vec4(1.0)) == 0.0 &&
                 dot(abs(adj1), vec4(1.0)) == 0.0 &&
-                dot(abs(adj2.xy), vec2(1.0)) == 0.0) {
+                dot(abs(adj2), vec4(1.0)) == 0.0) {
                 return texture(tex, uv);
             }
 
@@ -641,6 +684,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
             float sharpness  = adj2.x;
             float vignette   = adj2.y;
+            float clarity    = adj2.z;
+            float uhd        = adj2.w;
 
             vec4 color = texture(tex, uv);
 
@@ -651,6 +696,43 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 vec3 nUp    = texture(tex, uv + vec2(0.0, texelSize.y)).rgb;
                 vec3 neighbors = nLeft + nRight + nDown + nUp;
                 color.rgb += (color.rgb * 4.0 - neighbors) * (sharpness * 1.2);
+            }
+
+            if (abs(clarity) > 0.001) {
+                vec2 cStep = texelSize * 2.2;
+                vec3 cAvg = (
+                    texture(tex, uv + vec2( cStep.x,  cStep.y)).rgb +
+                    texture(tex, uv + vec2(-cStep.x,  cStep.y)).rgb +
+                    texture(tex, uv + vec2( cStep.x, -cStep.y)).rgb +
+                    texture(tex, uv + vec2(-cStep.x, -cStep.y)).rgb
+                ) * 0.25;
+                float cLuma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                vec3 localDetail = clamp(color.rgb - cAvg, -0.35, 0.35);
+                color.rgb += localDetail * (clarity * 0.85 * midWeight);
+            }
+
+            if (uhd > 0.001) {
+                vec3 uL = texture(tex, uv - vec2(texelSize.x, 0.0)).rgb;
+                vec3 uR = texture(tex, uv + vec2(texelSize.x, 0.0)).rgb;
+                vec3 uD = texture(tex, uv - vec2(0.0, texelSize.y)).rgb;
+                vec3 uU = texture(tex, uv + vec2(0.0, texelSize.y)).rgb;
+                vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                vec3 fineDetail = clamp(color.rgb - fineAvg, -0.22, 0.22);
+
+                vec2 uStep2 = texelSize * 2.0;
+                vec3 wideAvg = (
+                    texture(tex, uv + vec2( uStep2.x,  uStep2.y)).rgb +
+                    texture(tex, uv + vec2(-uStep2.x,  uStep2.y)).rgb +
+                    texture(tex, uv + vec2( uStep2.x, -uStep2.y)).rgb +
+                    texture(tex, uv + vec2(-uStep2.x, -uStep2.y)).rgb
+                ) * 0.25;
+                vec3 structDetail = clamp(color.rgb - wideAvg, -0.20, 0.20);
+
+                color.rgb += fineDetail * (uhd * 1.15) + structDetail * (uhd * 0.42);
+                color.rgb = (color.rgb - 0.5) * (1.0 + uhd * 0.14) + 0.5;
+                float uLuma = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
+                color.rgb = mix(vec3(uLuma), color.rgb, 1.0 + uhd * 0.12);
             }
 
             color.rgb *= exp2(exposure * 1.2);
@@ -712,15 +794,15 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (uv - 0.5) * uCropA + 0.5;
             vec2 fgCoord = (uFgNormMatA * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.5;
-            if (feather < 0.001) feather = 0.001;
-            float fgAlpha = smoothstep(0.0, feather, edgeDist);
+            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
+            if (feather < 0.0005) feather = 0.0005;
+            float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityA, 0.0, 1.0);
 
             // Single applyColorAdjust call site per clip reduces shader compiler expansion overhead.
             vec4 fg = vec4(0.0);
             if (fgAlpha > 0.0) {
-                vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
+                vec2 texUv = (uMatA * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
             }
             if (fgAlpha >= 0.999) {
@@ -766,14 +848,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 cropUv = (uv - 0.5) * uCropB + 0.5;
             vec2 fgCoord = (uFgNormMatB * vec4(cropUv, 0.0, 1.0)).xy;
             float edgeDist = min(min(fgCoord.x, 1.0 - fgCoord.x), min(fgCoord.y, 1.0 - fgCoord.y));
-            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.5;
-            if (feather < 0.001) feather = 0.001;
-            float fgAlpha = smoothstep(0.0, feather, edgeDist);
+            float feather = max(fwidth(fgCoord.x), fwidth(fgCoord.y)) * 1.25;
+            if (feather < 0.0005) feather = 0.0005;
+            float fgAlpha = smoothstep(-feather, 0.0, edgeDist);
             fgAlpha *= clamp(uOpacityB, 0.0, 1.0);
 
             vec4 fg = vec4(0.0);
             if (fgAlpha > 0.0) {
-                vec2 texUv = (uMatB * vec4(fgCoord, 0.0, 1.0)).xy;
+                vec2 texUv = (uMatB * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexB, texUv, uAdjB0, uAdjB1, uAdjB2, uTexelSize);
             }
             if (fgAlpha >= 0.999) {
@@ -1023,6 +1105,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uniform float uAdjustBrightness;
         uniform float uAdjustContrast;
         uniform float uAdjustSaturation;
+        uniform float uAdjustClarity;
+        uniform float uAdjustUhd;
+        uniform vec2 uOverlayTexelSize;
+        uniform vec4 uCropBounds;
 
         in vec2 vTexUV;
         in vec2 vLocalUV;
@@ -1090,6 +1176,46 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             float finalAlpha = texColor.a * clamp(uOverlayOpacity, 0.0, 1.0) * chromaAlpha * maskAlpha;
 
             vec3 rgb = texColor.rgb;
+            vec2 uvMin = uCropBounds.xy;
+            vec2 uvMax = uCropBounds.zw;
+
+            if (abs(uAdjustClarity) > 0.001) {
+                vec2 cStep = uOverlayTexelSize * 2.2;
+                vec3 cAvg = (
+                    texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x, -cStep.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x, -cStep.y), uvMin, uvMax)).rgb
+                ) * 0.25;
+                float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
+                rgb += localDetail * (uAdjustClarity * 0.85 * midWeight);
+            }
+
+            if (uAdjustUhd > 0.001) {
+                vec3 uL = texture(uOverlayTex, clamp(vTexUV - vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                vec3 uR = texture(uOverlayTex, clamp(vTexUV + vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                vec3 uD = texture(uOverlayTex, clamp(vTexUV - vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                vec3 uU = texture(uOverlayTex, clamp(vTexUV + vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+
+                vec2 uStep2 = uOverlayTexelSize * 2.0;
+                vec3 wideAvg = (
+                    texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x, -uStep2.y), uvMin, uvMax)).rgb +
+                    texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x, -uStep2.y), uvMin, uvMax)).rgb
+                ) * 0.25;
+                vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+
+                rgb += fineDetail * (uAdjustUhd * 1.15) + structDetail * (uAdjustUhd * 0.42);
+                rgb = (rgb - 0.5) * (1.0 + uAdjustUhd * 0.14) + 0.5;
+                float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                rgb = mix(vec3(uLuma), rgb, 1.0 + uAdjustUhd * 0.12);
+            }
+
             rgb += uAdjustBrightness;
             rgb = (rgb - 0.5) * uAdjustContrast + 0.5;
             float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -1420,6 +1546,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uAdjustBrightnessLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustBrightness")
         uAdjustContrastLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustContrast")
         uAdjustSaturationLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustSaturation")
+        uAdjustClarityLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustClarity")
+        uAdjustUhdLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustUhd")
+        uOverlayTexelSizeLoc = GLES30.glGetUniformLocation(overlayProgramId, "uOverlayTexelSize")
         return overlayProgramId
     }
 
@@ -1484,7 +1613,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         val adj2 = if (useSlotB) spec.adjB2 else spec.adjA2
         if (adj0 != null && (adj0[0] != 0f || adj0[1] != 0f || adj0[2] != 0f || adj0[3] != 0f)) return true
         if (adj1 != null && (adj1[0] != 0f || adj1[1] != 0f || adj1[2] != 0f || adj1[3] != 0f)) return true
-        if (adj2 != null && (adj2[0] != 0f || adj2[1] != 0f)) return true
+        if (adj2 != null && (adj2[0] != 0f || adj2[1] != 0f || adj2[2] != 0f || adj2[3] != 0f)) return true
         return false
     }
 
@@ -1747,7 +1876,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         chromaBlend: Float,
         adjustBrightness: Float,
         adjustContrast: Float,
-        adjustSaturation: Float
+        adjustSaturation: Float,
+        adjustClarity: Float,
+        adjustUhd: Float
     ) {
         if (texId <= 0) return
         // Callers pass opacity = effTransform.opacity; avoid squaring opacity while respecting distinct external multipliers.
@@ -1786,6 +1917,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1f(uAdjustBrightnessLoc, adjustBrightness)
         GLES30.glUniform1f(uAdjustContrastLoc, adjustContrast)
         GLES30.glUniform1f(uAdjustSaturationLoc, adjustSaturation)
+        GLES30.glUniform1f(uAdjustClarityLoc, adjustClarity)
+        GLES30.glUniform1f(uAdjustUhdLoc, adjustUhd)
+        val invTexW = 1.0f / texWidth.coerceAtLeast(1).toFloat()
+        val invTexH = 1.0f / texHeight.coerceAtLeast(1).toFloat()
+        GLES30.glUniform2f(uOverlayTexelSizeLoc, invTexW, invTexH)
 
         computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
         GLES30.glUniformMatrix4fv(uOverlayMatLoc, 1, false, overlayMvp, 0)

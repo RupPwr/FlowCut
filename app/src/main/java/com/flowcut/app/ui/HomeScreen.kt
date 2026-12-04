@@ -1114,6 +1114,13 @@ private fun DraftOptionsMenu(
 private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     val file = File(path)
     if (!file.exists() || !file.canRead()) return null
+    try {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+    } catch (_: Throwable) {}
+
+    val thumbProfile = com.flowcut.app.ui.media.ThumbnailService.activeProfile
+    val targetW = (thumbProfile.galleryThumbSizePx * 4 / 3).coerceIn(220, 380)
+    val targetH = (targetW * 4 / 3).coerceIn(280, 480)
 
     // Handle custom image cover files directly without MediaMetadataRetriever
     val lower = path.lowercase(Locale.US)
@@ -1126,8 +1133,14 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
             if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
             var sample = 1
             val maxDim = maxOf(opts.outWidth, opts.outHeight)
-            while (maxDim / (sample * 2) >= 360) sample *= 2
-            BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+            while (maxDim / (sample * 2) >= targetW) sample *= 2
+            BitmapFactory.decodeFile(
+                path,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+            )
         } catch (_: Exception) {
             null
         }
@@ -1136,18 +1149,39 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     val retriever = MediaMetadataRetriever()
     return try {
         retriever.setDataSource(path)
-        val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(
-                coverTimeUs.coerceAtLeast(0L),
+        val safeUs = coverTimeUs.coerceAtLeast(0L)
+        val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            try {
+                val params = MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.RGB_565
+                }
+                retriever.getScaledFrameAtTime(
+                    safeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetW,
+                    targetH,
+                    params
+                )
+            } catch (_: Throwable) {
+                null
+            } ?: retriever.getScaledFrameAtTime(
+                safeUs,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                360,
-                480
-            ) ?: retriever.getFrameAtTime(coverTimeUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                targetW,
+                targetH
+            )
+        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(
+                safeUs,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                targetW,
+                targetH
+            ) ?: retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         } else {
-            retriever.getFrameAtTime(coverTimeUs.coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
         }
-        if (raw != null && (raw.width > 480 || raw.height > 480)) {
-            val scale = 420f / maxOf(raw.width, raw.height).toFloat()
+        if (raw != null && (raw.width > targetH || raw.height > targetH)) {
+            val scale = targetH.toFloat() / maxOf(raw.width, raw.height).toFloat()
             val scaled = Bitmap.createScaledBitmap(
                 raw,
                 (raw.width * scale).toInt().coerceAtLeast(1),

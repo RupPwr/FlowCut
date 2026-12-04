@@ -160,4 +160,48 @@ class EditorBottomSheetMathTest {
             0.01f
         )
     }
+
+    @Test
+    fun clampHeightAboveImeDp_keepsSheetFlushAboveKeyboardWithoutOverflowingStatusBar() {
+        // When IME is closed, preserve desired height unchanged
+        assertEquals(
+            338f,
+            EditorBottomSheetMath.clampHeightAboveImeDp(
+                desiredHeightDp = 338f,
+                containerHeightPx = 2400f,
+                imeBottomPx = 0f,
+                statusBarTopPx = 96f,
+                density = 3f
+            ),
+            0.01f
+        )
+
+        // Standard phone (2400px @ 3x = 800dp), 280dp IME (840px), 32dp status bar (96px):
+        // Available above IME = (2400 - 840 - 96) / 3 - 8 = 480dp > 338dp -> preserves 338dp
+        assertEquals(
+            338f,
+            EditorBottomSheetMath.clampHeightAboveImeDp(
+                desiredHeightDp = 338f,
+                containerHeightPx = 2400f,
+                imeBottomPx = 840f,
+                statusBarTopPx = 96f,
+                density = 3f
+            ),
+            0.01f
+        )
+
+        // Compact display (1600px @ 3x = 533.3dp), 280dp IME (840px), 24dp status bar (72px):
+        // Available above IME = (1600 - 840 - 72) / 3 - 8 = 221.33dp < 338dp -> clamps safely below status bar
+        assertEquals(
+            221.33f,
+            EditorBottomSheetMath.clampHeightAboveImeDp(
+                desiredHeightDp = 338f,
+                containerHeightPx = 1600f,
+                imeBottomPx = 840f,
+                statusBarTopPx = 72f,
+                density = 3f
+            ),
+            0.05f
+        )
+    }
 }

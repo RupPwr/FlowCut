@@ -766,7 +766,9 @@ fun TimelineCanvas(
             .filter { it.isNotEmpty() }
             .distinct()
     }
-    val pipThumbLoader = remember(coroutineScope) { PipThumbLoader(coroutineScope, maxEntries = 256) }
+    val pipThumbLoader = remember(coroutineScope) {
+        PipThumbLoader(coroutineScope, maxEntries = ThumbnailService.activeProfile.pipThumbMaxEntries)
+    }
 
     val context = LocalContext.current
     val scrollSpeedPxPerSecRef = remember { FloatArray(1) }
@@ -775,15 +777,14 @@ fun TimelineCanvas(
             throttleMode = {
                 val m1 = playhead.mode
                 val m2 = controller.playhead.mode
-                if (m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING ||
-                    m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING ||
-                    m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING ||
-                    com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
-                ) {
-                    ThumbnailService.ThrottleMode.DISK_ONLY
-                } else {
-                    ThumbnailService.ThrottleMode.FULL
-                }
+                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolveThrottleMode(
+                    isFlinging = (m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING),
+                    isScrubbing = (m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING),
+                    isPlaying = (m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING),
+                    scrollSpeedPxPerSec = scrollSpeedPxPerSecRef[0],
+                    backgroundWorkDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork(),
+                    profile = ThumbnailService.activeProfile
+                )
             }
         }
     }
@@ -791,7 +792,7 @@ fun TimelineCanvas(
 
     val viewportWidthRef = remember { FloatArray(1) }
 
-    DisposableEffect(thumbnailService, waveformService) {
+    DisposableEffect(thumbnailService, waveformService, pipThumbLoader) {
         thumbnailService.onGeneratingChanged = { isGen ->
             currentOnThumbnailGeneratingChanged(isGen)
         }
@@ -802,6 +803,7 @@ fun TimelineCanvas(
             thumbnailService.onGeneratingChanged = null
             waveformService.onGeneratingChanged = null
             thumbnailService.clearMemory()
+            pipThumbLoader.clearMemory()
         }
     }
 
@@ -895,21 +897,22 @@ fun TimelineCanvas(
                 }
             }
 
-            val baseStepUs = when {
-                pxPerSec >= 120.0 -> 500_000L
-                pxPerSec >= 40.0 -> 1_000_000L
-                pxPerSec >= 15.0 -> 2_000_000L
-                else -> 5_000_000L
-            }
-            val cellStepUs = if (dpPerSec < 30.0) maxOf(baseStepUs, 1_000_000L) else baseStepUs
+            val cellStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTimelineCellStepUs(
+                pxPerSec = pxPerSec,
+                dpPerSec = dpPerSec
+            )
 
             val widthPx = viewportWidthRef[0]
             val widthBucket = (widthPx / 32f).toInt()
             val zoomKey = (dpPerSec * 4.0).roundToLong()
-            val playheadBucket = tUs / cellStepUs
+            val playheadBucket = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePlayheadScrollBucket(
+                playheadUs = tUs,
+                cellStepUs = cellStepUs
+            )
 
             val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
-            val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING) && mode == PlayMode.PAUSED
+            val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING || lastMode == PlayMode.PLAYING) &&
+                mode == PlayMode.PAUSED
             val stateChanged = snap.version != lastSnapVersion ||
                 zoomKey != lastZoomKey ||
                 playheadBucket != lastPlayheadBucket ||
@@ -3012,13 +3015,10 @@ fun TimelineCanvas(
             val k0 = maxOf(0, snapshot.main.lastStartAtOrBefore(leftMs) - 1)
             val k1 = minOf(n - 1, snapshot.main.lastStartAtOrBefore(rightMs) + 1)
 
-            val baseStepUs = when {
-                pxPerSec >= 120.0 -> 500_000L
-                pxPerSec >= 40.0 -> 1_000_000L
-                pxPerSec >= 15.0 -> 2_000_000L
-                else -> 5_000_000L
-            }
-            val cellStepUs = if (zoomState.dpPerSecond < 30f) maxOf(baseStepUs, 1_000_000L) else baseStepUs
+            val cellStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTimelineCellStepUs(
+                pxPerSec = pxPerSec,
+                dpPerSec = zoomState.dpPerSecond.toDouble()
+            )
 
             val selectedK = (selection as? TimelineSelection.ClipSelected)?.index ?: -1
             for (k in k0..k1) {

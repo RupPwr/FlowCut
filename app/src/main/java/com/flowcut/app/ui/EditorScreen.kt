@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1434,7 +1435,9 @@ fun EditorScreen(
         scheduleApplyToAllAutoHide()
     }
 
-    val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(androidx.compose.ui.platform.LocalDensity.current).toFloat()
+    val localDensityForSheets = androidx.compose.ui.platform.LocalDensity.current
+    val sheetNavBarBottomPx = WindowInsets.navigationBars.getBottom(localDensityForSheets).toFloat()
+    val editorImeInsets = WindowInsets.ime
     androidx.compose.runtime.SideEffect {
         EditorSheetMetricsHost.updateInsets(
             navBottomPx = sheetNavBarBottomPx,
@@ -1450,11 +1453,13 @@ fun EditorScreen(
             .fillMaxSize()
             .background(colors.surface0)
             .onGloballyPositioned { coords ->
-                EditorSheetMetricsHost.updateRoot(
-                    bottomPx = coords.boundsInRoot().bottom,
-                    navBottomPx = sheetNavBarBottomPx,
-                    density = density
-                )
+                if (editorImeInsets.getBottom(localDensityForSheets) <= 0) {
+                    EditorSheetMetricsHost.updateRoot(
+                        bottomPx = coords.boundsInRoot().bottom,
+                        navBottomPx = sheetNavBarBottomPx,
+                        density = density
+                    )
+                }
             }
             .editorTouchInterceptor(
                 isActivelyScrolling = {
@@ -1510,21 +1515,19 @@ fun EditorScreen(
                     val firstClip = timeline.project.clips.firstOrNull()
                     previewRenderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
                     if (firstClip != null) {
-                        val bufW: Int
-                        val bufH: Int
-                        if (targetCanvasAspect >= 1f) {
-                            bufW = (720f * targetCanvasAspect).toInt() and 1.inv()
-                            bufH = 720
-                        } else {
-                            bufW = 720
-                            bufH = (720f / targetCanvasAspect).toInt() and 1.inv()
-                        }
+                        val bufferSize = com.flowcut.app.engine.PreviewAspectFitMath.computePreviewBufferSize(
+                            targetAspect = targetCanvasAspect,
+                            shortSidePx = 720
+                        )
                         val activeSurface = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
                             previewRenderer.glSurfaceView
                         } else {
                             glSurfaceView
                         }
-                        (activeSurface as? android.view.SurfaceView)?.holder?.setFixedSize(bufW, bufH)
+                        (activeSurface as? android.view.SurfaceView)?.holder?.setFixedSize(
+                            bufferSize.width,
+                            bufferSize.height
+                        )
                     }
                     previewRenderer.glSurfaceView?.requestRender()
                     frameDriver.wake()
@@ -1821,11 +1824,13 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onGloballyPositioned { coords ->
-                            val bounds = coords.boundsInRoot()
-                            EditorSheetMetricsHost.updateControlBar(
-                                bottomPx = bounds.bottom,
-                                topPx = bounds.top
-                            )
+                            if (editorImeInsets.getBottom(localDensityForSheets) <= 0) {
+                                val bounds = coords.boundsInRoot()
+                                EditorSheetMetricsHost.updateControlBar(
+                                    bottomPx = bounds.bottom,
+                                    topPx = bounds.top
+                                )
+                            }
                         }
                 ) {
                     TransportControlsRow(
@@ -4599,13 +4604,21 @@ private fun Phase8SheetsHost(
                 initialBrightness = overlayItem.adjustBrightness,
                 initialContrast = overlayItem.adjustContrast,
                 initialSaturation = overlayItem.adjustSaturation,
-                onLiveChange = { op, br, co, sa ->
-                    resolvedViewModel.liveUpdateOverlayAdjust(selectedOverlayId, op, br, co, sa, playheadUs = sessionPlayheadUs)
+                initialClarity = overlayItem.adjustClarity,
+                initialUhd = overlayItem.adjustUhd,
+                onLiveChange = { op, br, co, sa, cl, uh ->
+                    resolvedViewModel.liveUpdateOverlayAdjust(
+                        selectedOverlayId, op, br, co, sa, cl, uh,
+                        playheadUs = sessionPlayheadUs
+                    )
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 },
-                onDone = { op, br, co, sa ->
-                    resolvedViewModel.updateOverlayAdjust(selectedOverlayId, op, br, co, sa, playheadUs = sessionPlayheadUs)
+                onDone = { op, br, co, sa, cl, uh ->
+                    resolvedViewModel.updateOverlayAdjust(
+                        selectedOverlayId, op, br, co, sa, cl, uh,
+                        playheadUs = sessionPlayheadUs
+                    )
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onDismissOverlayAdjust()
@@ -4805,11 +4818,17 @@ private fun BoxScope.FirstClipThumbnailOverlay(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
-            val thumbMod = if (targetCanvasAspect > containerAspect) {
-                Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
+            val thumbBox = com.flowcut.app.engine.PreviewAspectFitMath.computeCanvasBoxSize(
+                containerWidth = maxWidth.value,
+                containerHeight = maxHeight.value,
+                targetAspect = targetCanvasAspect
+            )
+            val thumbMod = Modifier.size(thumbBox.width.dp, thumbBox.height.dp)
+            val bmpAspect = if (bmp.height > 0) bmp.width.toFloat() / bmp.height.toFloat() else targetCanvasAspect
+            val thumbScale = if (com.flowcut.app.engine.PreviewAspectFitMath.shouldSnapCoverMicroMismatch(bmpAspect, targetCanvasAspect)) {
+                androidx.compose.ui.layout.ContentScale.Crop
             } else {
-                Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
+                androidx.compose.ui.layout.ContentScale.Fit
             }
             Box(
                 modifier = thumbMod
@@ -4819,7 +4838,7 @@ private fun BoxScope.FirstClipThumbnailOverlay(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
-                    contentScale = androidx.compose.ui.layout.ContentScale.Fit
+                    contentScale = thumbScale
                 )
             }
         }
@@ -5478,12 +5497,12 @@ private fun PreviewClipTransformOverlay(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
-            val guideMod = if (targetCanvasAspect > containerAspect) {
-                Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
-            } else {
-                Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
-            }
+            val guideBox = com.flowcut.app.engine.PreviewAspectFitMath.computeCanvasBoxSize(
+                containerWidth = maxWidth.value,
+                containerHeight = maxHeight.value,
+                targetAspect = targetCanvasAspect
+            )
+            val guideMod = Modifier.size(guideBox.width.dp, guideBox.height.dp)
             Box(
                 modifier = guideMod
             ) {
@@ -6095,12 +6114,12 @@ private fun PreviewOverlayTransformBox(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
-            val selFrameMod = if (targetCanvasAspect > containerAspect) {
-                Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
-            } else {
-                Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
-            }
+            val selBox = com.flowcut.app.engine.PreviewAspectFitMath.computeCanvasBoxSize(
+                containerWidth = maxWidth.value,
+                containerHeight = maxHeight.value,
+                targetAspect = targetCanvasAspect
+            )
+            val selFrameMod = Modifier.size(selBox.width.dp, selBox.height.dp)
             Box(
                 modifier = selFrameMod
             ) {

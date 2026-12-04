@@ -14,6 +14,8 @@ import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.Details
 import androidx.compose.material.icons.filled.Exposure
+import androidx.compose.material.icons.filled.FilterCenterFocus
+import androidx.compose.material.icons.filled.Hd
 import androidx.compose.material.icons.filled.InvertColors
 import androidx.compose.material.icons.filled.NightlightRound
 import androidx.compose.material.icons.filled.PanoramaFishEye
@@ -36,6 +38,8 @@ enum class AdjustTool(
     HIGHLIGHTS("Highlights", Icons.Default.WbTwilight),
     SHADOWS("Shadows", Icons.Default.NightlightRound),
     SHARPNESS("Sharpness", Icons.Default.Details, isBipolar = false),
+    CLARITY("Clarity", Icons.Default.FilterCenterFocus),
+    UHD("UHD", Icons.Default.Hd, isBipolar = false),
     VIGNETTE("Vignette", Icons.Default.PanoramaFishEye)
 }
 
@@ -51,19 +55,23 @@ object FilterLogic {
         AdjustTool.HIGHLIGHTS -> adjust.highlights
         AdjustTool.SHADOWS -> adjust.shadows
         AdjustTool.SHARPNESS -> adjust.sharpness
+        AdjustTool.CLARITY -> adjust.clarity
+        AdjustTool.UHD -> adjust.sharpPlus
         AdjustTool.VIGNETTE -> adjust.vignette
     }
 
     fun withToolValue(adjust: ClipColorAdjust, tool: AdjustTool, normalized: Float): ClipColorAdjust = when (tool) {
-        AdjustTool.BRIGHTNESS -> adjust.copy(brightness = normalized)
-        AdjustTool.CONTRAST -> adjust.copy(contrast = normalized)
-        AdjustTool.SATURATION -> adjust.copy(saturation = normalized)
-        AdjustTool.EXPOSURE -> adjust.copy(exposure = normalized)
-        AdjustTool.TEMP -> adjust.copy(warmth = normalized)
-        AdjustTool.TINT -> adjust.copy(tint = normalized)
-        AdjustTool.HIGHLIGHTS -> adjust.copy(highlights = normalized)
-        AdjustTool.SHADOWS -> adjust.copy(shadows = normalized)
-        AdjustTool.SHARPNESS -> adjust.copy(sharpness = normalized)
-        AdjustTool.VIGNETTE -> adjust.copy(vignette = normalized)
+        AdjustTool.BRIGHTNESS -> adjust.copy(brightness = normalized.coerceIn(-1f, 1f))
+        AdjustTool.CONTRAST -> adjust.copy(contrast = normalized.coerceIn(-1f, 1f))
+        AdjustTool.SATURATION -> adjust.copy(saturation = normalized.coerceIn(-1f, 1f))
+        AdjustTool.EXPOSURE -> adjust.copy(exposure = normalized.coerceIn(-1f, 1f))
+        AdjustTool.TEMP -> adjust.copy(warmth = normalized.coerceIn(-1f, 1f))
+        AdjustTool.TINT -> adjust.copy(tint = normalized.coerceIn(-1f, 1f))
+        AdjustTool.HIGHLIGHTS -> adjust.copy(highlights = normalized.coerceIn(-1f, 1f))
+        AdjustTool.SHADOWS -> adjust.copy(shadows = normalized.coerceIn(-1f, 1f))
+        AdjustTool.SHARPNESS -> adjust.copy(sharpness = normalized.coerceIn(0f, 1f))
+        AdjustTool.CLARITY -> adjust.copy(clarity = normalized.coerceIn(-1f, 1f))
+        AdjustTool.UHD -> adjust.copy(sharpPlus = normalized.coerceIn(0f, 1f))
+        AdjustTool.VIGNETTE -> adjust.copy(vignette = normalized.coerceIn(-1f, 1f))
     }
 }

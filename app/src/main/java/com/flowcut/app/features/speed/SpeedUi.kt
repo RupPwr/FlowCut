@@ -66,6 +66,13 @@ import com.flowcut.app.ui.FlowCutSlider
 import com.flowcut.app.ui.FlowCutTheme
 import kotlin.math.abs
 
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpeedSheetUi(
@@ -87,21 +94,47 @@ fun SpeedSheetUi(
     val colors = FlowCutTheme.colors
     val hapticFeedback = LocalHapticFeedback.current
 
-    val currentSnapshot = snapshotHolder.current
-    val clip = currentSnapshot.project.clips.getOrNull(clipIndex) ?: run {
+    val legacyClip = initialProject.clips.getOrNull(clipIndex)
+    val coreClip = if (legacyClip == null) snapshotHolder.current.project.clips.getOrNull(clipIndex) else null
+    val clipId = legacyClip?.id ?: coreClip?.id ?: run {
         onDismiss()
         return
     }
+    val initialClipDurationMs = legacyClip?.durationMs ?: coreClip?.durationMs ?: 0L
 
-    val originalSpeed = remember(clip.id) { getClipSpeed(clip.id) }
-    val maxSpeed = remember(clip.id) { getMaxSpeedForClip(clipIndex) }
+    val initialMap = remember(clipId, initialTimeMaps) { initialTimeMaps[clipId] }
+    val isFreezeClip = remember(clipId, initialMap) { SpeedLogic.isFreezeTimeMap(initialMap) }
+    val sourceSpanUs = remember(clipId, initialMap) {
+        val m = initialMap
+        if (m != null && m.outUs > m.inUs) {
+            m.outUs - m.inUs
+        } else {
+            initialClipDurationMs * 1000L
+        }
+    }
+    val originalSpeed = remember(clipId) { getClipSpeed(clipId) }
+    val maxSpeed = remember(clipId) { getMaxSpeedForClip(clipIndex) }
 
-    var currentSpeed by remember(clip.id) { mutableFloatStateOf(originalSpeed) }
+    var currentSpeed by remember(clipId) { mutableFloatStateOf(originalSpeed) }
     var isApplyToAll by remember { mutableStateOf(false) }
     var isCommitted by remember { mutableStateOf(false) }
 
-    val liveClip = snapshotHolder.current.project.clips.getOrNull(clipIndex)
-    val resultingDurationMs = liveClip?.durationMs ?: clip.durationMs
+    // Reactive resulting duration computed deterministically from sourceSpanUs + currentSpeed
+    val resultingDurationMs = if (isFreezeClip) {
+        initialClipDurationMs
+    } else {
+        SpeedLogic.computeResultingDurationMs(sourceSpanUs, currentSpeed)
+    }
+
+    fun applyLiveSpeed(targetSpeed: Float) {
+        if (isFreezeClip) return
+        val clamped = targetSpeed.coerceIn(SpeedLogic.MIN_SPEED, maxSpeed)
+        if (abs(clamped - currentSpeed) < 0.004f) return
+        currentSpeed = clamped
+        onSetLiveSpeed(clipIndex, clamped)
+        previewRenderer.requestRender()
+        onWakeFrameDriver()
+    }
 
     val handleClose = {
         if (!isCommitted) {
@@ -114,19 +147,21 @@ fun SpeedSheetUi(
 
     val handleDone = {
         isCommitted = true
-        if (isApplyToAll) {
-            onCommitApplyAllSpeed(currentSpeed, initialProject, initialTimeMaps)
-        } else {
-            onCommitSingleSpeed(clipIndex, currentSpeed, initialProject, initialTimeMaps)
+        if (!isFreezeClip || isApplyToAll) {
+            if (isApplyToAll) {
+                onCommitApplyAllSpeed(currentSpeed, initialProject, initialTimeMaps)
+            } else {
+                onCommitSingleSpeed(clipIndex, currentSpeed, initialProject, initialTimeMaps)
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
         }
-        previewRenderer.requestRender()
-        onWakeFrameDriver()
         onDismiss()
     }
 
     BackHandler(enabled = true) { handleClose() }
 
-    DisposableEffect(clip.id) {
+    DisposableEffect(clipId) {
         onDispose {
             if (!isCommitted) {
                 onRevertSpeed(initialProject, initialTimeMaps)
@@ -155,7 +190,7 @@ fun SpeedSheetUi(
                         Text(text = "Speed", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         Surface(shape = RoundedCornerShape(6.dp), color = colors.accent.copy(alpha = 0.15f)) {
                             Text(
-                                text = "${TimeFormatters.formatSpeed(currentSpeed)}x",
+                                text = if (isFreezeClip) "Freeze" else "${TimeFormatters.formatSpeed(currentSpeed)}x",
                                 color = colors.accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
@@ -172,17 +207,19 @@ fun SpeedSheetUi(
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
+                            enabled = !isFreezeClip,
                             onClick = {
                                 hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val resetSpeed = 1.0f.coerceAtMost(maxSpeed)
-                                currentSpeed = resetSpeed
-                                onSetLiveSpeed(clipIndex, resetSpeed)
-                                previewRenderer.requestRender()
-                                onWakeFrameDriver()
+                                applyLiveSpeed(1.0f.coerceAtMost(maxSpeed))
                             },
                             modifier = Modifier.size(36.dp)
                         ) {
-                            Icon(imageVector = Icons.Default.RestartAlt, contentDescription = "Reset to 1.0x", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = Icons.Default.RestartAlt,
+                                contentDescription = "Reset to 1.0x",
+                                tint = if (!isFreezeClip) colors.textSecondary else colors.textSecondary.copy(alpha = 0.35f),
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
 
                         Box(
@@ -210,79 +247,176 @@ fun SpeedSheetUi(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SpeedLogic.PRESET_SPEEDS.forEach { preset ->
-                        val isSelected = abs(currentSpeed - preset) < 0.03f
-                        val isEnabled = preset <= maxSpeed + 0.05f
-                        val label = if (preset == preset.toInt().toFloat()) "${preset.toInt()}x" else "${preset}x"
+                if (isFreezeClip && !isApplyToAll) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Freeze frame clip duration is fixed. Select a normal video clip or tap All to adjust other clips.",
+                            color = colors.textSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SpeedLogic.PRESET_SPEEDS.forEach { preset ->
+                            val isSelected = abs(currentSpeed - preset) < 0.025f
+                            val isEnabled = preset <= maxSpeed + 0.02f
+                            val label = if (preset == preset.toInt().toFloat()) "${preset.toInt()}x" else "${preset}x"
 
-                        Box(
-                            modifier = Modifier
-                                .clip(com.flowcut.app.ui.FlowCutShapes.Control)
-                                .then(
-                                    if (isSelected) {
-                                        Modifier.background(colors.accentGradient)
-                                    } else {
-                                        Modifier.background(
-                                            if (isEnabled) colors.surface2 else colors.surface2.copy(alpha = 0.4f)
-                                        )
+                            Box(
+                                modifier = Modifier
+                                    .clip(com.flowcut.app.ui.FlowCutShapes.Control)
+                                    .then(
+                                        if (isSelected) {
+                                            Modifier.background(colors.accentGradient)
+                                        } else {
+                                            Modifier.background(
+                                                if (isEnabled) colors.surface2 else colors.surface2.copy(alpha = 0.4f)
+                                            )
+                                        }
+                                    )
+                                    .clickable(enabled = isEnabled) {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        val targetSpeed = preset.coerceAtMost(maxSpeed)
+                                        if (isFreezeClip) {
+                                            currentSpeed = targetSpeed
+                                        } else {
+                                            applyLiveSpeed(targetSpeed)
+                                        }
                                     }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = when {
+                                        isSelected -> Color.White
+                                        isEnabled -> colors.textPrimary
+                                        else -> colors.textSecondary.copy(alpha = 0.5f)
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                 )
-                                .clickable(enabled = isEnabled) {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val targetSpeed = preset.coerceAtMost(maxSpeed)
-                                    currentSpeed = targetSpeed
-                                    onSetLiveSpeed(clipIndex, targetSpeed)
-                                    previewRenderer.requestRender()
-                                    onWakeFrameDriver()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                color = when {
-                                    isSelected -> Color.White
-                                    isEnabled -> colors.textPrimary
-                                    else -> colors.textSecondary.copy(alpha = 0.5f)
-                                },
-                                fontSize = 12.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            )
+                            }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
 
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    FlowCutSlider(
-                        value = SpeedLogic.speedToSlider(currentSpeed),
-                        onValueChange = { sliderPos ->
-                            val newSpeed = SpeedLogic.sliderToSpeed(sliderPos, maxSpeed)
-                            if (abs(newSpeed - currentSpeed) >= 0.03f) {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                currentSpeed = newSpeed
-                                onSetLiveSpeed(clipIndex, newSpeed)
-                                previewRenderer.requestRender()
-                                onWakeFrameDriver()
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SpeedNudgeButton(
+                                symbol = "−",
+                                enabled = currentSpeed > SpeedLogic.MIN_SPEED + 0.005f,
+                                onClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val next = SpeedLogic.nudgeSpeed(currentSpeed, -1, maxSpeed)
+                                    if (isFreezeClip) currentSpeed = next else applyLiveSpeed(next)
+                                }
+                            )
+
+                            FlowCutSlider(
+                                value = SpeedLogic.speedToSlider(currentSpeed),
+                                onValueChange = { sliderPos ->
+                                    val newSpeed = SpeedLogic.sliderToSpeed(sliderPos, maxSpeed)
+                                    if (abs(newSpeed - currentSpeed) >= 0.005f) {
+                                        if (abs(newSpeed - 1.0f) < 0.005f) {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        } else {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        if (isFreezeClip) {
+                                            currentSpeed = newSpeed
+                                        } else {
+                                            applyLiveSpeed(newSpeed)
+                                        }
+                                    }
+                                },
+                                valueRange = 0.0f..1.0f,
+                                valueLabel = "${TimeFormatters.formatSpeed(currentSpeed)}x",
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            SpeedNudgeButton(
+                                symbol = "+",
+                                enabled = currentSpeed < maxSpeed - 0.005f,
+                                onClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val next = SpeedLogic.nudgeSpeed(currentSpeed, +1, maxSpeed)
+                                    if (isFreezeClip) currentSpeed = next else applyLiveSpeed(next)
+                                }
+                            )
+                        }
+
+                        // Accurately positioned tick labels matching SpeedLogic.speedToSlider curve
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 36.dp)
+                                .height(16.dp)
+                        ) {
+                            val trackW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                            SpeedLogic.SLIDER_TICK_MARKS.forEach { (tickSpeed, label) ->
+                                val frac = SpeedLogic.speedToSlider(tickSpeed)
+                                val isNearTick = abs(currentSpeed - tickSpeed) < 0.06f
+                                val approxLabelHalfPx = when {
+                                    frac <= 0.02f -> 0
+                                    frac >= 0.98f -> 26
+                                    else -> 12
+                                }
+                                val xPx = (frac * trackW).roundToInt() - approxLabelHalfPx
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    color = if (isNearTick) colors.accent else colors.textSecondary,
+                                    fontWeight = if (isNearTick) FontWeight.Bold else FontWeight.Medium,
+                                    modifier = Modifier.offset {
+                                        IntOffset(xPx.coerceIn(0, (trackW.toInt() - 24).coerceAtLeast(0)), 0)
+                                    }
+                                )
                             }
-                        },
-                        valueRange = 0.0f..1.0f,
-                        valueLabel = "${TimeFormatters.formatSpeed(currentSpeed)}x",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        listOf("0.2x", "1x", "2x", "3x", "4x").forEach { label ->
-                            Text(text = label, fontSize = 10.sp, color = colors.textSecondary, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
         }
+    }
+}
+
+@Composable
+private fun SpeedNudgeButton(
+    symbol: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(shape)
+            .background(if (enabled) colors.surface2 else colors.surface2.copy(alpha = 0.4f))
+            .border(0.75.dp, colors.border, shape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = symbol,
+            color = if (enabled) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f),
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }

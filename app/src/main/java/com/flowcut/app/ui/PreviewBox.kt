@@ -5,12 +5,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.flowcut.app.engine.PreviewAspectFitMath
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.ButtonDefaults
@@ -75,14 +75,12 @@ fun PreviewBox(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                val containerW = maxWidth
-                val containerH = maxHeight
-                val containerAspect = if (containerH > 0.dp) containerW / containerH else 1f
-                val canvasMod = if (targetCanvasAspect > containerAspect) {
-                    Modifier.fillMaxWidth().aspectRatio(targetCanvasAspect)
-                } else {
-                    Modifier.fillMaxHeight().aspectRatio(targetCanvasAspect)
-                }
+                val canvasBox = PreviewAspectFitMath.computeCanvasBoxSize(
+                    containerWidth = maxWidth.value,
+                    containerHeight = maxHeight.value,
+                    targetAspect = targetCanvasAspect
+                )
+                val canvasMod = Modifier.size(canvasBox.width.dp, canvasBox.height.dp)
                 Box(
                     modifier = canvasMod
                         .clip(RectangleShape)

@@ -2660,8 +2660,10 @@ fun OverlayAdjustSheet(
     initialBrightness: Float = 0.0f,
     initialContrast: Float = 1.0f,
     initialSaturation: Float = 1.0f,
-    onLiveChange: (opacity: Float, brightness: Float, contrast: Float, saturation: Float) -> Unit,
-    onDone: (opacity: Float, brightness: Float, contrast: Float, saturation: Float) -> Unit,
+    initialClarity: Float = 0.0f,
+    initialUhd: Float = 0.0f,
+    onLiveChange: (opacity: Float, brightness: Float, contrast: Float, saturation: Float, clarity: Float, uhd: Float) -> Unit,
+    onDone: (opacity: Float, brightness: Float, contrast: Float, saturation: Float, clarity: Float, uhd: Float) -> Unit,
     onCancel: () -> Unit,
     sheetSize: EditorSheetSize = EditorSheetSize.LARGE,
     modifier: Modifier = Modifier
@@ -2670,9 +2672,11 @@ fun OverlayAdjustSheet(
     var brightness by remember { mutableFloatStateOf(initialBrightness.coerceIn(-0.5f, 0.5f)) }
     var contrast by remember { mutableFloatStateOf(initialContrast.coerceIn(0.5f, 1.8f)) }
     var saturation by remember { mutableFloatStateOf(initialSaturation.coerceIn(0.0f, 2.0f)) }
+    var clarity by remember { mutableFloatStateOf(initialClarity.coerceIn(-1.0f, 1.0f)) }
+    var uhd by remember { mutableFloatStateOf(initialUhd.coerceIn(0.0f, 1.0f)) }
 
     fun notifyChange() {
-        onLiveChange(opacity, brightness, contrast, saturation)
+        onLiveChange(opacity, brightness, contrast, saturation, clarity, uhd)
     }
 
     fun resetAll() {
@@ -2680,6 +2684,8 @@ fun OverlayAdjustSheet(
         brightness = 0.0f
         contrast = 1.0f
         saturation = 1.0f
+        clarity = 0.0f
+        uhd = 0.0f
         notifyChange()
     }
 
@@ -2729,7 +2735,7 @@ fun OverlayAdjustSheet(
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     IconButton(
-                        onClick = { onDone(opacity, brightness, contrast, saturation) },
+                        onClick = { onDone(opacity, brightness, contrast, saturation, clarity, uhd) },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(Icons.Default.Check, contentDescription = "Done", tint = PINK_RED_ACCENT)
@@ -2860,6 +2866,68 @@ fun OverlayAdjustSheet(
                         )
                         Text(
                             text = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
+                            color = PINK_RED_ACCENT,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(44.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
+                    val clDisplay = (clarity * 50f).roundToInt()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Clarity",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.width(76.dp)
+                        )
+                        FlowCutSlider(
+                            value = (clarity + 1.0f) * 0.5f,
+                            onValueChange = { norm ->
+                                clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
+                                notifyChange()
+                            },
+                            valueRange = 0f..1f,
+                            valueLabel = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
+                            color = PINK_RED_ACCENT,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.width(44.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    // 6. UHD Slider (0.0f..1.0f, display 0..100)
+                    val uhdDisplay = (uhd * 100f).roundToInt()
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "UHD",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.width(76.dp)
+                        )
+                        FlowCutSlider(
+                            value = uhd,
+                            onValueChange = { norm ->
+                                uhd = norm.coerceIn(0.0f, 1.0f)
+                                notifyChange()
+                            },
+                            valueRange = 0f..1f,
+                            valueLabel = "$uhdDisplay",
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "$uhdDisplay%",
                             color = PINK_RED_ACCENT,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
