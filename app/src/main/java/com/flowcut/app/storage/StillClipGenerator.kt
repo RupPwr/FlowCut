@@ -236,7 +236,8 @@ class StillClipGenerator(private val context: Context) {
             width = width,
             height = height,
             rotation = 0,
-            frameRate = fps
+            frameRate = fps,
+            isStill = true
         )
     }
 

@@ -515,4 +515,52 @@ class TrimLogicTest {
             )
         )
     }
+
+    @Test
+    fun `resolveClipMaxSourceUs allows still photo and color clips to extend past 3s and 30s`() {
+        val stillMap = TimeMap(inUs = 0L, outUs = 0L, speedNum = 0, speedDen = 100)
+        // Fresh 3s still clip gets at least STILL_TRIM_SHEET_BASE_MAX_US (60s) range in Trim Sheet
+        val freshMax = TrimLogic.resolveClipMaxSourceUs(
+            initialMap = stillMap,
+            reportedNaturalUs = 3_000_000L,
+            clipDurationMs = 3_000L,
+            isStill = true
+        )
+        assertEquals(TrimLogic.STILL_TRIM_SHEET_BASE_MAX_US, freshMax)
+
+        // Already-extended 90s still clip preserves full 90s range without shrinking
+        val extendedMax = TrimLogic.resolveClipMaxSourceUs(
+            initialMap = stillMap,
+            reportedNaturalUs = 3_000_000L,
+            clipDurationMs = 90_000L,
+            isStill = true
+        )
+        assertEquals(90_000_000L, extendedMax)
+    }
+
+    @Test
+    fun `planGlobalTimelineTrim preserves still clip longer than 30s without freeze truncation`() {
+        val clips = listOf(
+            GlobalTrimClipInput(
+                originalIndex = 0,
+                clipStartUs = 0L,
+                clipEndUs = 50_000_000L, // 50s still photo clip
+                currentMap = TimeMap(inUs = 0L, outUs = 0L, speedNum = 0, speedDen = 100),
+                durationMs = 50_000L,
+                isStill = true
+            )
+        )
+        val plan = TrimLogic.planGlobalTimelineTrim(
+            clips = clips,
+            totalUs = 50_000_000L,
+            globalStartUs = 5_000_000L,
+            globalEndUs = 45_000_000L
+        )
+        assertNotNull(plan)
+        assertEquals(1, plan!!.kept.size)
+        assertEquals(0L, plan.kept[0].newInUs)
+        assertEquals(0L, plan.kept[0].newOutUs)
+        assertEquals(0, plan.kept[0].speedNum)
+        assertEquals(40_000L, plan.kept[0].newDurationMs)
+    }
 }

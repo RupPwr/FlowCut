@@ -3721,7 +3721,8 @@ class PreviewRenderer(
                 width = clip.width,
                 height = clip.height,
                 rotation = clip.rotation,
-                frameRate = clip.frameRate
+                frameRate = clip.frameRate,
+                isStill = clip.isStill
             )
         }
     }

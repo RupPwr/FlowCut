@@ -28,7 +28,8 @@ data class Clip(
     val height: Int,
     val rotation: Int,
     val frameRate: Int = 30,
-    val renderParams: ClipRenderParams = ClipRenderParams.DEFAULT
+    val renderParams: ClipRenderParams = ClipRenderParams.DEFAULT,
+    val isStill: Boolean = false
 ) {
     val displayWidth: Int
         get() = if (rotation == 90 || rotation == 270) height else width

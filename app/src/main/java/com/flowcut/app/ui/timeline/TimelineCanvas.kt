@@ -380,6 +380,7 @@ fun TimelineCanvas(
     onCommitTrim: (clipIndex: Int, newInUs: Long, newOutUs: Long, newDurationMs: Long) -> Unit = { _, _, _, _ -> },
     onCommitOverlayTrim: (itemId: String, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _ -> },
     onLiveOverlayTrim: (itemId: String, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _ -> },
+    onCancelOverlayTrim: () -> Unit = {},
     onOverlayTrimHandleTap: (overlayId: String, isRightHandle: Boolean, tapOffset: Offset) -> Unit = { _, _, _ -> },
     onCommitOverlayMove: (itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _, _ -> },
     onLiveOverlayMove: (itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) -> Unit = { _, _, _, _ -> },
@@ -441,6 +442,7 @@ fun TimelineCanvas(
     val currentOnCommitTrim by rememberUpdatedState(onCommitTrim)
     val currentOnCommitOverlayTrim by rememberUpdatedState(onCommitOverlayTrim)
     val currentOnLiveOverlayTrim by rememberUpdatedState(onLiveOverlayTrim)
+    val currentOnCancelOverlayTrim by rememberUpdatedState(onCancelOverlayTrim)
     val currentOnOverlayTrimHandleTap by rememberUpdatedState(onOverlayTrimHandleTap)
     val currentOnCommitOverlayMove by rememberUpdatedState(onCommitOverlayMove)
     val currentOnLiveOverlayMove by rememberUpdatedState(onLiveOverlayMove)
@@ -709,7 +711,10 @@ fun TimelineCanvas(
         halfWidthInt: Int,
         pxPerUs: Double,
         tUs: Long,
-        canvasWidth: Float
+        canvasWidth: Float,
+        itemStartUs: Long = item.startUs,
+        itemEndUs: Long = item.endUs,
+        playheadUs: Long = tUs
     ) {
         val kfList = item.keyframes
         if (kfList.isEmpty()) return
@@ -720,11 +725,12 @@ fun TimelineCanvas(
         val activeIdx = if (draggedItemId == item.id && draggedOffUs != null) {
             KeyframeOps.findClosestIndex(kfList, draggedOffUs, toleranceUs = Long.MAX_VALUE)
         } else {
-            KeyframeOps.findClosestIndex(kfList, tUs - item.startUs, EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US)
+            KeyframeOps.findClosestIndex(kfList, playheadUs - item.startUs, EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US)
         }
 
         for (k in kfList.indices) {
             val kfTimeUs = item.startUs + kfList[k].offsetUs
+            if (kfTimeUs < itemStartUs || kfTimeUs > itemEndUs) continue
             val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
             if (kfX >= -20f && kfX <= canvasWidth + 20f) {
                 val isActive = (k == activeIdx)
@@ -752,6 +758,10 @@ fun TimelineCanvas(
     }
 
     val activeTrimPlayheadUs = remember { mutableLongStateOf(Long.MIN_VALUE) }
+    val liveTrimOverlayId = remember { mutableStateOf<String?>(null) }
+    val liveTrimOverlayStartUs = remember { mutableLongStateOf(0L) }
+    val liveTrimOverlayEndUs = remember { mutableLongStateOf(0L) }
+    val isOverlayTrimPanning = remember { mutableStateOf(false) }
 
     // Asynchronous Filmstrip Thumbnail Cache for PIP Rows (Task T1.4 & Rule R10)
     val pipMediaPaths = remember(overlayItems) {
@@ -1263,7 +1273,7 @@ fun TimelineCanvas(
                         )
                     } else 0L
 
-                    val reportedNaturalUs = if (isTrimCandidate && curClip != null) {
+                    val reportedNaturalUs = if (isTrimCandidate && curClip != null && !curClip.isStill) {
                         val reported = currentGetClipNaturalDurationUs(selectedClipIndex)
                         val resolvedNatural = if (reported > 0L) {
                             clipNaturalDurationCache[curClip.path] = reported
@@ -1279,31 +1289,45 @@ fun TimelineCanvas(
                             initialMap = initialMap,
                             reportedNaturalUs = reportedNaturalUs,
                             clipDurationMs = initialClipDurationMs,
-                            otherClipsDurationUs = otherClipsDurationUs
+                            otherClipsDurationUs = otherClipsDurationUs,
+                            isStill = curClip.isStill
+                        )
+                    } else null
+
+                    val overlayTrimBounds = if (isOverlayTrimCandidate && curOverlayItem != null) {
+                        TimelineTrimMath.resolveOverlayTrimBounds(
+                            items = currentOverlayItems,
+                            itemId = curOverlayItem.id,
+                            totalProjectDurationUs = totalTimelineUsOnDown
                         )
                     } else null
 
                     var currentInUs = initialInUs
                     var currentOutUs = initialOutUs
                     var currentFreezeDurationMs = initialClipDurationMs
+                    var clipTrimOriginX = startTouchX
                     var didStartTrimPreview = false
                     var lastTrimPreviewUs = Long.MIN_VALUE
                     var lastVirtualPlayheadUs = Long.MIN_VALUE
                     var didStartOverlayTrim = false
-                    var lastOverlaySeekUs = Long.MIN_VALUE
+                    var didAbortOverlayTrim = false
+                    var overlayTrimFinishedNormally = false
+                    var overlayTrimOriginX = startTouchX
+                    var lastOverlayViewportUs = Long.MIN_VALUE
                     var currentFingerX = down.position.x
                     var currentFingerY = down.position.y
                     var accumulatedAutoScrollUs = 0L
                     var autoScrollJob: Job? = null
                     val maxScrollSpeedPxPerSec = 300f * density
                     val edgeZonePx = 48f * density
+                    val overlayEdgeZonePx = 36f * density
                     var scrollRemainderUs = 0.0
                     var hasShownDurationToast = false
 
                     fun updateTrim(fingerX: Float) {
                         val bounds = trimBounds ?: return
                         if (pxPerUsAtStart <= 0.0) return
-                        val totalDxPx = fingerX - startTouchX
+                        val totalDxPx = fingerX - clipTrimOriginX
                         val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong()
                         val effectiveDeltaUs = dragDeltaUs + accumulatedAutoScrollUs
 
@@ -1332,8 +1356,8 @@ fun TimelineCanvas(
                                     newClips[selectedClipIndex] = targetClip.copy(
                                         durationMs = currentFreezeDurationMs,
                                         timeMap = TimeMap(
-                                            inUs = initialMap.inUs,
-                                            outUs = initialMap.inUs,
+                                            inUs = currentInUs,
+                                            outUs = currentOutUs,
                                             speedNum = 0,
                                             speedDen = initialMap.speedDen
                                         )
@@ -1369,7 +1393,8 @@ fun TimelineCanvas(
                             currentInUs = currentInUs,
                             currentFreezeDurationMs = currentFreezeDurationMs,
                             isLeftHandle = isLeftHandle,
-                            accumulatedAutoScrollUs = accumulatedAutoScrollUs
+                            accumulatedAutoScrollUs = accumulatedAutoScrollUs,
+                            isStill = curClip?.isStill == true
                         )
 
                         val trimmedEdgeUs = if (isLeftHandle) {
@@ -1409,67 +1434,69 @@ fun TimelineCanvas(
                     }
 
                     fun updateOverlayTrim(fingerX: Float) {
+                        val bounds = overlayTrimBounds ?: return
                         if (pxPerUsAtStart <= 0.0 || curOverlayItem == null) return
-                        val totalDxPx = fingerX - startTouchX
+                        val totalDxPx = fingerX - overlayTrimOriginX
                         val dragDeltaUs = (totalDxPx / pxPerUsAtStart).roundToLong()
                         val effectiveDeltaUs = dragDeltaUs + accumulatedAutoScrollUs
-                        val totalTimelineUs = msToUs(holder.current.totalMs)
 
-                        val rawStartUs: Long
-                        val rawEndUs: Long
-                        if (isOverlayLeftHandle) {
-                            rawStartUs = initialOverlayStartUs + effectiveDeltaUs
-                            rawEndUs = initialOverlayEndUs
-                            if (curOverlayItem.naturalDurationUs > 0L) {
-                                val speedVal = if (curOverlayItem.speed > 0f) curOverlayItem.speed.toDouble() else 1.0
-                                val minAllowedStartUs = initialOverlayStartUs - (curOverlayItem.sourceInUs.toDouble() / speedVal).toLong()
-                                if (rawStartUs < minAllowedStartUs && !hasShownDurationToast) {
+                        val step = TimelineTrimMath.evaluateOverlayTrimDrag(
+                            bounds = bounds,
+                            isLeftHandle = isOverlayLeftHandle,
+                            effectiveTimelineDeltaUs = effectiveDeltaUs
+                        )
+
+                        if (!hasShownDurationToast) {
+                            when {
+                                step.hitMediaStartLimit -> {
                                     hasShownDurationToast = true
                                     currentOnToast("Cannot exceed media start")
                                 }
-                            }
-                        } else {
-                            rawStartUs = initialOverlayStartUs
-                            rawEndUs = initialOverlayEndUs + effectiveDeltaUs
-                            if (curOverlayItem.naturalDurationUs > 0L) {
-                                val speedVal = if (curOverlayItem.speed > 0f) curOverlayItem.speed.toDouble() else 1.0
-                                val remainingMediaUs = (curOverlayItem.naturalDurationUs - curOverlayItem.sourceInUs).coerceAtLeast(0L)
-                                val maxTimelineSpanUs = (remainingMediaUs.toDouble() / speedVal).toLong()
-                                val maxAllowedEndUs = initialOverlayStartUs + maxTimelineSpanUs
-                                if (rawEndUs > maxAllowedEndUs && !hasShownDurationToast) {
+                                step.hitMediaEndLimit -> {
                                     hasShownDurationToast = true
                                     currentOnToast("Cannot exceed media duration")
                                 }
-                            } else if (rawEndUs > totalTimelineUs && !hasShownDurationToast) {
-                                hasShownDurationToast = true
-                                currentOnToast("Cannot exceed video duration")
+                                step.hitProjectEndLimit -> {
+                                    hasShownDurationToast = true
+                                    currentOnToast("Cannot exceed video duration")
+                                }
                             }
                         }
 
-                        val (newStartUs, newEndUs) = com.flowcut.app.engine.clampItemTrimBoundsOnRow(
-                            items = currentOverlayItems,
-                            itemId = curOverlayItem.id,
-                            candidateStartUs = rawStartUs,
-                            candidateEndUs = rawEndUs,
-                            totalProjectDurationUs = totalTimelineUs
-                        )
-
-                        val overlayChanged = newStartUs != currentOverlayStartUs || newEndUs != currentOverlayEndUs
-                        if (overlayChanged) {
-                            currentOverlayStartUs = newStartUs
-                            currentOverlayEndUs = newEndUs
-                            currentOnLiveOverlayTrim(curOverlayItem.id, newStartUs, newEndUs)
+                        val nextViewportUs = if (accumulatedAutoScrollUs != 0L) {
+                            (initialPlayheadUs + accumulatedAutoScrollUs).coerceIn(
+                                0L,
+                                maxOf(0L, msToUs(holder.current.totalMs))
+                            )
+                        } else {
+                            Long.MIN_VALUE
                         }
 
-                        val seekUs = if (isOverlayLeftHandle) newStartUs else newEndUs
-                        if (didStartOverlayTrim && !overlayChanged && seekUs == lastOverlaySeekUs) {
+                        val overlayChanged = step.startUs != currentOverlayStartUs || step.endUs != currentOverlayEndUs
+                        val viewportChanged = nextViewportUs != lastOverlayViewportUs
+                        if (didStartOverlayTrim && !overlayChanged && !viewportChanged) {
                             return
                         }
+
                         didStartOverlayTrim = true
-                        lastOverlaySeekUs = seekUs
-                        if (seekUs != playhead.timeUs) {
-                            controller.seekTo(seekUs)
+                        if (overlayChanged || liveTrimOverlayId.value != curOverlayItem.id) {
+                            currentOverlayStartUs = step.startUs
+                            currentOverlayEndUs = step.endUs
+                            liveTrimOverlayId.value = curOverlayItem.id
+                            liveTrimOverlayStartUs.longValue = step.startUs
+                            liveTrimOverlayEndUs.longValue = step.endUs
+                            if (overlayChanged) {
+                                currentOnLiveOverlayTrim(curOverlayItem.id, step.startUs, step.endUs)
+                            }
                         }
+
+                        if (viewportChanged) {
+                            lastOverlayViewportUs = nextViewportUs
+                            activeTrimPlayheadUs.longValue = nextViewportUs
+                            isOverlayTrimPanning.value = (nextViewportUs != Long.MIN_VALUE)
+                        }
+
+                        // Playhead stays completely stationary and independent of overlay trim handles.
                         currentOnWakeFrameDriver()
                     }
 
@@ -1592,6 +1619,14 @@ fun TimelineCanvas(
                                 autoScrollJob?.cancel()
                                 autoScrollJob = null
                                 activeTrimPlayheadUs.longValue = Long.MIN_VALUE
+                                isOverlayTrimPanning.value = false
+                                liveTrimOverlayId.value = null
+                                if (didStartOverlayTrim) {
+                                    didStartOverlayTrim = false
+                                    didAbortOverlayTrim = true
+                                    isTrimming = false
+                                    currentOnCancelOverlayTrim()
+                                }
                                 if (didStartTrimPreview) {
                                     didStartTrimPreview = false
                                     currentOnTrimPreview(-1L)
@@ -1620,16 +1655,29 @@ fun TimelineCanvas(
                                     val dragDist = abs(totalDxPx)
                                     if (!isTrimming && dragDist > dragSlop) {
                                         isTrimming = true
+                                        clipTrimOriginX = TimelineTrimMath.computeSlopCompensatedOriginX(
+                                            startTouchX = startTouchX,
+                                            currentFingerX = change.position.x,
+                                            dragSlopPx = dragSlop
+                                        )
+                                        try {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } catch (_: Throwable) {}
                                     }
                                     if (isTrimming) {
                                         currentFingerX = change.position.x
                                         updateTrim(currentFingerX)
 
                                         val canvasW = size.width.toFloat()
-                                        val inLeftZone = currentFingerX < edgeZonePx
-                                        val inRightZone = currentFingerX > canvasW - edgeZonePx
+                                        val edgeSpeedFactor = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(
+                                            fingerX = currentFingerX,
+                                            startTouchX = startTouchX,
+                                            canvasWidth = canvasW,
+                                            edgeZonePx = edgeZonePx,
+                                            dragSlopPx = dragSlop
+                                        )
 
-                                        if ((inLeftZone || inRightZone) && autoScrollJob == null) {
+                                        if (edgeSpeedFactor != 0f && autoScrollJob == null) {
                                             autoScrollJob = coroutineScope.launch {
                                                 var lastNanos = System.nanoTime()
                                                 while (isActive) {
@@ -1640,11 +1688,13 @@ fun TimelineCanvas(
 
                                                     val w = size.width.toFloat()
                                                     val fX = currentFingerX
-                                                    val speedFactor = when {
-                                                        fX < edgeZonePx -> -((edgeZonePx - fX) / edgeZonePx).coerceIn(0f, 1f)
-                                                        fX > w - edgeZonePx -> ((fX - (w - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
-                                                        else -> 0f
-                                                    }
+                                                    val speedFactor = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(
+                                                        fingerX = fX,
+                                                        startTouchX = startTouchX,
+                                                        canvasWidth = w,
+                                                        edgeZonePx = edgeZonePx,
+                                                        dragSlopPx = dragSlop
+                                                    )
 
                                                     if (speedFactor == 0f) break
 
@@ -1655,7 +1705,7 @@ fun TimelineCanvas(
                                                         scrollRemainderUs = rawDeltaUs - deltaUs
 
                                                         if (deltaUs != 0L && trimBounds != null) {
-                                                            val dragDeltaUs = ((fX - startTouchX) / pxPerUsAtStart).roundToLong()
+                                                            val dragDeltaUs = ((fX - clipTrimOriginX) / pxPerUsAtStart).roundToLong()
                                                             val clampedStepUs = TimelineTrimMath.clampAutoScrollStepUs(
                                                                 initialMap = initialMap,
                                                                 initialClipDurationMs = initialClipDurationMs,
@@ -1675,7 +1725,7 @@ fun TimelineCanvas(
                                                 }
                                                 autoScrollJob = null
                                             }
-                                        } else if (!inLeftZone && !inRightZone) {
+                                        } else if (edgeSpeedFactor == 0f) {
                                             autoScrollJob?.cancel()
                                             autoScrollJob = null
                                         }
@@ -1686,16 +1736,29 @@ fun TimelineCanvas(
                                     val dragDist = abs(totalDxPx)
                                     if (!isTrimming && dragDist > dragSlop) {
                                         isTrimming = true
+                                        overlayTrimOriginX = TimelineTrimMath.computeSlopCompensatedOriginX(
+                                            startTouchX = startTouchX,
+                                            currentFingerX = change.position.x,
+                                            dragSlopPx = dragSlop
+                                        )
+                                        try {
+                                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } catch (_: Throwable) {}
                                     }
                                     if (isTrimming) {
                                         currentFingerX = change.position.x
                                         updateOverlayTrim(currentFingerX)
 
                                         val canvasW = size.width.toFloat()
-                                        val inLeftZone = currentFingerX < edgeZonePx
-                                        val inRightZone = currentFingerX > canvasW - edgeZonePx
+                                        val edgeSpeedFactor = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(
+                                            fingerX = currentFingerX,
+                                            startTouchX = startTouchX,
+                                            canvasWidth = canvasW,
+                                            edgeZonePx = overlayEdgeZonePx,
+                                            dragSlopPx = dragSlop
+                                        )
 
-                                        if ((inLeftZone || inRightZone) && autoScrollJob == null) {
+                                        if (edgeSpeedFactor != 0f && autoScrollJob == null) {
                                             autoScrollJob = coroutineScope.launch {
                                                 var lastNanos = System.nanoTime()
                                                 while (isActive) {
@@ -1706,55 +1769,42 @@ fun TimelineCanvas(
 
                                                     val w = size.width.toFloat()
                                                     val fX = currentFingerX
-                                                    val speedFactor = when {
-                                                        fX < edgeZonePx -> -((edgeZonePx - fX) / edgeZonePx).coerceIn(0f, 1f)
-                                                        fX > w - edgeZonePx -> ((fX - (w - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
-                                                        else -> 0f
-                                                    }
+                                                    val speedFactor = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(
+                                                        fingerX = fX,
+                                                        startTouchX = startTouchX,
+                                                        canvasWidth = w,
+                                                        edgeZonePx = overlayEdgeZonePx,
+                                                        dragSlopPx = dragSlop
+                                                    )
 
                                                     if (speedFactor == 0f) break
 
                                                     val deltaPx = speedFactor * maxScrollSpeedPxPerSec * dtSec
-                                                    if (pxPerUsAtStart > 0.0) {
+                                                    val bounds = overlayTrimBounds
+                                                    if (pxPerUsAtStart > 0.0 && bounds != null) {
                                                         val rawDeltaUs = (deltaPx / pxPerUsAtStart) + scrollRemainderUs
                                                         val deltaUs = rawDeltaUs.roundToLong()
                                                         scrollRemainderUs = rawDeltaUs - deltaUs
 
-                                                        if (deltaUs != 0L && curOverlayItem != null) {
-                                                            val dragDeltaUs = ((fX - startTouchX) / pxPerUsAtStart).roundToLong()
-                                                            val candidateEffectiveUs = dragDeltaUs + accumulatedAutoScrollUs + deltaUs
-                                                            val candStartUs = if (isOverlayLeftHandle) initialOverlayStartUs + candidateEffectiveUs else initialOverlayStartUs
-                                                            val candEndUs = if (isOverlayLeftHandle) initialOverlayEndUs else initialOverlayEndUs + candidateEffectiveUs
-                                                            val totalTimelineUs = msToUs(holder.current.totalMs)
-                                                            val (clampedStart, clampedEnd) = com.flowcut.app.engine.clampItemTrimBoundsOnRow(
-                                                                items = currentOverlayItems,
-                                                                itemId = curOverlayItem.id,
-                                                                candidateStartUs = candStartUs,
-                                                                candidateEndUs = candEndUs,
-                                                                totalProjectDurationUs = totalTimelineUs
+                                                        if (deltaUs != 0L) {
+                                                            val dragDeltaUs = ((fX - overlayTrimOriginX) / pxPerUsAtStart).roundToLong()
+                                                            val clampedStepUs = TimelineTrimMath.clampOverlayAutoScrollStepUs(
+                                                                bounds = bounds,
+                                                                isLeftHandle = isOverlayLeftHandle,
+                                                                dragDeltaUs = dragDeltaUs,
+                                                                accumulatedAutoScrollUs = accumulatedAutoScrollUs,
+                                                                candidateStepDeltaUs = deltaUs
                                                             )
-                                                            if (clampedStart != currentOverlayStartUs || clampedEnd != currentOverlayEndUs) {
-                                                                val actualStepUs = if (isOverlayLeftHandle) {
-                                                                    clampedStart - currentOverlayStartUs
-                                                                } else {
-                                                                    clampedEnd - currentOverlayEndUs
-                                                                }
-                                                                val boundedStepUs = if (deltaUs > 0L) {
-                                                                    actualStepUs.coerceIn(0L, deltaUs)
-                                                                } else {
-                                                                    actualStepUs.coerceIn(deltaUs, 0L)
-                                                                }
-                                                                if (boundedStepUs != 0L) {
-                                                                    accumulatedAutoScrollUs += boundedStepUs
-                                                                    updateOverlayTrim(currentFingerX)
-                                                                }
+                                                            if (clampedStepUs != 0L) {
+                                                                accumulatedAutoScrollUs += clampedStepUs
+                                                                updateOverlayTrim(currentFingerX)
                                                             }
                                                         }
                                                     }
                                                 }
                                                 autoScrollJob = null
                                             }
-                                        } else if (!inLeftZone && !inRightZone) {
+                                        } else if (edgeSpeedFactor == 0f) {
                                             autoScrollJob?.cancel()
                                             autoScrollJob = null
                                         }
@@ -1960,6 +2010,7 @@ fun TimelineCanvas(
                                     }
                                 }
                             } else {
+                                overlayTrimFinishedNormally = true
                                 lastPointerUpUptimeMs = event.changes.firstOrNull()?.uptimeMillis ?: lastUptimeMillis
                                 break
                             }
@@ -1968,9 +2019,15 @@ fun TimelineCanvas(
                         longPressJob?.cancel()
                         autoScrollJob?.cancel()
                         activeTrimPlayheadUs.longValue = Long.MIN_VALUE
+                        isOverlayTrimPanning.value = false
+                        liveTrimOverlayId.value = null
                         draggedOverlayId.value = null
                         draggedKeyframeItemId.value = null
                         draggedKeyframeOffsetUs.value = null
+                        if (didStartOverlayTrim && !overlayTrimFinishedNormally && !didAbortOverlayTrim) {
+                            didStartOverlayTrim = false
+                            currentOnCancelOverlayTrim()
+                        }
                         if (didStartTrimPreview) {
                             didStartTrimPreview = false
                             currentOnTrimPreview(-1L)
@@ -2007,7 +2064,7 @@ fun TimelineCanvas(
                         }
                         currentOnCommitTrim(selectedClipIndex, currentInUs, currentOutUs, finalDurMs)
                         currentOnWakeFrameDriver()
-                    } else if (isOverlayTrimCandidate && isTrimming && curOverlayItem != null) {
+                    } else if (isOverlayTrimCandidate && isTrimming && !didAbortOverlayTrim && curOverlayItem != null) {
                         currentOnCommitOverlayTrim(curOverlayItem.id, currentOverlayStartUs, currentOverlayEndUs)
                         currentOnWakeFrameDriver()
                     } else if (isDragging) {
@@ -2075,8 +2132,13 @@ fun TimelineCanvas(
         val thumbTick = thumbDrawTick.longValue
         val snapshot = holder.current
 
+        val actualPlayheadUs = playhead.timeUs
         val activeTrimUs = activeTrimPlayheadUs.longValue
-        val tUs = if (activeTrimUs != Long.MIN_VALUE) activeTrimUs else playhead.timeUs
+        val tUs = if (activeTrimUs != Long.MIN_VALUE) activeTrimUs else actualPlayheadUs
+        val activeTrimOvlId = liveTrimOverlayId.value
+        val activeTrimOvlStartUs = liveTrimOverlayStartUs.longValue
+        val activeTrimOvlEndUs = liveTrimOverlayEndUs.longValue
+        val isOvlTrimPanning = isOverlayTrimPanning.value
 
         if (viewportWidthRef[0] != size.width) {
             viewportWidthRef[0] = size.width
@@ -2233,8 +2295,10 @@ fun TimelineCanvas(
                 item.type != LayerType.FILTER && item.type != LayerType.EFFECT &&
                 item.type != LayerType.MOSAIC) continue
 
-            val startX = zoomState.timeUsToX(item.startUs, offsetPx, halfWidthInt, pxPerUs)
-            val endX = zoomState.timeUsToX(item.endUs, offsetPx, halfWidthInt, pxPerUs)
+            val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
+            val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+            val startX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
+            val endX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
 
             val pinColor = when (item.type) {
                 LayerType.TEXT -> colorTextWarmOrange
@@ -2460,8 +2524,10 @@ fun TimelineCanvas(
         if (isRowBOpen && selectedOverlayId != null) {
             val selItem = overlayItems.firstOrNull { it.id == selectedOverlayId }
             if (selItem != null) {
-                val startX = zoomState.timeUsToX(selItem.startUs, offsetPx, halfWidthInt, pxPerUs)
-                val endX = zoomState.timeUsToX(selItem.endUs, offsetPx, halfWidthInt, pxPerUs)
+                val selStartUs = if (selItem.id == activeTrimOvlId) activeTrimOvlStartUs else selItem.startUs
+                val selEndUs = if (selItem.id == activeTrimOvlId) activeTrimOvlEndUs else selItem.endUs
+                val startX = zoomState.timeUsToX(selStartUs, offsetPx, halfWidthInt, pxPerUs)
+                val endX = zoomState.timeUsToX(selEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val barW = endX - startX
 
                 if (barW > 0f && (endX + handleWidthPx) >= -50f && (startX - handleWidthPx) <= size.width + 50f) {
@@ -2558,7 +2624,7 @@ fun TimelineCanvas(
                     drawPath(path = rowBRightChevronPath, color = currentWhite, style = rowBChevronStroke)
 
                     // 4. Compact dark-brown/charcoal rounded pill (Color(0xCC3E2723), 3.dp radius) at top-right (endX - badgeWidth - 4.dp)
-                    val durStr = durationBadgeCache.get(selItem.durationUs)
+                    val durStr = durationBadgeCache.get((selEndUs - selStartUs).coerceAtLeast(0L))
                     val badgeW = 40f * density
                     val badgeH = 15f * density
                     val badgeLeft = endX - badgeW - (5f * density)
@@ -2608,7 +2674,10 @@ fun TimelineCanvas(
                         halfWidthInt = halfWidthInt,
                         pxPerUs = pxPerUs,
                         tUs = tUs,
-                        canvasWidth = size.width
+                        canvasWidth = size.width,
+                        itemStartUs = selStartUs,
+                        itemEndUs = selEndUs,
+                        playheadUs = actualPlayheadUs
                     )
                 }
             }
@@ -3092,6 +3161,8 @@ fun TimelineCanvas(
             var selPipItem: OverlayItem? = null
             var selPipSX = 0f
             var selPipEX = 0f
+            var selPipStartUs = 0L
+            var selPipEndUs = 0L
             var selPipLaneTop = rowDTop
             val draggedId = draggedOverlayId.value
 
@@ -3103,8 +3174,10 @@ fun TimelineCanvas(
                 val laneTop = rowDTop + (lane * lowerRowStepPx)
                 val laneBottom = laneTop + lowerRowHeightPx
 
-                val sX = zoomState.timeUsToX(item.startUs, offsetPx, halfWidthInt, pxPerUs)
-                val eX = zoomState.timeUsToX(item.endUs, offsetPx, halfWidthInt, pxPerUs)
+                val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
+                val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+                val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
+                val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val itemW = eX - sX
                 if (itemW <= 0f || eX < -handleWidthPx || sX > size.width + handleWidthPx) continue
 
@@ -3113,6 +3186,8 @@ fun TimelineCanvas(
                     selPipItem = item
                     selPipSX = sX
                     selPipEX = eX
+                    selPipStartUs = itemStartUs
+                    selPipEndUs = itemEndUs
                     selPipLaneTop = laneTop
                 }
 
@@ -3233,7 +3308,7 @@ fun TimelineCanvas(
                 }
 
                 // Duration badge on right
-                val durBadgeStr = durationBadgeCache.get(selPipItem.durationUs)
+                val durBadgeStr = durationBadgeCache.get((selPipEndUs - selPipStartUs).coerceAtLeast(0L))
                 val badgeW = 42f * density
                 val badgeH = 15f * density
                 val badgeLeft = eX - badgeW - (6f * density)
@@ -3307,7 +3382,10 @@ fun TimelineCanvas(
                     halfWidthInt = halfWidthInt,
                     pxPerUs = pxPerUs,
                     tUs = tUs,
-                    canvasWidth = size.width
+                    canvasWidth = size.width,
+                    itemStartUs = selPipStartUs,
+                    itemEndUs = selPipEndUs,
+                    playheadUs = actualPlayheadUs
                 )
             }
         } else if (isAudioExpanded) {
@@ -3316,6 +3394,8 @@ fun TimelineCanvas(
             var selAudioItem: OverlayItem? = null
             var selAudioSX = 0f
             var selAudioEX = 0f
+            var selAudioStartUs = 0L
+            var selAudioEndUs = 0L
             var selAudioLaneTop = audioRowsTop
             val draggedId = draggedOverlayId.value
 
@@ -3327,8 +3407,10 @@ fun TimelineCanvas(
                 val laneTop = audioRowsTop + (lane * lowerRowStepPx)
                 val laneBottom = laneTop + lowerRowHeightPx
 
-                val sX = zoomState.timeUsToX(item.startUs, offsetPx, halfWidthInt, pxPerUs)
-                val eX = zoomState.timeUsToX(item.endUs, offsetPx, halfWidthInt, pxPerUs)
+                val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
+                val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+                val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
+                val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val itemW = eX - sX
                 if (itemW <= 0f || eX < -handleWidthPx || sX > size.width + handleWidthPx) continue
 
@@ -3337,6 +3419,8 @@ fun TimelineCanvas(
                     selAudioItem = item
                     selAudioSX = sX
                     selAudioEX = eX
+                    selAudioStartUs = itemStartUs
+                    selAudioEndUs = itemEndUs
                     selAudioLaneTop = laneTop
                 }
 
@@ -3365,7 +3449,7 @@ fun TimelineCanvas(
                 drawPath(path = audioCardPath, color = cardBgColor)
 
                 // Diagonal fade curve / shading if fadeInUs > 0 or fadeOutUs > 0
-                val durUs = (item.endUs - item.startUs).coerceAtLeast(1L)
+                val durUs = (itemEndUs - itemStartUs).coerceAtLeast(1L)
                 if (item.fadeInUs > 0L) {
                     val fadeRatio = (item.fadeInUs.toFloat() / durUs).coerceIn(0f, 0.5f)
                     val fadeWidthPx = itemW * fadeRatio
@@ -3470,7 +3554,7 @@ fun TimelineCanvas(
                 rightChevronPath.lineTo(rightCenterX - chevronHalfWPx, centerY + chevronHalfHPx)
                 drawPath(path = rightChevronPath, color = chevronColor, style = chevronStroke)
 
-                val durBadgeStr = durationBadgeCache.get(selAudioItem.durationUs)
+                val durBadgeStr = durationBadgeCache.get((selAudioEndUs - selAudioStartUs).coerceAtLeast(0L))
                 val badgeW = 42f * density
                 val badgeH = 15f * density
                 val badgeLeft = eX - badgeW - (6f * density)
@@ -3501,8 +3585,10 @@ fun TimelineCanvas(
                     val item = overlayItems[itemIdx]
                     if (item.type != LayerType.VIDEO && item.type != LayerType.IMAGE) continue
                     if (item.laneIndex.coerceIn(0, 3) != lane) continue
-                    val sX = zoomState.timeUsToX(item.startUs, offsetPx, halfWidthInt, pxPerUs)
-                    val eX = zoomState.timeUsToX(item.endUs, offsetPx, halfWidthInt, pxPerUs)
+                    val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
+                    val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+                    val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
+                    val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                     if (eX > sX && eX >= -50f && sX <= size.width + 50f) {
                         buildClipCornerPath(
                             path = pipThinLinePath,
@@ -3566,8 +3652,10 @@ fun TimelineCanvas(
                         for (itemIdx in overlayItems.indices) {
                             val aItem = overlayItems[itemIdx]
                             if (aItem.type != LayerType.AUDIO) continue
-                            val aSX = zoomState.timeUsToX(aItem.startUs, offsetPx, halfWidthInt, pxPerUs)
-                            val aEX = zoomState.timeUsToX(aItem.endUs, offsetPx, halfWidthInt, pxPerUs)
+                            val aStartUs = if (aItem.id == activeTrimOvlId) activeTrimOvlStartUs else aItem.startUs
+                            val aEndUs = if (aItem.id == activeTrimOvlId) activeTrimOvlEndUs else aItem.endUs
+                            val aSX = zoomState.timeUsToX(aStartUs, offsetPx, halfWidthInt, pxPerUs)
+                            val aEX = zoomState.timeUsToX(aEndUs, offsetPx, halfWidthInt, pxPerUs)
                             val itemBarStart = maxOf(aSX, soundBarLeft)
                             val itemBarEnd = minOf(aEX, soundBarRight)
                             val visStart = maxOf(itemBarStart, -tickStepPx)
@@ -3585,7 +3673,7 @@ fun TimelineCanvas(
                                     val tickH: Float
                                     if (wave != null && wave.peaks.isNotEmpty()) {
                                         val tickTimelineUs = zoomState.xToTimeUs(tickX, offsetPx, halfWidthInt, pxPerUs)
-                                        val localUs = (tickTimelineUs - aItem.startUs).coerceAtLeast(0L)
+                                        val localUs = (tickTimelineUs - aStartUs).coerceAtLeast(0L)
                                         val speedVal = if (aItem.speed > 0f) aItem.speed.toDouble() else 1.0
                                         val sourceUs = aItem.sourceInUs + (localUs.toDouble() * speedVal).toLong()
                                         val pIdx = ((sourceUs * wave.samplesPerSec) / 1_000_000L).toInt().coerceIn(0, wave.peaks.lastIndex)
@@ -3674,14 +3762,21 @@ fun TimelineCanvas(
         addPlusPath.lineTo(plusCenterX, plusCenterY + plusHalfSize)
         drawPath(path = addPlusPath, color = whiteColor, style = addPlusStroke)
 
-        // Center Fixed Playhead Line (Rule R2: Always at size.width / 2)
-        drawLine(
-            color = playheadColor,
-            start = Offset(halfWidthPx, rulerHeightPx),
-            end = Offset(halfWidthPx, size.height - 4f * density),
-            strokeWidth = playheadStrokeWidth,
-            cap = StrokeCap.Round
-        )
+        // Playhead Line (stationary at actualPlayheadUs even if overlay trim edge-pans the viewport)
+        val playheadLineX = if (isOvlTrimPanning) {
+            zoomState.timeUsToX(actualPlayheadUs, offsetPx, halfWidthInt, pxPerUs)
+        } else {
+            halfWidthPx
+        }
+        if (playheadLineX in -4f..(size.width + 4f)) {
+            drawLine(
+                color = playheadColor,
+                start = Offset(playheadLineX, rulerHeightPx),
+                end = Offset(playheadLineX, size.height - 4f * density),
+                strokeWidth = playheadStrokeWidth,
+                cap = StrokeCap.Round
+            )
+        }
     }
 }
 

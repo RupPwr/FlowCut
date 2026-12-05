@@ -18,7 +18,8 @@ data class GlobalTrimClipInput(
     val clipStartUs: Long,
     val clipEndUs: Long,
     val currentMap: TimeMap,
-    val durationMs: Long
+    val durationMs: Long,
+    val isStill: Boolean = false
 )
 
 data class GlobalTrimClipPlan(
@@ -55,6 +56,7 @@ data class FilmstripSlot(
 object TrimLogic {
 
     const val FREEZE_MAX_DURATION_US: Long = 30_000_000L
+    const val STILL_TRIM_SHEET_BASE_MAX_US: Long = 60_000_000L
 
     /**
      * Calculates updated in/out points clamped to valid source range, minimum duration,
@@ -126,8 +128,12 @@ object TrimLogic {
     fun resolveClipMaxSourceUs(
         initialMap: TimeMap?,
         reportedNaturalUs: Long,
-        clipDurationMs: Long
+        clipDurationMs: Long,
+        isStill: Boolean = false
     ): Long {
+        if (isStill) {
+            return maxOf(STILL_TRIM_SHEET_BASE_MAX_US, msToUs(clipDurationMs))
+        }
         if (initialMap?.speedNum == 0) {
             return maxOf(FREEZE_MAX_DURATION_US, msToUs(clipDurationMs))
         }
@@ -282,14 +288,20 @@ object TrimLogic {
         val speedDen = oldMap.speedDen
         val remainingTimelineUs = (trimEndTimelineUs - trimStartTimelineUs).coerceAtLeast(0L)
 
-        if (speedNum == 0) {
+        if (speedNum == 0 || input.isStill) {
+            val anchorInUs = if (input.isStill) 0L else oldMap.inUs
+            val maxCapMs = if (input.isStill) {
+                maxOf(input.durationMs, usToMs(remainingTimelineUs)).coerceAtLeast(minDurMs)
+            } else {
+                maxFreezeMs
+            }
             return GlobalTrimClipPlan(
                 originalIndex = input.originalIndex,
-                newInUs = oldMap.inUs,
-                newOutUs = oldMap.inUs,
+                newInUs = anchorInUs,
+                newOutUs = anchorInUs,
                 speedNum = 0,
                 speedDen = speedDen,
-                newDurationMs = usToMs(remainingTimelineUs).coerceIn(minDurMs, maxFreezeMs)
+                newDurationMs = usToMs(remainingTimelineUs).coerceIn(minDurMs, maxCapMs)
             )
         }
 

@@ -16,7 +16,8 @@ data class Clip(
     val rotation: Int,
     val frameRate: Int = 30,
     val timeMap: TimeMap? = null,
-    val renderParams: ClipRenderParams = ClipRenderParams.DEFAULT
+    val renderParams: ClipRenderParams = ClipRenderParams.DEFAULT,
+    val isStill: Boolean = false
 ) {
     val displayWidth: Int
         get() = if (rotation == 90 || rotation == 270) height else width
@@ -25,5 +26,9 @@ data class Clip(
         get() = if (rotation == 90 || rotation == 270) width else height
 }
 
-fun Clip.map(): TimeMap = timeMap ?: TimeMap(0L, msToUs(durationMs))
+fun Clip.map(): TimeMap = timeMap ?: if (isStill) {
+    TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+} else {
+    TimeMap(0L, msToUs(durationMs))
+}
 

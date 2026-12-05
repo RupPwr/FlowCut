@@ -107,7 +107,8 @@ fun SpeedSheetUi(
     val initialClipDurationMs = legacyClip?.durationMs ?: coreClip?.durationMs ?: 0L
 
     val initialMap = remember(clipId, initialTimeMaps) { initialTimeMaps[clipId] }
-    val isFreezeClip = remember(clipId, initialMap) { SpeedLogic.isFreezeTimeMap(initialMap) }
+    val isStillClip = legacyClip?.isStill == true || coreClip?.isStill == true
+    val isFreezeClip = remember(clipId, initialMap, isStillClip) { isStillClip || SpeedLogic.isFreezeTimeMap(initialMap) }
     val sourceSpanUs = remember(clipId, initialMap) {
         val m = initialMap
         if (m != null && m.outUs > m.inUs) {
@@ -194,7 +195,11 @@ fun SpeedSheetUi(
                         Text(text = "Speed", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         Surface(shape = RoundedCornerShape(6.dp), color = colors.accent.copy(alpha = 0.15f)) {
                             Text(
-                                text = if (isFreezeClip) "Freeze" else "${TimeFormatters.formatSpeed(currentSpeed)}x",
+                                text = when {
+                                    isStillClip -> "Still"
+                                    isFreezeClip -> "Freeze"
+                                    else -> "${TimeFormatters.formatSpeed(currentSpeed)}x"
+                                },
                                 color = colors.accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
@@ -260,7 +265,11 @@ fun SpeedSheetUi(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Freeze frame clip duration is fixed. Select a normal video clip or tap All to adjust other clips.",
+                            text = if (isStillClip) {
+                                "Still photo and color clips use trim handles to adjust duration. Tap All to adjust video clips."
+                            } else {
+                                "Freeze frame clip duration is fixed. Select a normal video clip or tap All to adjust other clips."
+                            },
                             color = colors.textSecondary,
                             fontSize = 12.sp
                         )

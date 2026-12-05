@@ -346,8 +346,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private var trimAnchorItemId: String? = null
     private var trimAnchorStartUs: Long = 0L
+    private var trimAnchorEndUs: Long = 0L
     private var trimAnchorSourceInUs: Long = 0L
     private var trimAnchorKeyframes: List<OverlayKeyframe> = emptyList()
+    private var lastLiveTrimStartUs: Long = Long.MIN_VALUE
+    private var lastLiveTrimEndUs: Long = Long.MIN_VALUE
 
     private var keyframeMoveAnchorItemId: String? = null
     private var keyframeMoveAnchorList: List<OverlayKeyframe> = emptyList()
@@ -356,6 +359,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private fun clearOverlayDragAnchors() {
         trimAnchorItemId = null
         trimAnchorKeyframes = emptyList()
+        lastLiveTrimStartUs = Long.MIN_VALUE
+        lastLiveTrimEndUs = Long.MIN_VALUE
         keyframeMoveAnchorItemId = null
         keyframeMoveAnchorList = emptyList()
         keyframeMoveAnchorIndex = -1
@@ -2751,42 +2756,91 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return newTransform
     }
 
-    fun liveOverlayTrim(itemId: String, newStartUs: Long, newEndUs: Long) {
+    /**
+     * Lightweight, zero-recomposition live overlay trim update during active handle dragging.
+     * Avoids mutating Compose SnapshotStateList `_layerItems` and skips audio mixer rebuilds
+     * until commit, updating PreviewRenderer only when the trimmed edge can affect the frame
+     * at [currentPlayheadUs]. Returns true iff PreviewRenderer needs to render a new frame.
+     */
+    fun liveOverlayTrim(
+        itemId: String,
+        newStartUs: Long,
+        newEndUs: Long,
+        currentPlayheadUs: Long = Long.MIN_VALUE
+    ): Boolean {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
-        if (idx < 0) return
+        if (idx < 0) return false
         val item = _layerItems[idx]
         captureOverlayUndoIfNeeded()
         if (trimAnchorItemId != itemId) {
             trimAnchorItemId = itemId
             trimAnchorStartUs = item.startUs
+            trimAnchorEndUs = item.endUs
             trimAnchorSourceInUs = item.sourceInUs
             trimAnchorKeyframes = item.keyframes
+            lastLiveTrimStartUs = item.startUs
+            lastLiveTrimEndUs = item.endUs
         }
-        val totalDurationUs = getProjectTotalDurationUs()
-        val (clampedStartUs, clampedEndUs) = clampItemTrimBoundsOnRow(
-            items = _layerItems,
-            itemId = itemId,
-            candidateStartUs = newStartUs,
-            candidateEndUs = newEndUs,
-            totalProjectDurationUs = totalDurationUs
-        )
-        val newDurUs = clampedEndUs - clampedStartUs
-        if (newDurUs < OverlayItem.MIN_DURATION_US) return
-        val deltaFromAnchor = clampedStartUs - trimAnchorStartUs
-        val newSourceInUs = if (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) {
+
+        val prevStartUs = lastLiveTrimStartUs
+        val prevEndUs = lastLiveTrimEndUs
+        if (newStartUs == prevStartUs && newEndUs == prevEndUs) return false
+        val newDurUs = newEndUs - newStartUs
+        if (newDurUs <= 0L) return false
+
+        lastLiveTrimStartUs = newStartUs
+        lastLiveTrimEndUs = newEndUs
+
+        // Audio layers have no visual representation in PreviewRenderer; commit handles audio sync once.
+        if (item.type == LayerType.AUDIO) {
+            return false
+        }
+
+        // Only recompile PreviewRenderer's layer plan when the trimmed item affects the stationary playhead frame.
+        val needsPreviewUpdate = if (currentPlayheadUs == Long.MIN_VALUE) {
+            true
+        } else {
+            val wasVisible = currentPlayheadUs in prevStartUs..prevEndUs
+            val isVisible = currentPlayheadUs in newStartUs..newEndUs
+            (wasVisible != isVisible) ||
+                (isVisible && (item.type == LayerType.VIDEO || trimAnchorKeyframes.isNotEmpty()))
+        }
+        if (!needsPreviewUpdate) return false
+
+        val deltaFromAnchor = newStartUs - trimAnchorStartUs
+        val newSourceInUs = if (item.type == LayerType.VIDEO) {
             (trimAnchorSourceInUs + kotlin.math.round(deltaFromAnchor.toDouble() * item.speed.toDouble()).toLong()).coerceAtLeast(0L)
-        } else item.sourceInUs
+        } else {
+            item.sourceInUs
+        }
         val newKeyframes = shiftKeyframesForTrim(trimAnchorKeyframes, deltaFromAnchor, newDurUs)
         val maxFade = (newDurUs / 2L).coerceAtLeast(0L)
-        _layerItems[idx] = item.copy(
-            startUs = clampedStartUs,
-            endUs = clampedEndUs,
+        val previewItem = item.copy(
+            startUs = newStartUs,
+            endUs = newEndUs,
             sourceInUs = newSourceInUs,
             keyframes = newKeyframes,
             fadeInUs = item.fadeInUs.coerceIn(0L, maxFade),
             fadeOutUs = item.fadeOutUs.coerceIn(0L, maxFade)
         )
-        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = false)
+        val previewItems = ArrayList<OverlayItem>(_layerItems.size)
+        for (i in _layerItems.indices) {
+            previewItems.add(if (i == idx) previewItem else _layerItems[i])
+        }
+        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
+        return true
+    }
+
+    fun cancelLiveOverlayTrim() {
+        val hadActiveTrim = trimAnchorItemId != null
+        trimAnchorItemId = null
+        trimAnchorKeyframes = emptyList()
+        lastLiveTrimStartUs = Long.MIN_VALUE
+        lastLiveTrimEndUs = Long.MIN_VALUE
+        pendingOverlayUndoSnapshot = null
+        if (hadActiveTrim) {
+            PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(_layerItems.toList()))
+        }
     }
 
     fun commitOverlayTrim(itemId: String, newStartUs: Long, newEndUs: Long) {
@@ -2794,23 +2848,41 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (idx < 0) {
             trimAnchorItemId = null
             trimAnchorKeyframes = emptyList()
+            lastLiveTrimStartUs = Long.MIN_VALUE
+            lastLiveTrimEndUs = Long.MIN_VALUE
             pendingOverlayUndoSnapshot = null
             return
         }
         val item = _layerItems[idx]
         val totalDurationUs = getProjectTotalDurationUs()
-        val (clampedStartUs, clampedEndUs) = clampItemTrimBoundsOnRow(
+        val bounds = com.flowcut.app.ui.timeline.TimelineTrimMath.resolveOverlayTrimBounds(
             items = _layerItems,
             itemId = itemId,
-            candidateStartUs = newStartUs,
-            candidateEndUs = newEndUs,
             totalProjectDurationUs = totalDurationUs
         )
+        val clampedStartUs: Long
+        val clampedEndUs: Long
+        if (bounds != null) {
+            clampedStartUs = newStartUs.coerceIn(bounds.minAllowedStartUs, bounds.maxAllowedStartUs)
+            clampedEndUs = newEndUs.coerceIn(
+                (clampedStartUs + bounds.minDurationUs).coerceAtMost(bounds.maxAllowedEndUs),
+                bounds.maxAllowedEndUs
+            )
+        } else {
+            val pair = clampItemTrimBoundsOnRow(
+                items = _layerItems,
+                itemId = itemId,
+                candidateStartUs = newStartUs,
+                candidateEndUs = newEndUs,
+                totalProjectDurationUs = totalDurationUs
+            )
+            clampedStartUs = pair.first
+            clampedEndUs = pair.second
+        }
         val newDurUs = clampedEndUs - clampedStartUs
-        if (newDurUs < OverlayItem.MIN_DURATION_US) {
-            trimAnchorItemId = null
-            trimAnchorKeyframes = emptyList()
-            pendingOverlayUndoSnapshot = null
+        val minAllowedDurUs = bounds?.minDurationUs ?: OverlayItem.MIN_DURATION_US
+        if (newDurUs < minAllowedDurUs) {
+            cancelLiveOverlayTrim()
             return
         }
 
@@ -2820,6 +2892,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val baseKeyframes = if (hasAnchor) trimAnchorKeyframes else item.keyframes
         trimAnchorItemId = null
         trimAnchorKeyframes = emptyList()
+        lastLiveTrimStartUs = Long.MIN_VALUE
+        lastLiveTrimEndUs = Long.MIN_VALUE
+
+        // If user dragged back to exact original bounds, skip creating a no-op undo entry
+        if (clampedStartUs == item.startUs && clampedEndUs == item.endUs) {
+            pendingOverlayUndoSnapshot = null
+            syncLayerPlan(audioChanged = false, scheduleSave = false)
+            return
+        }
 
         pushOverlayUndoFromPendingOrNow()
         val topZ = getTopZIndex()
@@ -3569,6 +3650,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun getClipNaturalDurationUs(clipIndex: Int): Long {
         val clip = _uiState.value.project.clips.getOrNull(clipIndex) ?: return 0L
+        if (clip.isStill) return msToUs(clip.durationMs)
         clipNaturalDurations[clip.id]?.let { return it }
         pathNaturalDurationsCache[clip.path]?.let { cached ->
             clipNaturalDurations[clip.id] = cached
@@ -3580,7 +3662,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun hydrateClipNaturalDurationAsync(clip: Clip) {
-        if (clip.path.isBlank()) return
+        if (clip.isStill || clip.path.isBlank()) return
         if (!hydratingDurationPaths.add(clip.path)) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -3599,7 +3681,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (clips.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             for (clip in clips) {
-                if (clip.path.isBlank()) continue
+                if (clip.isStill || clip.path.isBlank()) continue
                 val cached = pathNaturalDurationsCache[clip.path]
                 if (cached != null && cached > 0L) {
                     clipNaturalDurations[clip.id] = cached
@@ -3673,22 +3755,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         if (clipIndex !in currentProject.clips.indices) return
         val oldClip = currentProject.clips[clipIndex]
-        val oldMap = clipTimeMaps[oldClip.id] ?: TimeMap(0L, msToUs(oldClip.durationMs))
+        val isStill = oldClip.isStill
+        val oldMap = clipTimeMaps[oldClip.id] ?: if (isStill) {
+            TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+        } else {
+            TimeMap(0L, msToUs(oldClip.durationMs))
+        }
         val speedNum = oldMap.speedNum
         val speedDen = oldMap.speedDen
+        val isSingleFrameClip = isStill || (speedNum == 0)
+        val anchorInUs = if (isStill) 0L else oldMap.inUs
 
         val safeInUs = newInUs.coerceAtLeast(0L)
         val safeOutUs = maxOf(safeInUs, newOutUs)
 
         val otherClipsDurUs = msToUs(currentProject.clips.filterIndexed { idx, _ -> idx != clipIndex }.sumOf { it.durationMs })
-        val proposedTimelineDurUs = if (speedNum == 0) {
-            // Freeze clip (speedNum == 0): inUs == outUs == freezeSourceUs.
-            // Allow changing timeline durationMs freely between 200ms and 30,000ms.
+        val proposedTimelineDurUs = if (isSingleFrameClip) {
+            // Single-frame clip (Photo/Color still or Freeze): inUs == outUs == anchorInUs.
+            // Still clips extend freely up to the 15-minute timeline cap; Freeze clips cap at 30s.
             val dur = targetDurationMs ?: run {
                 val diffUs = kotlin.math.abs(newOutUs - newInUs)
                 if (diffUs > 0L) usToMs(diffUs) else oldClip.durationMs
             }
-            msToUs(dur.coerceIn(200L, 30_000L))
+            val maxSingleFrameMs = if (isStill) usToMs(MAX_TIMELINE_DURATION_US) else 30_000L
+            msToUs(dur.coerceIn(200L, maxSingleFrameMs))
         } else {
             com.flowcut.app.features.trim.TrimLogic.timelineDurationUsForRange(
                 inUs = safeInUs,
@@ -3710,8 +3800,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             effectiveTimelineDurUs = remainingUs
             newDurationMs = usToMs(remainingUs)
-            if (speedNum == 0) {
-                finalMap = TimeMap(oldMap.inUs, oldMap.inUs, 0, speedDen)
+            if (isSingleFrameClip) {
+                finalMap = TimeMap(anchorInUs, anchorInUs, 0, speedDen)
             } else {
                 val allowedMediaDeltaUs = (remainingUs * speedNum.toLong()) / speedDen.toLong()
                 val adjustedOutUs = safeInUs + allowedMediaDeltaUs
@@ -3722,8 +3812,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             effectiveTimelineDurUs = proposedTimelineDurUs
             newDurationMs = usToMs(effectiveTimelineDurUs)
             if (newDurationMs < 200L) return
-            finalMap = if (speedNum == 0) {
-                TimeMap(oldMap.inUs, oldMap.inUs, 0, speedDen)
+            finalMap = if (isSingleFrameClip) {
+                TimeMap(anchorInUs, anchorInUs, 0, speedDen)
             } else {
                 TimeMap(safeInUs, safeOutUs, speedNum, speedDen)
             }
@@ -3761,13 +3851,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val clipInputs = List(n) { i ->
             val clip = currentProject.clips[i]
-            val oldMap = clipTimeMaps[clip.id] ?: TimeMap(0L, msToUs(clip.durationMs))
+            val oldMap = clipTimeMaps[clip.id] ?: if (clip.isStill) {
+                TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+            } else {
+                TimeMap(0L, msToUs(clip.durationMs))
+            }
             com.flowcut.app.features.trim.GlobalTrimClipInput(
                 originalIndex = i,
                 clipStartUs = msToUs(mainIndex.startMs[i]),
                 clipEndUs = msToUs(mainIndex.endMs[i]),
                 currentMap = oldMap,
-                durationMs = clip.durationMs
+                durationMs = clip.durationMs,
+                isStill = clip.isStill
             )
         }
 
@@ -4092,7 +4187,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         // 3. Frame-Accurate TimeMap Split & Natural Duration Preservation (instant in-memory op)
         val oldClip = currentProject.clips[targetK]
-        val oldMap = clipTimeMaps[oldClip.id] ?: TimeMap(0L, msToUs(oldClip.durationMs))
+        val oldMap = clipTimeMaps[oldClip.id] ?: if (oldClip.isStill) {
+            TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+        } else {
+            TimeMap(0L, msToUs(oldClip.durationMs))
+        }
 
         val leftDurMs = usToMs(localCutUs)
         val alignedLocalCutUs = msToUs(leftDurMs)
@@ -4145,7 +4244,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
 
         // Register natural duration and timeMaps for both halves
-        val naturalDur = clipNaturalDurations[oldClip.id] ?: getMediaFileDurationUs(oldClip)
+        val naturalDur = if (oldClip.isStill) {
+            msToUs(oldClip.durationMs)
+        } else {
+            clipNaturalDurations[oldClip.id] ?: getMediaFileDurationUs(oldClip)
+        }
         clipNaturalDurations[oldClip.id] = naturalDur
         clipNaturalDurations[rightClipId] = naturalDur
         clipTimeMaps[oldClip.id] = leftMap
@@ -4174,7 +4277,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val currentTotalUs = msToUs(currentProject.clips.sumOf { it.durationMs })
         val oldClipDurUs = msToUs(oldClip.durationMs)
-        val oldMap = clipTimeMaps[oldClip.id] ?: TimeMap(0L, msToUs(oldClip.durationMs))
+        val oldMap = clipTimeMaps[oldClip.id] ?: if (oldClip.isStill) {
+            TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+        } else {
+            TimeMap(0L, msToUs(oldClip.durationMs))
+        }
 
         val newClip: Clip
         val newMap: TimeMap
@@ -4188,11 +4295,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val clampedDurMs = usToMs(remainingUs)
             val newId = java.util.UUID.randomUUID().toString()
             newClip = oldClip.copy(id = newId, durationMs = clampedDurMs)
-            val speedFactor = if (oldMap.speedDen > 0 && oldMap.speedNum > 0) {
-                oldMap.speedNum.toDouble() / oldMap.speedDen.toDouble()
-            } else 1.0
-            val mediaDeltaUs = (remainingUs.toDouble() * speedFactor).toLong()
-            newMap = TimeMap(oldMap.inUs, (oldMap.inUs + mediaDeltaUs).coerceAtMost(oldMap.outUs), oldMap.speedNum, oldMap.speedDen)
+            newMap = if (oldClip.isStill || oldMap.speedNum == 0) {
+                oldMap
+            } else {
+                val speedFactor = if (oldMap.speedDen > 0 && oldMap.speedNum > 0) {
+                    oldMap.speedNum.toDouble() / oldMap.speedDen.toDouble()
+                } else 1.0
+                val mediaDeltaUs = (remainingUs.toDouble() * speedFactor).toLong()
+                TimeMap(oldMap.inUs, (oldMap.inUs + mediaDeltaUs).coerceAtMost(oldMap.outUs), oldMap.speedNum, oldMap.speedDen)
+            }
             showToast("Maximum timeline duration is 15 minutes")
         } else {
             val newId = java.util.UUID.randomUUID().toString()
@@ -5055,6 +5166,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for ((clipId, tmDraft) in draft.clipTimeMaps) {
             clipTimeMaps[clipId] = tmDraft.toDomain()
         }
+        for (clip in loaded.clips) {
+            if (clip.isStill && clipTimeMaps[clip.id]?.speedNum != 0) {
+                clipTimeMaps[clip.id] = TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+            }
+        }
 
         // Restore Volumes & Mute State
         clipVolumes.clear()
@@ -5591,6 +5707,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 clampedClips.add(c)
                 clipNaturalDurations[c.id] = clipDurUs
                 pathNaturalDurationsCache[c.path] = clipDurUs
+                if (c.isStill) {
+                    clipTimeMaps[c.id] = TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+                }
                 accumulatedUs += clipDurUs
             } else {
                 val remainingUs = MAX_TIMELINE_DURATION_US - accumulatedUs
@@ -5600,7 +5719,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     clampedClips.add(clampedClip)
                     clipNaturalDurations[c.id] = clipDurUs
                     pathNaturalDurationsCache[c.path] = clipDurUs
-                    clipTimeMaps[c.id] = TimeMap(0L, remainingUs)
+                    clipTimeMaps[c.id] = if (c.isStill) {
+                        TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+                    } else {
+                        TimeMap(0L, remainingUs)
+                    }
                     accumulatedUs = MAX_TIMELINE_DURATION_US
                 }
                 hitCap = true

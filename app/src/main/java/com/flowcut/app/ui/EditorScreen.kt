@@ -1159,7 +1159,12 @@ fun EditorScreen(
         if (targetIdx != null && targetIdx in 0 until snapshotHolder.current.main.n) {
             val targetClip = snapshotHolder.current.project.clips.getOrNull(targetIdx)
             if (targetClip != null && targetClip.map().speedNum == 0) {
-                Toast.makeText(context, "Speed cannot be changed on a Freeze frame", Toast.LENGTH_SHORT).show()
+                val msg = if (targetClip.isStill) {
+                    "Drag trim handles to adjust Photo or Color duration"
+                } else {
+                    "Speed cannot be changed on a Freeze frame"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             } else {
                 if (playbackController.playhead.mode == PlayMode.PLAYING) {
                     playbackController.pause()
@@ -3163,7 +3168,19 @@ private fun EditorTimelineCanvasHost(
                 frameDriver.wake()
             },
             onLiveOverlayTrim = { id, startUs, endUs ->
-                resolvedViewModel?.liveOverlayTrim(id, startUs, endUs)
+                val needsRender = resolvedViewModel?.liveOverlayTrim(
+                    itemId = id,
+                    newStartUs = startUs,
+                    newEndUs = endUs,
+                    currentPlayheadUs = playbackController.playhead.timeUs
+                ) ?: false
+                if (needsRender) {
+                    previewRenderer.requestRender()
+                }
+                frameDriver.wake()
+            },
+            onCancelOverlayTrim = {
+                resolvedViewModel?.cancelLiveOverlayTrim()
                 previewRenderer.requestRender()
                 frameDriver.wake()
             },

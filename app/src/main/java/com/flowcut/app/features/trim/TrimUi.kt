@@ -89,14 +89,16 @@ fun TrimSheetUi(
     }
 
     val initialMap = remember(clipIndex, clip) { clip?.map() }
-    val isFreezeClip = !isGlobal && (initialMap?.speedNum == 0)
-    val speedNum = if (isGlobal || isFreezeClip) 1 else (initialMap?.speedNum ?: 1)
-    val speedDen = if (isGlobal || isFreezeClip) 1 else (initialMap?.speedDen ?: 1)
+    val isStillClip = !isGlobal && (clip?.isStill == true)
+    val isFreezeClip = !isGlobal && !isStillClip && (initialMap?.speedNum == 0)
+    val isSingleFrameClip = isFreezeClip || isStillClip
+    val speedNum = if (isGlobal || isSingleFrameClip) 1 else (initialMap?.speedNum ?: 1)
+    val speedDen = if (isGlobal || isSingleFrameClip) 1 else (initialMap?.speedDen ?: 1)
 
     // Offload MediaMetadataRetriever I/O off the Main thread (BUG-24)
     var resolvedNaturalDurationUs by remember(clipIndex) { mutableLongStateOf(0L) }
-    LaunchedEffect(clipIndex, isGlobal, isFreezeClip) {
-        if (!isGlobal && !isFreezeClip) {
+    LaunchedEffect(clipIndex, isGlobal, isSingleFrameClip) {
+        if (!isGlobal && !isSingleFrameClip) {
             val loadedUs = withContext(Dispatchers.IO) {
                 runCatching { getClipNaturalDurationUs(clipIndex) }.getOrDefault(0L)
             }
@@ -106,20 +108,21 @@ fun TrimSheetUi(
         }
     }
 
-    val maxSourceUs = remember(clipIndex, clip, initialMap, isGlobal, originalSnapshot, resolvedNaturalDurationUs) {
+    val maxSourceUs = remember(clipIndex, clip, initialMap, isGlobal, isStillClip, originalSnapshot, resolvedNaturalDurationUs) {
         if (isGlobal) {
             maxOf(msToUs(originalSnapshot.main.totalMs), SharedConstants.MIN_TRIM_DURATION_US)
         } else {
             TrimLogic.resolveClipMaxSourceUs(
                 initialMap = initialMap,
                 reportedNaturalUs = resolvedNaturalDurationUs,
-                clipDurationMs = clip?.durationMs ?: 200L
+                clipDurationMs = clip?.durationMs ?: 200L,
+                isStill = isStillClip
             )
         }
     }
 
-    val minDurationUs = remember(isGlobal, isFreezeClip, speedNum, speedDen, maxSourceUs) {
-        val rawMin = if (isGlobal || isFreezeClip) {
+    val minDurationUs = remember(isGlobal, isSingleFrameClip, speedNum, speedDen, maxSourceUs) {
+        val rawMin = if (isGlobal || isSingleFrameClip) {
             SharedConstants.MIN_TRIM_DURATION_US
         } else {
             TrimLogic.minSourceDurationUsForSpeed(speedNum, speedDen)
@@ -127,7 +130,7 @@ fun TrimSheetUi(
         rawMin.coerceAtMost(maxSourceUs)
     }
 
-    val maxAllowedSpanUs = remember(clipIndex, isGlobal, isFreezeClip, speedNum, speedDen, maxSourceUs, originalSnapshot) {
+    val maxAllowedSpanUs = remember(clipIndex, isGlobal, isFreezeClip, isStillClip, speedNum, speedDen, maxSourceUs, originalSnapshot) {
         if (isGlobal) {
             maxSourceUs
         } else {
@@ -135,12 +138,12 @@ fun TrimSheetUi(
                 .filterIndexed { idx, _ -> idx != clipIndex }
                 .sumOf { it.durationMs }
             val remainingProjectUs = msToUs((SharedConstants.MAX_PROJECT_DURATION_MS - otherClipsMs).coerceAtLeast(0L))
-            val allowedByCapUs = if (isFreezeClip) {
-                minOf(TrimLogic.FREEZE_MAX_DURATION_US, remainingProjectUs)
-            } else {
-                TrimLogic.maxSourceSpanUsForSpeed(speedNum, speedDen, remainingProjectUs)
+            val allowedByCapUs = when {
+                isStillClip -> remainingProjectUs
+                isFreezeClip -> minOf(TrimLogic.FREEZE_MAX_DURATION_US, remainingProjectUs)
+                else -> TrimLogic.maxSourceSpanUsForSpeed(speedNum, speedDen, remainingProjectUs)
             }
-            val currentSpanUs = if (isFreezeClip) {
+            val currentSpanUs = if (isSingleFrameClip) {
                 msToUs(clip?.durationMs ?: 200L)
             } else {
                 (initialMap?.let { it.outUs - it.inUs } ?: maxSourceUs).coerceAtLeast(minDurationUs)
@@ -149,14 +152,14 @@ fun TrimSheetUi(
         }
     }
 
-    val initialBounds = remember(clipIndex, isGlobal, isFreezeClip, initialMap, clip, maxSourceUs, minDurationUs, maxAllowedSpanUs) {
+    val initialBounds = remember(clipIndex, isGlobal, isSingleFrameClip, initialMap, clip, maxSourceUs, minDurationUs, maxAllowedSpanUs) {
         when {
             isGlobal -> Pair(0L, maxSourceUs)
-            isFreezeClip -> {
-                val curFreezeUs = msToUs(clip?.durationMs ?: 200L)
+            isSingleFrameClip -> {
+                val curSingleFrameUs = msToUs(clip?.durationMs ?: 200L)
                 TrimLogic.clampTrimRange(
                     desiredInUs = 0L,
-                    desiredOutUs = curFreezeUs,
+                    desiredOutUs = curSingleFrameUs,
                     maxSourceUs = maxSourceUs,
                     minDurationUs = minDurationUs,
                     maxSpanUs = maxAllowedSpanUs
@@ -181,7 +184,7 @@ fun TrimSheetUi(
     var lastAppliedOutUs by remember(clipIndex) { mutableLongStateOf(Long.MIN_VALUE) }
 
     // Filmstrip thumbnail slots + background decoding via ThumbnailService.activeInstance (BUG-04)
-    val filmstripSlots = remember(originalSnapshot, isGlobal, isFreezeClip, clip, initialMap, maxSourceUs) {
+    val filmstripSlots = remember(originalSnapshot, isGlobal, isSingleFrameClip, isStillClip, clip, initialMap, maxSourceUs) {
         val globalClips = if (isGlobal) {
             originalSnapshot.project.clips.mapIndexed { idx, c ->
                 GlobalFilmstripClip(
@@ -196,9 +199,9 @@ fun TrimSheetUi(
             slotCount = TRIM_FILMSTRIP_SLOT_COUNT,
             maxSourceUs = maxSourceUs,
             isGlobal = isGlobal,
-            isFreezeClip = isFreezeClip,
+            isFreezeClip = isSingleFrameClip,
             singleClipPath = clip?.path.orEmpty(),
-            singleClipFreezeUs = initialMap?.inUs ?: 0L,
+            singleClipFreezeUs = if (isStillClip) 0L else (initialMap?.inUs ?: 0L),
             globalClips = globalClips
         )
     }
@@ -218,11 +221,16 @@ fun TrimSheetUi(
 
     val applyTrimToPreviewSnapshot: (Long, Long) -> Unit = { inUs, outUs ->
         if (!isGlobal && clip != null && (inUs != lastAppliedInUs || outUs != lastAppliedOutUs)) {
-            val newProject = if (isFreezeClip) {
-                val freezeDurMs = usToMs((outUs - inUs).coerceAtLeast(SharedConstants.MIN_TRIM_DURATION_US))
-                    .coerceIn(200L, usToMs(TrimLogic.FREEZE_MAX_DURATION_US))
+            val newProject = if (isSingleFrameClip) {
+                val maxDurMs = if (isStillClip) {
+                    usToMs(maxAllowedSpanUs).coerceAtLeast(200L)
+                } else {
+                    usToMs(TrimLogic.FREEZE_MAX_DURATION_US)
+                }
+                val singleFrameDurMs = usToMs((outUs - inUs).coerceAtLeast(SharedConstants.MIN_TRIM_DURATION_US))
+                    .coerceIn(200L, maxDurMs)
                 val updatedClips = originalSnapshot.project.clips.toMutableList()
-                updatedClips[clipIndex] = clip.copy(durationMs = freezeDurMs)
+                updatedClips[clipIndex] = clip.copy(durationMs = singleFrameDurMs)
                 val updatedTransitions = originalSnapshot.project.transitions.toMutableList()
                 for (j in maxOf(0, clipIndex - 1)..minOf(updatedTransitions.size - 1, clipIndex)) {
                     val maxAllowed = minOf(updatedClips[j].durationMs, updatedClips[j + 1].durationMs) / 2L

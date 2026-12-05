@@ -60,8 +60,13 @@ fun toCoreProject(
             height = clip.height,
             rotation = clip.rotation,
             frameRate = clip.frameRate,
-            timeMap = clipTimeMaps[clip.id],
-            renderParams = clip.renderParams
+            timeMap = clipTimeMaps[clip.id] ?: if (clip.isStill) {
+                TimeMap(0L, 0L, speedNum = 0, speedDen = 100)
+            } else {
+                null
+            },
+            renderParams = clip.renderParams,
+            isStill = clip.isStill
         )
     }
     val coreTransitions = project.transitions.mapIndexed { idx, trans ->

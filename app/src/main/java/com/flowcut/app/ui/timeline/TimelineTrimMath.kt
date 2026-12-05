@@ -3,6 +3,10 @@ package com.flowcut.app.ui.timeline
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
+import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.trackGroup
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class TimelineClipTrimBounds(
@@ -23,6 +27,36 @@ data class TimelineClipTrimStep(
     val outUs: Long,
     val freezeDurationMs: Long,
     val hitBoundary: Boolean
+)
+
+/**
+ * Immutable, precomputed trim bounds for an overlay layer item (Pin/Text/Sticker/Filter/Effect/
+ * Mosaic, PIP Video/Image, or Music/Audio) captured once at pointer-down so every drag frame is
+ * O(1), allocation-free, and strictly preserves the opposite edge without drifting.
+ */
+data class TimelineOverlayTrimBounds(
+    val initialStartUs: Long,
+    val initialEndUs: Long,
+    val initialSourceInUs: Long,
+    val speed: Double,
+    val minDurationUs: Long,
+    val minAllowedStartUs: Long,
+    val maxAllowedStartUs: Long,
+    val minAllowedEndUs: Long,
+    val maxAllowedEndUs: Long,
+    val minMediaStartUs: Long,
+    val maxMediaEndUs: Long,
+    val maxProjectEndUs: Long,
+    val hasNaturalDurationLimit: Boolean
+)
+
+data class TimelineOverlayTrimStep(
+    val startUs: Long,
+    val endUs: Long,
+    val hitBoundary: Boolean,
+    val hitMediaStartLimit: Boolean = false,
+    val hitMediaEndLimit: Boolean = false,
+    val hitProjectEndLimit: Boolean = false
 )
 
 /**
@@ -99,25 +133,31 @@ object TimelineTrimMath {
         reportedNaturalUs: Long,
         clipDurationMs: Long,
         otherClipsDurationUs: Long = 0L,
-        maxProjectTimelineUs: Long = MAX_PROJECT_TIMELINE_US
+        maxProjectTimelineUs: Long = MAX_PROJECT_TIMELINE_US,
+        isStill: Boolean = false
     ): TimelineClipTrimBounds {
         val safeInitialDurMs = clipDurationMs.coerceAtLeast(0L)
         val remainingTimelineBudgetUs = (maxProjectTimelineUs - otherClipsDurationUs.coerceAtLeast(0L))
             .coerceAtLeast(msToUs(safeInitialDurMs))
 
-        if (initialMap.speedNum == 0) {
+        if (initialMap.speedNum == 0 || isStill) {
             val minFreezeMs = minOf(MIN_FREEZE_DURATION_MS, safeInitialDurMs).coerceAtLeast(1L)
             val maxBudgetMs = usToMs(remainingTimelineBudgetUs).coerceAtLeast(safeInitialDurMs)
-            val maxFreezeMs = minOf(MAX_FREEZE_DURATION_MS, maxBudgetMs).coerceAtLeast(safeInitialDurMs)
+            val maxFreezeMs = if (isStill) {
+                maxBudgetMs
+            } else {
+                minOf(MAX_FREEZE_DURATION_MS, maxBudgetMs).coerceAtLeast(safeInitialDurMs)
+            }
+            val anchorInUs = if (isStill) 0L else initialMap.inUs.coerceAtLeast(0L)
             return TimelineClipTrimBounds(
                 isFreeze = true,
-                maxSourceUs = initialMap.inUs.coerceAtLeast(0L),
+                maxSourceUs = anchorInUs,
                 minSourceSpanUs = 0L,
                 maxSourceSpanUs = 0L,
-                minAllowedInUs = initialMap.inUs.coerceAtLeast(0L),
-                maxAllowedInUs = initialMap.inUs.coerceAtLeast(0L),
-                minAllowedOutUs = initialMap.inUs.coerceAtLeast(0L),
-                maxAllowedOutUs = initialMap.inUs.coerceAtLeast(0L),
+                minAllowedInUs = anchorInUs,
+                maxAllowedInUs = anchorInUs,
+                minAllowedOutUs = anchorInUs,
+                maxAllowedOutUs = anchorInUs,
                 minFreezeDurationMs = minFreezeMs,
                 maxFreezeDurationMs = maxFreezeMs
             )
@@ -185,8 +225,8 @@ object TimelineTrimMath {
             }
             val clampedMs = desiredMs.coerceIn(bounds.minFreezeDurationMs, bounds.maxFreezeDurationMs)
             return TimelineClipTrimStep(
-                inUs = initialMap.inUs,
-                outUs = initialMap.inUs,
+                inUs = bounds.minAllowedInUs,
+                outUs = bounds.minAllowedInUs,
                 freezeDurationMs = clampedMs,
                 hitBoundary = desiredMs != clampedMs
             )
@@ -277,8 +317,8 @@ object TimelineTrimMath {
     }
 
     /**
-     * Computes the virtual timeline playhead position during an active trim drag so the opposite
-     * clip edge stays visually anchored while dragging either handle at any playback speed.
+     * Computes the virtual timeline playhead position during an active main-clip trim drag so the
+     * opposite clip edge stays visually anchored while dragging either handle at any playback speed.
      */
     fun computeVirtualPlayheadUs(
         initialPlayheadUs: Long,
@@ -287,12 +327,13 @@ object TimelineTrimMath {
         currentInUs: Long,
         currentFreezeDurationMs: Long,
         isLeftHandle: Boolean,
-        accumulatedAutoScrollUs: Long
+        accumulatedAutoScrollUs: Long,
+        isStill: Boolean = false
     ): Long {
         if (!isLeftHandle) {
             return initialPlayheadUs + accumulatedAutoScrollUs
         }
-        val leftTimelineShiftUs = if (initialMap.speedNum == 0) {
+        val leftTimelineShiftUs = if (initialMap.speedNum == 0 || isStill) {
             msToUs(initialClipDurationMs - currentFreezeDurationMs)
         } else {
             sourceDeltaToTimelineDeltaUs(
@@ -302,5 +343,206 @@ object TimelineTrimMath {
             )
         }
         return initialPlayheadUs - leftTimelineShiftUs + accumulatedAutoScrollUs
+    }
+
+    /**
+     * Resolves immutable, per-handle trim bounds for any overlay layer item (Pin, Text, Sticker,
+     * Filter, Effect, Mosaic, PIP Video/Image, or Music/Audio) from its pre-drag snapshot.
+     *
+     * Guarantees:
+     * - Opposite edge is never shifted or inflated when trimming either handle.
+     * - Very short clips (< 200ms) preserve their current span as the floor without jumping.
+     * - Same-row/same-type neighbor non-overlap, natural media limits (with speed), and project
+     *   boundaries are enforced deterministically.
+     */
+    fun resolveOverlayTrimBounds(
+        items: List<OverlayItem>,
+        itemId: String,
+        totalProjectDurationUs: Long
+    ): TimelineOverlayTrimBounds? {
+        val target = items.firstOrNull { it.id == itemId } ?: return null
+        val initialStartUs = target.startUs.coerceAtLeast(0L)
+        val initialEndUs = maxOf(initialStartUs, target.endUs)
+        val initialDurUs = (initialEndUs - initialStartUs).coerceAtLeast(0L)
+        val minDurationUs = minOf(OverlayItem.MIN_DURATION_US, initialDurUs).coerceAtLeast(1L)
+
+        val speedVal = if (target.speed > 0f && target.speed.isFinite()) target.speed.toDouble() else 1.0
+        val hasNaturalLimit = target.naturalDurationUs > 0L
+
+        val minMediaStartUs = if (hasNaturalLimit) {
+            val leadUs = (target.sourceInUs.coerceAtLeast(0L).toDouble() / speedVal).roundToLong()
+            (initialStartUs - leadUs).coerceAtMost(initialStartUs)
+        } else {
+            0L
+        }
+
+        val maxMediaEndUs = if (hasNaturalLimit) {
+            val remainingMediaUs = (target.naturalDurationUs - target.sourceInUs).coerceAtLeast(0L)
+            val maxTimelineSpanUs = (remainingMediaUs.toDouble() / speedVal).roundToLong()
+            maxOf(initialEndUs, initialStartUs + maxTimelineSpanUs)
+        } else {
+            Long.MAX_VALUE
+        }
+
+        val maxProjectEndUs = maxOf(
+            totalProjectDurationUs.coerceAtLeast(OverlayItem.MIN_DURATION_US),
+            initialEndUs
+        )
+
+        var prevNeighborEndUs = 0L
+        var nextNeighborStartUs = maxProjectEndUs
+        val group = target.trackGroup()
+        val targetLane = target.laneIndex.coerceIn(0, 3)
+
+        if (target.type == LayerType.FILTER || target.type == LayerType.EFFECT) {
+            for (i in items.indices) {
+                val other = items[i]
+                if (other.id == itemId || other.type != target.type) continue
+                if (other.endUs <= initialStartUs && other.endUs > prevNeighborEndUs) {
+                    prevNeighborEndUs = other.endUs
+                }
+                if (other.startUs >= initialEndUs && other.startUs < nextNeighborStartUs) {
+                    nextNeighborStartUs = other.startUs
+                }
+            }
+        } else if (group != null) {
+            for (i in items.indices) {
+                val other = items[i]
+                if (other.id == itemId || other.trackGroup() != group) continue
+                if (other.laneIndex.coerceIn(0, 3) != targetLane) continue
+                if (other.endUs <= initialStartUs && other.endUs > prevNeighborEndUs) {
+                    prevNeighborEndUs = other.endUs
+                }
+                if (other.startUs >= initialEndUs && other.startUs < nextNeighborStartUs) {
+                    nextNeighborStartUs = other.startUs
+                }
+            }
+        }
+
+        val minAllowedStartUs = maxOf(0L, prevNeighborEndUs, minMediaStartUs).coerceAtMost(initialStartUs)
+        val maxAllowedStartUs = (initialEndUs - minDurationUs).coerceIn(minAllowedStartUs, initialEndUs)
+
+        val minAllowedEndUs = (initialStartUs + minDurationUs).coerceAtMost(initialEndUs).coerceAtLeast(initialStartUs)
+        val maxAllowedEndUs = minOf(nextNeighborStartUs, maxProjectEndUs, maxMediaEndUs)
+            .coerceAtLeast(maxOf(minAllowedEndUs, initialEndUs))
+
+        return TimelineOverlayTrimBounds(
+            initialStartUs = initialStartUs,
+            initialEndUs = initialEndUs,
+            initialSourceInUs = target.sourceInUs.coerceAtLeast(0L),
+            speed = speedVal,
+            minDurationUs = minDurationUs,
+            minAllowedStartUs = minAllowedStartUs,
+            maxAllowedStartUs = maxAllowedStartUs,
+            minAllowedEndUs = minAllowedEndUs,
+            maxAllowedEndUs = maxAllowedEndUs,
+            minMediaStartUs = minMediaStartUs,
+            maxMediaEndUs = maxMediaEndUs,
+            maxProjectEndUs = maxProjectEndUs,
+            hasNaturalDurationLimit = hasNaturalLimit
+        )
+    }
+
+    /**
+     * Evaluates a single pointer drag delta into exact, clamped overlay start/end timestamps.
+     * Strictly moves ONLY the dragged handle from its own initial position while keeping the
+     * opposite edge invariant and completely independent of the Playhead.
+     */
+    fun evaluateOverlayTrimDrag(
+        bounds: TimelineOverlayTrimBounds,
+        isLeftHandle: Boolean,
+        effectiveTimelineDeltaUs: Long
+    ): TimelineOverlayTrimStep {
+        return if (isLeftHandle) {
+            val desiredStartUs = bounds.initialStartUs + effectiveTimelineDeltaUs
+            val clampedStartUs = desiredStartUs.coerceIn(bounds.minAllowedStartUs, bounds.maxAllowedStartUs)
+            TimelineOverlayTrimStep(
+                startUs = clampedStartUs,
+                endUs = bounds.initialEndUs,
+                hitBoundary = desiredStartUs != clampedStartUs,
+                hitMediaStartLimit = bounds.hasNaturalDurationLimit && desiredStartUs < bounds.minMediaStartUs
+            )
+        } else {
+            val desiredEndUs = bounds.initialEndUs + effectiveTimelineDeltaUs
+            val clampedEndUs = desiredEndUs.coerceIn(bounds.minAllowedEndUs, bounds.maxAllowedEndUs)
+            TimelineOverlayTrimStep(
+                startUs = bounds.initialStartUs,
+                endUs = clampedEndUs,
+                hitBoundary = desiredEndUs != clampedEndUs,
+                hitMediaEndLimit = bounds.hasNaturalDurationLimit && desiredEndUs > bounds.maxMediaEndUs,
+                hitProjectEndLimit = !bounds.hasNaturalDurationLimit && desiredEndUs > bounds.maxProjectEndUs
+            )
+        }
+    }
+
+    /**
+     * Clamps an overlay edge-zone auto-scroll step so viewport panning stops cleanly the instant
+     * the trimmed handle reaches its exact min/max boundary (zero drift or jitter).
+     */
+    fun clampOverlayAutoScrollStepUs(
+        bounds: TimelineOverlayTrimBounds,
+        isLeftHandle: Boolean,
+        dragDeltaUs: Long,
+        accumulatedAutoScrollUs: Long,
+        candidateStepDeltaUs: Long
+    ): Long {
+        if (candidateStepDeltaUs == 0L) return 0L
+        val currentEffectiveUs = dragDeltaUs + accumulatedAutoScrollUs
+        val currentStep = evaluateOverlayTrimDrag(bounds, isLeftHandle, currentEffectiveUs)
+        val nextStep = evaluateOverlayTrimDrag(bounds, isLeftHandle, currentEffectiveUs + candidateStepDeltaUs)
+        val actualStepUs = if (isLeftHandle) {
+            nextStep.startUs - currentStep.startUs
+        } else {
+            nextStep.endUs - currentStep.endUs
+        }
+        if (actualStepUs == 0L) return 0L
+        return if (candidateStepDeltaUs > 0L) {
+            actualStepUs.coerceIn(0L, candidateStepDeltaUs)
+        } else {
+            actualStepUs.coerceIn(candidateStepDeltaUs, 0L)
+        }
+    }
+
+    /**
+     * Computes a smooth, directional edge-zone auto-scroll speed factor in [-1f, 1f].
+     * Prevents false auto-scrolling when a handle originally starts near a screen edge and the
+     * user trims inward toward the center of the viewport.
+     */
+    fun computeEdgeAutoScrollSpeedFactor(
+        fingerX: Float,
+        startTouchX: Float,
+        canvasWidth: Float,
+        edgeZonePx: Float,
+        dragSlopPx: Float
+    ): Float {
+        if (canvasWidth <= 0f || edgeZonePx <= 0f) return 0f
+        if (fingerX < edgeZonePx) {
+            val startedInLeftEdge = startTouchX < edgeZonePx
+            if (startedInLeftEdge && fingerX > startTouchX - dragSlopPx) return 0f
+            val norm = ((edgeZonePx - fingerX) / edgeZonePx).coerceIn(0f, 1f)
+            return -(0.25f * norm + 0.75f * norm * norm)
+        }
+        val rightEdgeStart = canvasWidth - edgeZonePx
+        if (fingerX > rightEdgeStart) {
+            val startedInRightEdge = startTouchX > rightEdgeStart
+            if (startedInRightEdge && fingerX < startTouchX + dragSlopPx) return 0f
+            val norm = ((fingerX - rightEdgeStart) / edgeZonePx).coerceIn(0f, 1f)
+            return 0.25f * norm + 0.75f * norm * norm
+        }
+        return 0f
+    }
+
+    /**
+     * Removes the initial drag-slop jump so precision trimming ramps smoothly from 0px
+     * right after passing [dragSlopPx], while preserving exact 1:1 tracking at any drag speed.
+     */
+    fun computeSlopCompensatedOriginX(
+        startTouchX: Float,
+        currentFingerX: Float,
+        dragSlopPx: Float
+    ): Float {
+        val dx = currentFingerX - startTouchX
+        if (abs(dx) <= dragSlopPx) return currentFingerX
+        return if (dx > 0f) startTouchX + dragSlopPx else startTouchX - dragSlopPx
     }
 }
