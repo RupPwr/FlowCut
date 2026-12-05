@@ -101,11 +101,6 @@ fun ExportSheetUi(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(text = "$percent%", fontSize = 13.sp, color = colors.textSecondary, modifier = Modifier.align(Alignment.End))
-                    val fallbackNotice = ExportCoordinator.fallbackNotice
-                    if (fallbackNotice != null) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(text = fallbackNotice, fontSize = 12.sp, color = Color(0xFFFFD54F), fontWeight = FontWeight.Medium)
-                    }
                     Spacer(modifier = Modifier.height(14.dp))
                     Button(
                         onClick = onCancelExport,
@@ -146,16 +141,6 @@ fun ExportSheetUi(
 
                 is ExportState.Done -> {
                     Text(text = "Saved to Movies/FlowCut", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.textPrimary)
-                    val verifiedSummary = ExportCoordinator.lastVerification?.summaryLabel()
-                    if (verifiedSummary != null) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = verifiedSummary, fontSize = 12.sp, color = Color(0xFF66BB6A), fontWeight = FontWeight.SemiBold)
-                    }
-                    val fallbackNotice = ExportCoordinator.fallbackNotice
-                    if (fallbackNotice != null) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = fallbackNotice, fontSize = 12.sp, color = Color(0xFFFFD54F), fontWeight = FontWeight.Medium)
-                    }
                     Spacer(modifier = Modifier.height(16.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -177,7 +162,7 @@ fun ExportSheetUi(
                     Text(text = "Export failed", fontSize = 16.sp, fontWeight = FontWeight.Medium, color = colors.danger)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = ExportCoordinator.errorMessage ?: "Export could not be completed with the selected settings.",
+                        text = ExportCoordinator.errorMessage ?: "Couldn't export this video. Please try again.",
                         fontSize = 12.5.sp,
                         color = colors.textSecondary
                     )

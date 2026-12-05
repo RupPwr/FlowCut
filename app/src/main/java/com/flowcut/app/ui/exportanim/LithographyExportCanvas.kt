@@ -128,9 +128,9 @@ fun LithographyExportCanvas(
         }
     }
 
-    // Push external real progress & status transitions immediately into AnimationStateManager
-    LaunchedEffect(status, progress) {
-        val startedNewSession = stateManager.syncExternalState(status, progress)
+    // Push external status transitions into AnimationStateManager (progress is synced inside the frame loop)
+    LaunchedEffect(status) {
+        val startedNewSession = stateManager.syncExternalState(status, latestProgress)
         if (startedNewSession) {
             revealEngine.reseed(System.nanoTime())
             beamController.reset()

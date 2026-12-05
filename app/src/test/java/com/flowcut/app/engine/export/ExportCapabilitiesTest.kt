@@ -138,29 +138,28 @@ class ExportCapabilitiesTest {
     }
 
     @Test
-    fun testFormatExportErrorMessageUserFriendlyAndPreservesSelectedSettingContext() {
-        val req4k60 = OutputSpec(Aspect.R16_9, 2160, 60, Quality.HIGH, OutCodec.AVC)
+    fun testFormatExportErrorMessageUserFriendlyAndFreeOfTechnicalJargon() {
+        val req2k60 = OutputSpec(Aspect.R16_9, 1440, 60, Quality.HIGH, OutCodec.AVC)
 
-        val oomMsg = ExportCoordinator.formatExportErrorMessage(OutOfMemoryError("oom"), req4k60)
+        val oomMsg = ExportCoordinator.formatExportErrorMessage(OutOfMemoryError("oom"), req2k60)
         assertTrue(oomMsg.contains("memory", ignoreCase = true))
-        assertTrue(oomMsg.contains("4K", ignoreCase = true))
-        assertTrue(oomMsg.contains("60 FPS", ignoreCase = true))
+        assertFalse(oomMsg.contains("low-memory", ignoreCase = true))
 
         val encoderMsg = ExportCoordinator.formatExportErrorMessage(
-            UnsupportedOperationException("No supported encoder for 16x9_2160_60"),
-            req4k60
+            UnsupportedOperationException("No supported encoder for 16x9_1440_60"),
+            req2k60
         )
-        assertTrue(encoderMsg.contains("4K", ignoreCase = true))
-        assertTrue(encoderMsg.contains("60 FPS", ignoreCase = true))
-        assertTrue(encoderMsg.contains("not changed", ignoreCase = true))
+        assertTrue(encoderMsg.contains("try again", ignoreCase = true))
+        assertFalse(encoderMsg.contains("encoder", ignoreCase = true))
+        assertFalse(encoderMsg.contains("codec", ignoreCase = true))
 
         assertTrue(
-            ExportCoordinator.formatExportErrorMessage(IllegalStateException("write failed: ENOSPC"), req4k60)
+            ExportCoordinator.formatExportErrorMessage(IllegalStateException("write failed: ENOSPC"), req2k60)
                 .contains("storage", ignoreCase = true)
         )
         assertTrue(
-            ExportCoordinator.formatExportErrorMessage(ExportFrameTimeoutException(42), req4k60)
-                .contains("timed out", ignoreCase = true)
+            ExportCoordinator.formatExportErrorMessage(ExportFrameTimeoutException(42), req2k60)
+                .contains("too long", ignoreCase = true)
         )
     }
 }

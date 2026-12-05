@@ -137,4 +137,84 @@ class ThumbnailServiceTest {
         assertEquals(0L, ThumbnailService.canonicalBucketUs("/storage/photo.WEBP", 12_750_000L))
         assertEquals(4_500_000L, ThumbnailService.canonicalBucketUs("/storage/video.mp4", 4_750_000L))
     }
+
+    @Test
+    fun testFindNearestBucketIndexInRangePreventsCrossCutLeakage() {
+        val buckets = longArrayOf(0L, 1_000_000L, 2_000_000L, 5_000_000L)
+
+        // Trimmed clip [1.35s..4.0s]: target 1.35s cannot fall back to 1.0s (outside trim range!)
+        assertEquals(
+            2,
+            ThumbnailService.findNearestBucketIndexInRange(
+                buckets = buckets,
+                targetUs = 1_350_000L,
+                minUs = 1_350_000L,
+                maxUs = 4_000_000L,
+                maxDeltaUs = 1_000_000L
+            )
+        )
+        // If NO cached tile exists inside [1.35s..1.9s], returns -1 instead of leaking 1.0s or 2.0s!
+        assertEquals(
+            -1,
+            ThumbnailService.findNearestBucketIndexInRange(
+                buckets = buckets,
+                targetUs = 1_500_000L,
+                minUs = 1_350_000L,
+                maxUs = 1_900_000L,
+                maxDeltaUs = 1_500_000L
+            )
+        )
+        // Exact match returns immediately even with zero fallback delta
+        assertEquals(
+            2,
+            ThumbnailService.findNearestBucketIndexInRange(
+                buckets = buckets,
+                targetUs = 2_000_000L,
+                minUs = 1_350_000L,
+                maxUs = 4_000_000L,
+                maxDeltaUs = 0L
+            )
+        )
+    }
+
+    @Test
+    fun testExactTileRequestPreservesFineTimestampsAndCollapsesStaticImages() {
+        val r0 = ThumbnailService.TileRequest.exact("/storage/video.mp4", 0L)
+        val rQuarter = ThumbnailService.TileRequest.exact("/storage/video.mp4", 250_000L)
+        val rTrimStart = ThumbnailService.TileRequest.exact("/storage/video.mp4", 1_350_000L)
+        val rPhoto = ThumbnailService.TileRequest.exact("/storage/photo.png", 1_350_000L)
+
+        assertEquals(0L, r0.bucketUs)
+        assertEquals(250_000L, rQuarter.bucketUs)
+        assertEquals(1_350_000L, rTrimStart.bucketUs)
+        assertEquals(0L, rPhoto.bucketUs)
+        assertNotEquals(r0.key, rQuarter.key)
+    }
+
+    @Test
+    fun testVersionedDiskTileNameAndFileFingerprintInvalidation() {
+        val baseKey = tileKey("/storage/video.mp4", 1_350_000L)
+        val fpV1 = ThumbnailService.computeFileFingerprint(fileLengthBytes = 10_000_000L, lastModifiedMs = 1_700_000_000_000L)
+        val fpV2 = ThumbnailService.computeFileFingerprint(fileLengthBytes = 10_000_000L, lastModifiedMs = 1_700_000_050_000L)
+
+        assertNotEquals(fpV1, fpV2)
+        val stemV1 = ThumbnailService.diskTileName(baseKey, fpV1)
+        val stemV2 = ThumbnailService.diskTileName(baseKey, fpV2)
+
+        assertTrue(stemV1.startsWith("v2_"))
+        assertNotEquals(stemV1, stemV2)
+        assertEquals(baseKey, ThumbnailService.extractBaseTileKey(stemV1))
+        assertEquals(baseKey, ThumbnailService.extractBaseTileKey(stemV2))
+        assertEquals(null, ThumbnailService.extractBaseTileKey(baseKey))
+    }
+
+    @Test
+    fun testTrimmedClipAnchorStartsAtExactTrimIn() {
+        val anchors = ThumbnailService.planAnchorTimestampsUs(1_350_000L, 8_000_000L, maxAnchors = 10)
+        assertTrue(anchors.isNotEmpty())
+        assertEquals(1_350_000L, anchors.first())
+        for (t in anchors) {
+            assertTrue("Anchor $t must stay inside trimmed source bounds", t in 1_350_000L..8_000_000L)
+        }
+    }
 }

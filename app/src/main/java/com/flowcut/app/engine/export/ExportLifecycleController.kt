@@ -1,7 +1,9 @@
 package com.flowcut.app.engine.export
 
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
+import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.roundToLong
 
@@ -260,51 +262,108 @@ class ExportProgressTracker(
 }
 
 /**
- * Lock-based, zero-busy-wait Pause / Resume / Cancel gate for the offline export loop.
+ * Lock-free, zero-busy-wait Pause / Resume / Cancel gate for the offline export loop.
  *
- * Designed with zero busy-waiting or blocking sleeps to prevent deadlocks:
- * - Calling [pause] causes the worker thread to park cleanly at the next frame boundary.
- * - Calling [resume] wakes the worker thread immediately.
- * - Calling [cancel] wakes any paused worker immediately and makes [awaitIfPaused] return `false`.
+ * Designed so UI/Main Thread calls ([pause], [resume], [cancel], [isPaused], [isCancelled])
+ * are strictly lock-free atomic operations that can NEVER block or cause ANRs:
+ * - Calling [pause] causes the export coroutine to suspend cleanly at the next frame boundary
+ *   via [awaitIfPausedSuspend] without holding any OS thread blocked.
+ * - Calling [resume] wakes the suspended export immediately.
+ * - Calling [cancel] wakes any paused worker immediately and makes await return `false`.
  */
 class ExportPauseGate {
-    private val lock = ReentrantLock()
-    private val cond = lock.newCondition()
-    private var paused = false
-    private var cancelled = false
-
-    fun reset() = lock.withLock {
-        paused = false
-        cancelled = false
-        cond.signalAll()
+    companion object {
+        private const val STATE_RUNNING = 0
+        private const val STATE_PAUSED = 1
+        private const val STATE_CANCELLED = 2
     }
 
-    fun pause(): Boolean = lock.withLock {
-        if (cancelled || paused) return@withLock false
-        paused = true
-        cond.signalAll()
-        true
+    private val state = AtomicInteger(STATE_RUNNING)
+    private val resumeDeferred = AtomicReference<CompletableDeferred<Boolean>?>(null)
+    private val resumeLatch = AtomicReference<CountDownLatch?>(null)
+
+    fun reset() {
+        state.set(STATE_RUNNING)
+        resumeDeferred.getAndSet(null)?.complete(true)
+        resumeLatch.getAndSet(null)?.countDown()
     }
 
-    fun resume(): Boolean = lock.withLock {
-        if (!paused) return@withLock false
-        paused = false
-        cond.signalAll()
-        true
+    fun pause(): Boolean = state.compareAndSet(STATE_RUNNING, STATE_PAUSED)
+
+    fun resume(): Boolean {
+        if (!state.compareAndSet(STATE_PAUSED, STATE_RUNNING)) {
+            return false
+        }
+        resumeDeferred.getAndSet(null)?.complete(true)
+        resumeLatch.getAndSet(null)?.countDown()
+        return true
     }
 
-    fun cancel() = lock.withLock {
-        cancelled = true
-        paused = false
-        cond.signalAll()
+    fun cancel() {
+        state.set(STATE_CANCELLED)
+        resumeDeferred.getAndSet(null)?.complete(false)
+        resumeLatch.getAndSet(null)?.countDown()
     }
 
-    fun isPaused(): Boolean = lock.withLock { paused && !cancelled }
+    fun isPaused(): Boolean = state.get() == STATE_PAUSED
 
-    fun isCancelled(): Boolean = lock.withLock { cancelled }
+    fun isCancelled(): Boolean = state.get() == STATE_CANCELLED
 
     /**
-     * Parks the calling export thread while paused.
+     * Non-blocking coroutine suspension while paused (zero blocked threads, zero lock contention).
+     * Invokes [onEnterPause] once before suspending and [onExitPause] once upon resuming.
+     *
+     * @return `true` if execution should continue, `false` if cancelled.
+     */
+    suspend fun awaitIfPausedSuspend(
+        onEnterPause: () -> Unit = {},
+        onExitPause: () -> Unit = {}
+    ): Boolean {
+        val initial = state.get()
+        if (initial == STATE_CANCELLED) return false
+        if (initial == STATE_RUNNING) return true
+
+        onEnterPause()
+        var shouldContinue = true
+        while (true) {
+            when (state.get()) {
+                STATE_CANCELLED -> {
+                    shouldContinue = false
+                    break
+                }
+                STATE_RUNNING -> {
+                    shouldContinue = true
+                    break
+                }
+            }
+            val signal = CompletableDeferred<Boolean>()
+            resumeDeferred.set(signal)
+            // Double-check after publishing signal to prevent any lost-wakeup race
+            when (state.get()) {
+                STATE_CANCELLED -> {
+                    resumeDeferred.compareAndSet(signal, null)
+                    signal.complete(false)
+                    shouldContinue = false
+                    break
+                }
+                STATE_RUNNING -> {
+                    resumeDeferred.compareAndSet(signal, null)
+                    signal.complete(true)
+                    shouldContinue = true
+                    break
+                }
+            }
+            shouldContinue = signal.await()
+        }
+        if (shouldContinue && state.get() != STATE_CANCELLED) {
+            onExitPause()
+            return state.get() != STATE_CANCELLED
+        }
+        return false
+    }
+
+    /**
+     * Synchronous pause waiter for non-coroutine callers and JVM unit tests.
      * Invokes [onEnterPause] once before parking and [onExitPause] once upon resuming.
      *
      * @return `true` if execution should continue, `false` if cancelled (or interrupted).
@@ -313,27 +372,51 @@ class ExportPauseGate {
         onEnterPause: () -> Unit = {},
         onExitPause: () -> Unit = {}
     ): Boolean {
-        var enteredPause = false
-        lock.withLock {
-            if (cancelled) return false
-            if (!paused) return true
-        }
+        val initial = state.get()
+        if (initial == STATE_CANCELLED) return false
+        if (initial == STATE_RUNNING) return true
+
         onEnterPause()
-        enteredPause = true
-        val shouldContinue = lock.withLock {
-            while (paused && !cancelled) {
-                try {
-                    cond.await()
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return@withLock false
+        var shouldContinue = true
+        while (true) {
+            when (state.get()) {
+                STATE_CANCELLED -> {
+                    shouldContinue = false
+                    break
+                }
+                STATE_RUNNING -> {
+                    shouldContinue = true
+                    break
                 }
             }
-            !cancelled
+            val latch = CountDownLatch(1)
+            resumeLatch.set(latch)
+            when (state.get()) {
+                STATE_CANCELLED -> {
+                    resumeLatch.compareAndSet(latch, null)
+                    latch.countDown()
+                    shouldContinue = false
+                    break
+                }
+                STATE_RUNNING -> {
+                    resumeLatch.compareAndSet(latch, null)
+                    latch.countDown()
+                    shouldContinue = true
+                    break
+                }
+            }
+            try {
+                latch.await()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                resumeLatch.compareAndSet(latch, null)
+                return false
+            }
         }
-        if (enteredPause && shouldContinue) {
+        if (shouldContinue && state.get() != STATE_CANCELLED) {
             onExitPause()
+            return state.get() != STATE_CANCELLED
         }
-        return shouldContinue
+        return false
     }
 }

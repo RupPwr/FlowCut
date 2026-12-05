@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -36,7 +37,10 @@ class CachedOverlayTex(
     override var width: Int = 0,
     override var height: Int = 0,
     var lastUsedNs: Long = 0L,
-    var kind: String = ""
+    var kind: String = "",
+    var bakedScale: Float = 1.0f,
+    var unscaledWidth: Int = 0,
+    var unscaledHeight: Int = 0
 ) : LayerTexture {
     val byteSize: Long get() = width.toLong() * height.toLong() * 4L
 }
@@ -87,6 +91,11 @@ class OverlayTextureCache(
         val detected = if (maxTex[0] > 0) maxTex[0] else 2048
         cachedMaxGlTextureSize = detected.coerceIn(1024, 4096)
         return cachedMaxGlTextureSize
+    }
+
+    private fun maxTextTexPixels(): Long {
+        val budgetPixels = (maxByteBudget / 8L) / 4L
+        return budgetPixels.coerceIn(2_097_152L, ExportDecodePolicy.DEFAULT_MAX_TEXT_TEX_PIXELS)
     }
 
     /**
@@ -172,20 +181,91 @@ class OverlayTextureCache(
      * during playback (Rule R10).
      */
     fun getOrBakeTexture(item: OverlayItem): CachedOverlayTex? {
+        return getOrBakeTexture(item, overlayScale = 1.0f, displayWidth = 0, displayHeight = 0)
+    }
+
+    /**
+     * Scale- and viewport-aware texture retrieval.
+     * For [LayerType.TEXT], dynamically matches rasterization resolution to on-screen pixel density
+     * using hysteresis-quantized buckets so zoomed text stays razor sharp without frame-by-frame
+     * re-baking during pinch-zoom or keyframe animations.
+     */
+    fun getOrBakeTexture(
+        item: OverlayItem,
+        overlayScale: Float,
+        displayWidth: Int,
+        displayHeight: Int
+    ): CachedOverlayTex? {
         if (item.type == LayerType.VIDEO) {
             return getOrUpdateVideoTexture(item, item.startUs, isSynchronous = false)
         }
         drainPendingPruneOnGlThread(item.id)
         val targetHash = computeContentHash(item)
         val existing = cache[item.id]
+        val useDynamicTextScale = item.type == LayerType.TEXT && displayWidth > 0 && displayHeight > 0
+
+        var dynamicTextTargetScale: Float? = null
         if (existing != null && existing.contentHash == targetHash && existing.texId > 0) {
-            existing.lastUsedNs = ++accessCounter
-            return existing
+            if (!useDynamicTextScale) {
+                existing.lastUsedNs = ++accessCounter
+                return existing
+            }
+            if (existing.unscaledWidth > 0 && existing.unscaledHeight > 0) {
+                val maxTexDim = maxSupportedTextureSize()
+                val maxTexPixels = maxTextTexPixels()
+                val maxSafeScale = ExportDecodePolicy.resolveSafeTextBakeScale(
+                    requestedBakeScale = ExportDecodePolicy.MAX_TEXT_BAKE_SCALE,
+                    unscaledBmpW = existing.unscaledWidth,
+                    unscaledBmpH = existing.unscaledHeight,
+                    maxTexDim = maxTexDim,
+                    maxTexPixels = maxTexPixels
+                )
+                val desiredScale = ExportDecodePolicy.computeDynamicTextBakeScale(
+                    unscaledBmpW = existing.unscaledWidth,
+                    unscaledBmpH = existing.unscaledHeight,
+                    overlayScale = overlayScale,
+                    displayWidth = displayWidth,
+                    displayHeight = displayHeight,
+                    cropLeft = item.cropLeft,
+                    cropTop = item.cropTop,
+                    cropRight = item.cropRight,
+                    cropBottom = item.cropBottom,
+                    baseBakeScale = bakeScale,
+                    maxTexDim = maxTexDim,
+                    maxTexPixels = maxTexPixels
+                )
+                val quantizedScale = ExportDecodePolicy.selectQuantizedTextBakeScale(
+                    desiredScale = desiredScale,
+                    currentBakedScale = existing.bakedScale,
+                    maxSafeScale = maxSafeScale
+                )
+                if (abs(quantizedScale - existing.bakedScale) <= 0.01f) {
+                    existing.lastUsedNs = ++accessCounter
+                    return existing
+                }
+                dynamicTextTargetScale = quantizedScale
+            }
         }
 
         // Texture needs rasterization and GL upload
+        var bakedTextResult: BakedTextResult? = null
         val bitmap = when (item.type) {
-            LayerType.TEXT -> bakeText(item)
+            LayerType.TEXT -> {
+                val currentBakedScale = if (existing != null && existing.contentHash == targetHash && existing.texId > 0) {
+                    existing.bakedScale
+                } else {
+                    0f
+                }
+                bakedTextResult = bakeText(
+                    item = item,
+                    overlayScale = overlayScale,
+                    displayWidth = displayWidth,
+                    displayHeight = displayHeight,
+                    currentBakedScale = currentBakedScale,
+                    precomputedTargetScale = dynamicTextTargetScale
+                )
+                bakedTextResult?.bitmap
+            }
             LayerType.STICKER -> bakeSticker(item)
             LayerType.IMAGE -> bakeImage(item)
             else -> null
@@ -207,12 +287,23 @@ class OverlayTextureCache(
         }
 
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, targetTexId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+
+        if (item.type == LayerType.TEXT) {
+            // Trilinear mipmaps keep zoomed-out text smooth and shimmer-free on Android 11+ (GLES 3.0)
+            GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+            if (GLES20.glGetError() == GLES20.GL_NO_ERROR) {
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
+            } else {
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            }
+        } else {
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
         // Immediately recycle the temporary CPU bitmap after GPU upload
@@ -225,6 +316,15 @@ class OverlayTextureCache(
         entry.height = h
         entry.kind = item.type.name
         entry.lastUsedNs = ++accessCounter
+        if (bakedTextResult != null) {
+            entry.bakedScale = bakedTextResult.effScale
+            entry.unscaledWidth = bakedTextResult.unscaledWidth
+            entry.unscaledHeight = bakedTextResult.unscaledHeight
+        } else {
+            entry.bakedScale = bakeScale
+            entry.unscaledWidth = w
+            entry.unscaledHeight = h
+        }
         bakedDimensions[item.id] = BakedDimensions(w, h, targetHash)
 
         pruneToBudget(item.id)
@@ -268,7 +368,16 @@ class OverlayTextureCache(
         val alignment: Layout.Alignment,
         val lineSpacingMultiplier: Float,
         val layout: StaticLayout,
-        val metrics: TextLayoutMetrics
+        val metrics: TextLayoutMetrics,
+        val unscaledBmpW: Int = metrics.bmpW,
+        val unscaledBmpH: Int = metrics.bmpH
+    )
+
+    private data class BakedTextResult(
+        val bitmap: Bitmap,
+        val effScale: Float,
+        val unscaledWidth: Int,
+        val unscaledHeight: Int
     )
 
     private fun measureWidestWordWidthPx(rawText: String, paint: TextPaint): Int {
@@ -290,13 +399,16 @@ class OverlayTextureCache(
         item: OverlayItem,
         overrideWrapWidthPx: Int?,
         maxTexDim: Int,
-        fillColor: Int
+        fillColor: Int,
+        requestedScaleOverride: Float? = null,
+        maxTexPixels: Long = 0L,
+        precomputedBaseLayout: BuiltTextLayout? = null
     ): BuiltTextLayout? {
         val displayText = if (item.text.isBlank()) "Your Text" else item.text
         val rawText = if (item.isUppercase) displayText.uppercase() else displayText
         if (rawText.isEmpty()) return null
 
-        val requestedScale = bakeScale.coerceIn(1.0f, 2.5f)
+        val requestedScale = (requestedScaleOverride ?: bakeScale).coerceIn(1.0f, ExportDecodePolicy.MAX_TEXT_BAKE_SCALE)
         val typeface = resolveTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
         val alignment = when (item.textAlign) {
             0 -> Layout.Alignment.ALIGN_NORMAL
@@ -306,8 +418,13 @@ class OverlayTextureCache(
         val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
         val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
 
-        fun buildAtScale(scale: Float): BuiltTextLayout {
-            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        fun buildAtScale(
+            scale: Float,
+            baseRef: BuiltTextLayout? = null
+        ): BuiltTextLayout {
+            val textPaint = TextPaint(
+                Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
+            ).apply {
                 color = fillColor
                 textSize = 68f * scale
                 this.typeface = typeface
@@ -329,7 +446,15 @@ class OverlayTextureCache(
                 .coerceAtMost(maxWrapScaledW)
 
             val requestedWrapPx = overrideWrapWidthPx ?: item.intrinsicWidth
-            val textW = if (requestedWrapPx > 0) {
+            val textW = if (baseRef != null && scale > 1.01f) {
+                // Anchor scaled wrap width to baseLayout so line breaks and aspect ratio stay 1:1 across zoom levels
+                val scaledBaseW = ceil(baseRef.metrics.textW * scale).toInt().coerceAtLeast(1)
+                if (baseRef.metrics.lineCount == 1 && requestedWrapPx <= 0) {
+                    maxOf(desiredWidth, scaledBaseW).coerceIn(1, maxTextW)
+                } else {
+                    scaledBaseW.coerceIn(minWrapScaledW, maxWrapScaledW)
+                }
+            } else if (requestedWrapPx > 0) {
                 (requestedWrapPx * scale).roundToInt().coerceIn(minWrapScaledW, maxWrapScaledW)
             } else {
                 maxWrapScaledW
@@ -373,24 +498,27 @@ class OverlayTextureCache(
                     maxWrapWidthPx = maxWrapUnscaled,
                     effectiveWrapWidthPx = effWrapUnscaled,
                     lineCount = layout.lineCount.coerceAtLeast(1)
-                )
+                ),
+                unscaledBmpW = baseRef?.metrics?.bmpW ?: bmpW,
+                unscaledBmpH = baseRef?.metrics?.bmpH ?: bmpH
             )
         }
 
         if (requestedScale <= 1.0f) {
-            return buildAtScale(1.0f)
+            return precomputedBaseLayout ?: buildAtScale(1.0f)
         }
 
-        // Measure unscaled dimensions first so high-resolution exports (2K/4K) never clamp
+        // Measure unscaled dimensions first so high-resolution zoomed text / exports NEVER clamp
         // width or height asymmetrically against maxTexDim (which would alter line-wrapping or aspect ratio).
-        val baseLayout = buildAtScale(1.0f)
+        val baseLayout = precomputedBaseLayout ?: buildAtScale(1.0f)
         val safeScale = ExportDecodePolicy.resolveSafeTextBakeScale(
             requestedBakeScale = requestedScale,
             unscaledBmpW = baseLayout.metrics.bmpW,
             unscaledBmpH = baseLayout.metrics.bmpH,
-            maxTexDim = maxTexDim
+            maxTexDim = maxTexDim,
+            maxTexPixels = maxTexPixels
         )
-        return if (safeScale <= 1.01f) baseLayout else buildAtScale(safeScale)
+        return if (safeScale <= 1.01f) baseLayout else buildAtScale(safeScale, baseRef = baseLayout)
     }
 
     /**
@@ -405,7 +533,8 @@ class OverlayTextureCache(
             item = item,
             overrideWrapWidthPx = overrideWrapWidthPx,
             maxTexDim = maxTexDim,
-            fillColor = 0xFFFFFFFF.toInt()
+            fillColor = 0xFFFFFFFF.toInt(),
+            requestedScaleOverride = 1.0f
         )?.metrics
     }
 
@@ -535,15 +664,68 @@ class OverlayTextureCache(
         }
     }
 
-    private fun bakeText(item: OverlayItem): Bitmap? {
+    private fun bakeText(
+        item: OverlayItem,
+        overlayScale: Float = 1.0f,
+        displayWidth: Int = 0,
+        displayHeight: Int = 0,
+        currentBakedScale: Float = 0f,
+        precomputedTargetScale: Float? = null
+    ): BakedTextResult? {
         val textA = (item.textAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
         val fillTextColor = (item.textColorArgb and 0x00FFFFFF) or (textA shl 24)
         val maxTexDim = maxSupportedTextureSize()
+        val maxTexPixels = maxTextTexPixels()
+
+        val baseLayout = buildTextLayout(
+            item = item,
+            overrideWrapWidthPx = null,
+            maxTexDim = maxTexDim,
+            fillColor = fillTextColor,
+            requestedScaleOverride = 1.0f
+        ) ?: return null
+
+        val targetScale = when {
+            precomputedTargetScale != null -> precomputedTargetScale
+            displayWidth > 0 && displayHeight > 0 -> {
+                val maxSafeScale = ExportDecodePolicy.resolveSafeTextBakeScale(
+                    requestedBakeScale = ExportDecodePolicy.MAX_TEXT_BAKE_SCALE,
+                    unscaledBmpW = baseLayout.metrics.bmpW,
+                    unscaledBmpH = baseLayout.metrics.bmpH,
+                    maxTexDim = maxTexDim,
+                    maxTexPixels = maxTexPixels
+                )
+                val desiredScale = ExportDecodePolicy.computeDynamicTextBakeScale(
+                    unscaledBmpW = baseLayout.metrics.bmpW,
+                    unscaledBmpH = baseLayout.metrics.bmpH,
+                    overlayScale = overlayScale,
+                    displayWidth = displayWidth,
+                    displayHeight = displayHeight,
+                    cropLeft = item.cropLeft,
+                    cropTop = item.cropTop,
+                    cropRight = item.cropRight,
+                    cropBottom = item.cropBottom,
+                    baseBakeScale = bakeScale,
+                    maxTexDim = maxTexDim,
+                    maxTexPixels = maxTexPixels
+                )
+                ExportDecodePolicy.selectQuantizedTextBakeScale(
+                    desiredScale = desiredScale,
+                    currentBakedScale = currentBakedScale,
+                    maxSafeScale = maxSafeScale
+                )
+            }
+            else -> bakeScale
+        }
+
         val built = buildTextLayout(
             item = item,
             overrideWrapWidthPx = null,
             maxTexDim = maxTexDim,
-            fillColor = fillTextColor
+            fillColor = fillTextColor,
+            requestedScaleOverride = targetScale,
+            maxTexPixels = maxTexPixels,
+            precomputedBaseLayout = baseLayout
         ) ?: return null
 
         val rawText = built.rawText
@@ -590,12 +772,14 @@ class OverlayTextureCache(
             canvas.drawRoundRect(rect, cornerRadius, cornerRadius, bgPaint)
         }
 
+        val textPaintFlags = Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
+
         // 2. Border / Stroke Outline with dynamic stroke width up to 20px
         if (item.borderAlpha > 0.01f) {
             val borderA = (item.borderAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
             val borderColor = (item.borderColorArgb and 0x00FFFFFF) or (borderA shl 24)
             val dynamicStrokeWidth = (item.borderAlpha.coerceIn(0f, 1f) * 20f).coerceAtLeast(1.5f) * effScale
-            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val strokePaint = TextPaint(textPaintFlags).apply {
                 color = borderColor
                 textSize = textPaint.textSize
                 this.typeface = textPaint.typeface
@@ -619,16 +803,22 @@ class OverlayTextureCache(
             strokeLayout.draw(canvas)
             canvas.restore()
         } else if (item.bgStyle == 0 && item.labelAlpha <= 0.01f && item.shadowAlpha <= 0.01f) {
-            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            val strokePaint = TextPaint(textPaintFlags).apply {
                 color = 0xEE000000.toInt()
                 textSize = textPaint.textSize
                 this.typeface = textPaint.typeface
                 letterSpacing = textPaint.letterSpacing
+                isFakeBoldText = textPaint.isFakeBoldText
                 style = Paint.Style.STROKE
                 strokeWidth = 10f * effScale
                 strokeJoin = Paint.Join.ROUND
                 strokeCap = Paint.Cap.ROUND
-                setShadowLayer(8f * effScale, 2f * effScale, 4f * effScale, 0x88000000.toInt())
+                setShadowLayer(
+                    (8f * effScale).coerceAtMost(64f),
+                    2f * effScale,
+                    4f * effScale,
+                    0x88000000.toInt()
+                )
             }
             val strokeLayout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, strokePaint, textW)
                 .setAlignment(alignment)
@@ -648,7 +838,7 @@ class OverlayTextureCache(
         if (item.shadowAlpha > 0.01f) {
             val shadowA = (item.shadowAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
             val shadowColor = (item.shadowColorArgb and 0x00FFFFFF) or (shadowA shl 24)
-            val shadowRadius = (item.shadowAlpha.coerceIn(0f, 1f) * 22f).coerceAtLeast(1f) * effScale
+            val shadowRadius = ((item.shadowAlpha.coerceIn(0f, 1f) * 22f).coerceAtLeast(1f) * effScale).coerceAtMost(96f)
             textPaint.setShadowLayer(shadowRadius, 8f * effScale, 8f * effScale, shadowColor)
         }
 
@@ -658,7 +848,12 @@ class OverlayTextureCache(
         layout.draw(canvas)
         canvas.restore()
 
-        return bitmap
+        return BakedTextResult(
+            bitmap = bitmap,
+            effScale = effScale,
+            unscaledWidth = built.unscaledBmpW,
+            unscaledHeight = built.unscaledBmpH
+        )
     }
 
     private fun bakeSticker(item: OverlayItem): Bitmap? {
@@ -1087,6 +1282,18 @@ class OverlayTextureCache(
     }
 
     override fun getTexture(item: OverlayItem): LayerTexture? = getOrBakeTexture(item)
+
+    override fun getTexture(
+        item: OverlayItem,
+        overlayScale: Float,
+        displayWidth: Int,
+        displayHeight: Int
+    ): LayerTexture? = getOrBakeTexture(
+        item = item,
+        overlayScale = overlayScale,
+        displayWidth = displayWidth,
+        displayHeight = displayHeight
+    )
 
     override fun getVideoTexture(item: OverlayItem, timelineUs: Long): LayerTexture? =
         getOrUpdateVideoTexture(item, timelineUs, isSynchronous = false)

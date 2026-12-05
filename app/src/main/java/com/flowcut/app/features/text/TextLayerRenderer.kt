@@ -51,7 +51,12 @@ class TextLayerRenderer(
         if (effTransform.opacity <= 0.001f) return
 
         val s = services ?: return
-        val cached = s.textureProvider.getTexture(item) ?: return
+        val cached = s.textureProvider.getTexture(
+            item = item,
+            overlayScale = effTransform.scale,
+            displayWidth = ctx.outputWidth,
+            displayHeight = ctx.outputHeight
+        ) ?: return
 
         if (cached.texId > 0) {
             s.quadDrawer.drawOverlayQuad(

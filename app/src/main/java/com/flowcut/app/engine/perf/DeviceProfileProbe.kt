@@ -2,6 +2,7 @@ package com.flowcut.app.engine.perf
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -19,7 +20,7 @@ class DeviceProfileProbe(private val context: Context) {
 
     companion object {
         private const val PREFS_NAME = "flowcut_device_profile"
-        private const val PROBE_SCHEMA_VERSION = 3
+        private const val PROBE_SCHEMA_VERSION = 4
         private const val KEY_PROBE_VERSION = "probe_version"
         private const val KEY_FINGERPRINT = "fingerprint"
         private const val KEY_SDK = "sdk"
@@ -32,6 +33,12 @@ class DeviceProfileProbe(private val context: Context) {
         private const val KEY_IS_64_BIT = "is_64_bit"
         private const val KEY_HW_HEVC_ENC_1080P = "hw_hevc_enc_1080p"
         private const val KEY_HW_4K_ENC = "hw_4k_enc"
+        private const val KEY_GPU_TIER = "gpu_tier"
+        private const val KEY_HAS_VULKAN_11 = "has_vulkan_11"
+        private const val KEY_GLES_MAJOR = "gles_major"
+        private const val KEY_GLES_MINOR = "gles_minor"
+        private const val KEY_MEMORY_CLASS_MB = "memory_class_mb"
+        private const val VULKAN_VERSION_1_1 = 0x401000
     }
 
     /**
@@ -48,6 +55,11 @@ class DeviceProfileProbe(private val context: Context) {
             cachedFingerprint == currentFingerprint &&
             prefs.contains(KEY_TOTAL_RAM_MB)
         ) {
+            val cachedGpuTier = try {
+                GpuTier.valueOf(prefs.getString(KEY_GPU_TIER, GpuTier.MID.name) ?: GpuTier.MID.name)
+            } catch (_: Throwable) {
+                GpuTier.MID
+            }
             return DeviceProfile(
                 sdk = prefs.getInt(KEY_SDK, Build.VERSION.SDK_INT),
                 totalRamMb = prefs.getLong(KEY_TOTAL_RAM_MB, 0L),
@@ -58,7 +70,12 @@ class DeviceProfileProbe(private val context: Context) {
                 cpuCores = prefs.getInt(KEY_CPU_CORES, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
                 is64Bit = prefs.getBoolean(KEY_IS_64_BIT, Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()),
                 hwHevcEnc1080p = prefs.getBoolean(KEY_HW_HEVC_ENC_1080P, false),
-                hw4kEnc = prefs.getBoolean(KEY_HW_4K_ENC, false)
+                hw4kEnc = prefs.getBoolean(KEY_HW_4K_ENC, false),
+                gpuTier = cachedGpuTier,
+                hasVulkan11 = prefs.getBoolean(KEY_HAS_VULKAN_11, false),
+                glEsVersionMajor = prefs.getInt(KEY_GLES_MAJOR, 3),
+                glEsVersionMinor = prefs.getInt(KEY_GLES_MINOR, 0),
+                memoryClassMb = prefs.getInt(KEY_MEMORY_CLASS_MB, 256)
             )
         }
 
@@ -77,6 +94,11 @@ class DeviceProfileProbe(private val context: Context) {
             .putBoolean(KEY_IS_64_BIT, probed.is64Bit)
             .putBoolean(KEY_HW_HEVC_ENC_1080P, probed.hwHevcEnc1080p)
             .putBoolean(KEY_HW_4K_ENC, probed.hw4kEnc)
+            .putString(KEY_GPU_TIER, probed.gpuTier.name)
+            .putBoolean(KEY_HAS_VULKAN_11, probed.hasVulkan11)
+            .putInt(KEY_GLES_MAJOR, probed.glEsVersionMajor)
+            .putInt(KEY_GLES_MINOR, probed.glEsVersionMinor)
+            .putInt(KEY_MEMORY_CLASS_MB, probed.memoryClassMb)
             .apply()
 
         return probed
@@ -89,12 +111,34 @@ class DeviceProfileProbe(private val context: Context) {
         val memInfo = ActivityManager.MemoryInfo()
         var totalRamMb = 0L
         var isLowRam = false
+        var memoryClassMb = 256
+        var glEsMajor = 3
+        var glEsMinor = 0
         if (am != null) {
             try {
                 am.getMemoryInfo(memInfo)
                 totalRamMb = (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(0L)
                 isLowRam = am.isLowRamDevice
+                memoryClassMb = am.memoryClass.coerceAtLeast(64)
+                val reqGlEs = am.deviceConfigurationInfo?.reqGlEsVersion ?: 0x00030000
+                if (reqGlEs > 0) {
+                    glEsMajor = ((reqGlEs and 0xFFFF0000.toInt()) ushr 16).coerceIn(2, 5)
+                    glEsMinor = (reqGlEs and 0x0000FFFF).coerceIn(0, 9)
+                }
             } catch (_: Throwable) {}
+        }
+
+        val hasVulkan11 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                context.packageManager.hasSystemFeature(
+                    PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+                    VULKAN_VERSION_1_1
+                )
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
         }
 
         val mediaPerfClass = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -148,6 +192,17 @@ class DeviceProfileProbe(private val context: Context) {
             true
         }
 
+        val gpuTier = DeviceProfile.classifyGpuTier(
+            totalRamMb = totalRamMb,
+            isLowRam = isLowRam,
+            mediaPerfClass = mediaPerfClass,
+            hwAvcEnc1080p60 = hwAvcEnc1080p60,
+            hw4kEnc = hw4kEnc,
+            glEsVersionMajor = glEsMajor,
+            glEsVersionMinor = glEsMinor,
+            hasVulkan11 = hasVulkan11
+        )
+
         return DeviceProfile(
             sdk = sdk,
             totalRamMb = totalRamMb,
@@ -158,7 +213,12 @@ class DeviceProfileProbe(private val context: Context) {
             cpuCores = cpuCores,
             is64Bit = is64Bit,
             hwHevcEnc1080p = hwHevcEnc1080p,
-            hw4kEnc = hw4kEnc
+            hw4kEnc = hw4kEnc,
+            gpuTier = gpuTier,
+            hasVulkan11 = hasVulkan11,
+            glEsVersionMajor = glEsMajor,
+            glEsVersionMinor = glEsMinor,
+            memoryClassMb = memoryClassMb
         )
     }
 

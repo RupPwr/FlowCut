@@ -262,4 +262,177 @@ class ThumbnailCapabilityPolicyTest {
         val b1 = ThumbnailCapabilityPolicy.computePlayheadScrollBucket(1_200_000L, zoomedOutCellStep)
         assertTrue(b1 > b0)
     }
+
+    @Test
+    fun classifiesGpuTiersAndAdaptsToWeakGpuAndSmallHeap() {
+        assertEquals(
+            com.flowcut.app.engine.perf.GpuTier.LOW,
+            DeviceProfile.classifyGpuTier(
+                totalRamMb = 2048L,
+                isLowRam = true,
+                mediaPerfClass = 0,
+                hwAvcEnc1080p60 = false,
+                hw4kEnc = false,
+                glEsVersionMajor = 3,
+                glEsVersionMinor = 0,
+                hasVulkan11 = false
+            )
+        )
+        assertEquals(
+            com.flowcut.app.engine.perf.GpuTier.MID,
+            DeviceProfile.classifyGpuTier(
+                totalRamMb = 4500L,
+                isLowRam = false,
+                mediaPerfClass = 31,
+                hwAvcEnc1080p60 = true,
+                hw4kEnc = false,
+                glEsVersionMajor = 3,
+                glEsVersionMinor = 2,
+                hasVulkan11 = false
+            )
+        )
+        assertEquals(
+            com.flowcut.app.engine.perf.GpuTier.HIGH,
+            DeviceProfile.classifyGpuTier(
+                totalRamMb = 6400L,
+                isLowRam = false,
+                mediaPerfClass = 31,
+                hwAvcEnc1080p60 = true,
+                hw4kEnc = false,
+                glEsVersionMajor = 3,
+                glEsVersionMinor = 2,
+                hasVulkan11 = true
+            )
+        )
+        assertEquals(
+            com.flowcut.app.engine.perf.GpuTier.FLAGSHIP,
+            DeviceProfile.classifyGpuTier(
+                totalRamMb = 12288L,
+                isLowRam = false,
+                mediaPerfClass = 35,
+                hwAvcEnc1080p60 = true,
+                hw4kEnc = true,
+                glEsVersionMajor = 3,
+                glEsVersionMinor = 2,
+                hasVulkan11 = true
+            )
+        )
+
+        // Weak GPU on a mid-range RAM phone throttles UI upload cadence & caps texture footprint
+        val weakGpuMid = midDevice.copy(gpuTier = com.flowcut.app.engine.perf.GpuTier.LOW)
+        val pWeakGpu = ThumbnailCapabilityPolicy.resolve(weakGpuMid)
+        assertTrue(pWeakGpu.notifyThrottleMs >= 56L)
+        assertTrue(pWeakGpu.interTileYieldMs >= 6L)
+        assertTrue(pWeakGpu.maxGpuTextureBytes <= 5L * 1024L * 1024L)
+        assertFalse(pWeakGpu.allowLiveSingleLaneWhileScrub)
+
+        // Small Dalvik heap class clamps RAM/GPU budget safely
+        val smallHeapHigh = highDevice.copy(memoryClassMb = 96)
+        val pSmallHeap = ThumbnailCapabilityPolicy.resolve(smallHeapHigh)
+        assertTrue(pSmallHeap.maxMemBytes <= 10L * 1024L * 1024L)
+        assertTrue(pSmallHeap.maxGpuTextureBytes <= 10L * 1024L * 1024L)
+
+        // Ultra-low device in FULL level supports accurate frames with cooperative CPU pacing
+        val pUltraFull = ThumbnailCapabilityPolicy.resolve(ultraLowDevice, governorLevel = Level.FULL)
+        assertTrue(pUltraFull.allowAccurateRefinement)
+        assertTrue(pUltraFull.interTileYieldMs >= 10L)
+        assertTrue(pUltraFull.notifyThrottleMs >= 60L)
+    }
+
+    @Test
+    fun computeTileSampleUsIsTrimAccurateSpeedAwareAndDuplicateFree() {
+        // Trimmed clip starting at 1.35s: cell 0 MUST sample exact trim start (never floor to 1.0s!)
+        val c0 = ThumbnailCapabilityPolicy.computeTileSampleUs(
+            localTimelineUs = 0L,
+            cellStepUs = 500_000L,
+            clipInUs = 1_350_000L,
+            clipOutUs = 5_000_000L
+        )
+        assertEquals(1_350_000L, c0)
+
+        val c1 = ThumbnailCapabilityPolicy.computeTileSampleUs(
+            localTimelineUs = 500_000L,
+            cellStepUs = 500_000L,
+            clipInUs = 1_350_000L,
+            clipOutUs = 5_000_000L
+        )
+        assertTrue("Sampled frame must stay >= clipInUs", c1 >= 1_350_000L)
+        assertTrue("Adjacent cell must advance past cell 0", c1 > c0)
+
+        // 0.5x slow-motion with 500ms cells must produce distinct 250ms timestamps (zero duplicates!)
+        val slowSamples = (0..3).map { idx ->
+            ThumbnailCapabilityPolicy.computeTileSampleUs(
+                localTimelineUs = idx * 500_000L,
+                cellStepUs = 500_000L,
+                clipInUs = 0L,
+                clipOutUs = 4_000_000L,
+                speedNum = 50,
+                speedDen = 100
+            )
+        }
+        assertEquals(listOf(0L, 250_000L, 500_000L, 750_000L), slowSamples)
+
+        // 0.25x slow-motion with 500ms cells must produce strictly increasing unique timestamps
+        val quarterSamples = (0..3).map { idx ->
+            ThumbnailCapabilityPolicy.computeTileSampleUs(
+                localTimelineUs = idx * 500_000L,
+                cellStepUs = 500_000L,
+                clipInUs = 0L,
+                clipOutUs = 4_000_000L,
+                speedNum = 25,
+                speedDen = 100
+            )
+        }
+        for (i in 1 until quarterSamples.size) {
+            assertTrue("0.25x slow-mo cells must not duplicate", quarterSamples[i] > quarterSamples[i - 1])
+        }
+
+        // 2.0x fast-motion scales source time accurately
+        assertEquals(
+            2_000_000L,
+            ThumbnailCapabilityPolicy.computeTileSampleUs(
+                localTimelineUs = 1_000_000L,
+                cellStepUs = 500_000L,
+                clipInUs = 0L,
+                clipOutUs = 6_000_000L,
+                speedNum = 200,
+                speedDen = 100
+            )
+        )
+
+        // Still clips collapse to 0L; freeze-frame video clips hold clipInUs
+        assertEquals(
+            0L,
+            ThumbnailCapabilityPolicy.computeTileSampleUs(
+                localTimelineUs = 2_000_000L,
+                cellStepUs = 500_000L,
+                clipInUs = 0L,
+                clipOutUs = 5_000_000L,
+                isStill = true
+            )
+        )
+        assertEquals(
+            1_800_000L,
+            ThumbnailCapabilityPolicy.computeTileSampleUs(
+                localTimelineUs = 2_000_000L,
+                cellStepUs = 500_000L,
+                clipInUs = 1_800_000L,
+                clipOutUs = 5_000_000L,
+                speedNum = 0,
+                speedDen = 100
+            )
+        )
+    }
+
+    @Test
+    fun computeMaxFallbackDeltaUsIsTightlyBounded() {
+        val normalDelta = ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(cellStepUs = 500_000L)
+        assertTrue(normalDelta in 500_000L..1_500_000L)
+
+        val zoomedOutDelta = ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(cellStepUs = 5_000_000L)
+        assertEquals(1_500_000L, zoomedOutDelta)
+
+        assertEquals(0L, ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(cellStepUs = 500_000L, isStill = true))
+        assertEquals(0L, ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(cellStepUs = 500_000L, speedNum = 0))
+    }
 }

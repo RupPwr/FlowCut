@@ -3,6 +3,7 @@ package com.flowcut.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -27,7 +29,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -44,7 +45,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -56,13 +56,11 @@ import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
-import com.flowcut.app.engine.export.DeviceExportCapabilityReport
-import com.flowcut.app.engine.export.ExportCapabilitiesCache
+import com.flowcut.app.engine.export.ExportCapabilityResolver
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
-import com.flowcut.app.engine.export.PresetSupportTier
 import com.flowcut.app.engine.export.Quality
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.ui.exportanim.LithographyExportBridge
@@ -83,29 +81,21 @@ fun ExportConfigSheet(
     onStartExport: (resolution: Int, fps: Int, bitrateBps: Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
-    var capabilityReport by remember(exportAspect) {
-        mutableStateOf<DeviceExportCapabilityReport?>(null)
-    }
-    LaunchedEffect(exportAspect) {
-        capabilityReport = ExportCapabilitiesCache.getReport(context, exportAspect)
-    }
-
     val resolutionOptions = remember {
         listOf(
             480 to "480p",
             720 to "720p (HD)",
             1080 to "1080p (FHD)",
-            1440 to "1440p (2K)",
-            2160 to "2160p (4K)"
+            1440 to "1440p (2K)"
         )
     }
-    val initialResIndex = remember(initialResolution) {
-        val idx = resolutionOptions.indexOfFirst { it.first == initialResolution }
+    val clampedInitialResolution = initialResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
+    val initialResIndex = remember(clampedInitialResolution) {
+        val idx = resolutionOptions.indexOfFirst { it.first == clampedInitialResolution }
         if (idx >= 0) idx else 2 // default 1080p
     }
     var resolutionIndex by remember { mutableFloatStateOf(initialResIndex.toFloat()) }
-    val currentResPair = resolutionOptions[resolutionIndex.roundToInt().coerceIn(0, 4)]
+    val currentResPair = resolutionOptions[resolutionIndex.roundToInt().coerceIn(0, 3)]
     val currentResolution = currentResPair.first
     val currentResolutionLabel = currentResPair.second
 
@@ -126,10 +116,10 @@ fun ExportConfigSheet(
             Quality.EXTREME to "Extreme"
         )
     }
-    val initialQualityIndex = remember(exportAspect, initialBitrateBps, initialResolution, initialFps) {
+    val initialQualityIndex = remember(exportAspect, initialBitrateBps, clampedInitialResolution, initialFps) {
         if (initialBitrateBps != null && initialBitrateBps > 0) {
             val diffs = qualityOptions.mapIndexed { idx, q ->
-                val spec = OutputSpec(exportAspect, initialResolution, initialFps, q.first, OutCodec.AVC)
+                val spec = OutputSpec(exportAspect, clampedInitialResolution, initialFps, q.first, OutCodec.AVC)
                 val s = spec.size()
                 val bps = BitrateTable.videoBps(s.w, s.h, spec.fps, spec.quality, spec.codec)
                 idx to kotlin.math.abs(bps - initialBitrateBps)
@@ -152,11 +142,6 @@ fun ExportConfigSheet(
         BitrateTable.videoBps(s.w, s.h, candidateSpec.fps, candidateSpec.quality, candidateSpec.codec)
     }
     val bitrateMbps = targetBitrateBps / 1_000_000f
-
-    val presetCapability = remember(capabilityReport, currentResolution, currentFps) {
-        capabilityReport?.lookup(currentResolution, currentFps)
-    }
-    val canExportPreset = presetCapability?.isSupported ?: true
 
     val estimatedSizeBytes = remember(targetBitrateBps, totalDurationMs) {
         ExportEstimator.sizeBytes(targetBitrateBps, totalDurationMs)
@@ -210,7 +195,6 @@ fun ExportConfigSheet(
                     onClick = {
                         onStartExport(currentResolution, currentFps, targetBitrateBps)
                     },
-                    enabled = canExportPreset,
                     modifier = Modifier.height(32.dp),
                     shape = FlowCutShapes.Control,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
@@ -263,8 +247,8 @@ fun ExportConfigSheet(
                         onValueChange = { newVal ->
                             resolutionIndex = newVal
                         },
-                        valueRange = 0f..4f,
-                        steps = 3,
+                        valueRange = 0f..3f,
+                        steps = 2,
                         valueLabel = currentResolutionLabel,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -273,7 +257,7 @@ fun ExportConfigSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         resolutionOptions.forEachIndexed { idx, pair ->
-                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 4)
+                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 3)
 
                             Text(
                                 text = pair.second,
@@ -379,34 +363,6 @@ fun ExportConfigSheet(
                     }
                 }
 
-                // Honest device-capability status line (never fakes support or silently downgrades)
-                val capabilityMessage: Pair<String, Color>? = when (presetCapability?.supportTier) {
-                    PresetSupportTier.UNSUPPORTED -> {
-                        val reason = presetCapability.detailReason
-                            ?: "Not supported by hardware or software encoders on this device."
-                        reason to Color(0xFFF26D6D)
-                    }
-                    PresetSupportTier.SOFTWARE_FALLBACK -> {
-                        val reason = presetCapability.detailReason
-                            ?: "Software encoding will be used at ${com.flowcut.app.engine.export.Resolutions.label(currentResolution)} ${currentFps} FPS (may take longer)"
-                        reason to Color(0xFFE5B84B).copy(alpha = 0.85f)
-                    }
-                    else -> null
-                }
-                if (capabilityMessage != null) {
-                    Text(
-                        text = capabilityMessage.first,
-                        color = capabilityMessage.second,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Normal,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp)
-                    )
-                }
-
                 // Compact plain-text export details (Duration & Estimated Size) with no box or background
                 Text(
                     text = "Duration: $formattedDuration  •  Est. Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB",
@@ -452,7 +408,11 @@ fun ExportScreen(
     }
 
     BackHandler(enabled = true) {
-        handleBackOrCancel()
+        if (showCancelConfirmDialog) {
+            showCancelConfirmDialog = false
+        } else {
+            handleBackOrCancel()
+        }
     }
 
     // Load the user's real edited video preview frame off the main thread
@@ -601,7 +561,7 @@ fun ExportScreen(
             ) {
                 // Unboxed export specification metadata
                 Text(
-                    text = "${uiState.exportResolution}p  ·  ${uiState.exportFps} FPS  ·  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
+                    text = "${uiState.exportResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)}p  ·  ${uiState.exportFps} FPS  ·  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
                     color = Color(0xFF8C96A8),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -609,17 +569,6 @@ fun ExportScreen(
                     letterSpacing = 0.3.sp,
                     textAlign = TextAlign.Center
                 )
-
-                val fallbackNotice = uiState.exportFallbackNotice ?: ExportCoordinator.fallbackNotice
-                if (fallbackNotice != null) {
-                    Text(
-                        text = fallbackNotice,
-                        color = Color(0xFFE5B84B),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center
-                    )
-                }
 
                 when (state) {
                     is ExportState.Exporting -> {
@@ -735,10 +684,11 @@ fun ExportScreen(
                     }
 
                     is ExportState.Done -> {
-                        val verifiedSummary = uiState.exportVerifiedSummary ?: ExportCoordinator.lastVerification?.summaryLabel()
-                        if (verifiedSummary != null) {
+                        val lastVer = ExportCoordinator.lastVerification
+                        if (lastVer != null) {
+                            val fpsRounded = if (lastVer.actualFps > 0.0) lastVer.actualFps.roundToInt() else lastVer.requestedSpec.fps
                             Text(
-                                text = verifiedSummary,
+                                text = "${lastVer.actualWidth}×${lastVer.actualHeight}  ·  $fpsRounded FPS",
                                 color = Color(0xFF66BB6A),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -788,7 +738,7 @@ fun ExportScreen(
 
                     is ExportState.Failed -> {
                         Text(
-                            text = uiState.exportErrorMessage ?: "Export was stopped. Try again.",
+                            text = uiState.exportErrorMessage ?: "Couldn't export this video. Please try again.",
                             color = Color(0xFFF26D6D),
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Normal,
@@ -843,25 +793,97 @@ fun ExportScreen(
         }
 
         if (showCancelConfirmDialog) {
-            FlowCutDialog(
-                onDismissRequest = { showCancelConfirmDialog = false },
-                title = "Cancel Export?",
-                message = "Your video is still exporting. Stop exporting and return to the editor?",
-                confirmAction = FlowCutDialogAction(
-                    label = "Cancel Export",
-                    role = FlowCutDialogActionRole.DESTRUCTIVE,
-                    onClick = {
-                        showCancelConfirmDialog = false
-                        onCancelExport("Export cancelled by user")
-                        onBackClick()
-                    }
-                ),
-                dismissAction = FlowCutDialogAction(
-                    label = "Continue",
-                    role = FlowCutDialogActionRole.NEUTRAL,
-                    onClick = { showCancelConfirmDialog = false }
-                )
+            ExportCancelConfirmOverlay(
+                onDismiss = { showCancelConfirmDialog = false },
+                onConfirmCancel = {
+                    showCancelConfirmDialog = false
+                    onCancelExport("Export cancelled.")
+                    onBackClick()
+                }
             )
+        }
+    }
+}
+
+/**
+ * Lightweight in-window confirmation overlay for cancelling an active export.
+ * Avoids creating a separate Android Dialog Window / SurfaceFlinger barrier while the GPU
+ * encoder is running, keeping both the UI and active export completely responsive.
+ */
+@Composable
+private fun ExportCancelConfirmOverlay(
+    onDismiss: () -> Unit,
+    onConfirmCancel: () -> Unit
+) {
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.58f))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = onDismiss
+            )
+            .padding(horizontal = 28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 360.dp)
+                .clip(FlowCutDialogTokens.Shape)
+                .background(FlowCutDialogTokens.ContainerColor, FlowCutDialogTokens.Shape)
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {}
+                )
+                .padding(start = 24.dp, end = 24.dp, top = 22.dp, bottom = 14.dp)
+        ) {
+            Text(
+                text = "Cancel Export?",
+                color = FlowCutDialogTokens.TitleColor,
+                fontSize = FlowCutDialogTokens.TitleFontSize,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Your video is still exporting. Stop exporting and return to the editor?",
+                color = FlowCutDialogTokens.BodyColor,
+                fontSize = FlowCutDialogTokens.BodyFontSize,
+                lineHeight = FlowCutDialogTokens.BodyLineHeight
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    shape = FlowCutShapes.Control
+                ) {
+                    Text(
+                        text = "Continue",
+                        color = FlowCutDialogTokens.DismissTextColor,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                TextButton(
+                    onClick = onConfirmCancel,
+                    shape = FlowCutShapes.Control
+                ) {
+                    Text(
+                        text = "Cancel Export",
+                        color = FlowCutDialogTokens.DestructiveTextColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
     }
 }

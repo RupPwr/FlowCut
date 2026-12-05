@@ -375,4 +375,101 @@ class ExportPipelineAuditTest {
         assertEquals(4, at2000ms.effectPresetId)
         assertEquals(0.8f, at2000ms.effectIntensity, 0.001f)
     }
+
+    @Test
+    fun dynamicTextBakeScaleKeepsZoomedPreviewTextSharpWithinGpuAndMemoryBounds() {
+        // Short text ("Hi", 180x110) on 1080x1920 preview
+        val scale1x = ExportDecodePolicy.computeDynamicTextBakeScale(
+            unscaledBmpW = 180,
+            unscaledBmpH = 110,
+            overlayScale = 1.0f,
+            displayWidth = 1080,
+            displayHeight = 1920,
+            maxTexDim = 4096
+        )
+        val scale3x = ExportDecodePolicy.computeDynamicTextBakeScale(
+            unscaledBmpW = 180,
+            unscaledBmpH = 110,
+            overlayScale = 3.0f,
+            displayWidth = 1080,
+            displayHeight = 1920,
+            maxTexDim = 4096
+        )
+        // Even at 1.0x, short text scales up past 1.0 to match on-screen quad pixels sharply
+        assertTrue("Expected scale1x > 3.0 for short text, got $scale1x", scale1x > 3.0f)
+        // Zooming in 3x increases rasterization scale further up to safe ceiling
+        assertTrue("Expected scale3x > scale1x ($scale3x vs $scale1x)", scale3x > scale1x)
+        assertTrue((180f * scale3x) <= 4096f)
+        assertTrue((110f * scale3x) <= 4096f)
+
+        // Large multiline block (1000x900) zoomed to 8x must respect pixel-area OOM budget cleanly
+        val largeZoomed = ExportDecodePolicy.computeDynamicTextBakeScale(
+            unscaledBmpW = 1000,
+            unscaledBmpH = 900,
+            overlayScale = 8.0f,
+            displayWidth = 1080,
+            displayHeight = 1920,
+            maxTexDim = 4096,
+            maxTexPixels = 4_194_304L
+        )
+        val bakedPixels = (1000.0 * largeZoomed) * (900.0 * largeZoomed)
+        assertTrue("Must remain within 16MB pixel budget, got $bakedPixels", bakedPixels <= 4_194_304.0 * 1.01)
+        assertTrue("Must still supersample meaningfully, got $largeZoomed", largeZoomed > 2.0f)
+
+        // Zoomed-out text never drops below 1.0f (GPU mipmaps handle smooth downscaling)
+        val zoomedOut = ExportDecodePolicy.computeDynamicTextBakeScale(
+            unscaledBmpW = 900,
+            unscaledBmpH = 160,
+            overlayScale = 0.25f,
+            displayWidth = 1080,
+            displayHeight = 1920,
+            maxTexDim = 4096
+        )
+        assertEquals(1.0f, zoomedOut, 0.001f)
+    }
+
+    @Test
+    fun quantizedTextBakeScalePreventsThrashDuringPinchZoomAndUpgradesCrisply() {
+        val maxSafe = 8.0f
+
+        // Initial bake snaps cleanly up to a power-of-1.35 bucket
+        val initial = ExportDecodePolicy.selectQuantizedTextBakeScale(
+            desiredScale = 2.0f,
+            currentBakedScale = 0f,
+            maxSafeScale = maxSafe
+        )
+        assertTrue("Initial bucket should cover desired 2.0x sharply: $initial", initial >= 2.0f && initial <= 2.7f)
+
+        // Small zoom-in jitter (+10%) reuses cached texture (zero frame-by-frame re-baking)
+        val jitterUp = ExportDecodePolicy.selectQuantizedTextBakeScale(
+            desiredScale = initial * 1.10f,
+            currentBakedScale = initial,
+            maxSafeScale = maxSafe
+        )
+        assertEquals(initial, jitterUp, 0.0001f)
+
+        // Meaningful zoom-in (+35%) upgrades cleanly to a higher resolution bucket
+        val zoomedIn = ExportDecodePolicy.selectQuantizedTextBakeScale(
+            desiredScale = initial * 1.35f,
+            currentBakedScale = initial,
+            maxSafeScale = maxSafe
+        )
+        assertTrue("Expected higher bucket on zoom-in ($zoomedIn vs $initial)", zoomedIn > initial)
+
+        // Moderate zoom-out (0.65x of current) keeps crisp high-res mipmapped texture without thrashing
+        val slightZoomOut = ExportDecodePolicy.selectQuantizedTextBakeScale(
+            desiredScale = zoomedIn * 0.65f,
+            currentBakedScale = zoomedIn,
+            maxSafeScale = maxSafe
+        )
+        assertEquals(zoomedIn, slightZoomOut, 0.0001f)
+
+        // Large zoom-out (<0.45x of current) steps down cleanly to reclaim GPU memory
+        val largeZoomOut = ExportDecodePolicy.selectQuantizedTextBakeScale(
+            desiredScale = zoomedIn * 0.30f,
+            currentBakedScale = zoomedIn,
+            maxSafeScale = maxSafe
+        )
+        assertTrue("Expected VRAM step-down on large zoom-out ($largeZoomOut vs $zoomedIn)", largeZoomOut < zoomedIn)
+    }
 }

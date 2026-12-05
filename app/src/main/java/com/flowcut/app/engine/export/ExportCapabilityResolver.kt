@@ -60,8 +60,12 @@ data class DeviceExportCapabilityReport(
  */
 object ExportCapabilityResolver {
 
-    val STANDARD_RESOLUTIONS = listOf(480, 720, 1080, 1440, 2160)
+    const val MAX_EXPORT_RESOLUTION = 1440
+    val STANDARD_RESOLUTIONS = listOf(480, 720, 1080, 1440)
     val STANDARD_FPS = listOf(24, 25, 30, 50, 60)
+
+    fun clampExportResolution(shortSide: Int): Int =
+        shortSide.coerceIn(480, MAX_EXPORT_RESOLUTION)
 
     /**
      * Resolves the exact [Quality] tier closest to a requested bitrate for a given (aspect, res, fps, codec).

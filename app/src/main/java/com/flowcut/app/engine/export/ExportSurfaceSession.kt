@@ -25,7 +25,11 @@ internal class ExportSurfaceSession private constructor(
     private val context: EGLContext,
     private val surface: EGLSurface
 ) {
+    @Volatile
     private var released = false
+
+    @Volatile
+    private var isCurrent = true
 
     fun setPresentationTime(presentationTimeNs: Long) {
         EGLExt.eglPresentationTimeANDROID(display, surface, presentationTimeNs)
@@ -51,9 +55,54 @@ internal class ExportSurfaceSession private constructor(
         } catch (_: Throwable) {}
     }
 
+    /**
+     * Detaches the EGL context from the current thread before suspending on export pause so
+     * the GPU driver and HWUI RenderThread are never stalled while paused, and so the export
+     * coroutine can safely resume on any worker thread.
+     */
+    fun detachCurrent() {
+        if (released || !isCurrent || display == EGL14.EGL_NO_DISPLAY) return
+        try {
+            GLES30.glFlush()
+        } catch (_: Throwable) {}
+        try {
+            EGL14.eglMakeCurrent(
+                display,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_CONTEXT
+            )
+            isCurrent = false
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Re-attaches this session's EGL context and window surface to the current worker thread
+     * after resuming from pause or before GL teardown.
+     */
+    fun makeCurrent(): Boolean {
+        if (released ||
+            display == EGL14.EGL_NO_DISPLAY ||
+            context == EGL14.EGL_NO_CONTEXT ||
+            surface == EGL14.EGL_NO_SURFACE
+        ) {
+            return false
+        }
+        val ok = try {
+            EGL14.eglMakeCurrent(display, surface, surface, context)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            isCurrent = true
+        }
+        return ok
+    }
+
     fun release() {
         if (released) return
         released = true
+        isCurrent = false
         if (display != EGL14.EGL_NO_DISPLAY) {
             try {
                 EGL14.eglMakeCurrent(

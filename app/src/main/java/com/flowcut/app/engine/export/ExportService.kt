@@ -52,7 +52,7 @@ class ExportService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CANCEL -> {
-                ExportCoordinator.cancel("Export cancelled by user")
+                ExportCoordinator.cancel("Export cancelled.")
                 // If an export coroutine is actively tearing down codecs/EGL/temp files, let its
                 // finally block remove foreground and stopSelf(startId) cleanly instead of
                 // triggering onDestroy() -> scope.cancel() mid-cleanup.
@@ -71,10 +71,12 @@ class ExportService : Service() {
                 }
                 ExportCoordinator.pause()
                 val pct = ((ExportCoordinator.progressSnapshot.value?.progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
-                try {
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIF_ID, buildNotification(pct, isPaused = true))
-                } catch (_: Throwable) {}
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager?.notify(NOTIF_ID, buildNotification(pct, isPaused = true))
+                    } catch (_: Throwable) {}
+                }
                 return START_NOT_STICKY
             }
             ACTION_RESUME -> {
@@ -84,10 +86,12 @@ class ExportService : Service() {
                 }
                 ExportCoordinator.resume()
                 val pct = ((ExportCoordinator.progressSnapshot.value?.progress ?: 0f) * 100f).toInt().coerceIn(0, 100)
-                try {
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager?.notify(NOTIF_ID, buildNotification(pct, isPaused = false))
-                } catch (_: Throwable) {}
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager?.notify(NOTIF_ID, buildNotification(pct, isPaused = false))
+                    } catch (_: Throwable) {}
+                }
                 return START_NOT_STICKY
             }
         }
@@ -119,11 +123,19 @@ class ExportService : Service() {
         }
 
         activeExportJob = scope.launch(Dispatchers.IO) {
+            var lastNotifMs = 0L
+            var lastNotifPaused = false
             try {
                 ExportCoordinator.run(applicationContext, request) { pct ->
                     if (!promotedToForeground) return@run
+                    val isPaused = ExportCoordinator.state.value is ExportState.Paused
+                    val nowMs = android.os.SystemClock.uptimeMillis()
+                    if (pct < 100 && isPaused == lastNotifPaused && (nowMs - lastNotifMs) < 400L) {
+                        return@run
+                    }
+                    lastNotifMs = nowMs
+                    lastNotifPaused = isPaused
                     try {
-                        val isPaused = ExportCoordinator.state.value is ExportState.Paused
                         val manager = getSystemService(NotificationManager::class.java)
                         manager?.notify(NOTIF_ID, buildNotification(pct, isPaused = isPaused))
                     } catch (_: SecurityException) {
@@ -150,7 +162,7 @@ class ExportService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         super.onTimeout(startId, fgsType)
-        ExportCoordinator.cancel("Foreground service timeout")
+        ExportCoordinator.cancel("Export stopped. Please try again.")
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {}
@@ -160,7 +172,7 @@ class ExportService : Service() {
     override fun onDestroy() {
         val st = ExportCoordinator.state.value
         if (st is ExportState.Exporting || st is ExportState.Paused) {
-            ExportCoordinator.cancel("Export service stopped")
+            ExportCoordinator.cancel("Export stopped. Please try again.")
         }
         activeExportJob = null
         scope.cancel()

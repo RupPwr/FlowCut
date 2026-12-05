@@ -36,6 +36,7 @@ import com.flowcut.app.engine.export.ExportEstimator
 import com.flowcut.app.engine.export.ExportFrameTimeoutException
 import com.flowcut.app.engine.export.ExportMediaStoreWriter
 import com.flowcut.app.engine.export.ExportPauseGate
+import com.flowcut.app.engine.export.ExportPhase
 import com.flowcut.app.engine.export.ExportProgressSnapshot
 import com.flowcut.app.engine.export.ExportProgressTracker
 import com.flowcut.app.engine.export.ExportRotationFbo
@@ -315,8 +316,9 @@ class ExportEngine(private val context: Context) {
         onProgressSnapshot: (ExportProgressSnapshot) -> Unit = {},
         onProgress: (Float) -> Unit
     ): Uri = withContext(Dispatchers.IO) {
-        isCancelled.set(false)
-        pauseGate.reset()
+        if (isCancelled.get() || pauseGate.isCancelled()) {
+            throw CancellationException("Export cancelled by user")
+        }
 
         if (snapshot.project.clips.isEmpty()) {
             error("No clips to export")
@@ -353,11 +355,20 @@ class ExportEngine(private val context: Context) {
         val totalFrames = ExportEstimator.totalFrames(totalDurationMs, fps).toInt().coerceAtLeast(1)
         val progressTracker = ExportProgressTracker(totalFrames, SystemClock.uptimeMillis())
 
-        fun emitProgress(snap: ExportProgressSnapshot) {
+        var lastProgressEmitMs = 0L
+        var lastEmittedPhase: ExportPhase? = null
+        fun emitProgress(snap: ExportProgressSnapshot, force: Boolean = false) {
+            val nowMs = SystemClock.uptimeMillis()
+            val phaseChanged = snap.phase != lastEmittedPhase
+            if (!force && !phaseChanged && (nowMs - lastProgressEmitMs) < 66L) {
+                return
+            }
+            lastProgressEmitMs = nowMs
+            lastEmittedPhase = snap.phase
             onProgressSnapshot(snap)
             onProgress(snap.progress)
         }
-        emitProgress(progressTracker.onPreparing(0.25f))
+        emitProgress(progressTracker.onPreparing(0.25f), force = true)
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "FlowCut_$timestamp.mp4"
@@ -482,12 +493,12 @@ class ExportEngine(private val context: Context) {
                 isHardwareEncoder = choice.hardware,
                 lowMemoryMode = lowMemoryMode
             )
-            if (runtimePlan.useLowCpuPriority) {
-                try {
-                    previousThreadPriority = Process.getThreadPriority(Process.myTid())
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                } catch (_: Throwable) {}
-            }
+            // Always keep the export worker at background CPU priority so the Main Thread,
+            // RenderThread, Pause/Resume buttons, and Cancel dialog stay responsive on all devices.
+            try {
+                previousThreadPriority = Process.getThreadPriority(Process.myTid())
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (_: Throwable) {}
 
             val exportPipMaxDim = runtimePlan.pipMaxDim
             val audioContrib = ClipAudioContributor(
@@ -888,15 +899,24 @@ class ExportEngine(private val context: Context) {
                     throw CancellationException("Export cancelled by user")
                 }
 
-                // Cooperative Pause/Resume gate: flushes GPU cleanly and parks without busy-wait or deadlock
-                if (!pauseGate.awaitIfPaused(
+                // Non-blocking cooperative Pause/Resume gate:
+                // Drains pending encoder buffers and detaches EGL before suspending so neither
+                // the UI thread, HWUI RenderThread, nor any IO thread can stall or ANR while paused.
+                if (!pauseGate.awaitIfPausedSuspend(
                         onEnterPause = {
-                            eglSession.flush()
-                            emitProgress(progressTracker.onPaused(SystemClock.uptimeMillis()))
+                            try { drainVideo(false) } catch (_: Throwable) {}
+                            try { drainAudio(false) } catch (_: Throwable) {}
+                            eglSession.detachCurrent()
+                            emitProgress(progressTracker.onPaused(SystemClock.uptimeMillis()), force = true)
                         },
                         onExitPause = {
+                            try { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) } catch (_: Throwable) {}
+                            if (!eglSession.makeCurrent()) {
+                                throw IllegalStateException("Failed to reattach EGL context after export resume")
+                            }
+                            GLES30.glViewport(0, 0, width, height)
                             lastPacingCheckMs = SystemClock.uptimeMillis()
-                            emitProgress(progressTracker.onResumed(lastPacingCheckMs))
+                            emitProgress(progressTracker.onResumed(lastPacingCheckMs), force = true)
                         }
                     )
                 ) {
@@ -1224,7 +1244,12 @@ class ExportEngine(private val context: Context) {
                                     exportMaxDimOverride = exportPipMaxDim
                                 )
                             } else {
-                                otc.getOrBakeTexture(item)
+                                otc.getOrBakeTexture(
+                                    item = item,
+                                    overlayScale = effTransform.scale,
+                                    displayWidth = width,
+                                    displayHeight = height
+                                )
                             }
                             if (cached == null || cached.texId <= 0) {
                                 skippedOverlays++
@@ -1312,7 +1337,11 @@ class ExportEngine(private val context: Context) {
                     delay(currentPacing.delayMs)
                 }
 
-                emitProgress(progressTracker.onFrameCompleted(i + 1, SystemClock.uptimeMillis()))
+                val completedFrames = i + 1
+                emitProgress(
+                    progressTracker.onFrameCompleted(completedFrames, SystemClock.uptimeMillis()),
+                    force = (completedFrames == totalFrames)
+                )
             }
 
             // Step 7: Signal EOS on both video & audio encoders before draining so short clips never deadlock
@@ -1397,7 +1426,7 @@ class ExportEngine(private val context: Context) {
                     emitProgress(progressTracker.onSaving(copied, total))
                 }
             )
-            emitProgress(progressTracker.onCompleted())
+            emitProgress(progressTracker.onCompleted(), force = true)
             return@withContext uri
 
         } finally {
@@ -1422,6 +1451,7 @@ class ExportEngine(private val context: Context) {
             try { surfaceTextureA?.release() } catch (_: Throwable) {}
             try { surfaceTextureB?.release() } catch (_: Throwable) {}
             try { frameCallbackThread?.quitSafely() } catch (_: Throwable) {}
+            try { surfaceSession?.makeCurrent() } catch (_: Throwable) {}
             try { overlayTextureCache?.release() } catch (_: Throwable) {}
             try { rotationFbo?.release() } catch (_: Throwable) {}
             try { renderer?.release() } catch (_: Throwable) {}

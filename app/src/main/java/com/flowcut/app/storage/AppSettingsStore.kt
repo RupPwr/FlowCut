@@ -108,7 +108,7 @@ object SettingsLogic {
             id = "faq_export_quality",
             category = FaqCategory.EXPORT,
             question = "What resolutions and frame rates can I export?",
-            answer = "FlowCut supports 720p, 1080p, 2K, and 4K exports at 24, 30, or 60 fps depending on your device hardware encoder. You can set your preferred defaults anytime inside Settings → Video Setting."
+            answer = "FlowCut supports 480p, 720p, 1080p, and 2K exports at 24, 25, 30, 50, or 60 fps. You can set your preferred defaults anytime inside Settings → Video Setting."
         ),
         FaqItem(
             id = "faq_export_location",
@@ -245,7 +245,7 @@ object SettingsLogic {
     }.trimEnd()
 
     fun buildInviteShareText(versionName: String): String =
-        "Edit smooth, high-quality videos right on your phone with FlowCut ($versionName) — fast trimming, overlays, audio mixing, filters, and up to 4K export."
+        "Edit smooth, high-quality videos right on your phone with FlowCut ($versionName) — fast trimming, overlays, audio mixing, filters, and up to 2K export."
 }
 
 /**
@@ -263,7 +263,7 @@ class AppSettingsStore(private val context: Context) {
         val language = AppLanguage.fromCode(prefs.getString(KEY_LANGUAGE, AppLanguage.ENGLISH.code))
         val hasCustomVideo = prefs.getBoolean(KEY_HAS_CUSTOM_VIDEO, false)
         val videoSettings = VideoSettings(
-            defaultResolution = prefs.getInt(KEY_VIDEO_RESOLUTION, 1080),
+            defaultResolution = prefs.getInt(KEY_VIDEO_RESOLUTION, 1080).coerceAtMost(1440),
             defaultFps = prefs.getInt(KEY_VIDEO_FPS, 30),
             defaultBitratePreset = prefs.getInt(KEY_VIDEO_BITRATE_PRESET, 1),
             defaultAspectRatioId = prefs.getInt(KEY_VIDEO_ASPECT_ID, -1),
@@ -295,7 +295,7 @@ class AppSettingsStore(private val context: Context) {
     fun saveVideoSettings(settings: VideoSettings, isCustom: Boolean = true) {
         prefs.edit()
             .putBoolean(KEY_HAS_CUSTOM_VIDEO, isCustom)
-            .putInt(KEY_VIDEO_RESOLUTION, settings.defaultResolution)
+            .putInt(KEY_VIDEO_RESOLUTION, settings.defaultResolution.coerceAtMost(1440))
             .putInt(KEY_VIDEO_FPS, settings.defaultFps)
             .putInt(KEY_VIDEO_BITRATE_PRESET, settings.defaultBitratePreset)
             .putInt(KEY_VIDEO_ASPECT_ID, settings.defaultAspectRatioId)

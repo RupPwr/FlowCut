@@ -7,6 +7,7 @@ import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.trackGroup
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToLong
 
 data class TimelineClipTrimBounds(
@@ -504,32 +505,73 @@ object TimelineTrimMath {
     }
 
     /**
-     * Computes a smooth, directional edge-zone auto-scroll speed factor in [-1f, 1f].
+     * Computes a responsive edge detection zone width clamped cleanly for narrow/landscape viewports
+     * so left and right edge zones never overlap.
+     */
+    fun computeEffectiveEdgeZonePx(
+        canvasWidth: Float,
+        baseEdgeZonePx: Float
+    ): Float {
+        if (canvasWidth <= 0f || baseEdgeZonePx <= 0f) return 0f
+        return baseEdgeZonePx.coerceAtMost(canvasWidth * 0.28f)
+    }
+
+    /**
+     * Computes a smooth, progressively accelerating directional edge-zone auto-scroll speed factor
+     * in [-1f, 1f]. Speed starts gently as the handle enters the edge zone and ramps progressively
+     * faster the closer the handle approaches the screen edge, reaching full speed cleanly within
+     * [edgeSaturationMarginPx] so Android gesture-navigation edges never block top speed.
      * Prevents false auto-scrolling when a handle originally starts near a screen edge and the
-     * user trims inward toward the center of the viewport.
+     * user drags inward toward the center of the viewport.
      */
     fun computeEdgeAutoScrollSpeedFactor(
         fingerX: Float,
         startTouchX: Float,
         canvasWidth: Float,
         edgeZonePx: Float,
-        dragSlopPx: Float
+        dragSlopPx: Float,
+        edgeSaturationMarginPx: Float = 0f
     ): Float {
-        if (canvasWidth <= 0f || edgeZonePx <= 0f) return 0f
-        if (fingerX < edgeZonePx) {
-            val startedInLeftEdge = startTouchX < edgeZonePx
+        val effectiveZone = computeEffectiveEdgeZonePx(canvasWidth, edgeZonePx)
+        if (effectiveZone <= 0f) return 0f
+        val safeMargin = edgeSaturationMarginPx.coerceIn(0f, effectiveZone * 0.35f)
+        val effectiveSpan = (effectiveZone - safeMargin).coerceAtLeast(1f)
+
+        if (fingerX < effectiveZone) {
+            val startedInLeftEdge = startTouchX < effectiveZone
             if (startedInLeftEdge && fingerX > startTouchX - dragSlopPx) return 0f
-            val norm = ((edgeZonePx - fingerX) / edgeZonePx).coerceIn(0f, 1f)
-            return -(0.25f * norm + 0.75f * norm * norm)
+            val norm = ((effectiveZone - fingerX) / effectiveSpan).coerceIn(0f, 1f)
+            return -(0.12f * norm + 0.28f * norm * norm + 0.60f * norm * norm * norm)
         }
-        val rightEdgeStart = canvasWidth - edgeZonePx
+        val rightEdgeStart = canvasWidth - effectiveZone
         if (fingerX > rightEdgeStart) {
             val startedInRightEdge = startTouchX > rightEdgeStart
             if (startedInRightEdge && fingerX < startTouchX + dragSlopPx) return 0f
-            val norm = ((fingerX - rightEdgeStart) / edgeZonePx).coerceIn(0f, 1f)
-            return 0.25f * norm + 0.75f * norm * norm
+            val norm = ((fingerX - rightEdgeStart) / effectiveSpan).coerceIn(0f, 1f)
+            return 0.12f * norm + 0.28f * norm * norm + 0.60f * norm * norm * norm
         }
         return 0f
+    }
+
+    /**
+     * Frame-rate-independent exponential velocity smoothing for edge auto-scroll.
+     * Smooths acceleration into the edge zone to prevent sudden jolts while stopping
+     * instantaneously when the finger exits the edge zone or reverses direction.
+     */
+    fun smoothEdgeScrollVelocity(
+        currentSpeedPxPerSec: Float,
+        targetSpeedPxPerSec: Float,
+        dtSec: Float
+    ): Float {
+        if (targetSpeedPxPerSec == 0f || currentSpeedPxPerSec * targetSpeedPxPerSec < 0f) {
+            return 0f
+        }
+        if (dtSec <= 0f) return currentSpeedPxPerSec
+        val accelerating = abs(targetSpeedPxPerSec) > abs(currentSpeedPxPerSec)
+        val tauSec = if (accelerating) 0.085f else 0.045f
+        val clampedDt = dtSec.coerceIn(0.001f, 0.050f)
+        val alpha = (1.0 - exp((-clampedDt / tauSec).toDouble())).toFloat().coerceIn(0f, 1f)
+        return currentSpeedPxPerSec + (targetSpeedPxPerSec - currentSpeedPxPerSec) * alpha
     }
 
     /**

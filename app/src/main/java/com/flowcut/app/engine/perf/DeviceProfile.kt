@@ -4,6 +4,8 @@ package com.flowcut.app.engine.perf
  * Pure Kotlin hardware & system profile representations.
  * Zero android.* dependencies to ensure 100% JVM unit testability.
  */
+enum class GpuTier { LOW, MID, HIGH, FLAGSHIP }
+
 data class DeviceProfile(
     val sdk: Int,
     val totalRamMb: Long,
@@ -14,8 +16,54 @@ data class DeviceProfile(
     val cpuCores: Int = 8,
     val is64Bit: Boolean = true,
     val hwHevcEnc1080p: Boolean = false,
-    val hw4kEnc: Boolean = false
-)
+    val hw4kEnc: Boolean = false,
+    val gpuTier: GpuTier = GpuTier.MID,
+    val hasVulkan11: Boolean = false,
+    val glEsVersionMajor: Int = 3,
+    val glEsVersionMinor: Int = 0,
+    val memoryClassMb: Int = 256
+) {
+    companion object {
+        /**
+         * Classifies device GPU / HWUI texture upload headroom using OpenGL ES version,
+         * Vulkan 1.1+ availability, Media Performance Class, hardware media blocks, and RAM.
+         */
+        fun classifyGpuTier(
+            totalRamMb: Long,
+            isLowRam: Boolean,
+            mediaPerfClass: Int,
+            hwAvcEnc1080p60: Boolean,
+            hw4kEnc: Boolean,
+            glEsVersionMajor: Int,
+            glEsVersionMinor: Int,
+            hasVulkan11: Boolean
+        ): GpuTier {
+            if (isLowRam ||
+                totalRamMb in 1L..2559L ||
+                glEsVersionMajor < 3 ||
+                (glEsVersionMajor == 3 && glEsVersionMinor < 1 && !hasVulkan11 && !hwAvcEnc1080p60)
+            ) {
+                return GpuTier.LOW
+            }
+            val isFlagshipGpu = hasVulkan11 &&
+                glEsVersionMajor >= 3 &&
+                glEsVersionMinor >= 2 &&
+                totalRamMb >= 7500L &&
+                (mediaPerfClass >= 33 || (hw4kEnc && hwAvcEnc1080p60))
+            if (isFlagshipGpu) {
+                return GpuTier.FLAGSHIP
+            }
+            val isHighGpu = glEsVersionMajor >= 3 &&
+                glEsVersionMinor >= 2 &&
+                totalRamMb >= 5600L &&
+                (hasVulkan11 || hwAvcEnc1080p60)
+            if (isHighGpu) {
+                return GpuTier.HIGH
+            }
+            return GpuTier.MID
+        }
+    }
+}
 
 enum class Tier { LOW, MID, HIGH }
 

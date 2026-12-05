@@ -12,6 +12,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -420,5 +424,122 @@ class ExportOptimizationModulesTest {
         val resumedSnap = manager.tick(0.05f, 46, 100)
         assertTrue(resumedSnap.realProgress >= 0.46f)
         assertTrue(resumedSnap.isActiveLoopNeeded)
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Max 2K (1440p) export resolution cap
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun capabilityResolver_capsExportResolutionsAt2K() {
+        assertEquals(1440, ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
+        assertTrue(ExportCapabilityResolver.STANDARD_RESOLUTIONS.all { it <= 1440 })
+        assertFalse(ExportCapabilityResolver.STANDARD_RESOLUTIONS.contains(2160))
+        assertEquals(1440, ExportCapabilityResolver.clampExportResolution(2160))
+        assertEquals(1440, ExportCapabilityResolver.clampExportResolution(4320))
+        assertEquals(1080, ExportCapabilityResolver.clampExportResolution(1080))
+        assertEquals(480, ExportCapabilityResolver.clampExportResolution(360))
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Lock-free suspending ExportPauseGate repeated pause/resume & cancel
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pauseGateSuspend_handlesRepeatedPauseResumeAndCancelWithoutDeadlock() = runBlocking {
+        val gate = ExportPauseGate()
+        val enterCount = AtomicInteger(0)
+        val exitCount = AtomicInteger(0)
+
+        repeat(5) {
+            assertTrue(gate.pause())
+            val entered = CompletableDeferred<Unit>()
+            val job = launch(Dispatchers.Default) {
+                val ok = gate.awaitIfPausedSuspend(
+                    onEnterPause = {
+                        enterCount.incrementAndGet()
+                        entered.complete(Unit)
+                    },
+                    onExitPause = {
+                        exitCount.incrementAndGet()
+                    }
+                )
+                assertTrue("Expected resume to return true", ok)
+            }
+            entered.await()
+            assertTrue(gate.resume())
+            job.join()
+        }
+        assertEquals(5, enterCount.get())
+        assertEquals(5, exitCount.get())
+
+        // Cancel while suspended must wake immediately and return false
+        assertTrue(gate.pause())
+        val enteredBeforeCancel = CompletableDeferred<Unit>()
+        val cancelResult = AtomicBoolean(true)
+        val cancelJob = launch(Dispatchers.Default) {
+            cancelResult.set(
+                gate.awaitIfPausedSuspend(
+                    onEnterPause = { enteredBeforeCancel.complete(Unit) }
+                )
+            )
+        }
+        enteredBeforeCancel.await()
+        gate.cancel()
+        cancelJob.join()
+        assertFalse("Cancelled awaitIfPausedSuspend must return false", cancelResult.get())
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. User-friendly export error messages (zero technical jargon)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun formatExportErrorMessage_hidesTechnicalDetailsForAllFailures() {
+        val spec = OutputSpec(Aspect.R9_16, 1440, 60, Quality.HIGH, OutCodec.AVC)
+        val technicalFailures = listOf(
+            IllegalStateException("EGL swapBuffers failed at frame 42 (err=0x300b)"),
+            IllegalStateException("Unable to initialize video encoder for 9x16_1440p60: c2.qti.avc.encoder failed"),
+            UnsupportedOperationException("No supported encoder for 9x16_1440p60"),
+            RuntimeException("MediaCodec dequeueOutputBuffer error -10000"),
+            ExportFrameTimeoutException(12),
+            OutOfMemoryError("Direct buffer memory exhausted"),
+            RuntimeException("write failed: ENOSPC (No space left on device)"),
+            SecurityException("MediaStore permission denied"),
+            IllegalStateException("No clips to export"),
+            ExportVerificationException(
+                ExportVerificationResult(
+                    requestedSpec = spec,
+                    expectedWidth = 1440,
+                    expectedHeight = 2560,
+                    actualWidth = 720,
+                    actualHeight = 1280,
+                    actualFps = 30.0,
+                    videoSampleCount = 100,
+                    fileSizeBytes = 1024L,
+                    codecName = "c2.android.avc.encoder",
+                    isHardwareEncoded = false,
+                    passed = false,
+                    failureReason = "Verification failed: resolution mismatch"
+                )
+            )
+        )
+
+        val forbiddenTechnicalTerms = listOf(
+            "egl", "codec", "encoder", "mediacodec", "mediastore",
+            "software", "hardware", "verification", "enospc", "0x300b", "c2."
+        )
+
+        for (error in technicalFailures) {
+            val msg = ExportCoordinator.formatExportErrorMessage(error, spec)
+            assertTrue("Error message must not be blank for ${error.javaClass.simpleName}", msg.isNotBlank())
+            val lower = msg.lowercase()
+            for (term in forbiddenTechnicalTerms) {
+                assertFalse(
+                    "User-facing export error must not contain technical term '$term': $msg",
+                    lower.contains(term)
+                )
+            }
+        }
     }
 }

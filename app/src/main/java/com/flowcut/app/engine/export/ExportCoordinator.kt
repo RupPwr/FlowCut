@@ -93,15 +93,29 @@ object ExportCoordinator {
     @Volatile
     private var isCancelRequested = false
 
+    private val isPauseRequested = AtomicBoolean(false)
     private val isExportInProgress = AtomicBoolean(false)
     private val pendingRequest = AtomicReference<ExportRequest?>()
     private val queuedRestart = AtomicReference<Pair<Context, ExportRequest>?>()
     private val activeEngine = AtomicReference<ExportEngine?>()
     private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    fun isRunning(): Boolean = isExportInProgress.get()
+
     fun takePendingRequest(): ExportRequest? = pendingRequest.getAndSet(null)
 
-    fun start(context: Context, request: ExportRequest) {
+    fun start(context: Context, rawRequest: ExportRequest) {
+        val safeSpec = if (rawRequest.spec.shortSide > ExportCapabilityResolver.MAX_EXPORT_RESOLUTION) {
+            rawRequest.spec.copy(shortSide = ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
+        } else {
+            rawRequest.spec
+        }
+        val request = if (safeSpec === rawRequest.spec) {
+            rawRequest
+        } else {
+            rawRequest.copy(spec = safeSpec)
+        }
+
         if (!isExportInProgress.compareAndSet(false, true)) {
             if (isCancelRequested) {
                 // Previous export is still winding down after cancel; queue the user's retry so it starts immediately after cleanup.
@@ -118,12 +132,14 @@ object ExportCoordinator {
 
         val preflight = ExportPreflight.check(context, request.snapshot.totalMs, request.bitrateBps)
         if (preflight is PreflightResult.InsufficientStorage) {
+            Log.w("EXPORT", "Preflight storage check failed: ${preflight.message}")
             isExportInProgress.set(false)
-            fail(preflight.message)
+            fail("Not enough storage space. Free up some space and try again.")
             return
         }
 
         isCancelRequested = false
+        isPauseRequested.set(false)
         exportedUri = null
         errorMessage = null
         lastCompletedSpec = null
@@ -157,44 +173,45 @@ object ExportCoordinator {
     }
 
     fun pause() {
-        val engine = activeEngine.get() ?: return
-        if (engine.pause()) {
-            val currentProgress = when (val st = _state.value) {
-                is ExportState.Exporting -> st.progress
-                is ExportState.Paused -> st.progress
-                else -> _progressSnapshot.value?.progress ?: 0f
-            }
-            _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
-                progress = currentProgress,
-                phase = ExportPhase.PAUSED,
-                phaseLabel = ExportPhase.PAUSED.defaultLabel,
-                etaSeconds = null,
-                isPaused = true
-            )
-            _state.value = ExportState.Paused(currentProgress)
+        if (!isExportInProgress.get() || isCancelRequested) return
+        if (!isPauseRequested.compareAndSet(false, true)) return
+        activeEngine.get()?.pause()
+        val currentProgress = when (val st = _state.value) {
+            is ExportState.Exporting -> st.progress
+            is ExportState.Paused -> st.progress
+            else -> _progressSnapshot.value?.progress ?: 0f
         }
+        _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
+            progress = currentProgress,
+            phase = ExportPhase.PAUSED,
+            phaseLabel = ExportPhase.PAUSED.defaultLabel,
+            etaSeconds = null,
+            isPaused = true
+        )
+        _state.value = ExportState.Paused(currentProgress)
     }
 
     fun resume() {
-        val engine = activeEngine.get() ?: return
-        if (engine.resume()) {
-            val currentProgress = when (val st = _state.value) {
-                is ExportState.Paused -> st.progress
-                is ExportState.Exporting -> st.progress
-                else -> _progressSnapshot.value?.progress ?: 0f
-            }
-            _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
-                progress = currentProgress,
-                phase = ExportPhase.RENDERING,
-                phaseLabel = ExportPhase.RENDERING.defaultLabel,
-                isPaused = false
-            )
-            _state.value = ExportState.Exporting(currentProgress)
+        if (!isExportInProgress.get() || isCancelRequested) return
+        if (!isPauseRequested.compareAndSet(true, false)) return
+        activeEngine.get()?.resume()
+        val currentProgress = when (val st = _state.value) {
+            is ExportState.Paused -> st.progress
+            is ExportState.Exporting -> st.progress
+            else -> _progressSnapshot.value?.progress ?: 0f
         }
+        _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot(progress = currentProgress)).copy(
+            progress = currentProgress,
+            phase = ExportPhase.RENDERING,
+            phaseLabel = ExportPhase.RENDERING.defaultLabel,
+            isPaused = false
+        )
+        _state.value = ExportState.Exporting(currentProgress)
     }
 
-    fun cancel(reason: String = "Export cancelled by user") {
+    fun cancel(reason: String = "Export cancelled.") {
         isCancelRequested = true
+        isPauseRequested.set(false)
         queuedRestart.set(null)
         val hadPending = pendingRequest.getAndSet(null) != null
         val engine = activeEngine.get()
@@ -268,57 +285,37 @@ object ExportCoordinator {
     }
 
     /**
-     * Converts low-level encoder/OS exceptions into clear, actionable user-facing messages
-     * that explain why the selected settings could not be exported without silently changing them.
+     * Converts internal export exceptions into short, clear, user-friendly messages
+     * with zero technical codec, encoder, EGL, or system jargon.
      */
     fun formatExportErrorMessage(e: Throwable, requestedSpec: OutputSpec? = null): String {
-        val settingLabel = requestedSpec?.let {
-            val size = it.size()
-            "${Resolutions.label(it.shortSide)} (${size.w}×${size.h}) at ${it.fps} FPS"
-        }
-
-        if (e is ExportVerificationException) {
-            return e.message
-                ?: "Export verification failed: output did not match ${settingLabel ?: "selected settings"}."
+        if (e is kotlinx.coroutines.CancellationException) {
+            return "Export cancelled."
         }
         if (e is OutOfMemoryError || e.cause is OutOfMemoryError) {
-            return if (settingLabel != null) {
-                "Device ran out of memory while exporting $settingLabel (even in low-memory mode). " +
-                    "Close background apps or manually select a lower resolution/FPS."
-            } else {
-                "Device ran out of memory during export. Close background apps or manually choose a lower resolution."
-            }
+            return "Device ran out of memory. Close other apps or try a lower resolution."
         }
         val raw = e.message.orEmpty()
         return when {
+            raw.contains("cancelled", ignoreCase = true) ->
+                "Export cancelled."
             raw.contains("ENOSPC", ignoreCase = true) ||
                 raw.contains("No space left", ignoreCase = true) ||
+                raw.contains("Not enough storage", ignoreCase = true) ||
                 raw.contains("storage", ignoreCase = true) ->
-                "Not enough free storage space to save the exported MP4 video."
-            raw.contains("timeout", ignoreCase = true) || e is ExportFrameTimeoutException ->
-                if (settingLabel != null) {
-                    "Export at $settingLabel timed out because the device decoder/encoder was overloaded. " +
-                        "Close other apps and try again, or manually choose a lower setting."
-                } else {
-                    "Video decoding timed out under heavy load. Please try again."
-                }
+                "Not enough storage space. Free up some space and try again."
             raw.contains("No clips", ignoreCase = true) ->
-                "There are no video clips on the timeline to export."
-            raw.contains("MediaStore", ignoreCase = true) || raw.contains("output stream", ignoreCase = true) ->
-                "Could not save the exported MP4 file to Gallery. Please check storage permissions."
-            e is UnsupportedOperationException ||
-                raw.contains("No supported encoder", ignoreCase = true) ||
-                raw.contains("Unable to initialize video encoder", ignoreCase = true) ||
-                raw.contains("encoder", ignoreCase = true) ||
-                raw.contains("codec", ignoreCase = true) ->
-                if (settingLabel != null) {
-                    "This device's hardware and software encoders could not export $settingLabel. " +
-                        "Your selected settings were not changed — please try again or manually select another resolution/FPS."
-                } else {
-                    "This device's hardware and software encoders could not export with the selected settings."
-                }
-            raw.isNotBlank() -> raw
-            else -> "Export failed. Please try again."
+                "Add at least one clip before exporting."
+            e is SecurityException ||
+                raw.contains("MediaStore", ignoreCase = true) ||
+                raw.contains("output stream", ignoreCase = true) ||
+                raw.contains("permission", ignoreCase = true) ->
+                "Couldn't save the video to your gallery. Please check storage permissions and try again."
+            e is ExportFrameTimeoutException ||
+                raw.contains("timeout", ignoreCase = true) ->
+                "Export took too long. Close other apps and try again."
+            else ->
+                "Couldn't export this video. Please try again or choose a lower resolution."
         }
     }
 
@@ -347,6 +344,11 @@ object ExportCoordinator {
         try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         val engine = ExportEngine(context)
         activeEngine.set(engine)
+        if (isCancelRequested) {
+            engine.cancel()
+        } else if (isPauseRequested.get()) {
+            engine.pause()
+        }
 
         var lastError: Throwable? = null
         var forceLowMemory = false
@@ -354,7 +356,7 @@ object ExportCoordinator {
         try {
             for ((attemptIndex, attempt) in attempts.withIndex()) {
                 if (isCancelRequested) {
-                    throw kotlinx.coroutines.CancellationException("Export cancelled by user")
+                    throw kotlinx.coroutines.CancellationException("Export cancelled.")
                 }
 
                 if (forceLowMemory && !attempt.lowMemoryMode) {
@@ -362,13 +364,7 @@ object ExportCoordinator {
                 }
 
                 val candidateSpec = attempt.spec
-                fallbackNotice = when {
-                    attempt.lowMemoryMode ->
-                        "Low-memory mode active for $settingShortLabel (may take longer)"
-                    attempt.allowSoftware ->
-                        "Using software encoder for $settingShortLabel (may take longer)"
-                    else -> null
-                }
+                fallbackNotice = null
 
                 guard.markExportStart(candidateSpec.key())
                 var lastNotifiedPct = -1
@@ -387,27 +383,24 @@ object ExportCoordinator {
                         deviceProfile = deviceProfile,
                         onEncoderSelected = { choice ->
                             selectedCodecName = choice.codecName
-                            fallbackNotice = when {
-                                !choice.hardware && attempt.lowMemoryMode ->
-                                    "Low-memory software encoding at $settingShortLabel (may take longer)"
-                                !choice.hardware ->
-                                    "Using software encoder for $settingShortLabel (may take longer)"
-                                attempt.lowMemoryMode ->
-                                    "Low-memory encoding at $settingShortLabel"
-                                else -> null
-                            }
+                            fallbackNotice = null
                         },
                         onVerified = { verification ->
                             verifiedResult = verification
                         },
                         onProgressSnapshot = { snap ->
+                            if (isCancelRequested) return@export
+                            if ((isPauseRequested.get() || engine.isPaused()) && !snap.isPaused) {
+                                return@export
+                            }
                             _progressSnapshot.value = snap
                             if (snap.isPaused) {
                                 _state.value = ExportState.Paused(snap.progress)
                             }
                         }
                     ) { progress ->
-                        if (!engine.isPaused()) {
+                        if (isCancelRequested) return@export
+                        if (!isPauseRequested.get() && !engine.isPaused()) {
                             _state.value = ExportState.Exporting(progress)
                         }
                         val pct = (progress * 100).toInt().coerceIn(0, 100)
@@ -441,7 +434,6 @@ object ExportCoordinator {
                         }
                         FailureRecoveryAction.RETRY_LOW_MEMORY_SAME_SPEC -> {
                             forceLowMemory = true
-                            fallbackNotice = "Low memory detected — optimizing resources for $settingShortLabel"
                             Log.w(
                                 "EXPORT",
                                 "Attempt $attemptIndex (${candidateSpec.key()}) hit OutOfMemoryError; reclaiming memory and retrying same resolution/FPS in low-memory mode"
@@ -465,8 +457,11 @@ object ExportCoordinator {
         } catch (e: Throwable) {
             val isCancelled = e is kotlinx.coroutines.CancellationException ||
                 e.message?.contains("cancelled", ignoreCase = true) == true
+            if (!isCancelled) {
+                Log.w("EXPORT", "Export failed (${requestedSpec.key()}): ${e.javaClass.simpleName}: ${e.message}")
+            }
             val msg = if (isCancelled) {
-                errorMessage ?: "Export cancelled by user"
+                errorMessage ?: "Export cancelled."
             } else {
                 formatExportErrorMessage(e, requestedSpec)
             }
@@ -474,6 +469,7 @@ object ExportCoordinator {
             _state.value = ExportState.Failed
             throw e
         } finally {
+            isPauseRequested.set(false)
             activeEngine.set(null)
             isExportInProgress.set(false)
             val next = queuedRestart.getAndSet(null)

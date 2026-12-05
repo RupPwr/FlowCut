@@ -1,6 +1,9 @@
 package com.flowcut.app.engine
 
 import kotlin.math.ceil
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Immutable point-in-time snapshot of all Editor visual & audio render state captured atomically
@@ -209,27 +212,133 @@ object ExportDecodePolicy {
         return false
     }
 
+    const val MAX_TEXT_BAKE_SCALE: Float = 12.0f
+    const val DEFAULT_MAX_TEXT_TEX_PIXELS: Long = 4_194_304L // 2048x2048 (16 MB ARGB_8888)
+
     /**
      * Computes a safe effective bake scale for text textures so that high-resolution exports
-     * (e.g. 2K / 4K with bakeScale = 2.0f) NEVER clamp bmpW or bmpH asymmetrically against
-     * [maxTexDim], guaranteeing identical line wrapping and aspect ratio between Preview and Export.
+     * or zoomed preview text NEVER clamp bmpW or bmpH asymmetrically against [maxTexDim]
+     * (preserving identical line wrapping and aspect ratio) and NEVER exceed [maxTexPixels]
+     * when a pixel-area memory budget is supplied.
      */
     fun resolveSafeTextBakeScale(
         requestedBakeScale: Float,
         unscaledBmpW: Int,
         unscaledBmpH: Int,
-        maxTexDim: Int
+        maxTexDim: Int,
+        maxTexPixels: Long = 0L
     ): Float {
-        val clampedReq = requestedBakeScale.coerceIn(1.0f, 2.5f)
+        val clampedReq = requestedBakeScale.coerceIn(1.0f, MAX_TEXT_BAKE_SCALE)
         if (clampedReq <= 1.0f || maxTexDim <= 0) return 1.0f
         val safeMaxDim = (maxTexDim - 4).coerceAtLeast(256).toFloat()
         val maxUnscaledDim = maxOf(unscaledBmpW, unscaledBmpH).coerceAtLeast(1).toFloat()
-        val maxSafeScale = safeMaxDim / maxUnscaledDim
+        var maxSafeScale = safeMaxDim / maxUnscaledDim
+        if (maxTexPixels > 0L) {
+            val unscaledArea = unscaledBmpW.coerceAtLeast(1).toLong() * unscaledBmpH.coerceAtLeast(1).toLong()
+            val areaScale = sqrt(maxTexPixels.toDouble() / unscaledArea.toDouble()).toFloat()
+            if (areaScale < maxSafeScale) {
+                maxSafeScale = areaScale
+            }
+        }
         return if (clampedReq <= maxSafeScale) {
             clampedReq
         } else {
             maxSafeScale.coerceIn(1.0f, clampedReq)
         }
+    }
+
+    /**
+     * Computes the resolution-independent rasterization scale required so a TEXT overlay renders
+     * crisply at native (or lightly supersampled) screen pixel density at any zoom level on a
+     * [displayWidth] x [displayHeight] viewport, matching TransitionRenderer.computeOverlayMvp 1:1.
+     */
+    fun computeDynamicTextBakeScale(
+        unscaledBmpW: Int,
+        unscaledBmpH: Int,
+        overlayScale: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        cropLeft: Float = 0f,
+        cropTop: Float = 0f,
+        cropRight: Float = 1f,
+        cropBottom: Float = 1f,
+        baseBakeScale: Float = 1.0f,
+        supersampleFactor: Float = 1.25f,
+        maxTexDim: Int = 2048,
+        maxTexPixels: Long = DEFAULT_MAX_TEXT_TEX_PIXELS
+    ): Float {
+        val safeBase = baseBakeScale.coerceIn(1.0f, MAX_TEXT_BAKE_SCALE)
+        if (displayWidth <= 0 || displayHeight <= 0 || unscaledBmpW <= 0 || unscaledBmpH <= 0) {
+            return resolveSafeTextBakeScale(safeBase, unscaledBmpW, unscaledBmpH, maxTexDim, maxTexPixels)
+        }
+        val aScreen = displayWidth.toFloat() / displayHeight.toFloat()
+        val tw = unscaledBmpW.toFloat()
+        val th = unscaledBmpH.toFloat()
+        val cropW = (cropRight - cropLeft).coerceIn(0.01f, 1.0f)
+        val cropH = (cropBottom - cropTop).coerceIn(0.01f, 1.0f)
+        val aTex = ((tw * cropW) / (th * cropH)).coerceIn(0.01f, 100f)
+
+        var hw = 0.6f
+        var hh = hw / aTex
+        if (hh * aScreen > 0.6f) {
+            val factor = 0.6f / (hh * aScreen)
+            hw *= factor
+            hh *= factor
+        }
+
+        val effZoom = overlayScale.coerceIn(0.01f, 10.0f)
+        val renderedWidthPx = hw * effZoom * displayWidth.toFloat()
+        val renderedHeightPx = hh * effZoom * displayWidth.toFloat()
+        val ratioX = renderedWidthPx / (tw * cropW)
+        val ratioY = renderedHeightPx / (th * cropH)
+        val supersample = supersampleFactor.coerceIn(1.0f, 1.5f)
+        val desired = maxOf(1.0f, safeBase, maxOf(ratioX, ratioY) * supersample)
+
+        return resolveSafeTextBakeScale(
+            requestedBakeScale = desired,
+            unscaledBmpW = unscaledBmpW,
+            unscaledBmpH = unscaledBmpH,
+            maxTexDim = maxTexDim,
+            maxTexPixels = maxTexPixels
+        )
+    }
+
+    /**
+     * Quantizes a dynamic text bake scale into logarithmic buckets with hysteresis so continuous
+     * pinch-zoom gestures and scale keyframe animations never re-bake on every frame, while
+     * immediately upgrading resolution whenever zoom crosses above sharp native density.
+     */
+    fun selectQuantizedTextBakeScale(
+        desiredScale: Float,
+        currentBakedScale: Float,
+        maxSafeScale: Float,
+        stepRatio: Float = 1.35f
+    ): Float {
+        val safeMax = maxSafeScale.coerceIn(1.0f, MAX_TEXT_BAKE_SCALE)
+        val clampedDesired = desiredScale.coerceIn(1.0f, safeMax)
+        val safeStep = stepRatio.coerceIn(1.15f, 2.0f)
+
+        fun bucketUp(scale: Float): Float {
+            if (scale <= 1.01f) return 1.0f
+            val expSteps = ceil(ln(scale.toDouble()) / ln(safeStep.toDouble())).toInt().coerceAtLeast(0)
+            return safeStep.toDouble().pow(expSteps).toFloat().coerceIn(1.0f, safeMax)
+        }
+
+        if (currentBakedScale <= 0f) {
+            return bucketUp(clampedDesired)
+        }
+        val clampedCurrent = currentBakedScale.coerceIn(1.0f, safeMax)
+        if (clampedDesired > clampedCurrent) {
+            if (clampedCurrent >= safeMax * 0.98f) return clampedCurrent
+            if (clampedDesired <= clampedCurrent * 1.15f) return clampedCurrent
+            return bucketUp(clampedDesired)
+        }
+        if (clampedDesired < clampedCurrent) {
+            // Keep high-res texture while zooming out (trilinear mipmaps stay crisp) until >2.2x smaller
+            if (clampedDesired >= clampedCurrent * 0.45f) return clampedCurrent
+            return bucketUp(clampedDesired)
+        }
+        return clampedCurrent
     }
 
     /**

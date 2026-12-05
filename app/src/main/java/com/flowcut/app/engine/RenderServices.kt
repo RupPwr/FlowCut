@@ -15,6 +15,12 @@ interface LayerTexture {
  */
 interface TextureProvider {
     fun getTexture(item: OverlayItem): LayerTexture?
+    fun getTexture(
+        item: OverlayItem,
+        overlayScale: Float,
+        displayWidth: Int,
+        displayHeight: Int
+    ): LayerTexture? = getTexture(item)
     fun releaseTexture(itemId: String)
     fun releaseKind(kind: String)
 }

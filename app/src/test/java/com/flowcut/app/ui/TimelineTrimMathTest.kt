@@ -621,4 +621,61 @@ class TimelineTrimMathTest {
         )
         assertEquals(0L, stepPastCap)
     }
+
+    @Test
+    fun `computeEdgeAutoScrollSpeedFactor progressively accelerates toward left and right edges`() {
+        val canvasW = 1000f
+        val edgeZone = 200f
+        val margin = 20f
+        val slop = 12f
+        val startCenter = 500f
+
+        // Right edge: finger moves progressively closer to right screen edge (800 -> 845 -> 890 -> 935 -> 980)
+        val r0 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(800f, startCenter, canvasW, edgeZone, slop, margin)
+        val r1 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(845f, startCenter, canvasW, edgeZone, slop, margin)
+        val r2 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(890f, startCenter, canvasW, edgeZone, slop, margin)
+        val r3 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(935f, startCenter, canvasW, edgeZone, slop, margin)
+        val r4 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(980f, startCenter, canvasW, edgeZone, slop, margin)
+
+        assertEquals(0f, r0, 0.0001f)
+        assertTrue("Speed must increase monotonically: r1=$r1 r2=$r2 r3=$r3 r4=$r4", r1 > 0f && r2 > r1 && r3 > r2 && r4 > r3)
+        // True progressive (convex) acceleration: increment near edge must exceed increment near entry
+        assertTrue("Acceleration must steepen closer to edge", (r4 - r3) > (r2 - r1))
+        // Saturation margin allows hitting full speed cleanly right next to the edge
+        assertEquals(1.0f, r4, 0.0001f)
+
+        // Left edge must be perfectly symmetric (negated)
+        val l1 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(155f, startCenter, canvasW, edgeZone, slop, margin)
+        val l2 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(110f, startCenter, canvasW, edgeZone, slop, margin)
+        val l3 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(65f, startCenter, canvasW, edgeZone, slop, margin)
+        val l4 = TimelineTrimMath.computeEdgeAutoScrollSpeedFactor(20f, startCenter, canvasW, edgeZone, slop, margin)
+
+        assertEquals(-r1, l1, 0.0001f)
+        assertEquals(-r2, l2, 0.0001f)
+        assertEquals(-r3, l3, 0.0001f)
+        assertEquals(-1.0f, l4, 0.0001f)
+
+        // Narrow screen clamps effective edge zone so left & right zones never overlap
+        val narrowEffective = TimelineTrimMath.computeEffectiveEdgeZonePx(canvasWidth = 300f, baseEdgeZonePx = 200f)
+        assertEquals(84f, narrowEffective, 0.001f)
+    }
+
+    @Test
+    fun `smoothEdgeScrollVelocity ramps smoothly and stops instantaneously on exit or reversal`() {
+        val target = 600f
+        val v1 = TimelineTrimMath.smoothEdgeScrollVelocity(0f, target, 0.016f)
+        val v2 = TimelineTrimMath.smoothEdgeScrollVelocity(v1, target, 0.016f)
+        val v3 = TimelineTrimMath.smoothEdgeScrollVelocity(v2, target, 0.016f)
+
+        // Smooth gradual ramp up toward target without overshoot
+        assertTrue(v1 > 0f && v1 < target)
+        assertTrue(v2 > v1 && v2 < target)
+        assertTrue(v3 > v2 && v3 < target)
+
+        // Instant stop when finger exits edge zone (target == 0f)
+        assertEquals(0f, TimelineTrimMath.smoothEdgeScrollVelocity(v3, 0f, 0.016f), 0.0001f)
+
+        // Instant zeroing on sudden direction reversal
+        assertEquals(0f, TimelineTrimMath.smoothEdgeScrollVelocity(v3, -300f, 0.016f), 0.0001f)
+    }
 }

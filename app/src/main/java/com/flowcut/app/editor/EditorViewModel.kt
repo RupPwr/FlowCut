@@ -4811,7 +4811,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(
                                 exportState = state,
-                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
+                                exportFallbackNotice = null,
                                 currentScreen = if (it.currentScreen == AppScreen.HOME) it.currentScreen else AppScreen.EXPORT
                             )
                         }
@@ -4820,7 +4820,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(
                                 exportState = state,
-                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
+                                exportFallbackNotice = null,
                                 exportPhaseLabel = "Export paused",
                                 exportEtaLabel = null,
                                 currentScreen = if (it.currentScreen == AppScreen.HOME) it.currentScreen else AppScreen.EXPORT
@@ -4832,8 +4832,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 exportState = ExportState.Done,
                                 exportedUri = ExportCoordinator.exportedUri,
-                                exportFallbackNotice = ExportCoordinator.fallbackNotice,
-                                exportVerifiedSummary = ExportCoordinator.lastVerification?.summaryLabel(),
+                                exportFallbackNotice = null,
+                                exportVerifiedSummary = null,
                                 exportPhaseLabel = null,
                                 exportEtaLabel = null
                             )
@@ -4843,7 +4843,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Failed,
-                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Export failed. Please try again.",
+                                exportErrorMessage = ExportCoordinator.errorMessage ?: "Couldn't export this video. Please try again.",
                                 exportVerifiedSummary = null,
                                 exportPhaseLabel = null,
                                 exportEtaLabel = null
@@ -6788,14 +6788,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openExportSheet() {
         pause()
-        val aspect = resolveCurrentExportAspect(_uiState.value.project, _uiState.value.aspectRatioMode)
-        viewModelScope.launch(Dispatchers.Default) {
-            try {
-                ExportCapabilitiesCache.getReport(getApplication(), aspect)
-            } catch (_: Throwable) {}
-        }
         _uiState.update {
             it.copy(
+                exportResolution = it.exportResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION),
                 exportSheetVisible = true,
                 exportState = ExportState.Ready
             )
@@ -6825,7 +6820,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportResolution(resolution: Int) {
-        _uiState.update { it.copy(exportResolution = resolution) }
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        _uiState.update { it.copy(exportResolution = safeResolution) }
     }
 
     fun setExportFps(fps: Int) {
@@ -6841,10 +6837,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportConfig(resolution: Int, fps: Int, bitratePreset: Int) {
-        val calculatedBps = calculateTargetBitrateBps(resolution, fps, bitratePreset)
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        val calculatedBps = calculateTargetBitrateBps(safeResolution, fps, bitratePreset)
         _uiState.update {
             it.copy(
-                exportResolution = resolution,
+                exportResolution = safeResolution,
                 exportFps = fps,
                 exportBitratePreset = bitratePreset,
                 exportBitrateBps = calculatedBps
@@ -6853,9 +6850,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportConfigWithBitrate(resolution: Int, fps: Int, bitrateBps: Int) {
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
         _uiState.update {
             it.copy(
-                exportResolution = resolution,
+                exportResolution = safeResolution,
                 exportFps = fps,
                 exportBitrateBps = bitrateBps
             )
@@ -6876,13 +6874,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         fps: Int = _uiState.value.exportFps,
         bitrateBps: Int = _uiState.value.exportBitrateBps
     ) {
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
         pause()
         // Reclaim UI thumbnail & overlay cache memory before export so low-RAM devices have maximum headroom
         try { ThumbnailService.trimActiveMemory(0) } catch (_: Throwable) {}
         try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         _uiState.update {
             it.copy(
-                exportResolution = resolution,
+                exportResolution = safeResolution,
                 exportFps = fps,
                 exportBitrateBps = bitrateBps,
                 exportSheetVisible = false,
@@ -6916,7 +6915,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val aspect = resolveCurrentExportAspect(currentProject, ratioMode)
         val quality = ExportCapabilityResolver.resolveQualityForBitrate(
             aspect = aspect,
-            shortSide = resolution,
+            shortSide = safeResolution,
             fps = fps,
             bitrateBps = bitrateBps,
             codec = OutCodec.AVC
@@ -6928,7 +6927,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pendingExportLaunchJob = viewModelScope.launch(Dispatchers.Default) {
             val preferredCodec = ExportCapabilitiesCache.selectPreferredCodecCached(
                 aspect = aspect,
-                shortSide = resolution,
+                shortSide = safeResolution,
                 fps = fps,
                 quality = quality
             )
@@ -6937,7 +6936,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }
             val spec = OutputSpec(
                 aspect = aspect,
-                shortSide = resolution,
+                shortSide = safeResolution,
                 fps = fps,
                 quality = quality,
                 codec = preferredCodec
@@ -6976,7 +6975,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         ExportCoordinator.resume()
     }
 
-    fun cancelExport(reason: String = "Export cancelled by user") {
+    fun cancelExport(reason: String = "Export cancelled.") {
         pendingExportLaunchJob?.cancel()
         pendingExportLaunchJob = null
         ExportCoordinator.cancel(reason)
@@ -6995,15 +6994,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pendingExportLaunchJob = null
         val currentExport = _uiState.value.exportState
         if (currentExport is ExportState.Exporting || currentExport is ExportState.Paused) {
-            cancelExport("Export cancelled by user")
+            cancelExport("Export cancelled.")
         }
-        PreviewRenderer.resumeActiveDecoders()
+        // Only resume preview decoders immediately if export is no longer active;
+        // otherwise ExportCoordinator.run()'s finally block resumes them once codecs finish releasing.
+        if (!ExportCoordinator.isRunning()) {
+            PreviewRenderer.resumeActiveDecoders()
+        }
         _uiState.update {
             it.copy(
                 currentScreen = AppScreen.EDITOR,
                 exportState = ExportState.Ready,
                 exportSheetVisible = false,
                 exportErrorMessage = null,
+                exportFallbackNotice = null,
                 exportPhaseLabel = null,
                 exportEtaLabel = null
             )

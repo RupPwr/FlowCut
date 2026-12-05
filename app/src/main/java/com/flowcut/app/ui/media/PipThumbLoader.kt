@@ -15,10 +15,11 @@ import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -26,35 +27,145 @@ import kotlin.math.roundToInt
 /**
  * Hardware-adaptive asynchronous thumbnail loader for PIP video & image timeline rows.
  *
- * - Respects [BackgroundWorkGate] so PIP decoding never contends with active scrubbing/playback.
+ * - Supports trim-accurate `sourceInUs` frames for trimmed PIP videos while preserving
+ *   zero-allocation, strictly lock-free `peek(path, sourceInUs)` reads in Canvas `onDraw` (Rule R10).
+ * - Respects [BackgroundWorkGate] BOTH before acquiring a semaphore permit AND inside the permit
+ *   so PIP decoding never contends with active scrubbing, flinging, or playback.
  * - Uses Android 11+ `MediaMetadataRetriever.BitmapParams(RGB_565)` for 50% lower RAM footprint
  *   and preserves original aspect ratio without distortion.
- * - Adapts concurrency, resolution, and LRU bounds to [ThumbnailService.activeProfile].
+ * - Batches `onChanged` draw invalidations using GPU-aware [ThumbnailProfile.notifyThrottleMs].
  */
 class PipThumbLoader(
     private val scope: CoroutineScope,
     @Volatile private var maxEntries: Int = ThumbnailService.activeProfile.pipThumbMaxEntries
 ) {
-    // Copy-on-write: draw-phase reads lock-free (Rule R10). Published only via synchronized path.
+    data class PipThumbSpec(
+        val path: String,
+        val sourceTimeUs: Long = 0L
+    ) {
+        val canonicalTimeUs: Long = if (isVideoMediaPath(path)) {
+            quantizePipTimeUs(sourceTimeUs)
+        } else {
+            0L
+        }
+    }
+
+    private class PipTimeTable(
+        val timesUs: LongArray,
+        val bitmaps: Array<ImageBitmap>
+    ) {
+        fun getExactOrFallback(targetUs: Long): ImageBitmap? {
+            val size = timesUs.size
+            if (size == 0) return null
+            var lo = 0
+            var hi = size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val v = timesUs[mid]
+                if (v < targetUs) {
+                    lo = mid + 1
+                } else if (v > targetUs) {
+                    hi = mid - 1
+                } else {
+                    return bitmaps[mid]
+                }
+            }
+            return bitmaps[0]
+        }
+
+        fun upsert(timeUs: Long, bitmap: ImageBitmap): PipTimeTable {
+            val size = timesUs.size
+            var lo = 0
+            var hi = size - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val v = timesUs[mid]
+                if (v < timeUs) {
+                    lo = mid + 1
+                } else if (v > timeUs) {
+                    hi = mid - 1
+                } else {
+                    val copy = bitmaps.copyOf()
+                    copy[mid] = bitmap
+                    return PipTimeTable(timesUs, copy)
+                }
+            }
+            val insertAt = lo
+            val newTimes = LongArray(size + 1)
+            val newBitmaps = arrayOfNulls<ImageBitmap>(size + 1)
+            if (insertAt > 0) {
+                System.arraycopy(timesUs, 0, newTimes, 0, insertAt)
+                System.arraycopy(bitmaps, 0, newBitmaps, 0, insertAt)
+            }
+            newTimes[insertAt] = timeUs
+            newBitmaps[insertAt] = bitmap
+            if (insertAt < size) {
+                System.arraycopy(timesUs, insertAt, newTimes, insertAt + 1, size - insertAt)
+                System.arraycopy(bitmaps, insertAt, newBitmaps, insertAt + 1, size - insertAt)
+            }
+            @Suppress("UNCHECKED_CAST")
+            return PipTimeTable(newTimes, newBitmaps as Array<ImageBitmap>)
+        }
+    }
+
+    private class CachedPipEntry(
+        val path: String,
+        val timeUs: Long,
+        val bitmap: ImageBitmap
+    )
+
+    private val cacheLock = Any()
+    private val lru = LinkedHashMap<String, CachedPipEntry>(64, 0.75f, true)
+    private val readyKeys = ConcurrentHashMap.newKeySet<String>()
+
+    // Copy-on-write per-path table: draw-phase reads are lock-free & zero-allocation (Rule R10).
     @Volatile
-    private var ready: Map<String, ImageBitmap> = emptyMap()
+    private var readyByPath: Map<String, PipTimeTable> = emptyMap()
 
     private val failed = ConcurrentHashMap.newKeySet<String>()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
+
+    private val notifyLock = Any()
+    private var lastNotifyMs = 0L
+    private var pendingNotifyJob: Job? = null
 
     init {
         activeInstance = this
     }
 
     /** Hot-path safe read (Rule R10): strictly lock-free, zero allocation, zero I/O. */
-    fun peek(path: String): ImageBitmap? = ready[path]
+    fun peek(path: String): ImageBitmap? {
+        if (path.isEmpty()) return null
+        return readyByPath[path]?.bitmaps?.firstOrNull()
+    }
+
+    /** Trim-aware hot-path safe read (Rule R10): strictly lock-free, zero allocation, zero I/O. */
+    fun peek(path: String, sourceTimeUs: Long): ImageBitmap? {
+        if (path.isEmpty()) return null
+        val table = readyByPath[path] ?: return null
+        val targetUs = if (sourceTimeUs <= 0L) 0L else quantizePipTimeUs(sourceTimeUs)
+        return table.getExactOrFallback(targetUs)
+    }
 
     fun ensure(paths: Collection<String>, onChanged: () -> Unit) {
+        if (paths.isEmpty()) return
+        val specs = ArrayList<PipThumbSpec>(paths.size)
+        for (p in paths) {
+            if (p.isNotEmpty()) specs.add(PipThumbSpec(p, 0L))
+        }
+        ensureSpecs(specs, onChanged)
+    }
+
+    fun ensureSpecs(specs: Collection<PipThumbSpec>, onChanged: () -> Unit) {
         val currentProfile = ThumbnailService.activeProfile
         maxEntries = currentProfile.pipThumbMaxEntries
 
-        for (p in paths) {
-            if (p.isEmpty() || ready.containsKey(p) || failed.contains(p) || !inFlight.add(p)) {
+        for (spec in specs) {
+            val p = spec.path
+            val tUs = spec.canonicalTimeUs
+            if (p.isEmpty()) continue
+            val cacheKey = makeCacheKey(p, tUs)
+            if (readyKeys.contains(cacheKey) || failed.contains(cacheKey) || !inFlight.add(cacheKey)) {
                 continue
             }
             scope.launch(Dispatchers.IO) {
@@ -69,58 +180,110 @@ class PipThumbLoader(
                     }
                     val targetPx = ThumbnailService.activeProfile.pipThumbSizePx.coerceIn(64, 160)
 
+                    var deferredRetry = false
                     val bmp = activeSem.withPermit {
+                        // Re-check gate inside the permit in case playback/scrub started while waiting
+                        if (BackgroundWorkGate.shouldDeferHeavyWork()) {
+                            deferredRetry = true
+                            return@withPermit null
+                        }
                         try {
                             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                         } catch (_: Throwable) {}
                         try {
-                            decode(p, targetPx)
+                            decode(p, tUs, targetPx)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
                             null
                         }
                     }
-                    if (bmp != null) {
-                        publish(p, bmp.asImageBitmap())
-                        withContext(Dispatchers.Main) {
-                            onChanged()
+                    if (deferredRetry) {
+                        // Re-attempt quietly once interaction settles without blacklisting
+                        BackgroundWorkGate.awaitIdle(pollMs = 60L)
+                        val retryBmp = activeSem.withPermit {
+                            if (BackgroundWorkGate.shouldDeferHeavyWork()) return@withPermit null
+                            try {
+                                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                            } catch (_: Throwable) {}
+                            try { decode(p, tUs, targetPx) } catch (_: Throwable) { null }
                         }
+                        if (retryBmp != null) {
+                            publish(cacheKey, p, tUs, retryBmp.asImageBitmap())
+                            notifyChangedThrottled(onChanged)
+                        }
+                    } else if (bmp != null) {
+                        publish(cacheKey, p, tUs, bmp.asImageBitmap())
+                        notifyChangedThrottled(onChanged)
                     } else {
-                        failed.add(p)
+                        failed.add(cacheKey)
                     }
                 } catch (_: CancellationException) {
                     // Do not blacklist cancelled PIP thumbnail decode
                 } finally {
-                    inFlight.remove(p)
+                    inFlight.remove(cacheKey)
+                }
+            }
+        }
+    }
+
+    private fun notifyChangedThrottled(onChanged: () -> Unit) {
+        val now = System.currentTimeMillis()
+        val throttleMs = ThumbnailService.activeProfile.notifyThrottleMs.coerceIn(24L, 120L)
+        synchronized(notifyLock) {
+            if (now - lastNotifyMs >= throttleMs) {
+                lastNotifyMs = now
+                pendingNotifyJob?.cancel()
+                pendingNotifyJob = null
+                scope.launch(Dispatchers.Main) { onChanged() }
+            } else if (pendingNotifyJob == null || pendingNotifyJob?.isActive != true) {
+                val waitMs = (throttleMs - (now - lastNotifyMs)).coerceAtLeast(16L)
+                pendingNotifyJob = scope.launch(Dispatchers.Main) {
+                    delay(waitMs)
+                    synchronized(notifyLock) {
+                        lastNotifyMs = System.currentTimeMillis()
+                        pendingNotifyJob = null
+                    }
+                    onChanged()
                 }
             }
         }
     }
 
     fun forget(path: String) {
-        failed.remove(path)
+        val prefix = "$path|"
+        failed.removeIf { it.startsWith(prefix) || it == path }
     }
 
-    @Synchronized
     fun trimMemory(maxKeepEntries: Int) {
         val target = maxKeepEntries.coerceAtLeast(0)
-        if (ready.size <= target) return
-        if (target == 0) {
-            ready = emptyMap()
-            return
+        synchronized(cacheLock) {
+            if (lru.size <= target) return
+            if (target == 0) {
+                lru.clear()
+                readyKeys.clear()
+                readyByPath = emptyMap()
+                return
+            }
+            while (lru.size > target) {
+                val oldest = lru.keys.firstOrNull() ?: break
+                lru.remove(oldest)
+                readyKeys.remove(oldest)
+            }
+            readyByPath = rebuildByPathLocked()
         }
-        val next = LinkedHashMap(ready)
-        while (next.size > target) {
-            val oldest = next.keys.firstOrNull() ?: break
-            next.remove(oldest)
-        }
-        ready = next
     }
 
-    @Synchronized
     fun clearMemory() {
-        ready = emptyMap()
+        synchronized(notifyLock) {
+            pendingNotifyJob?.cancel()
+            pendingNotifyJob = null
+        }
+        synchronized(cacheLock) {
+            lru.clear()
+            readyKeys.clear()
+            readyByPath = emptyMap()
+        }
         failed.clear()
         inFlight.clear()
         if (activeInstance === this) {
@@ -128,60 +291,72 @@ class PipThumbLoader(
         }
     }
 
-    @Synchronized
-    private fun publish(path: String, img: ImageBitmap) {
-        val cap = maxEntries.coerceAtLeast(16)
-        val next = LinkedHashMap(ready)
-        next.remove(path)
-        next[path] = img
-        while (next.size > cap) {
-            val oldestKey = next.keys.firstOrNull() ?: break
-            next.remove(oldestKey)
+    private fun publish(cacheKey: String, path: String, timeUs: Long, img: ImageBitmap) {
+        synchronized(cacheLock) {
+            val cap = maxEntries.coerceAtLeast(16)
+            lru[cacheKey] = CachedPipEntry(path, timeUs, img)
+            readyKeys.add(cacheKey)
+            var evicted = false
+            while (lru.size > cap) {
+                val oldestKey = lru.keys.firstOrNull() ?: break
+                lru.remove(oldestKey)
+                readyKeys.remove(oldestKey)
+                evicted = true
+            }
+            if (evicted) {
+                readyByPath = rebuildByPathLocked()
+            } else {
+                val nextByPath = HashMap(readyByPath)
+                val existing = nextByPath[path]
+                nextByPath[path] = existing?.upsert(timeUs, img)
+                    ?: PipTimeTable(longArrayOf(timeUs), arrayOf(img))
+                readyByPath = nextByPath
+            }
         }
-        ready = next
     }
 
-    private fun decode(path: String, targetPx: Int): Bitmap? {
+    private fun rebuildByPathLocked(): Map<String, PipTimeTable> {
+        if (lru.isEmpty()) return emptyMap()
+        val grouped = HashMap<String, ArrayList<CachedPipEntry>>()
+        for (entry in lru.values) {
+            grouped.getOrPut(entry.path) { ArrayList() }.add(entry)
+        }
+        val out = HashMap<String, PipTimeTable>(grouped.size)
+        for ((p, list) in grouped) {
+            list.sortBy { it.timeUs }
+            val times = LongArray(list.size)
+            val bitmaps = Array(list.size) { i ->
+                times[i] = list[i].timeUs
+                list[i].bitmap
+            }
+            out[p] = PipTimeTable(times, bitmaps)
+        }
+        return out
+    }
+
+    private fun decode(path: String, sourceTimeUs: Long, targetPx: Int): Bitmap? {
         val file = File(path)
         if (!file.exists()) return null
         return if (isVideoMediaPath(path)) {
-            decodeVideoThumb(file, targetPx)
+            decodeVideoThumb(file, sourceTimeUs, targetPx)
         } else {
             decodeImageThumb(path, targetPx)
         }
     }
 
-    private fun decodeVideoThumb(file: File, targetPx: Int): Bitmap? {
+    private fun decodeVideoThumb(file: File, sourceTimeUs: Long, targetPx: Int): Bitmap? {
         val retriever = MediaMetadataRetriever()
+        val tUs = sourceTimeUs.coerceAtLeast(0L)
+        val option = if (tUs == 0L || !ThumbnailService.activeProfile.allowAccurateRefinement) {
+            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+        } else {
+            MediaMetadataRetriever.OPTION_CLOSEST
+        }
         try {
             retriever.setDataSource(file.absolutePath)
-            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val params = MediaMetadataRetriever.BitmapParams().apply {
-                        preferredConfig = Bitmap.Config.RGB_565
-                    }
-                    retriever.getScaledFrameAtTime(
-                        0L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        targetPx,
-                        targetPx,
-                        params
-                    )
-                } catch (_: Throwable) {
-                    retriever.getScaledFrameAtTime(
-                        0L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        targetPx,
-                        targetPx
-                    )
-                }
-            } else {
-                retriever.getScaledFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    targetPx,
-                    targetPx
-                )
+            var raw = retrieveScaled(retriever, tUs, option, targetPx)
+            if (raw == null && option == MediaMetadataRetriever.OPTION_CLOSEST) {
+                raw = retrieveScaled(retriever, tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetPx)
             }
             if (raw != null) {
                 return ensureRgb565PreservingAspect(raw, targetPx)
@@ -197,6 +372,26 @@ class PipThumbLoader(
             raw?.let { ensureRgb565PreservingAspect(it, targetPx) }
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun retrieveScaled(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        option: Int,
+        targetPx: Int
+    ): Bitmap? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val params = MediaMetadataRetriever.BitmapParams().apply {
+                    preferredConfig = Bitmap.Config.RGB_565
+                }
+                retriever.getScaledFrameAtTime(timeUs, option, targetPx, targetPx, params)
+            } catch (_: Throwable) {
+                retriever.getScaledFrameAtTime(timeUs, option, targetPx, targetPx)
+            }
+        } else {
+            retriever.getScaledFrameAtTime(timeUs, option, targetPx, targetPx)
         }
     }
 
@@ -291,6 +486,13 @@ class PipThumbLoader(
         fun trimActiveMemory(maxKeepEntries: Int) {
             activeInstance?.trimMemory(maxKeepEntries)
         }
+
+        internal fun quantizePipTimeUs(sourceTimeUs: Long): Long {
+            val clamped = sourceTimeUs.coerceAtLeast(0L)
+            return ((clamped + 125_000L) / 250_000L) * 250_000L
+        }
+
+        private fun makeCacheKey(path: String, canonicalTimeUs: Long): String = "$path|$canonicalTimeUs"
 
         internal fun isVideoMediaPath(path: String): Boolean {
             if (path.contains("overlay_vid_")) return true
