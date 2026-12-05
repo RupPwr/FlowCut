@@ -320,9 +320,135 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun getProjectTotalDurationUs(project: Project = _uiState.value.project): Long =
         msToUs(getProjectTotalDurationMs(project))
 
+    private var temporaryPreviewStickers: List<OverlayItem> = emptyList()
+    private var temporaryPreviewReplaceTargetId: String? = null
+
+    private fun resolveImageStickerDimensions(mediaPath: String): Pair<Int, Int> {
+        if (mediaPath.isBlank()) return 0 to 0
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(mediaPath, opts)
+            var w = opts.outWidth
+            var h = opts.outHeight
+            if (w > 0 && h > 0) {
+                val exif = ExifInterface(mediaPath)
+                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270
+                ) {
+                    val tmp = w
+                    w = h
+                    h = tmp
+                }
+                w to h
+            } else {
+                0 to 0
+            }
+        } catch (_: Throwable) {
+            0 to 0
+        }
+    }
+
+    /**
+     * Shows a sticker immediately in Video Preview as a temporary draft without modifying
+     * committed Timeline layers, Undo history, or AutoSave state.
+     */
+    fun previewTemporarySticker(
+        stickerGlyph: String = "",
+        mediaPath: String = "",
+        isReplaceMode: Boolean = false,
+        playheadUs: Long = 0L
+    ): Boolean {
+        if (stickerGlyph.isBlank() && mediaPath.isBlank()) {
+            clearTemporaryStickerPreview()
+            return false
+        }
+        val replaceTarget = if (isReplaceMode) {
+            val selId = _uiState.value.selectedOverlayId
+            if (selId != null) _layerItems.firstOrNull { it.id == selId } else null
+        } else {
+            null
+        }
+        if (!isReplaceMode && !canAddLayerItem(_layerItems, LayerType.STICKER)) {
+            showToast(getLayerCapLimitMessage(LayerType.STICKER))
+            return false
+        }
+        val (intrinsicW, intrinsicH) = resolveImageStickerDimensions(mediaPath)
+        val tempItem = com.flowcut.app.ui.StickerPreviewSessionLogic.buildTemporaryPreviewItem(
+            stickerGlyph = stickerGlyph,
+            mediaPath = mediaPath,
+            intrinsicWidth = intrinsicW,
+            intrinsicHeight = intrinsicH,
+            playheadUs = playheadUs,
+            projectTotalDurationUs = getProjectTotalDurationUs(),
+            topZIndex = getTopZIndex(),
+            replaceTarget = replaceTarget
+        ) ?: return false
+
+        temporaryPreviewReplaceTargetId = replaceTarget?.id
+        temporaryPreviewStickers = listOf(tempItem)
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
+        return true
+    }
+
+    /**
+     * Clears all temporary sticker previews and restores Preview to the exact committed Project state.
+     */
+    fun clearTemporaryStickerPreview() {
+        val hadPreview = temporaryPreviewStickers.isNotEmpty() || temporaryPreviewReplaceTargetId != null
+        val prevIds = temporaryPreviewStickers.map { it.id }
+        val prevReplaceId = temporaryPreviewReplaceTargetId
+        temporaryPreviewStickers = emptyList()
+        temporaryPreviewReplaceTargetId = null
+        for (id in prevIds) {
+            if (id != prevReplaceId) {
+                OverlayTextureCache.requestRemoveFromDefaultCache(id)
+            }
+        }
+        if (hadPreview) {
+            syncLayerPlan(audioChanged = false, scheduleSave = false)
+        }
+    }
+
+    /**
+     * Permanently applies the chosen sticker into Timeline/Project when the user taps Done.
+     */
+    fun commitTemporaryStickerPreview(
+        stickerGlyph: String = "",
+        mediaPath: String = "",
+        isReplaceMode: Boolean = false,
+        playheadUs: Long = 0L,
+        durationUs: Long = 3_000_000L
+    ): Boolean {
+        val prevIds = temporaryPreviewStickers.map { it.id }
+        val prevReplaceId = temporaryPreviewReplaceTargetId
+        temporaryPreviewStickers = emptyList()
+        temporaryPreviewReplaceTargetId = null
+        for (id in prevIds) {
+            if (id != prevReplaceId) {
+                OverlayTextureCache.requestRemoveFromDefaultCache(id)
+            }
+        }
+        return if (isReplaceMode) {
+            replaceSelectedSticker(newTextOrEmoji = stickerGlyph, newMediaPath = mediaPath)
+        } else if (mediaPath.isNotBlank()) {
+            addImageStickerOverlay(mediaPath = mediaPath, startUs = playheadUs, durationUs = durationUs) != null
+        } else if (stickerGlyph.isNotBlank()) {
+            addStickerOverlay(stickerGlyph = stickerGlyph, startUs = playheadUs, durationUs = durationUs) != null
+        } else {
+            syncLayerPlan(audioChanged = false, scheduleSave = false)
+            false
+        }
+    }
+
     private fun syncLayerPlan(audioChanged: Boolean = true, scheduleSave: Boolean = true) {
         val items = _layerItems.toList()
-        val plan = CompiledLayerPlan.compile(items)
+        val previewItems = com.flowcut.app.ui.StickerPreviewSessionLogic.mergeForPreview(
+            committedItems = items,
+            temporaryItems = temporaryPreviewStickers,
+            replaceTargetId = temporaryPreviewReplaceTargetId
+        )
+        val plan = CompiledLayerPlan.compile(previewItems)
         PreviewRenderer.setLayerPlan(plan)
         if (audioChanged) {
             val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }

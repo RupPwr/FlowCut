@@ -32,6 +32,17 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.rounded.Celebration
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.material.icons.rounded.EmojiFlags
+import androidx.compose.material.icons.rounded.EmojiFoodBeverage
+import androidx.compose.material.icons.rounded.EmojiNature
+import androidx.compose.material.icons.rounded.EmojiObjects
+import androidx.compose.material.icons.rounded.EmojiPeople
+import androidx.compose.material.icons.rounded.EmojiSymbols
+import androidx.compose.material.icons.rounded.EmojiTransportation
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,14 +78,30 @@ import kotlinx.coroutines.withContext
 
 private val customStickerThumbCache = LruCache<String, ImageBitmap>(24)
 
+internal fun stickerCategoryIcon(category: StickerCategory): androidx.compose.ui.graphics.vector.ImageVector {
+    return when (category) {
+        StickerCategory.CUSTOM -> Icons.Rounded.Star
+        StickerCategory.RECENT -> Icons.Rounded.Schedule
+        StickerCategory.SMILEYS -> Icons.Rounded.EmojiEmotions
+        StickerCategory.PEOPLE -> Icons.Rounded.EmojiPeople
+        StickerCategory.NATURE -> Icons.Rounded.EmojiNature
+        StickerCategory.FOOD -> Icons.Rounded.EmojiFoodBeverage
+        StickerCategory.TRAVEL -> Icons.Rounded.EmojiTransportation
+        StickerCategory.ACTIVITY -> Icons.Rounded.Celebration
+        StickerCategory.OBJECTS -> Icons.Rounded.EmojiObjects
+        StickerCategory.SYMBOLS -> Icons.Rounded.EmojiSymbols
+        StickerCategory.FLAGS -> Icons.Rounded.EmojiFlags
+    }
+}
+
 /**
  * Full Control-Bar-extended Sticker Tool BottomSheet starting right below the Video Preview.
  *
  * Features:
- * 1. Real Standard Keyboard Emojis across all 8 Unicode categories + Recent history.
- * 2. Custom Stickers tab supporting user-added keyboard emojis and gallery-imported PNG/JPG/WebP stickers.
- * 3. One-tap Gallery Import available from every tab.
- * 4. Organized Browse, Select, Apply, and Manage (delete custom stickers) workflow.
+ * 1. Icon-based top category strip across Custom, Recent, and all 9 standard Unicode categories.
+ * 2. Single-tap instant temporary live preview in the video Preview viewport.
+ * 3. Permanent Timeline/Project commit ONLY on tapping Done; full rollback on Cancel/Dismiss.
+ * 4. Custom Stickers tab supporting user-added keyboard emojis and gallery-imported PNG/JPG/WebP stickers.
  */
 @Composable
 fun StickerPickerSheet(
@@ -88,6 +115,9 @@ fun StickerPickerSheet(
     newlyImportedStickerPath: String? = null,
     onConsumeNewlyImportedSticker: () -> Unit = {},
     onSelectImageSticker: (filePath: String) -> Unit = {},
+    onPreviewSticker: (stickerGlyph: String) -> Unit = {},
+    onPreviewImageSticker: (filePath: String) -> Unit = {},
+    onClearPreview: () -> Unit = {},
     onAddCustomEmoji: (rawInput: String) -> Unit = {},
     onDeleteCustomImageSticker: (filePath: String) -> Unit = {},
     onDeleteCustomEmoji: (glyph: String) -> Unit = {},
@@ -103,12 +133,27 @@ fun StickerPickerSheet(
     val emojiGridState = rememberLazyGridState()
     val customGridState = rememberLazyGridState()
 
-    // When user imports a new sticker image from Gallery, jump to Custom tab and auto-select it
+    fun selectAndPreview(target: SelectedSticker) {
+        selectedSticker = target
+        when (target) {
+            is SelectedSticker.Emoji -> onPreviewSticker(target.glyph)
+            is SelectedSticker.ImageFile -> onPreviewImageSticker(target.path)
+        }
+    }
+
+    fun applySelected(target: SelectedSticker) {
+        when (target) {
+            is SelectedSticker.Emoji -> onSelectSticker(target.glyph)
+            is SelectedSticker.ImageFile -> onSelectImageSticker(target.path)
+        }
+    }
+
+    // When user imports a new sticker image from Gallery, jump to Custom tab and preview it immediately
     LaunchedEffect(newlyImportedStickerPath) {
         if (!newlyImportedStickerPath.isNullOrBlank()) {
             activeCategory = StickerCategory.CUSTOM
-            selectedSticker = SelectedSticker.ImageFile(newlyImportedStickerPath)
             isManageMode = false
+            selectAndPreview(SelectedSticker.ImageFile(newlyImportedStickerPath))
             onConsumeNewlyImportedSticker()
         }
     }
@@ -143,13 +188,6 @@ fun StickerPickerSheet(
             add(StickerCategory.OBJECTS)
             add(StickerCategory.SYMBOLS)
             add(StickerCategory.FLAGS)
-        }
-    }
-
-    fun applySelected(target: SelectedSticker) {
-        when (target) {
-            is SelectedSticker.Emoji -> onSelectSticker(target.glyph)
-            is SelectedSticker.ImageFile -> onSelectImageSticker(target.path)
         }
     }
 
@@ -228,24 +266,20 @@ fun StickerPickerSheet(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // 2. Scrollable Standard Category Strip (Custom | Recent | 8 Standard Emoji Categories)
+            // 2. Scrollable Icon-Only Category Strip (Custom | Recent | 9 Standard Emoji Categories)
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(34.dp),
+                    .height(36.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items(visibleCategories, key = { it.name }) { category ->
                     val isSelectedTab = activeCategory == category
-                    val tabLabel = if (category == StickerCategory.CUSTOM && totalCustomCount > 0) {
-                        "${category.label} ($totalCustomCount)"
-                    } else {
-                        category.label
-                    }
                     Surface(
                         modifier = Modifier
-                            .height(32.dp)
+                            .width(40.dp)
+                            .height(34.dp)
                             .clickable { activeCategory = category },
                         shape = FlowCutShapes.Control,
                         color = if (isSelectedTab) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
@@ -255,16 +289,14 @@ fun StickerPickerSheet(
                         )
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 11.dp),
+                            modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = tabLabel,
-                                color = if (isSelectedTab) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
-                                fontSize = 11.sp,
-                                fontWeight = if (isSelectedTab) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
+                            Icon(
+                                imageVector = stickerCategoryIcon(category),
+                                contentDescription = category.label,
+                                tint = if (isSelectedTab) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                                modifier = Modifier.size(if (isSelectedTab) 20.dp else 18.dp)
                             )
                         }
                     }
@@ -286,7 +318,7 @@ fun StickerPickerSheet(
                     Text(
                         text = if (totalCustomCount > 0) {
                             if (isManageMode) "Tap ✕ on any custom sticker to remove"
-                            else "Tap to select, tap again or Done to add"
+                            else "Tap a sticker to preview, then tap Done to apply"
                         } else {
                             "Import PNG/JPG stickers or add keyboard emojis"
                         },
@@ -376,17 +408,21 @@ fun StickerPickerSheet(
                             isManageMode = isManageMode,
                             onClick = {
                                 if (isManageMode) {
-                                    if (isItemSelected) selectedSticker = null
+                                    if (isItemSelected) {
+                                        selectedSticker = null
+                                        onClearPreview()
+                                    }
                                     customStickerThumbCache.remove(path)
                                     onDeleteCustomImageSticker(path)
-                                } else if (isItemSelected) {
-                                    applySelected(itemSelection)
                                 } else {
-                                    selectedSticker = itemSelection
+                                    selectAndPreview(itemSelection)
                                 }
                             },
                             onDeleteClick = {
-                                if (isItemSelected) selectedSticker = null
+                                if (isItemSelected) {
+                                    selectedSticker = null
+                                    onClearPreview()
+                                }
                                 customStickerThumbCache.remove(path)
                                 onDeleteCustomImageSticker(path)
                             }
@@ -406,16 +442,20 @@ fun StickerPickerSheet(
                             isManageMode = isManageMode,
                             onClick = {
                                 if (isManageMode) {
-                                    if (isItemSelected) selectedSticker = null
+                                    if (isItemSelected) {
+                                        selectedSticker = null
+                                        onClearPreview()
+                                    }
                                     onDeleteCustomEmoji(glyph)
-                                } else if (isItemSelected) {
-                                    applySelected(itemSelection)
                                 } else {
-                                    selectedSticker = itemSelection
+                                    selectAndPreview(itemSelection)
                                 }
                             },
                             onDeleteClick = {
-                                if (isItemSelected) selectedSticker = null
+                                if (isItemSelected) {
+                                    selectedSticker = null
+                                    onClearPreview()
+                                }
                                 onDeleteCustomEmoji(glyph)
                             }
                         )
@@ -449,11 +489,7 @@ fun StickerPickerSheet(
                                 .aspectRatio(1f)
                                 .clip(CircleShape)
                                 .clickable {
-                                    if (isItemSelected) {
-                                        applySelected(itemSelection)
-                                    } else {
-                                        selectedSticker = itemSelection
-                                    }
+                                    selectAndPreview(itemSelection)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -489,8 +525,8 @@ fun StickerPickerSheet(
                 val sanitized = StickerCatalogLogic.sanitizeKeyboardEmojiInput(input)
                 if (sanitized.isNotEmpty()) {
                     onAddCustomEmoji(sanitized)
-                    selectedSticker = SelectedSticker.Emoji(sanitized)
                     activeCategory = StickerCategory.CUSTOM
+                    selectAndPreview(SelectedSticker.Emoji(sanitized))
                 }
                 showAddKeyboardEmojiDialog = false
             },

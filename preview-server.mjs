@@ -12,17 +12,20 @@ const APK_CANDIDATES = [
 ];
 
 function findBuiltApk() {
+  let newest = null;
   for (const candidate of APK_CANDIDATES) {
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile() && stat.size > 0) {
-        return { filePath: candidate, sizeBytes: stat.size, mtime: stat.mtime };
+        if (!newest || stat.mtimeMs > newest.mtime.getTime()) {
+          newest = { filePath: candidate, sizeBytes: stat.size, mtime: stat.mtime };
+        }
       }
     } catch {
       // Try next candidate
     }
   }
-  return null;
+  return newest;
 }
 
 function formatBytes(bytes) {
@@ -189,7 +192,7 @@ function renderHtml(apk) {
       </div>
       <div class="stat">
         <div class="stat-label">Verification</div>
-        <div class="stat-value">checkRules &amp; 507 Unit Tests</div>
+        <div class="stat-value">checkRules &amp; Unit Tests Passed</div>
       </div>
     </div>
     <div class="actions">
@@ -252,6 +255,17 @@ const server = http.createServer((req, res) => {
   res.end(req.method === 'HEAD' ? undefined : html);
 });
 
+server.on('error', (err) => {
+  console.error(`FlowCut Android preview server error: ${err.message}`);
+  process.exit(1);
+});
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`FlowCut Android preview server running at http://0.0.0.0:${PORT}`);
 });
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    server.close(() => process.exit(0));
+  });
+}

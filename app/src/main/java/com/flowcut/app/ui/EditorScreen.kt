@@ -4324,16 +4324,56 @@ private fun TextAndStickerSheetsHost(
 
     // Sticker Picker BottomSheet (Control-Bar extended, full standard emojis & custom stickers)
     if (isStickerSheetVisible) {
+        var didCommitSticker by remember { mutableStateOf(false) }
+
+        DisposableEffect(Unit) {
+            onDispose {
+                if (!didCommitSticker) {
+                    resolvedViewModel?.clearTemporaryStickerPreview()
+                    previewRenderer.requestRender()
+                    onWakeFrameDriver()
+                }
+            }
+        }
+
         StickerPickerSheet(
+            onPreviewSticker = { glyph ->
+                resolvedViewModel?.previewTemporarySticker(
+                    stickerGlyph = glyph,
+                    mediaPath = "",
+                    isReplaceMode = isStickerReplaceMode,
+                    playheadUs = playheadUs
+                )
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            },
+            onPreviewImageSticker = { filePath ->
+                resolvedViewModel?.previewTemporarySticker(
+                    stickerGlyph = "",
+                    mediaPath = filePath,
+                    isReplaceMode = isStickerReplaceMode,
+                    playheadUs = playheadUs
+                )
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            },
+            onClearPreview = {
+                resolvedViewModel?.clearTemporaryStickerPreview()
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+            },
             onSelectSticker = { glyph ->
+                didCommitSticker = true
                 val updated = StickerCatalogLogic.addRecentEmoji(recentEmojiStickers, glyph)
                 recentEmojiStickers = updated
                 CustomStickerStorage.saveRecentEmojis(context, updated)
-                if (isStickerReplaceMode) {
-                    resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = glyph, newMediaPath = "")
-                } else {
-                    resolvedViewModel?.addStickerOverlay(glyph, playheadUs, 3_000_000L)
-                }
+                resolvedViewModel?.commitTemporaryStickerPreview(
+                    stickerGlyph = glyph,
+                    mediaPath = "",
+                    isReplaceMode = isStickerReplaceMode,
+                    playheadUs = playheadUs,
+                    durationUs = 3_000_000L
+                )
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
                 onCloseStickerPicker()
@@ -4351,7 +4391,13 @@ private fun TextAndStickerSheetsHost(
                     }
                 }
             },
-            onDismiss = onCloseStickerPicker,
+            onDismiss = {
+                didCommitSticker = false
+                resolvedViewModel?.clearTemporaryStickerPreview()
+                previewRenderer.requestRender()
+                onWakeFrameDriver()
+                onCloseStickerPicker()
+            },
             isReplaceMode = isStickerReplaceMode,
             customImageStickers = customImageStickerPaths,
             customEmojiStickers = customEmojiStickers,
@@ -4359,11 +4405,14 @@ private fun TextAndStickerSheetsHost(
             newlyImportedStickerPath = newlyImportedStickerPath,
             onConsumeNewlyImportedSticker = { newlyImportedStickerPath = null },
             onSelectImageSticker = { filePath ->
-                if (isStickerReplaceMode) {
-                    resolvedViewModel?.replaceSelectedSticker(newTextOrEmoji = "", newMediaPath = filePath)
-                } else {
-                    resolvedViewModel?.addImageStickerOverlay(filePath, playheadUs, 3_000_000L)
-                }
+                didCommitSticker = true
+                resolvedViewModel?.commitTemporaryStickerPreview(
+                    stickerGlyph = "",
+                    mediaPath = filePath,
+                    isReplaceMode = isStickerReplaceMode,
+                    playheadUs = playheadUs,
+                    durationUs = 3_000_000L
+                )
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
                 onCloseStickerPicker()

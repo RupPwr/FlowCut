@@ -6,6 +6,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -577,5 +579,79 @@ object CustomStickerStorage {
         } catch (_: Throwable) {
             null
         }
+    }
+}
+
+/**
+ * Pure, deterministic state logic for temporary Sticker Bottom Sheet previews.
+ * Ensures single-click stickers render immediately in Preview without mutating committed
+ * Timeline/Project layer items, Undo history, or AutoSave until the user explicitly taps Done.
+ */
+object StickerPreviewSessionLogic {
+
+    const val TEMPORARY_PREVIEW_ID: String = "__temp_sticker_preview__"
+
+    /**
+     * Builds an ephemeral preview [OverlayItem] guaranteed to be visible at [playheadUs].
+     * Reuses a single deterministic ID in add mode so rapid sticker browsing reuses one GPU texture slot.
+     */
+    fun buildTemporaryPreviewItem(
+        stickerGlyph: String = "",
+        mediaPath: String = "",
+        intrinsicWidth: Int = 0,
+        intrinsicHeight: Int = 0,
+        playheadUs: Long,
+        projectTotalDurationUs: Long,
+        topZIndex: Int,
+        replaceTarget: OverlayItem? = null
+    ): OverlayItem? {
+        if (stickerGlyph.isBlank() && mediaPath.isBlank()) return null
+        if (replaceTarget != null) {
+            return replaceTarget.copy(
+                text = stickerGlyph,
+                mediaPath = mediaPath,
+                intrinsicWidth = if (mediaPath.isNotBlank()) intrinsicWidth else 0,
+                intrinsicHeight = if (mediaPath.isNotBlank()) intrinsicHeight else 0
+            )
+        }
+        val previewEndUs = maxOf(projectTotalDurationUs, playheadUs, OverlayItem.MIN_DURATION_US) + 1_000_000L
+        return OverlayItem(
+            id = TEMPORARY_PREVIEW_ID,
+            type = LayerType.STICKER,
+            laneIndex = 0,
+            zIndex = topZIndex.coerceAtLeast(1),
+            startUs = 0L,
+            endUs = previewEndUs,
+            text = stickerGlyph,
+            mediaPath = mediaPath,
+            intrinsicWidth = if (mediaPath.isNotBlank()) intrinsicWidth else 0,
+            intrinsicHeight = if (mediaPath.isNotBlank()) intrinsicHeight else 0
+        )
+    }
+
+    /**
+     * Merges committed project [committedItems] with active [temporaryItems] for Preview rendering ONLY.
+     * Never mutates [committedItems].
+     */
+    fun mergeForPreview(
+        committedItems: List<OverlayItem>,
+        temporaryItems: List<OverlayItem>,
+        replaceTargetId: String? = null
+    ): List<OverlayItem> {
+        if (temporaryItems.isEmpty()) return committedItems
+        if (replaceTargetId != null) {
+            val replacement = temporaryItems.last()
+            var replaced = false
+            val merged = committedItems.map { item ->
+                if (item.id == replaceTargetId) {
+                    replaced = true
+                    replacement
+                } else {
+                    item
+                }
+            }
+            return if (replaced) merged else merged + replacement
+        }
+        return committedItems + temporaryItems
     }
 }
