@@ -58,11 +58,24 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
+import android.app.ActivityManager
+import android.content.Context
+import android.provider.OpenableColumns
+import com.flowcut.app.editor.CaptionCue
 import com.flowcut.app.editor.CaptionParser
 import com.flowcut.app.editor.EditorUiState
 import com.flowcut.app.editor.EditorViewModel
+import com.flowcut.app.editor.SrtImportError
+import com.flowcut.app.editor.SrtParseResult
+import com.flowcut.app.engine.OverlayItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Tune
@@ -2949,56 +2962,254 @@ fun OverlayAdjustSheet(
     }
 }
 
+private data class ImportedSrtPreviewState(
+    val fileName: String,
+    val cues: List<CaptionCue>,
+    val skippedMalformedBlocks: Int,
+    val truncatedByLimit: Boolean
+)
+
+private data class ResolvedSubtitleFileMeta(
+    val displayName: String,
+    val sizeBytes: Long?,
+    val mimeType: String?
+)
+
+private fun querySubtitleFileMetadata(context: Context, uri: android.net.Uri): ResolvedSubtitleFileMeta {
+    var displayName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "subtitle.srt"
+    var sizeBytes: Long? = null
+    val mimeType = try {
+        context.contentResolver.getType(uri)
+    } catch (_: Throwable) {
+        null
+    }
+    try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    val queriedName = cursor.getString(nameIdx)
+                    if (!queriedName.isNullOrBlank()) {
+                        displayName = queriedName
+                    }
+                }
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    val queriedSize = cursor.getLong(sizeIdx)
+                    if (queriedSize >= 0L) {
+                        sizeBytes = queriedSize
+                    }
+                }
+            }
+        }
+    } catch (_: Throwable) {
+        // Some third-party document providers omit OpenableColumns; fall back safely to streaming bounds.
+    }
+    return ResolvedSubtitleFileMeta(
+        displayName = displayName,
+        sizeBytes = sizeBytes,
+        mimeType = mimeType
+    )
+}
+
+private fun queryDeviceTotalRamMb(context: Context): Long {
+    return try {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (am != null) {
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            (info.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
+        } else {
+            4096L
+        }
+    } catch (_: Throwable) {
+        4096L
+    }
+}
+
+private fun formatCuePreviewTimestamp(timeUs: Long): String {
+    val totalSec = (timeUs / 1_000_000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
 /**
  * Captions & SRT Sheet allowing users to import .srt/.vtt subtitle files or paste/type a script
  * with automatic sentence splitting and word-weighted caption timing.
+ * All file I/O, validation, and subtitle parsing run off the Main Thread with bounded memory.
  */
 @Composable
 fun AutoCaptionsSheet(
     onGenerateCaptions: (phrases: List<String>) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    onGenerateFromText: ((rawText: String) -> Unit)? = null
+    onGenerateFromText: ((rawText: String) -> Unit)? = null,
+    onImportTimedCues: ((cues: List<CaptionCue>, applySpanOffset: Boolean) -> Unit)? = null,
+    timelineSpanStartUs: Long = 0L,
+    timelineSpanEndUs: Long = 0L
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+
     var scriptText by remember { mutableStateOf("") }
+    var importedSrt by remember { mutableStateOf<ImportedSrtPreviewState?>(null) }
+    var isImportingFile by remember { mutableStateOf(false) }
+    var isProcessingAction by remember { mutableStateOf(false) }
+    var importErrorMessage by remember { mutableStateOf<String?>(null) }
+    var activeImportJob by remember { mutableStateOf<Job?>(null) }
+
+    var manualIsSrt by remember { mutableStateOf(false) }
+    var manualDetectedCount by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeImportJob?.cancel()
+            activeImportJob = null
+        }
+    }
+
+    // Debounced off-main-thread analysis for manually typed/pasted script text.
+    LaunchedEffect(scriptText, importedSrt) {
+        if (importedSrt != null) {
+            manualIsSrt = false
+            manualDetectedCount = 0
+            return@LaunchedEffect
+        }
+        val currentText = scriptText
+        if (currentText.isBlank()) {
+            manualIsSrt = false
+            manualDetectedCount = 0
+            return@LaunchedEffect
+        }
+        if (currentText.length > 256) {
+            delay(140L)
+        }
+        val (detectedSrt, count) = withContext(Dispatchers.Default) {
+            val hasTimestamps = CaptionParser.containsSrtTimestamps(currentText)
+            val cuesCount = if (hasTimestamps) {
+                CaptionParser.parseSrt(
+                    input = currentText,
+                    minDurationUs = OverlayItem.MIN_DURATION_US,
+                    maxCues = CaptionParser.DEFAULT_MAX_PARSED_CUES
+                ).size
+            } else {
+                var nonEmptyLines = 0
+                for (line in currentText.lineSequence()) {
+                    if (line.isNotBlank()) nonEmptyLines++
+                }
+                nonEmptyLines
+            }
+            hasTimestamps to cuesCount
+        }
+        manualIsSrt = detectedSrt
+        manualDetectedCount = count
+    }
 
     val srtPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
+        if (uri == null) return@rememberLauncherForActivityResult
+        activeImportJob?.cancel()
+        importErrorMessage = null
+        isImportingFile = true
+
+        activeImportJob = coroutineScope.launch {
             try {
-                val loaded = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                if (!loaded.isNullOrBlank()) {
-                    scriptText = loaded
-                } else {
-                    Toast.makeText(context, "Selected subtitle file is empty", Toast.LENGTH_SHORT).show()
+                val (fileName, parseResult) = withContext(Dispatchers.IO) {
+                    val meta = querySubtitleFileMetadata(context, uri)
+                    val metadataFailure = CaptionParser.validateSelectedFileMetadata(
+                        displayName = meta.displayName,
+                        mimeType = meta.mimeType,
+                        fileSizeBytes = meta.sizeBytes
+                    )
+                    if (metadataFailure != null) {
+                        return@withContext meta.displayName to metadataFailure
+                    }
+
+                    val totalRamMb = queryDeviceTotalRamMb(context)
+                    val adaptiveMaxBytes = CaptionParser.maxSrtBytesForRamMb(totalRamMb)
+                    val adaptiveMaxCues = CaptionParser.maxCuesForRamMb(totalRamMb)
+
+                    val stream = try {
+                        context.contentResolver.openInputStream(uri)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (stream == null) {
+                        return@withContext meta.displayName to SrtParseResult.Failure(
+                            error = SrtImportError.READ_ERROR,
+                            message = "Unable to open the selected SRT file."
+                        )
+                    }
+
+                    val result = stream.use { input ->
+                        CaptionParser.parseSrtStream(
+                            inputStream = input,
+                            offsetUs = 0L,
+                            minDurationUs = OverlayItem.MIN_DURATION_US,
+                            maxBytes = adaptiveMaxBytes,
+                            maxCues = adaptiveMaxCues,
+                            isCancelled = { !isActive }
+                        )
+                    }
+                    meta.displayName to result
                 }
-            } catch (_: Exception) {
-                Toast.makeText(context, "Unable to read subtitle file", Toast.LENGTH_SHORT).show()
+
+                when (parseResult) {
+                    is SrtParseResult.Success -> {
+                        importedSrt = ImportedSrtPreviewState(
+                            fileName = fileName,
+                            cues = parseResult.cues,
+                            skippedMalformedBlocks = parseResult.skippedMalformedBlocks,
+                            truncatedByLimit = parseResult.truncatedByLimit
+                        )
+                        importErrorMessage = null
+                    }
+                    is SrtParseResult.Failure -> {
+                        if (parseResult.error != SrtImportError.CANCELLED) {
+                            importErrorMessage = parseResult.message
+                            Toast.makeText(context, parseResult.message, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                val msg = "Invalid SRT file. Please select a valid .srt file."
+                importErrorMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            } finally {
+                isImportingFile = false
             }
         }
     }
 
-    val isSrt = remember(scriptText) { CaptionParser.containsSrtTimestamps(scriptText) }
-    val detectedCount = remember(scriptText, isSrt) {
-        if (scriptText.isBlank()) {
-            0
-        } else if (isSrt) {
-            CaptionParser.parseSrt(scriptText).size
-        } else {
-            scriptText.lines().map { it.trim() }.count { it.isNotEmpty() }
-        }
+    val activeImported = importedSrt
+    val isSrtMode = activeImported != null || manualIsSrt
+    val detectedCount = activeImported?.cues?.size ?: manualDetectedCount
+    val canGenerate = detectedCount > 0 && !isImportingFile && !isProcessingAction
+    val canAutoSplit = activeImported == null && !manualIsSrt && scriptText.isNotBlank() && !isImportingFile && !isProcessingAction
+
+    val handleDismiss: () -> Unit = {
+        activeImportJob?.cancel()
+        activeImportJob = null
+        onDismiss()
     }
-    val canGenerate = detectedCount > 0
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = handleDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EditorBottomSheet(
             size = EditorSheetSize.CONTROL_BAR,
-            onDismiss = onDismiss,
+            onDismiss = handleDismiss,
             modifier = modifier,
             applyImePadding = true
         ) {
@@ -3013,7 +3224,7 @@ fun AutoCaptionsSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = handleDismiss, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
                     }
 
@@ -3035,50 +3246,213 @@ fun AutoCaptionsSheet(
                         .weight(1f)
                         .verticalScroll(rememberScrollState())
                 ) {
-
                     Text(
-                        text = if (isSrt) {
-                            "SRT/VTT timestamps detected ($detectedCount timed cues will be placed accurately):"
-                        } else {
-                            "Import an .srt/.vtt file or paste your script (word-weighted timing across video):"
+                        text = when {
+                            isImportingFile -> "Reading and validating subtitle file..."
+                            activeImported != null -> {
+                                val countLabel = if (activeImported.truncatedByLimit) "${detectedCount}+" else "$detectedCount"
+                                "SRT file ready ($countLabel timed cues detected):"
+                            }
+                            manualIsSrt -> "SRT/VTT timestamps detected ($detectedCount timed cues will be placed accurately):"
+                            else -> "Import an .srt/.vtt file or paste your script (word-weighted timing across video):"
                         },
-                        color = if (isSrt) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                        color = if (isSrtMode) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
                         fontSize = 12.sp
                     )
 
+                    if (importErrorMessage != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(FlowCutShapes.Control)
+                                .background(Color(0xFF3A1A22))
+                                .border(1.dp, PINK_RED_ACCENT.copy(alpha = 0.65f), FlowCutShapes.Control)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Error",
+                                tint = PINK_RED_ACCENT,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = importErrorMessage.orEmpty(),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Script / SRT Input TextField
-                    OutlinedTextField(
-                        value = scriptText,
-                        onValueChange = { scriptText = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(152.dp),
-                        placeholder = {
-                            Text(
-                                text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
-                                color = Color.White.copy(alpha = 0.35f),
-                                fontSize = 12.5.sp
+                    when {
+                        isImportingFile -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(152.dp)
+                                    .clip(FlowCutShapes.Control)
+                                    .background(DARK_CARD_BG)
+                                    .border(1.dp, DARK_SURFACE_BORDER, FlowCutShapes.Control),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CircularProgressIndicator(
+                                        color = PINK_RED_ACCENT,
+                                        strokeWidth = 2.5.dp,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Text(
+                                        text = "Loading subtitle file...",
+                                        color = Color.White.copy(alpha = 0.8f),
+                                        fontSize = 12.5.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        activeImported != null -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 152.dp)
+                                    .clip(FlowCutShapes.Control)
+                                    .background(DARK_CARD_BG)
+                                    .border(1.dp, PINK_RED_ACCENT.copy(alpha = 0.45f), FlowCutShapes.Control)
+                                    .padding(12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Subtitles,
+                                        contentDescription = "SRT File",
+                                        tint = PINK_RED_ACCENT,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = activeImported.fileName,
+                                            color = Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val detailParts = buildList {
+                                            val cueCountText = if (activeImported.truncatedByLimit) {
+                                                "${activeImported.cues.size}+ cues"
+                                            } else {
+                                                "${activeImported.cues.size} cues"
+                                            }
+                                            add(cueCountText)
+                                            if (activeImported.skippedMalformedBlocks > 0) {
+                                                add("${activeImported.skippedMalformedBlocks} invalid skipped")
+                                            }
+                                        }
+                                        Text(
+                                            text = detailParts.joinToString(" • "),
+                                            color = Color.White.copy(alpha = 0.65f),
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            importedSrt = null
+                                            importErrorMessage = null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "Clear",
+                                            color = PINK_RED_ACCENT,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                activeImported.cues.take(3).forEach { cue ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = formatCuePreviewTimestamp(cue.startUs),
+                                            color = PINK_RED_ACCENT.copy(alpha = 0.9f),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = cue.text.replace('\n', ' '),
+                                            color = Color.White.copy(alpha = 0.85f),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        else -> {
+                            // Script / SRT Input TextField (bounded length to prevent MultiParagraph UI freeze on huge pastes)
+                            OutlinedTextField(
+                                value = scriptText,
+                                onValueChange = { next ->
+                                    importErrorMessage = null
+                                    scriptText = if (next.length > CaptionParser.MAX_MANUAL_SCRIPT_CHARS) {
+                                        next.substring(0, CaptionParser.MAX_MANUAL_SCRIPT_CHARS)
+                                    } else {
+                                        next
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(152.dp),
+                                placeholder = {
+                                    Text(
+                                        text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
+                                        color = Color.White.copy(alpha = 0.35f),
+                                        fontSize = 12.5.sp
+                                    )
+                                },
+                                textStyle = TextStyle(
+                                    color = Color.White,
+                                    fontSize = 13.5.sp
+                                ),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = DARK_CARD_BG,
+                                    unfocusedContainerColor = DARK_CARD_BG,
+                                    focusedIndicatorColor = PINK_RED_ACCENT,
+                                    unfocusedIndicatorColor = DARK_SURFACE_BORDER,
+                                    cursorColor = PINK_RED_ACCENT
+                                ),
+                                shape = FlowCutShapes.Control
                             )
-                        },
-                        textStyle = TextStyle(
-                            color = Color.White,
-                            fontSize = 13.5.sp
-                        ),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = DARK_CARD_BG,
-                            unfocusedContainerColor = DARK_CARD_BG,
-                            focusedIndicatorColor = PINK_RED_ACCENT,
-                            unfocusedIndicatorColor = DARK_SURFACE_BORDER,
-                            cursorColor = PINK_RED_ACCENT
-                        ),
-                        shape = FlowCutShapes.Control
-                    )
+                        }
+                    }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Honest utility actions: Import .SRT file + Smart Auto-Split paragraph
+                    // Utility actions: Import .SRT file + Smart Auto-Split paragraph
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3088,9 +3462,12 @@ fun AutoCaptionsSheet(
                                 try {
                                     srtPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
                                 } catch (_: Exception) {
-                                    Toast.makeText(context, "No file picker available", Toast.LENGTH_SHORT).show()
+                                    val msg = "No file picker available"
+                                    importErrorMessage = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            enabled = !isImportingFile && !isProcessingAction,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp),
@@ -3108,7 +3485,7 @@ fun AutoCaptionsSheet(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Import .SRT",
+                                text = if (activeImported != null) "Change .SRT" else "Import .SRT",
                                 color = PINK_RED_ACCENT,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -3118,21 +3495,30 @@ fun AutoCaptionsSheet(
 
                         OutlinedButton(
                             onClick = {
-                                if (!isSrt && scriptText.isNotBlank()) {
-                                    val split = CaptionParser.splitScriptIntoLines(scriptText)
-                                    if (split.isNotEmpty()) {
-                                        scriptText = split.joinToString("\n")
+                                if (!canAutoSplit) return@OutlinedButton
+                                val sourceText = scriptText
+                                isProcessingAction = true
+                                coroutineScope.launch {
+                                    try {
+                                        val split = withContext(Dispatchers.Default) {
+                                            CaptionParser.splitScriptIntoLines(sourceText)
+                                        }
+                                        if (split.isNotEmpty()) {
+                                            scriptText = split.joinToString("\n")
+                                        }
+                                    } finally {
+                                        isProcessingAction = false
                                     }
                                 }
                             },
-                            enabled = !isSrt && scriptText.isNotBlank(),
+                            enabled = canAutoSplit,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(42.dp),
                             shape = FlowCutShapes.Control,
                             border = BorderStroke(
                                 1.dp,
-                                if (!isSrt && scriptText.isNotBlank()) Color.White.copy(alpha = 0.35f) else DARK_SURFACE_BORDER
+                                if (canAutoSplit) Color.White.copy(alpha = 0.35f) else DARK_SURFACE_BORDER
                             ),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = DARK_CARD_BG
@@ -3141,13 +3527,13 @@ fun AutoCaptionsSheet(
                             Icon(
                                 imageVector = Icons.Default.Subtitles,
                                 contentDescription = "Split Script",
-                                tint = if (!isSrt && scriptText.isNotBlank()) Color.White else Color.White.copy(alpha = 0.35f),
+                                tint = if (canAutoSplit) Color.White else Color.White.copy(alpha = 0.35f),
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Auto-Split Lines",
-                                color = if (!isSrt && scriptText.isNotBlank()) Color.White else Color.White.copy(alpha = 0.35f),
+                                color = if (canAutoSplit) Color.White else Color.White.copy(alpha = 0.35f),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
@@ -3159,14 +3545,51 @@ fun AutoCaptionsSheet(
 
                     FlowCutGradientButton(
                         onClick = {
-                            if (canGenerate) {
-                                if (onGenerateFromText != null) {
-                                    onGenerateFromText(scriptText)
-                                } else {
-                                    val phrases = scriptText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                                    onGenerateCaptions(phrases)
+                            if (!canGenerate) return@FlowCutGradientButton
+                            if (activeImported != null && onImportTimedCues != null) {
+                                onImportTimedCues(activeImported.cues, true)
+                                handleDismiss()
+                            } else if (activeImported != null && onGenerateFromText != null) {
+                                // Fallback when caller only wires legacy callback
+                                onGenerateCaptions(activeImported.cues.map { it.text })
+                                handleDismiss()
+                            } else {
+                                val raw = scriptText
+                                isProcessingAction = true
+                                coroutineScope.launch {
+                                    try {
+                                        if (onImportTimedCues != null) {
+                                            val parsedCues = withContext(Dispatchers.Default) {
+                                                val effStart = timelineSpanStartUs.coerceAtLeast(0L)
+                                                val effEnd = if (timelineSpanEndUs > effStart) timelineSpanEndUs else effStart + 1_000_000L
+                                                CaptionParser.parseInputToTimedCues(
+                                                    input = raw,
+                                                    startUs = effStart,
+                                                    endUs = effEnd,
+                                                    minDurationUs = OverlayItem.MIN_DURATION_US,
+                                                    maxCues = CaptionParser.DEFAULT_MAX_PARSED_CUES
+                                                )
+                                            }
+                                            if (parsedCues.isNotEmpty()) {
+                                                onImportTimedCues(parsedCues, false)
+                                                handleDismiss()
+                                            } else {
+                                                importErrorMessage = "No valid captions found."
+                                            }
+                                        } else if (onGenerateFromText != null) {
+                                            onGenerateFromText(raw)
+                                            handleDismiss()
+                                        } else {
+                                            val phrases = withContext(Dispatchers.Default) {
+                                                raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                                            }
+                                            onGenerateCaptions(phrases)
+                                            handleDismiss()
+                                        }
+                                    } finally {
+                                        isProcessingAction = false
+                                    }
                                 }
-                                onDismiss()
                             }
                         },
                         enabled = canGenerate,
@@ -3177,8 +3600,10 @@ fun AutoCaptionsSheet(
                     ) {
                         Text(
                             text = when {
+                                isImportingFile -> "Loading SRT..."
+                                isProcessingAction -> "Applying Captions..."
                                 !canGenerate -> "Add Captions"
-                                isSrt -> "Import $detectedCount Timed Cues"
+                                isSrtMode -> "Import $detectedCount Timed Cues"
                                 else -> "Add $detectedCount Captions"
                             },
                             color = if (canGenerate) Color.White else Color.White.copy(alpha = 0.4f),

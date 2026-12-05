@@ -2438,6 +2438,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         ))
     }
 
+    fun getRemainingCaptionSlots(): Int {
+        val currentTextCount = _layerItems.count { it.type == LayerType.TEXT }
+        return (40 - currentTextCount).coerceAtLeast(0)
+    }
+
     fun generateCaptionsFromText(
         rawText: String,
         startUs: Long = 0L,
@@ -2446,11 +2451,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val timelineDuration = getProjectTotalDurationUs().coerceAtLeast(1_000_000L)
         val effectiveStart = startUs.coerceAtLeast(0L)
         val effectiveEnd = if (endUs > effectiveStart) minOf(endUs, timelineDuration) else timelineDuration
+        val remainingSlots = getRemainingCaptionSlots()
+        if (remainingSlots <= 0) {
+            showToast(getLayerCapLimitMessage(LayerType.TEXT))
+            return 0
+        }
         val cues = CaptionParser.parseInputToTimedCues(
             input = rawText,
             startUs = effectiveStart,
             endUs = effectiveEnd,
-            minDurationUs = OverlayItem.MIN_DURATION_US
+            minDurationUs = OverlayItem.MIN_DURATION_US,
+            maxCues = remainingSlots.coerceAtLeast(1)
         )
         return generateTimedCaptions(cues)
     }
@@ -2472,10 +2483,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return generateTimedCaptions(cues)
     }
 
-    fun generateTimedCaptions(cues: List<CaptionCue>): Int {
+    fun generateTimedCaptions(
+        cues: List<CaptionCue>,
+        offsetUs: Long = 0L
+    ): Int {
         if (cues.isEmpty()) return 0
-        if (!canAddLayerItem(_layerItems, LayerType.TEXT)) {
+        val availableSlots = getRemainingCaptionSlots()
+        if (availableSlots <= 0) {
             showToast(getLayerCapLimitMessage(LayerType.TEXT))
+            return 0
+        }
+
+        val timelineDuration = getProjectTotalDurationUs().coerceAtLeast(1_000_000L)
+        val fit = CaptionParser.fitCuesToTimeline(
+            cues = cues,
+            timelineDurationUs = timelineDuration,
+            offsetUs = offsetUs,
+            minDurationUs = OverlayItem.MIN_DURATION_US,
+            maxSlots = availableSlots
+        )
+        if (fit.cuesToAdd.isEmpty()) {
+            if (fit.skippedOutOfRangeCount > 0) {
+                showToast("No captions fit within the video duration")
+            }
             return 0
         }
 
@@ -2485,12 +2515,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         var addedCount = 0
         var lastAddedId: String? = null
         var nextZ = getTopZIndex()
-        for (cue in cues) {
-            if (!canAddLayerItem(_layerItems, LayerType.TEXT)) {
-                showToast(getLayerCapLimitMessage(LayerType.TEXT))
-                break
-            }
-            if (cue.endUs - cue.startUs < OverlayItem.MIN_DURATION_US) continue
+        for (cue in fit.cuesToAdd) {
             val assignedLane = findNextAvailableLane(cue.startUs, cue.endUs)
             val id = UUID.randomUUID().toString()
             val item = OverlayItem(
@@ -2508,6 +2533,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _layerItems.add(item)
             lastAddedId = id
             addedCount++
+        }
+
+        if (fit.cappedBySlotLimit) {
+            showToast(getLayerCapLimitMessage(LayerType.TEXT))
         }
 
         if (addedCount > 0) {

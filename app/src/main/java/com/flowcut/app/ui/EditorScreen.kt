@@ -4689,25 +4689,38 @@ private fun Phase8SheetsHost(
     if (isAutoCaptionsVisible) {
         val selectedItem = selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
         val audioItem = if (selectedItem?.type == com.flowcut.app.engine.LayerType.AUDIO) selectedItem else null
+        val projectDurationUs = resolvedViewModel?.getProjectTotalDurationUs()?.coerceAtLeast(1_000_000L) ?: 1_000_000L
+        val spanStartUs = (audioItem?.startUs ?: 0L).coerceAtLeast(0L)
+        val spanEndUs = if (audioItem != null && audioItem.endUs > spanStartUs) {
+            minOf(audioItem.endUs, projectDurationUs)
+        } else {
+            projectDurationUs
+        }
         AutoCaptionsSheet(
             onGenerateCaptions = { phrases ->
-                val startUs = audioItem?.startUs ?: 0L
-                val endUs = audioItem?.endUs ?: 0L
-                val added = resolvedViewModel?.generateCaptions(phrases, startUs, endUs) ?: 0
+                val added = resolvedViewModel?.generateCaptions(phrases, spanStartUs, spanEndUs) ?: 0
                 if (added > 0) {
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 }
             },
             onGenerateFromText = { rawText ->
-                val startUs = audioItem?.startUs ?: 0L
-                val endUs = audioItem?.endUs ?: 0L
-                val added = resolvedViewModel?.generateCaptionsFromText(rawText, startUs, endUs) ?: 0
+                val added = resolvedViewModel?.generateCaptionsFromText(rawText, spanStartUs, spanEndUs) ?: 0
                 if (added > 0) {
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 }
             },
+            onImportTimedCues = { cues, applySpanOffset ->
+                val offsetUs = if (applySpanOffset && audioItem != null) spanStartUs else 0L
+                val added = resolvedViewModel?.generateTimedCaptions(cues, offsetUs = offsetUs) ?: 0
+                if (added > 0) {
+                    previewRenderer.requestRender()
+                    onWakeFrameDriver()
+                }
+            },
+            timelineSpanStartUs = spanStartUs,
+            timelineSpanEndUs = spanEndUs,
             onDismiss = onDismissAutoCaptions
         )
     }

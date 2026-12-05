@@ -115,17 +115,6 @@ private class TimeStringCache(private val maxEntries: Int = 200) {
 }
 
 /**
- * Pre-allocated second offset cache ("+1s", "+2s"...) for zero allocations inside onDraw (Rule R10).
- */
-private class SecondOffsetCache(private val maxSec: Int = 600) {
-    private val array = Array(maxSec + 1) { "+${it}s" }
-    fun get(sec: Long): String {
-        val s = sec.toInt()
-        return if (s in 0..maxSec) array[s] else "+${sec}s"
-    }
-}
-
-/**
  * Pre-allocated clip title cache ("Clip 1", "Clip 2"...) for zero allocations inside onDraw (Rule R10).
  */
 private class ClipTitleCache(private val maxClips: Int = 100) {
@@ -538,9 +527,6 @@ fun TimelineCanvas(
     val rulerMidTickColor = remember { Color(0xFF555558) }
     val rulerMinorTickColor = remember { Color(0xFF38383A) }
     val clipBgColor = remember { Color(0xFF2C3E50) }
-    val clipAltCellColor = remember { Color(0x18FFFFFF) }
-    val clipCellDividerColor = remember { Color(0x2EFFFFFF) }
-    val clipSprocketColor = remember { Color(0x55FFFFFF) }
     val clipBorderColor = remember { Color(0xFF34495E) }
     val junctionBgColor = remember { Color(0xFF297CE8) }
     val junctionNoneColor = remember { Color(0xFF1E1F26) }
@@ -573,7 +559,12 @@ fun TimelineCanvas(
     val pipSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val pipHandleWidthPx = remember(density) { 10f * density }
     val pipTileWidthPx = pipExpandedLaneHeightPx
-    val pipTileDstSize = remember(pipExpandedLaneHeightPx) { IntSize(pipExpandedLaneHeightPx.toInt(), pipExpandedLaneHeightPx.toInt()) }
+    val pipTileDstSize = remember(pipExpandedLaneHeightPx) {
+        IntSize(
+            kotlin.math.ceil(pipExpandedLaneHeightPx.toDouble()).toInt().coerceAtLeast(1),
+            kotlin.math.ceil(pipExpandedLaneHeightPx.toDouble()).toInt().coerceAtLeast(1)
+        )
+    }
     val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val pipGripColor = remember { Color(0xFF141414) }
     val colorPinkAddBtn = remember { Color(0xFF297CE8) }
@@ -617,7 +608,6 @@ fun TimelineCanvas(
     val pipVolStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color.White, fontWeight = FontWeight.Bold) }
 
     val timeStringCache = remember { TimeStringCache(maxEntries = 200) }
-    val secondOffsetCache = remember { SecondOffsetCache(maxSec = 600) }
     val clipTitleCache = remember { ClipTitleCache(maxClips = 100) }
     val durationBadgeCache = remember { DurationBadgeCache(maxEntries = 300) }
 
@@ -2904,135 +2894,99 @@ fun TimelineCanvas(
                     val clipObj = snapshot.project.clips.getOrNull(k)
                     val clipMediaPath = clipObj?.path.orEmpty()
 
-                    // Internal Filmstrip Thumbnails (Task T4.2 & Rule R10)
-                    val visibleStartUs = maxOf(clipStartUs, tUs - spanUs)
-                    val visibleEndUs = minOf(clipEndUs, tUs + spanUs)
-                    val cell0 = maxOf(0L, (visibleStartUs - clipStartUs) / cellStepUs)
-                    val cell1 = minOf((clipEndUs - clipStartUs) / cellStepUs + 1L, ((visibleEndUs - clipStartUs) / cellStepUs) + 1L)
+                    // Internal Filmstrip Thumbnails (Task T4.2 & Rule R10) — seamless tiles without internal dividers or +Ns markers
+                    if (clipMediaPath.isNotEmpty()) {
+                        val visibleStartUs = maxOf(clipStartUs, tUs - spanUs)
+                        val visibleEndUs = minOf(clipEndUs, tUs + spanUs)
+                        val cell0 = maxOf(0L, (visibleStartUs - clipStartUs) / cellStepUs)
+                        val cell1 = minOf((clipEndUs - clipStartUs) / cellStepUs + 1L, ((visibleEndUs - clipStartUs) / cellStepUs) + 1L)
 
-                    val clipMap = clipObj?.map()
-                    val isStillClip = clipObj?.isStill == true
-                    val minSourceUs = if (isStillClip) 0L else (clipMap?.inUs?.coerceAtLeast(0L) ?: 0L)
-                    val maxSafeSourceUs = if (isStillClip) {
-                        0L
-                    } else if (clipMap != null) {
-                        (clipMap.outUs - 33_333L).coerceAtLeast(minSourceUs)
-                    } else 0L
-                    val maxFallbackDeltaUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(
-                        cellStepUs = cellStepUs,
-                        speedNum = clipMap?.speedNum ?: 100,
-                        speedDen = clipMap?.speedDen ?: 100,
-                        isStill = isStillClip
-                    )
+                        val clipMap = clipObj?.map()
+                        val isStillClip = clipObj?.isStill == true
+                        val minSourceUs = if (isStillClip) 0L else (clipMap?.inUs?.coerceAtLeast(0L) ?: 0L)
+                        val maxSafeSourceUs = if (isStillClip) {
+                            0L
+                        } else if (clipMap != null) {
+                            (clipMap.outUs - 33_333L).coerceAtLeast(minSourceUs)
+                        } else 0L
+                        val maxFallbackDeltaUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(
+                            cellStepUs = cellStepUs,
+                            speedNum = clipMap?.speedNum ?: 100,
+                            speedDen = clipMap?.speedDen ?: 100,
+                            isStill = isStillClip
+                        )
 
-                    for (cellIdx in cell0..cell1) {
-                        val cellTimeUs = clipStartUs + cellIdx * cellStepUs
-                        if (cellTimeUs >= clipEndUs) break
+                        for (cellIdx in cell0..cell1) {
+                            val cellTimeUs = clipStartUs + cellIdx * cellStepUs
+                            if (cellTimeUs >= clipEndUs) break
 
-                        val cellX = zoomState.timeUsToX(cellTimeUs, offsetPx, halfWidthInt, pxPerUs)
-                        val nextCellTimeUs = minOf(clipEndUs, cellTimeUs + cellStepUs)
-                        val nextCellX = zoomState.timeUsToX(nextCellTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                            val cellX = zoomState.timeUsToX(cellTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                            val nextCellTimeUs = minOf(clipEndUs, cellTimeUs + cellStepUs)
+                            val nextCellX = zoomState.timeUsToX(nextCellTimeUs, offsetPx, halfWidthInt, pxPerUs)
 
-                        val localTimelineUs = (cellTimeUs - clipStartUs).coerceAtLeast(0L)
-                        val sampleUs = if (clipMap != null) {
-                            com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTileSampleUs(
-                                localTimelineUs = localTimelineUs,
-                                cellStepUs = cellStepUs,
-                                clipInUs = clipMap.inUs,
-                                clipOutUs = clipMap.outUs,
-                                speedNum = clipMap.speedNum,
-                                speedDen = clipMap.speedDen,
-                                isStill = isStillClip
-                            )
-                        } else localTimelineUs
-                        val thumb = if (clipMediaPath.isNotEmpty()) {
-                            thumbnailService.peek(
+                            val localTimelineUs = (cellTimeUs - clipStartUs).coerceAtLeast(0L)
+                            val sampleUs = if (clipMap != null) {
+                                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTileSampleUs(
+                                    localTimelineUs = localTimelineUs,
+                                    cellStepUs = cellStepUs,
+                                    clipInUs = clipMap.inUs,
+                                    clipOutUs = clipMap.outUs,
+                                    speedNum = clipMap.speedNum,
+                                    speedDen = clipMap.speedDen,
+                                    isStill = isStillClip
+                                )
+                            } else localTimelineUs
+                            val thumb = thumbnailService.peek(
                                 path = clipMediaPath,
                                 timeUs = sampleUs,
                                 minSourceUs = minSourceUs,
                                 maxSourceUs = maxSafeSourceUs,
                                 maxFallbackDeltaUs = maxFallbackDeltaUs
                             )
-                        } else null
 
-                        if (thumb != null) {
-                            val dstLeft = cellX.toInt()
-                            val dstRight = nextCellX.toInt()
-                            val cellW = maxOf(1, dstRight - dstLeft)
-                            val cellH = maxOf(1, mainClipHeight.toInt())
-                            val imgW = thumb.width
-                            val imgH = thumb.height
-                            val srcW: Int
-                            val srcH: Int
-                            val srcX: Int
-                            val srcY: Int
-                            if (imgW.toLong() * cellH > imgH.toLong() * cellW) {
-                                srcH = imgH
-                                srcW = ((imgH.toLong() * cellW) / cellH).toInt().coerceIn(1, imgW)
-                                srcX = (imgW - srcW) / 2
-                                srcY = 0
-                            } else {
-                                srcW = imgW
-                                srcH = ((imgW.toLong() * cellH) / cellW).toInt().coerceIn(1, imgH)
-                                srcX = 0
-                                srcY = (imgH - srcH) / 2
-                            }
-                            drawImage(
-                                image = thumb,
-                                srcOffset = IntOffset(srcX, srcY),
-                                srcSize = IntSize(srcW, srcH),
-                                dstOffset = IntOffset(dstLeft, mainClipTop.toInt()),
-                                dstSize = IntSize(cellW, cellH)
-                            )
-                        } else if (cellIdx % 2L == 1L) {
-                            val stripLeft = maxOf(leftX, cellX)
-                            val stripRight = minOf(rightX, nextCellX)
-                            if (stripRight > stripLeft) {
-                                drawRect(
-                                    color = clipAltCellColor,
-                                    topLeft = Offset(stripLeft, mainClipTop),
-                                    size = Size(stripRight - stripLeft, mainClipHeight)
+                            if (thumb != null) {
+                                val dstLeft = cellX.toInt()
+                                val dstRight = nextCellX.toInt()
+                                val cellW = maxOf(1, dstRight - dstLeft)
+                                val cellH = maxOf(1, mainClipHeight.toInt())
+                                val imgW = thumb.width
+                                val imgH = thumb.height
+                                val srcW: Int
+                                val srcH: Int
+                                val srcX: Int
+                                val srcY: Int
+                                if (imgW.toLong() * cellH > imgH.toLong() * cellW) {
+                                    srcH = imgH
+                                    srcW = ((imgH.toLong() * cellW) / cellH).toInt().coerceIn(1, imgW)
+                                    srcX = (imgW - srcW) / 2
+                                    srcY = 0
+                                } else {
+                                    srcW = imgW
+                                    srcH = ((imgW.toLong() * cellH) / cellW).toInt().coerceIn(1, imgH)
+                                    srcX = 0
+                                    srcY = (imgH - srcH) / 2
+                                }
+                                drawImage(
+                                    image = thumb,
+                                    srcOffset = IntOffset(srcX, srcY),
+                                    srcSize = IntSize(srcW, srcH),
+                                    dstOffset = IntOffset(dstLeft, mainClipTop.toInt()),
+                                    dstSize = IntSize(cellW, cellH)
                                 )
                             }
                         }
+                    }
 
-                        if (cellX > leftX + 2f && cellX < rightX - 2f) {
-                            drawLine(
-                                color = clipCellDividerColor,
-                                start = Offset(cellX, mainClipTop),
-                                end = Offset(cellX, mainClipBottom),
-                                strokeWidth = 1f * density
-                            )
-                        }
-
-                        if (cellIdx == 0L) {
-                            val textLeft = leftX + 8f * density
-                            val textTop = mainClipTop + 4f * density
-                            if (textLeft < rightX - 16f * density) {
-                                val title = clipTitleCache.get(k)
-                                drawTextSafe(
-                                    textMeasurer = textMeasurer,
-                                    text = title,
-                                    x = textLeft,
-                                    y = textTop,
-                                    style = clipLabelStyle
-                                )
-                            }
-                        } else {
-                            val textLeft = cellX + 4f * density
-                            val textTop = mainClipTop + 4f * density
-                            if (textLeft < rightX - 12f * density) {
-                                val secOffset = (cellTimeUs - clipStartUs) / 1_000_000L
-                                val marker = secondOffsetCache.get(secOffset)
-                                drawTextSafe(
-                                    textMeasurer = textMeasurer,
-                                    text = marker,
-                                    x = textLeft,
-                                    y = textTop,
-                                    style = clipLabelStyle
-                                )
-                            }
-                        }
+                    val clipTitleLeft = leftX + 8f * density
+                    if (clipTitleLeft < rightX - 16f * density && clipTitleLeft > -64f * density && clipTitleLeft < size.width) {
+                        val title = clipTitleCache.get(k)
+                        drawTextSafe(
+                            textMeasurer = textMeasurer,
+                            text = title,
+                            x = clipTitleLeft,
+                            y = mainClipTop + 4f * density,
+                            style = clipLabelStyle
+                        )
                     }
 
                     // Audio Waveform overlay on Main Clip (Viewport-clamped O(visible) — P3 / Rule R10)
@@ -3284,12 +3238,12 @@ fun TimelineCanvas(
                             pipThumbLoader.peek(item.mediaPath)
                         }
                     } else null
-                    val cellWidthPx = pipTileWidthPx.coerceAtLeast(1f)
-                    val firstTileIdx = if (sX < -cellWidthPx) {
-                        ((-cellWidthPx - sX) / cellWidthPx).toInt().coerceAtLeast(0)
-                    } else 0
-                    val maxTileX = minOf(eX, size.width + cellWidthPx)
                     if (thumb != null) {
+                        val cellWidthPx = pipTileWidthPx.coerceAtLeast(1f)
+                        val firstTileIdx = if (sX < -cellWidthPx) {
+                            ((-cellWidthPx - sX) / cellWidthPx).toInt().coerceAtLeast(0)
+                        } else 0
+                        val maxTileX = minOf(eX, size.width + cellWidthPx)
                         var tileX = sX + firstTileIdx * cellWidthPx
                         while (tileX < maxTileX) {
                             drawImage(
@@ -3297,33 +3251,7 @@ fun TimelineCanvas(
                                 dstOffset = IntOffset(tileX.toInt(), laneTop.toInt()),
                                 dstSize = pipTileDstSize
                             )
-                            drawLine(
-                                color = stackedCapBorderColor,
-                                start = Offset(tileX + cellWidthPx, laneTop),
-                                end = Offset(tileX + cellWidthPx, laneBottom),
-                                strokeWidth = 1f * density
-                            )
                             tileX += cellWidthPx
-                        }
-                    } else {
-                        var tileX = sX + firstTileIdx * cellWidthPx
-                        var alt = (firstTileIdx and 1) != 0
-                        while (tileX < maxTileX) {
-                            if (alt) {
-                                drawRect(
-                                    color = clipAltCellColor,
-                                    topLeft = Offset(tileX, laneTop),
-                                    size = Size(minOf(cellWidthPx, eX - tileX), lowerRowHeightPx)
-                                )
-                            }
-                            drawLine(
-                                color = clipCellDividerColor,
-                                start = Offset(tileX + cellWidthPx, laneTop),
-                                end = Offset(tileX + cellWidthPx, laneBottom),
-                                strokeWidth = 1f * density
-                            )
-                            tileX += cellWidthPx
-                            alt = !alt
                         }
                     }
                 }
