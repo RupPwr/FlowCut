@@ -272,10 +272,11 @@ class OverlayStagePass(
     }
 
     override fun draw(ctx: PassCtx) {
+        val currentPlan = PreviewRenderer.currentLayerPlan
         val cachedPlan = host.resolvedLayerPlanForFrame
-        val plan = cachedPlan ?: PreviewRenderer.currentLayerPlan
+        val plan = if (cachedPlan === currentPlan) cachedPlan else currentPlan
         if (plan.segments.isEmpty()) return
-        val alreadyResolved = (cachedPlan != null && host.resolvedLayerPlanTimeUs == ctx.tUs)
+        val alreadyResolved = (cachedPlan === currentPlan && host.resolvedLayerPlanTimeUs == ctx.tUs)
         val found = if (alreadyResolved) true else plan.resolveAt(ctx.tUs, host.activeLayerSet)
         val safeVisualCount = host.activeLayerSet.visualCount.coerceAtMost(host.activeLayerSet.activeVisualIndices.size)
         if (!found || safeVisualCount == 0) return
@@ -307,6 +308,7 @@ class OverlayStagePass(
     }
 
     private fun drawItem(item: OverlayItem, ctx: PassCtx, selected: Boolean, table: Array<RendererEntry?>) {
+        if (ctx.tUs < item.startUs || ctx.tUs >= item.endUs) return
         var entry = if (item.type.ordinal in table.indices) table[item.type.ordinal] else null
         if (entry == null || entry.disabled) {
             entry = legacyEntry

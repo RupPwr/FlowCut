@@ -2657,40 +2657,54 @@ fun TimelineCanvas(
                     val badgeH = 15f * density
                     val badgeLeft = endX - badgeW - (5f * density)
                     val badgeTop = barTop + (barH - badgeH) / 2f
-                    if (barH >= 16f * density && badgeLeft > startX + (12f * density)) {
-                        drawRoundRect(
-                            color = rowBBadgeColor,
-                            topLeft = Offset(badgeLeft, badgeTop),
-                            size = Size(badgeW, badgeH),
-                            cornerRadius = CornerRadius(3f * density, 3f * density)
-                        )
-                        drawTextSafe(
-                            textMeasurer = textMeasurer,
-                            text = durStr,
-                            x = badgeLeft + (4f * density),
-                            y = badgeTop + (1.5f * density),
-                            style = durationBadgeStyle
-                        )
+                    val showDurationBadge = barH >= 16f * density && badgeLeft > startX + (12f * density)
+                    if (showDurationBadge) {
+                        clipRect(left = startX, top = barTop, right = endX, bottom = barBottom) {
+                            drawRoundRect(
+                                color = rowBBadgeColor,
+                                topLeft = Offset(badgeLeft, badgeTop),
+                                size = Size(badgeW, badgeH),
+                                cornerRadius = CornerRadius(3f * density, 3f * density)
+                            )
+                            drawTextSafe(
+                                textMeasurer = textMeasurer,
+                                text = durStr,
+                                x = badgeLeft + (4f * density),
+                                y = badgeTop + (1.5f * density),
+                                style = durationBadgeStyle
+                            )
+                        }
                     }
 
-                    // 5. Text snippet centered vertically on left (startX + 7.dp) in clean 11.sp white text
+                    // 5. Text snippet centered vertically on left (startX + 7.dp), strictly clipped inside Pin Bar [startX, snippetClipRight]
                     val previewSnippet = when (selItem.type) {
                         LayerType.FILTER -> filterPresetName(selItem.filterPresetId)
                         LayerType.EFFECT -> effectPresetName(selItem.effectPresetId)
-                        LayerType.TEXT -> if (selItem.text.isNotBlank()) selItem.text else "Your Text"
+                        LayerType.TEXT -> if (selItem.text.isNotBlank()) selItem.text.replace('\n', ' ') else "Your Text"
                         LayerType.MOSAIC -> "Mosaic"
-                        LayerType.STICKER -> if (selItem.text.isNotBlank()) selItem.text else "Sticker"
+                        LayerType.STICKER -> if (selItem.text.isNotBlank()) selItem.text.replace('\n', ' ') else "Sticker"
                         else -> ""
                     }
-                    if (barH >= 16f * density) {
+                    if (barH >= 16f * density && previewSnippet.isNotEmpty()) {
                         val snippetX = startX + (7f * density)
-                        drawTextSafe(
-                            textMeasurer = textMeasurer,
-                            text = previewSnippet,
-                            x = snippetX,
-                            y = barTop + (barH - (14f * density)) / 2f,
-                            style = rowBTextStyle
+                        val snippetClipRight = TimelineHitTester.computePinBarSnippetClipRight(
+                            startX = startX,
+                            endX = endX,
+                            badgeLeft = badgeLeft,
+                            showDurationBadge = showDurationBadge,
+                            gapPx = 4f * density
                         )
+                        if (snippetClipRight > snippetX + (2f * density)) {
+                            clipRect(left = startX, top = barTop, right = snippetClipRight, bottom = barBottom) {
+                                drawTextSafe(
+                                    textMeasurer = textMeasurer,
+                                    text = previewSnippet,
+                                    x = snippetX,
+                                    y = barTop + (barH - (14f * density)) / 2f,
+                                    style = rowBTextStyle
+                                )
+                            }
+                        }
                     }
 
                     // 5. Keyframe Diamonds (◆) centered vertically inside Row B bar

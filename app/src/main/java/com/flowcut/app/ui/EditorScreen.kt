@@ -309,6 +309,10 @@ fun EditorScreen(
 
     val playbackController = remember(audioEngine, snapshotHolder) {
         PlaybackController(clock = audioEngine.clock, holder = snapshotHolder).apply {
+            val initialUs = msToUs(currentMs).coerceIn(0L, msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L))
+            if (initialUs > 0L) {
+                seekTo(initialUs)
+            }
             seekEventListener = object : PlaybackController.SeekEventListener {
                 override fun onSeekEvent(source: String, targetUs: Long, playheadUs: Long, coalesced: Boolean) {
                     com.flowcut.app.engine.perf.PreviewEventLog.log(
@@ -485,291 +489,24 @@ fun EditorScreen(
     }
     val currentStopTimelineScrollNow by rememberUpdatedState(stopTimelineScrollNow)
 
-    LaunchedEffect(coreProject) {
-        com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.SEEK_ENTER, reason = "coreProject_edit")
-        snapshotHolder.current = TimelineSnapshot(System.nanoTime(), coreProject)
-        previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
-        frameDriver.wake()
-    }
-
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var suspendedByLifecycle by remember { mutableStateOf(false) }
-    var glPausedByLifecycle by remember { mutableStateOf(false) }
-    DisposableEffect(lifecycleOwner, playbackController, frameDriver, previewRenderer) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_PAUSE -> {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        onPlaybackStateChangeState.value.invoke(false)
-                    }
-                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
-                    frameDriver.stop()
-                }
-                Lifecycle.Event.ON_STOP -> {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        onPlaybackStateChangeState.value.invoke(false)
-                    }
-                    frameDriver.stop()
-                    val exportStateNow = com.flowcut.app.engine.export.ExportCoordinator.state.value
-                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
-                    if (!isExportingNow && !suspendedByLifecycle) {
-                        previewRenderer.suspendForExport()
-                        suspendedByLifecycle = true
-                    }
-                    if (!glPausedByLifecycle) {
-                        previewRenderer.glSurfaceView?.onPause()
-                        glPausedByLifecycle = true
-                    }
-                }
-                Lifecycle.Event.ON_RESUME -> {
-                    if (glPausedByLifecycle) {
-                        previewRenderer.glSurfaceView?.onResume()
-                        glPausedByLifecycle = false
-                    }
-                    val exportStateNow = com.flowcut.app.engine.export.ExportCoordinator.state.value
-                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
-                    if (suspendedByLifecycle && !isExportingNow) {
-                        suspendedByLifecycle = false
-                        previewRenderer.resumeFromExport()
-                    }
-                    if (!isExportingNow) {
-                        previewLoadingCoordinator.onExplicitSeekRequested(
-                            targetTimeUs = playbackController.playhead.timeUs,
-                            clearSettledUnconditionally = true
-                        )
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    }
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    DisposableEffect(frameDriver, previewRenderer, audioEngine, audioContributor, playbackController) {
-        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        audioEngine.onAudioFocusLost = {
-            val pauseAction = {
-                if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                    playbackController.pause()
-                    onPlaybackStateChangeState.value.invoke(false)
-                }
-            }
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                pauseAction()
-            } else {
-                mainHandler.post(pauseAction)
-            }
-        }
-        previewRenderer.startPrefetch(coroutineScope)
-        onDispose {
-            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
-            audioEngine.onAudioFocusLost = null
-            frameDriver.stop()
-            previewRenderer.release()
-            audioEngine.release()
-            audioContributor.release()
-        }
-    }
-
-    // Hold off heavy background audio waveform / thumbnail decodes while the initial GL frame latches
-    // so MediaCodec, GLThread, and input dispatch never contend with oid.aac.decoder on startup.
-    LaunchedEffect(previewRenderer) {
-        if (snapshotHolder.current.project.clips.isNotEmpty() && !previewRenderer.isFirstFrameLatched) {
-            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(true)
-            try {
-                var waitedMs = 0L
-                while (snapshotHolder.current.project.clips.isNotEmpty() &&
-                    !previewRenderer.isFirstFrameLatched &&
-                    waitedMs < 1200L
-                ) {
-                    delay(50L)
-                    waitedMs += 50L
-                }
-            } finally {
-                val modeNow = playbackController.playhead.mode
-                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
-                        previewRenderer.trimPreviewMode != PlayMode.PAUSED
-                if (modeNow == PlayMode.PAUSED && !trimInteractiveActive) {
-                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
-                }
-            }
-        }
-    }
-
-    val currentSelectedClipIndex by rememberUpdatedState(selectedClipIndex)
-    val handleReplaceClipUri: (android.net.Uri) -> Unit = { uri ->
-        val clipIdx = currentSelectedClipIndex
-        if (clipIdx != null) {
-            resolvedViewModel?.replaceSelectedClipUri(clipIdx, uri) {
-                previewRenderer.clearTrimPreview()
-                if (USE_NEW_CORE) {
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                    }
-                }
-                val maxTimelineUs = msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L)
-                val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, maxTimelineUs)
-                playbackController.seekTo(clampedPlayheadUs)
-                previewRenderer.invalidateDecoders()
-                previewRenderer.requestAccurateSeek()
-                frameDriver.wake()
-            }
-        }
-    }
-
-    val replacePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            handleReplaceClipUri(uri)
-        }
-    }
-
-    val replaceFallbackLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            handleReplaceClipUri(uri)
-        }
-    }
-
-    val openReplacePicker: () -> Unit = {
-        try {
-            replacePickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-            )
-        } catch (_: Exception) {
-            try {
-                replaceFallbackLauncher.launch("video/*")
-            } catch (_: Exception) {
-                Toast.makeText(context, "Cannot open video picker", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    val overlayPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val vm = resolvedViewModel ?: return@rememberLauncherForActivityResult
-            val mimeType = context.contentResolver.getType(uri) ?: ""
-            val isVideo = mimeType.startsWith("video/")
-            val targetType = if (isVideo) com.flowcut.app.engine.LayerType.VIDEO else com.flowcut.app.engine.LayerType.IMAGE
-            if (!com.flowcut.app.engine.canAddLayerItem(vm.layerItems, targetType)) {
-                Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(targetType), Toast.LENGTH_SHORT).show()
-                return@rememberLauncherForActivityResult
-            }
-            val prefix = if (isVideo) "overlay_vid_" else "overlay_img_"
-            val playheadUs = playbackController.playhead.timeUs
-            coroutineScope.launch {
-                vm.setProcessingEdit(true)
-                try {
-                    val cachePath = withContext(Dispatchers.IO) {
-                        copyUriToCacheFile(context, uri, prefix)
-                    }
-                    if (cachePath != null) {
-                        val addedItem = if (isVideo) {
-                            vm.addVideoOverlayAsync(cachePath, playheadUs, 3_000_000L)
-                        } else {
-                            vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
-                        }
-                        if (addedItem != null) {
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    } else {
-                        Toast.makeText(context, "Failed to import overlay media", Toast.LENGTH_SHORT).show()
-                    }
-                } finally {
-                    vm.setProcessingEdit(false)
-                }
-            }
-        }
-    }
-
-    val overlayFallbackLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            val vm = resolvedViewModel ?: return@rememberLauncherForActivityResult
-            val mimeType = context.contentResolver.getType(uri) ?: ""
-            val isVideo = mimeType.startsWith("video/")
-            val targetType = if (isVideo) com.flowcut.app.engine.LayerType.VIDEO else com.flowcut.app.engine.LayerType.IMAGE
-            if (!com.flowcut.app.engine.canAddLayerItem(vm.layerItems, targetType)) {
-                Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(targetType), Toast.LENGTH_SHORT).show()
-                return@rememberLauncherForActivityResult
-            }
-            val prefix = if (isVideo) "overlay_vid_" else "overlay_img_"
-            val playheadUs = playbackController.playhead.timeUs
-            coroutineScope.launch {
-                vm.setProcessingEdit(true)
-                try {
-                    val cachePath = withContext(Dispatchers.IO) {
-                        copyUriToCacheFile(context, uri, prefix)
-                    }
-                    if (cachePath != null) {
-                        val addedItem = if (isVideo) {
-                            vm.addVideoOverlayAsync(cachePath, playheadUs, 3_000_000L)
-                        } else {
-                            vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
-                        }
-                        if (addedItem != null) {
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    } else {
-                        Toast.makeText(context, "Failed to import overlay media", Toast.LENGTH_SHORT).show()
-                    }
-                } finally {
-                    vm.setProcessingEdit(false)
-                }
-            }
-        }
-    }
-
-    val openOverlayPicker: () -> Unit = {
-        val vm = resolvedViewModel
-        if (vm != null && !com.flowcut.app.engine.canAddLayerItem(vm.layerItems, com.flowcut.app.engine.LayerType.IMAGE)) {
-            Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.IMAGE), Toast.LENGTH_SHORT).show()
-        } else {
-            try {
-                overlayPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                )
-            } catch (_: Exception) {
-                try {
-                    overlayFallbackLauncher.launch("*/*")
-                } catch (_: Exception) {
-                    Toast.makeText(context, "Cannot open media picker", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
+    EditorEngineSideEffects(
+        coreProject = coreProject,
+        isPlaying = isPlaying,
+        currentMs = currentMs,
+        snapshotHolder = snapshotHolder,
+        playbackController = playbackController,
+        audioEngine = audioEngine,
+        audioContributor = audioContributor,
+        frameDriver = frameDriver,
+        previewRenderer = previewRenderer,
+        previewLoadingCoordinator = previewLoadingCoordinator,
+        displayedMs = displayedMs,
+        coroutineScope = coroutineScope,
+        onPlaybackStateChangeState = onPlaybackStateChangeState,
+        onPlayheadUpdateState = onPlayheadUpdateState
+    )
 
     var isStickerReplaceMode by remember { mutableStateOf(false) }
-
-    val openImagePicker: () -> Unit = openOverlayPicker
-
-    LaunchedEffect(isPlaying) {
-        if (isPlaying) {
-            if (playbackController.playhead.mode != PlayMode.PLAYING) {
-                playbackController.play()
-                frameDriver.wake()
-            }
-        } else {
-            if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                playbackController.pause()
-                frameDriver.wake()
-            }
-        }
-    }
 
     val handleSplit: () -> Unit = {
         if (playbackController.playhead.mode == PlayMode.PLAYING) {
@@ -809,7 +546,7 @@ fun EditorScreen(
     var isStickerSheetVisible by remember { mutableStateOf(false) }
     var isTextColorSheetVisible by remember { mutableStateOf(false) }
     var isTextFontSheetVisible by remember { mutableStateOf(false) }
-    var isTextAnimationSheetVisible by remember { mutableStateOf(false) }
+    val animationSession = remember { LayerAnimationSessionState() }
     var isTextAdjustSheetVisible by remember { mutableStateOf(false) }
     var activeTextOverlayId by remember { mutableStateOf<String?>(null) }
     var overlappingConflictItemIds by remember { mutableStateOf<List<String>?>(null) }
@@ -823,6 +560,8 @@ fun EditorScreen(
     var isPipMaskSheetVisible by remember { mutableStateOf(false) }
     var isPipCropSheetVisible by remember { mutableStateOf(false) }
     var isPipCutoutSheetVisible by remember { mutableStateOf(false) }
+    var isPipCutoutMenuActive by remember { mutableStateOf(false) }
+    val chromaKeySession = remember { ChromaKeySessionState() }
     val filterEffectSheets = remember { FilterEffectSheetState() }
     val clipReorderSheet = remember { ClipReorderSheetState() }
     var isOverlayAdjustSheetVisible by remember { mutableStateOf(false) }
@@ -830,178 +569,33 @@ fun EditorScreen(
     var isAspectRatioSheetVisible by remember { mutableStateOf(false) }
     val clipCropSheet = remember { ClipCropSheetState() }
 
-    LaunchedEffect(Unit) {
-        val fonts = withContext(Dispatchers.IO) {
-            val fontsDir = File(context.filesDir, "fonts")
-            if (fontsDir.exists() && fontsDir.isDirectory) {
-                fontsDir.listFiles { f -> f.extension.equals("ttf", true) || f.extension.equals("otf", true) }
-                    ?.map { it.absolutePath }
-                    .orEmpty()
-            } else {
-                emptyList()
+    LaunchedEffect(vmUiState?.selectedOverlayId, selectedClipIndex, vmUiState?.focusMode) {
+        val currentFocus = vmUiState?.focusMode
+        if (currentFocus !is TimelineFocusState.S2_PIP_ITEM) {
+            isPipCutoutMenuActive = false
+        }
+        if (chromaKeySession.isVisible) {
+            val stillValid = when (chromaKeySession.targetType) {
+                ChromaKeyTargetType.MAIN_CLIP ->
+                    selectedClipIndex != null && selectedClipIndex == chromaKeySession.clipIndex
+                ChromaKeyTargetType.PIP_OVERLAY ->
+                    vmUiState?.selectedOverlayId != null && vmUiState?.selectedOverlayId == chromaKeySession.overlayId
+            }
+            if (!stillValid) {
+                chromaKeySession.dismiss()
             }
         }
-        customFontPaths = fonts
-    }
-
-    val fontPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            val targetId = activeTextOverlayId
-            coroutineScope.launch {
-                try {
-                    val fontFile = withContext(Dispatchers.IO) {
-                        val extension = uri.path?.substringAfterLast('.', "")?.lowercase() ?: ""
-                        val ext = if (extension == "otf") ".otf" else ".ttf"
-                        val fontsDir = File(context.filesDir, "fonts").apply { mkdirs() }
-                        val outFile = File(fontsDir, "font_${System.currentTimeMillis()}$ext")
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            outFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                        if (outFile.exists() && outFile.length() > 0) outFile else null
-                    }
-                    if (fontFile != null) {
-                        customFontPaths = customFontPaths + fontFile.absolutePath
-                        if (targetId != null) {
-                            resolvedViewModel?.updateTextFont(targetId, "Custom", fontFile.absolutePath)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                        Toast.makeText(context, "Imported font: ${fontFile.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
-                    }
-                } catch (e: Exception) {
-                    Toast.makeText(context, "Failed to load font: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
+        if (animationSession.isVisible) {
+            val animStillValid = when (animationSession.targetType) {
+                LayerAnimationTargetType.MAIN_CLIP ->
+                    selectedClipIndex != null && selectedClipIndex == animationSession.clipIndex
+                LayerAnimationTargetType.VISUAL_OVERLAY,
+                LayerAnimationTargetType.FILTER_EFFECT,
+                LayerAnimationTargetType.AUDIO ->
+                    vmUiState?.selectedOverlayId != null && vmUiState?.selectedOverlayId == animationSession.overlayId
             }
-        }
-    }
-
-    val localAudioPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            val vm = resolvedViewModel ?: return@rememberLauncherForActivityResult
-            val playheadUs = playbackController.playhead.timeUs
-            val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Local Audio"
-            coroutineScope.launch {
-                vm.setProcessingEdit(true)
-                try {
-                    val result = withContext(Dispatchers.IO) {
-                        val cachePath = copyUriToCacheFile(context, uri, "audio_local_") ?: return@withContext null
-                        val retriever = android.media.MediaMetadataRetriever()
-                        var durMs = 5000L
-                        try {
-                            retriever.setDataSource(cachePath)
-                            durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                        } catch (_: Exception) {
-                        } finally {
-                            try { retriever.release() } catch (_: Exception) {}
-                        }
-                        cachePath to durMs
-                    }
-                    if (result != null) {
-                        val (cachePath, durMs) = result
-                        val totalUs = vm.getProjectTotalDurationUs()
-                        val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
-                        val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        val createdAudio = vm.addAudioOverlay(
-                            mediaPath = cachePath,
-                            title = rawName,
-                            startUs = playheadUs,
-                            durationUs = finalDurUs,
-                            audioSubType = 0
-                        )
-                        if (createdAudio != null) {
-                            vm.selectOverlay(createdAudio.id)
-                        } else {
-                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        Toast.makeText(context, "Failed to import audio file", Toast.LENGTH_SHORT).show()
-                    }
-                } finally {
-                    vm.setProcessingEdit(false)
-                }
-            }
-        }
-    }
-
-    val openLocalAudioPicker: () -> Unit = {
-        val vm = resolvedViewModel
-        if (vm != null && !com.flowcut.app.engine.canAddLayerItem(vm.layerItems, com.flowcut.app.engine.LayerType.AUDIO)) {
-            Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.AUDIO), Toast.LENGTH_SHORT).show()
-        } else {
-            try {
-                localAudioPickerLauncher.launch("audio/*")
-            } catch (_: Exception) {
-                Toast.makeText(context, "Cannot open audio picker", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    val extractVideoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val vm = resolvedViewModel ?: return@rememberLauncherForActivityResult
-            coroutineScope.launch {
-                vm.setProcessingEdit(true)
-                try {
-                    val cachePath = withContext(Dispatchers.IO) {
-                        copyUriToCacheFile(context, uri, "audio_extract_")
-                    }
-                    if (cachePath != null) {
-                        var durMs = 5000L
-                        withContext(Dispatchers.IO) {
-                            val retriever = android.media.MediaMetadataRetriever()
-                            try {
-                                retriever.setDataSource(cachePath)
-                                durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                            } catch (_: Exception) {
-                            } finally {
-                                try { retriever.release() } catch (_: Exception) {}
-                            }
-                        }
-                        val playheadUs = playbackController.playhead.timeUs
-                        val totalUs = vm.getProjectTotalDurationUs()
-                        val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
-                        val finalDurUs = minOf(durMs * 1000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                        val createdAudio = vm.addAudioOverlay(
-                            mediaPath = cachePath,
-                            title = "Extracted Audio",
-                            startUs = playheadUs,
-                            durationUs = finalDurUs,
-                            audioSubType = 0
-                        )
-                        if (createdAudio != null) {
-                            vm.selectOverlay(createdAudio.id)
-                        } else {
-                            vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    }
-                } finally {
-                    vm.setProcessingEdit(false)
-                }
-            }
-        }
-    }
-
-    val openExtractVideoPicker: () -> Unit = {
-        val vm = resolvedViewModel
-        if (vm != null && !com.flowcut.app.engine.canAddLayerItem(vm.layerItems, com.flowcut.app.engine.LayerType.AUDIO)) {
-            Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(com.flowcut.app.engine.LayerType.AUDIO), Toast.LENGTH_SHORT).show()
-        } else {
-            try {
-                extractVideoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-            } catch (_: Exception) {
-                Toast.makeText(context, "Cannot open video picker", Toast.LENGTH_SHORT).show()
+            if (!animStillValid) {
+                animationSession.dismiss()
             }
         }
     }
@@ -1011,30 +605,27 @@ fun EditorScreen(
     var customCoverBitmap by remember { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
     var playPauseBoundsInRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
 
-    val galleryCoverPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-        onResult = { uri ->
-            if (uri != null) {
-                coroutineScope.launch {
-                    resolvedViewModel?.setProcessingEdit(true)
-                    try {
-                        val cachePath = withContext(Dispatchers.IO) {
-                            copyUriToCacheFile(context, uri, "cover_img_")
-                        }
-                        if (cachePath != null) {
-                            resolvedViewModel?.setCoverFromGalleryImage(cachePath)
-                            resolvedViewModel?.showToast("Cover updated")
-                        } else {
-                            resolvedViewModel?.setCoverFromGalleryImage(uri.toString())
-                        }
-                        showCoverDialog = false
-                    } finally {
-                        resolvedViewModel?.setProcessingEdit(false)
-                    }
-                }
-            }
-        }
+    val mediaLaunchers = rememberEditorMediaLaunchers(
+        context = context,
+        selectedClipIndex = selectedClipIndex,
+        activeTextOverlayId = activeTextOverlayId,
+        resolvedViewModel = resolvedViewModel,
+        playbackController = playbackController,
+        previewRenderer = previewRenderer,
+        frameDriver = frameDriver,
+        snapshotHolder = snapshotHolder,
+        coroutineScope = coroutineScope,
+        onCustomFontsLoaded = { customFontPaths = it },
+        onCustomFontAdded = { customFontPaths = customFontPaths + it },
+        onCoverDialogDismissed = { showCoverDialog = false }
     )
+    val openReplacePicker = mediaLaunchers.openReplacePicker
+    val openOverlayPicker = mediaLaunchers.openOverlayPicker
+    val openImagePicker = openOverlayPicker
+    val openLocalAudioPicker = mediaLaunchers.openLocalAudioPicker
+    val openExtractVideoPicker = mediaLaunchers.openExtractVideoPicker
+    val fontPickerLauncher = mediaLaunchers.fontPickerLauncher
+    val galleryCoverPicker = mediaLaunchers.galleryCoverPicker
 
     val resolveTextOverlayOrToast: () -> com.flowcut.app.engine.OverlayItem? = {
         val playheadUs = playbackController.playhead.timeUs
@@ -1121,7 +712,7 @@ fun EditorScreen(
             isStickerSheetVisible = false
             isTextColorSheetVisible = false
             isTextFontSheetVisible = false
-            isTextAnimationSheetVisible = false
+            animationSession.dismiss()
             isTextAdjustSheetVisible = false
             isAudioSoundsSheetVisible = false
             isAudioEffectsSheetVisible = false
@@ -1132,6 +723,8 @@ fun EditorScreen(
             isPipMaskSheetVisible = false
             isPipCropSheetVisible = false
             isPipCutoutSheetVisible = false
+            isPipCutoutMenuActive = false
+            chromaKeySession.dismiss()
             filterEffectSheets.dismissAll()
             isOverlayAdjustSheetVisible = false
             isAutoCaptionsSheetVisible = false
@@ -1190,226 +783,26 @@ fun EditorScreen(
     val isLoaderVisible by localLoadingManager.isLoadingVisible.collectAsState()
     val currentLoadingMessage by localLoadingManager.loadingMessage.collectAsState()
 
-    // 1. Timeline scrolling / scrubbing must NEVER block interaction with a global Processing overlay.
-    // Ensure any stale SEEKING loader clears immediately whenever user starts scrolling again.
-    LaunchedEffect(isTimelineScrolling) {
-        previewLoadingCoordinator.onTimelineScrollingChanged(isTimelineScrolling)
-        if (isTimelineScrolling) {
-            previewRenderer.isWaitingForFrame = false
-            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-        }
-    }
-
-    // 2. Seeking / Frame catchup: thread-safe single-owner coordination across GLThread,
-    // SurfaceTexture callback thread, and Main thread with monotonic request-generation guards.
-    DisposableEffect(previewRenderer, coroutineScope, previewLoadingCoordinator, localLoadingManager) {
-        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        var seekLoaderGuardJob: Job? = null
-
-        fun runOnMain(block: () -> Unit) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                block()
-            } else {
-                mainHandler.post(block)
-            }
-        }
-
-        previewRenderer.onSeekRequested = {
-            val targetUs = playbackController.playhead.timeUs
-            previewLoadingCoordinator.onExplicitSeekRequested(
-                targetTimeUs = targetUs,
-                clearSettledUnconditionally = true
-            )
-            runOnMain {
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-            }
-        }
-
-        previewRenderer.onWaitingForFrameChanged = { waiting ->
-            val modeNow = playbackController.playhead.mode
-            val scrollingNow = isTimelineScrollingState.value
-            val targetUsNow = playbackController.playhead.timeUs
-            val firstLatchedNow = previewRenderer.isFirstFrameLatched
-            val decision = previewLoadingCoordinator.onRendererWaitingChanged(
-                waiting = waiting,
-                playMode = modeNow,
-                isTimelineScrolling = scrollingNow,
-                targetTimeUs = targetUsNow,
-                isFirstFrameLatched = firstLatchedNow
-            )
-            runOnMain {
-                if (decision.guardGeneration != previewLoadingCoordinator.currentGeneration()) {
-                    return@runOnMain
-                }
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-                localLoadingManager.setLoading(
-                    LoadingSources.SEEKING,
-                    decision.showSeekLoader,
-                    "Processing..."
-                )
-                if (decision.showSeekLoader && decision.shouldStartGuardTimer) {
-                    val armedGeneration = decision.guardGeneration
-                    seekLoaderGuardJob = coroutineScope.launch {
-                        delay(1200L)
-                        val action = previewLoadingCoordinator.onGuardTimeout(
-                            firedGeneration = armedGeneration,
-                            currentTargetTimeUs = playbackController.playhead.timeUs
-                        )
-                        if (action.shouldSettleRenderer) {
-                            // Settle the renderer cleanly without requesting a redundant redraw,
-                            // preventing the loader from re-opening in a loop at the same position.
-                            previewRenderer.markPausedFrameSettled()
-                            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-                        }
-                    }
-                }
-            }
-        }
-        onDispose {
-            runOnMain {
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-            }
-            previewRenderer.onSeekRequested = null
-            previewRenderer.onWaitingForFrameChanged = null
-            previewLoadingCoordinator.reset()
-            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-        }
-    }
-
-    LaunchedEffect(currentFocus) {
-        val selId = when (currentFocus) {
-            is com.flowcut.app.ui.timeline.TimelineFocusState.S2_PIP_ITEM -> currentFocus.itemId
-            is com.flowcut.app.ui.timeline.TimelineFocusState.S3_STICKER_ITEM -> currentFocus.itemId
-            is com.flowcut.app.ui.timeline.TimelineFocusState.S4_TEXT_ITEM -> currentFocus.itemId
-            is com.flowcut.app.ui.timeline.TimelineFocusState.S7_FILTER_EFFECT_ITEM -> currentFocus.itemId
-            else -> null
-        }
-        if (previewRenderer.selectedOverlayIdForPreview != selId) {
-            previewRenderer.selectedOverlayIdForPreview = selId
-            previewRenderer.requestRender()
-        }
-    }
-
     val coverPath = vmUiState?.customCoverPath
     val coverTimeUs = vmUiState?.coverTimeUs ?: 0L
     val clips: List<com.flowcut.app.model.Clip> = vmUiState?.project?.clips ?: emptyList()
 
-    // Compute a stable cover decode key so unrelated clip edits (split, filter, volume, transform, etc.)
-    // do NOT spawn a new MediaMetadataRetriever on every operation.
-    val coverDecodeKey = remember(coverPath, coverTimeUs, clips) {
-        if (!coverPath.isNullOrEmpty()) {
-            "img:$coverPath"
-        } else if (clips.isEmpty()) {
-            "empty"
-        } else {
-            val snapshot = snapshotHolder.current
-            val n = snapshot.main.n
-            var targetClip = clips.first()
-            var clipStartUs = 0L
-            for (k in 0 until n) {
-                val kStartUs = msToUs(snapshot.main.startMs[k])
-                val kEndUs = msToUs(snapshot.main.endMs[k])
-                if (coverTimeUs in kStartUs..kEndUs) {
-                    targetClip = clips.getOrNull(k) ?: clips.first()
-                    clipStartUs = kStartUs
-                    break
-                }
-            }
-            val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
-            val inUs = tm?.inUs ?: 0L
-            val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
-            val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
-            val sourceTimeUs = inUs + (frameOffsetUs * speedFactor).toLong()
-            "vid:${targetClip.path}:${sourceTimeUs / 100_000L}"
-        }
-    }
-
-    LaunchedEffect(coverDecodeKey) {
-        withContext(Dispatchers.IO) {
-            try {
-                if (!coverPath.isNullOrEmpty()) {
-                    val file = java.io.File(coverPath)
-                    if (file.exists()) {
-                        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        android.graphics.BitmapFactory.decodeFile(coverPath, opts)
-                        var sample = 1
-                        while (opts.outWidth / (sample * 2) >= 80 && opts.outHeight / (sample * 2) >= 80) {
-                            sample *= 2
-                        }
-                        val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
-                        val bmp = android.graphics.BitmapFactory.decodeFile(coverPath, decodeOpts)
-                        if (bmp != null) {
-                            customCoverBitmap = bmp.asImageBitmap()
-                        }
-                    }
-                } else if (clips.isNotEmpty()) {
-                    val snapshot = snapshotHolder.current
-                    val n = snapshot.main.n
-                    var targetClip = clips.first()
-                    var clipStartUs = 0L
-                    var found = false
-                    for (k in 0 until n) {
-                        val kStartUs = msToUs(snapshot.main.startMs[k])
-                        val kEndUs = msToUs(snapshot.main.endMs[k])
-                        if (coverTimeUs in kStartUs..kEndUs) {
-                            targetClip = clips.getOrNull(k) ?: clips.first()
-                            clipStartUs = kStartUs
-                            found = true
-                            break
-                        }
-                    }
-                    if (!found && clips.isNotEmpty()) {
-                        targetClip = clips.first()
-                        clipStartUs = 0L
-                    }
-
-                    val retriever = android.media.MediaMetadataRetriever()
-                    try {
-                        val file = java.io.File(targetClip.path)
-                        if (file.exists()) {
-                            retriever.setDataSource(targetClip.path)
-                            val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
-                            val inUs = tm?.inUs ?: 0L
-                            val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
-                            val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
-                            val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
-                            val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-                                retriever.getScaledFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                    128,
-                                    128
-                                ) ?: retriever.getFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                            } else {
-                                retriever.getFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                            }
-                            if (raw != null) {
-                                val scaled = android.graphics.Bitmap.createScaledBitmap(raw, 76, 84, true)
-                                if (scaled != raw) raw.recycle()
-                                customCoverBitmap = scaled.asImageBitmap()
-                            }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { retriever.release() } catch (_: Exception) {}
-                    }
-                } else {
-                    customCoverBitmap = null
-                }
-            } catch (_: Exception) {
-                customCoverBitmap = null
-            }
-        }
-    }
+    EditorSeekAndCoverEffects(
+        isTimelineScrolling = isTimelineScrolling,
+        isTimelineScrollingState = isTimelineScrollingState,
+        previewLoadingCoordinator = previewLoadingCoordinator,
+        previewRenderer = previewRenderer,
+        localLoadingManager = localLoadingManager,
+        coroutineScope = coroutineScope,
+        playbackController = playbackController,
+        currentFocus = currentFocus,
+        coverPath = coverPath,
+        coverTimeUs = coverTimeUs,
+        clips = clips,
+        snapshotHolder = snapshotHolder,
+        resolvedViewModel = resolvedViewModel,
+        onCoverBitmapDecoded = { customCoverBitmap = it }
+    )
 
     var showApplyToAll by remember { mutableStateOf(false) }
     var isAppliedToAll by remember { mutableStateOf(false) }
@@ -1552,7 +945,7 @@ fun EditorScreen(
                     isStickerSheetVisible = false
                     isTextColorSheetVisible = false
                     isTextFontSheetVisible = false
-                    isTextAnimationSheetVisible = false
+                    animationSession.dismiss()
                     isTextAdjustSheetVisible = false
                     isAudioSoundsSheetVisible = false
                     isAudioEffectsSheetVisible = false
@@ -1563,6 +956,8 @@ fun EditorScreen(
                     isPipMaskSheetVisible = false
                     isPipCropSheetVisible = false
                     isPipCutoutSheetVisible = false
+                    isPipCutoutMenuActive = false
+                    chromaKeySession.dismiss()
                     filterEffectSheets.dismissAll()
                     isOverlayAdjustSheetVisible = false
                     isAutoCaptionsSheetVisible = false
@@ -1588,423 +983,186 @@ fun EditorScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 2. Preview box: weight 1f, minimum 200 dp (claims maximum usable vertical area)
-                Box(
+                EditorPreviewSection(
+                    hasClips = hasClips,
+                    selectedTransitionName = selectedTransitionName,
+                    onAddClipsClick = onAddClipsClick,
+                    glSurfaceView = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) previewRenderer.glSurfaceView else glSurfaceView,
+                    targetCanvasAspect = targetCanvasAspect,
+                    currentRatioLabel = currentRatioLabel,
+                    openAspectRatioSheet = openAspectRatioSheet,
+                    clips = timeline.project.clips,
+                    currentLoadingMessage = currentLoadingMessage,
+                    isLoaderVisible = isLoaderVisible,
+                    selectedClipIndex = selectedClipIndex,
+                    vmUiState = vmUiState,
+                    resolvedViewModel = resolvedViewModel,
+                    previewRenderer = previewRenderer,
+                    playbackController = playbackController,
+                    frameDriver = frameDriver,
+                    snapshotHolder = snapshotHolder,
+                    frameTick = frameTick,
+                    density = density,
+                    clipCropSheet = clipCropSheet,
+                    chromaKeySession = chromaKeySession,
+                    showApplyToAll = showApplyToAll,
+                    isAppliedToAll = isAppliedToAll,
+                    accentColor = colors.accent,
+                    triggerApplyToAllPill = triggerApplyToAllPill,
+                    onToggleApplyToAll = {
+                        val currentProject = resolvedViewModel?.uiState?.value?.project
+                        val clip = selectedClipIndex?.let { currentProject?.clips?.getOrNull(it) }
+                        if (clip != null) {
+                            if (!isAppliedToAll) {
+                                preApplyAllTransforms = resolvedViewModel?.captureAllClipTransforms().orEmpty()
+                                resolvedViewModel?.applyTransformToAll(clip.id)
+                                isAppliedToAll = true
+                            } else {
+                                resolvedViewModel?.restoreOtherClipTransforms(clip.id, preApplyAllTransforms)
+                                isAppliedToAll = false
+                            }
+                            if (USE_NEW_CORE) {
+                                resolvedViewModel?.let { vm ->
+                                    snapshotHolder.current = vm.getSnapshot()
+                                }
+                            }
+                            previewRenderer.requestRender()
+                            frameDriver.wake()
+                            scheduleApplyToAllAutoHide()
+                        }
+                    },
+                    isTextToolbarActive = isTextToolbarActive,
+                    onDeselectPreviewOverlay = {
+                        isTextToolbarActive = false
+                        isPipCutoutMenuActive = false
+                        resolvedViewModel?.deselectAll()
+                        previewRenderer.selectedOverlayIdForPreview = null
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    },
+                    onDeleteOverlayFromPreview = {
+                        isTextSheetVisible = false
+                        isTextColorSheetVisible = false
+                        isTextFontSheetVisible = false
+                        animationSession.dismiss()
+                        isTextAdjustSheetVisible = false
+                        isOpacitySheetVisible = false
+                        editingTextOverlayId = null
+                        activeTextOverlayId = null
+                        previewRenderer.selectedOverlayIdForPreview = null
+                        resolvedViewModel?.deleteSelectedOverlay()
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    },
+                    onEditTextOverlayFromPreview = { overlayId ->
+                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                            playbackController.pause()
+                            frameDriver.wake()
+                            onPlaybackStateChange(false)
+                        }
+                        isVolumeSheetVisible = false
+                        isSpeedSheetVisible = false
+                        isAdjustSheetVisible = false
+                        isBackgroundSheetVisible = false
+                        isTrimSheetVisible = false
+                        isOpacitySheetVisible = false
+                        isTextColorSheetVisible = false
+                        isTextFontSheetVisible = false
+                        animationSession.dismiss()
+                        isTextAdjustSheetVisible = false
+                        editingTextOverlayId = overlayId
+                        isNewTextOverlay = false
+                        isTextSheetVisible = true
+                    },
+                    onDuplicateOverlayFromPreview = {
+                        if (isTextSheetVisible) {
+                            resolvedViewModel?.discardPendingOverlayUndo()
+                            isTextSheetVisible = false
+                            editingTextOverlayId = null
+                        }
+                        val copied = resolvedViewModel?.duplicateSelectedOverlayInPlace()
+                        if (copied != null) {
+                            previewRenderer.selectedOverlayIdForPreview = copied.id
+                            if (copied.type == com.flowcut.app.engine.LayerType.TEXT && activeTextOverlayId != null) {
+                                activeTextOverlayId = copied.id
+                            }
+                        }
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 200.dp)
                         .fillMaxWidth()
-                        .background(Color(0xFF0E0F13))
-                ) {
-                    PreviewBox(
-                        hasClips = hasClips,
-                        selectedTransitionName = selectedTransitionName,
-                        onAddVideoClick = onAddClipsClick,
-                        glSurfaceView = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) previewRenderer.glSurfaceView else glSurfaceView,
-                        targetCanvasAspect = targetCanvasAspect,
-                        aspectRatioLabel = currentRatioLabel,
-                        onRatioClick = openAspectRatioSheet,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    // Instant thumbnail placeholder until first GL frame latches
-                    FirstClipThumbnailOverlay(
-                        isFirstFrameLatched = previewRenderer.isFirstFrameLatched,
-                        clips = timeline.project.clips,
-                        targetCanvasAspect = targetCanvasAspect
-                    )
-
-                    // Android Default Native Loader (CircularProgressIndicator + "Processing...")
-                    FlowCutLoadingIndicator(
-                        modifier = Modifier.align(Alignment.Center),
-                        message = currentLoadingMessage,
-                        isVisible = isLoaderVisible
-                    )
-
-                    val activeOverlayId = vmUiState?.selectedOverlayId
-                    val activeOverlay = if (activeOverlayId != null) resolvedViewModel?.getOverlayItem(activeOverlayId) else null
-                    val activeOverlayState = rememberUpdatedState(activeOverlay)
-                    val animEvaluator = remember { com.flowcut.app.engine.AnimatedTransformEvaluator() }
-                    val isSelectedOverlayActiveAtPlayhead by remember(activeOverlayId) {
-                        derivedStateOf {
-                            val ov = activeOverlayState.value
-                            if (ov == null) {
-                                false
-                            } else {
-                                @Suppress("UNUSED_VARIABLE")
-                                val tick = frameTick.longValue
-                                val playheadUs = playbackController.playhead.timeUs
-                                val totalUs = msToUs(snapshotHolder.current.totalMs)
-                                playheadUs >= ov.startUs && (
-                                    playheadUs < ov.endUs ||
-                                        (totalUs > 0L && ov.endUs >= totalUs && playheadUs >= totalUs)
-                                )
-                            }
-                        }
-                    }
-
-                    // On-Preview Tap Detector to select any PIP/Text/Sticker quad when nothing selected or selected overlay is outside its active time range
-                    if (hasClips && selectedClipIndex == null && (vmUiState?.selectedOverlayId == null || !isSelectedOverlayActiveAtPlayhead)) {
-                        val currentTapAspectState by rememberUpdatedState(targetCanvasAspect)
-                        val currentTapVmState by rememberUpdatedState(resolvedViewModel)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    detectTapGestures { tapOffset ->
-                                        val playheadUs = playbackController.playhead.timeUs
-                                        val curVm = currentTapVmState
-                                        val hit = hitTestPreviewOverlays(
-                                            tapPos = tapOffset,
-                                            outerW = size.width.toFloat(),
-                                            outerH = size.height.toFloat(),
-                                            overlayItems = curVm?.layerItems ?: emptyList(),
-                                            playheadUs = playheadUs,
-                                            canvasAspect = currentTapAspectState,
-                                            density = density,
-                                            bakedAspectProvider = { ov ->
-                                                previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
-                                                    ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
-                                            }
-                                        )
-                                        if (hit != null) {
-                                            val newFocus = when (hit.type) {
-                                                com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO ->
-                                                    TimelineFocusState.S2_PIP_ITEM(hit.id)
-                                                com.flowcut.app.engine.LayerType.STICKER, com.flowcut.app.engine.LayerType.MOSAIC ->
-                                                    TimelineFocusState.S3_STICKER_ITEM(hit.id)
-                                                com.flowcut.app.engine.LayerType.TEXT ->
-                                                    TimelineFocusState.S4_TEXT_ITEM(hit.id)
-                                                com.flowcut.app.engine.LayerType.FILTER, com.flowcut.app.engine.LayerType.EFFECT ->
-                                                    TimelineFocusState.S7_FILTER_EFFECT_ITEM(hit.id)
-                                                else -> TimelineFocusState.S0_NONE
-                                            }
-                                            curVm?.selectOverlay(hit.id)
-                                            curVm?.setFocusMode(newFocus)
-                                            previewRenderer.selectedOverlayIdForPreview = hit.id
-                                            previewRenderer.requestRender()
-                                            frameDriver.wake()
-                                        }
-                                    }
-                                }
-                        )
-                    }
-
-                    // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop tool is open)
-                    if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible) {
-                        val activeClip = vmUiState?.project?.clips?.getOrNull(selectedClipIndex)
-                        val activeClipId = activeClip?.id
-                        if (activeClipId != null) {
-                            PreviewClipTransformOverlay(
-                                activeClipId = activeClipId,
-                                activeClip = activeClip,
-                                selectedClipIndex = selectedClipIndex,
-                                resolvedViewModel = resolvedViewModel,
-                                previewRenderer = previewRenderer,
-                                frameDriver = frameDriver,
-                                snapshotHolder = snapshotHolder,
-                                triggerApplyToAllPill = { triggerApplyToAllPill() },
-                                targetCanvasAspect = targetCanvasAspect
-                            )
-                        }
-                    }
-
-                    // On-Preview Interactive Custom Crop overlay (drag edges/corners/interior or pinch directly on Preview)
-                    if (hasClips && clipCropSheet.isVisible && clipCropSheet.isCustomCropActive) {
-                        PreviewCustomCropOverlay(
-                            cropRect = clipCropSheet.customCropRect,
-                            targetCanvasAspect = targetCanvasAspect,
-                            clipDisplayWidth = clipCropSheet.activeClipDisplayWidth,
-                            clipDisplayHeight = clipCropSheet.activeClipDisplayHeight,
-                            rotationDeg = clipCropSheet.liveRotationDeg,
-                            isFlippedH = clipCropSheet.liveIsFlippedH,
-                            onCropChange = { updatedRect ->
-                                clipCropSheet.updateCustomCropFromPreview(updatedRect)
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-
-                    // On-Preview Free Transform Gestures overlay when a visual spatial Overlay Item (Text/Sticker/Mosaic/PIP) is selected and active
-                    if (hasClips && !clipCropSheet.isVisible && selectedClipIndex == null && isSelectedOverlayActiveAtPlayhead && activeOverlay != null &&
-                        activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
-                        activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
-                        activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
-                        activeOverlayId != null) {
-                        PreviewOverlayTransformBox(
-                            activeOverlayId = activeOverlayId,
-                            activeOverlay = activeOverlay,
-                            targetCanvasAspect = targetCanvasAspect,
-                            resolvedViewModel = resolvedViewModel,
-                            previewRenderer = previewRenderer,
-                            frameDriver = frameDriver,
-                            playbackController = playbackController,
-                            animEvaluator = animEvaluator,
-                            frameTick = frameTick,
-                            onDeleteOverlay = {
-                                isTextSheetVisible = false
-                                isTextColorSheetVisible = false
-                                isTextFontSheetVisible = false
-                                isTextAnimationSheetVisible = false
-                                isTextAdjustSheetVisible = false
-                                isOpacitySheetVisible = false
-                                editingTextOverlayId = null
-                                activeTextOverlayId = null
-                                previewRenderer.selectedOverlayIdForPreview = null
-                                resolvedViewModel?.deleteSelectedOverlay()
-                                previewRenderer.requestRender()
-                                frameDriver.wake()
-                            },
-                            onEditTextOverlay = { overlayId ->
-                                if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                                    playbackController.pause()
-                                    frameDriver.wake()
-                                    onPlaybackStateChange(false)
-                                }
-                                isVolumeSheetVisible = false
-                                isSpeedSheetVisible = false
-                                isAdjustSheetVisible = false
-                                isBackgroundSheetVisible = false
-                                isTrimSheetVisible = false
-                                isOpacitySheetVisible = false
-                                isTextColorSheetVisible = false
-                                isTextFontSheetVisible = false
-                                isTextAnimationSheetVisible = false
-                                isTextAdjustSheetVisible = false
-                                editingTextOverlayId = overlayId
-                                isNewTextOverlay = false
-                                isTextSheetVisible = true
-                            },
-                            onDuplicateOverlay = {
-                                if (isTextSheetVisible) {
-                                    resolvedViewModel?.discardPendingOverlayUndo()
-                                    isTextSheetVisible = false
-                                    editingTextOverlayId = null
-                                }
-                                val copied = resolvedViewModel?.duplicateSelectedOverlayInPlace()
-                                if (copied != null) {
-                                    previewRenderer.selectedOverlayIdForPreview = copied.id
-                                    if (copied.type == com.flowcut.app.engine.LayerType.TEXT && activeTextOverlayId != null) {
-                                        activeTextOverlayId = copied.id
-                                    }
-                                }
-                                previewRenderer.requestRender()
-                                frameDriver.wake()
-                            }
-                        )
-                    }
-
-                    // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
-                    if (hasClips && selectedClipIndex != null && showApplyToAll && !clipCropSheet.isVisible) {
-                        PreviewApplyToAllButton(
-                            isApplied = isAppliedToAll,
-                            accentColor = colors.accent,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 8.dp, bottom = 10.dp),
-                            onClick = {
-                                val currentProject = resolvedViewModel?.uiState?.value?.project
-                                val clip = currentProject?.clips?.getOrNull(selectedClipIndex)
-                                if (clip != null) {
-                                    if (!isAppliedToAll) {
-                                        preApplyAllTransforms = resolvedViewModel?.captureAllClipTransforms().orEmpty()
-                                        resolvedViewModel?.applyTransformToAll(clip.id)
-                                        isAppliedToAll = true
-                                    } else {
-                                        resolvedViewModel?.restoreOtherClipTransforms(clip.id, preApplyAllTransforms)
-                                        isAppliedToAll = false
-                                    }
-                                    if (USE_NEW_CORE) {
-                                        resolvedViewModel?.let { vm ->
-                                            snapshotHolder.current = vm.getSnapshot()
-                                        }
-                                    }
-                                    previewRenderer.requestRender()
-                                    frameDriver.wake()
-                                    scheduleApplyToAllAutoHide()
-                                }
-                            }
-                        )
-                    }
-
-                    // Touch blocker over preview area while loader is active
-                    TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
-                }
+                )
 
                 Spacer(modifier = Modifier.height(3.dp))
 
-                // 3. Control bar: compact 34 dp height with Diamond Keyframe Button to the left of Undo
-                val currentFocus = vmUiState?.focusMode ?: TimelineFocusState.S0_NONE
-                val selection = remember(selectedClipIndex, selectedJunctionIndex, vmUiState?.selectedOverlayId) {
-                    selectedClipIndex?.let { TimelineSelection.ClipSelected(it) }
-                        ?: selectedJunctionIndex?.let { TimelineSelection.JunctionSelected(it) }
-                        ?: vmUiState?.selectedOverlayId?.let { TimelineSelection.OverlaySelected(it) }
-                        ?: TimelineSelection.None
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { coords ->
-                            if (editorImeInsets.getBottom(localDensityForSheets) <= 0) {
-                                val bounds = coords.boundsInRoot()
-                                EditorSheetMetricsHost.updateControlBar(
-                                    bottomPx = bounds.bottom,
-                                    topPx = bounds.top
-                                )
-                            }
+                EditorTransportAndTimelineSection(
+                    context = context,
+                    timeline = timeline,
+                    currentMs = currentMs,
+                    selectedClipIndex = selectedClipIndex,
+                    selectedJunctionIndex = selectedJunctionIndex,
+                    vmUiState = vmUiState,
+                    resolvedViewModel = resolvedViewModel,
+                    snapshotHolder = snapshotHolder,
+                    playbackController = playbackController,
+                    zoomState = zoomState,
+                    frameTick = frameTick,
+                    displayedMs = displayedMs,
+                    previewRenderer = previewRenderer,
+                    frameDriver = frameDriver,
+                    previewLoadingCoordinator = previewLoadingCoordinator,
+                    localLoadingManager = localLoadingManager,
+                    density = density,
+                    canUndo = canUndo,
+                    canRedo = canRedo,
+                    isPlaying = isPlaying,
+                    isLoaderVisible = isLoaderVisible,
+                    isTimelineScrolling = isTimelineScrolling,
+                    isMainTrackMuted = isMainTrackMuted,
+                    customCoverBitmap = customCoverBitmap,
+                    editorImeInsets = editorImeInsets,
+                    localDensityForSheets = localDensityForSheets,
+                    hapticFeedback = hapticFeedback,
+                    onUndoClick = onUndoClick,
+                    onRedoClick = onRedoClick,
+                    onPlayPauseClick = onPlayPauseClick,
+                    onPlaybackStateChange = onPlaybackStateChange,
+                    onSeekScrub = onSeekScrub,
+                    onSelectClip = onSelectClip,
+                    onDeleteClip = onDeleteClip,
+                    onSelectJunction = onSelectJunction,
+                    onDeselectAll = onDeselectAll,
+                    onApplyTransition = onApplyTransition,
+                    onAddClipsClick = onAddClipsClick,
+                    onCommitTrim = onCommitTrim,
+                    onSetPlayPauseBounds = { playPauseBoundsInRoot = it },
+                    onPositionTimeline = { timelineBoundsInRoot = it },
+                    onScrollingStateChanged = { isTimelineScrolling = it },
+                    onOpenCoverDialog = { showCoverDialog = true },
+                    onSetOverlappingConflictItemIds = { overlappingConflictItemIds = it },
+                    onLongPressClip = { clipIdx ->
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                            playbackController.pause()
+                            frameDriver.wake()
+                            onPlaybackStateChange(false)
                         }
-                ) {
-                    TransportControlsRow(
-                        vmUiState = vmUiState,
-                        resolvedViewModel = resolvedViewModel,
-                        selection = selection,
-                        currentFocus = currentFocus,
-                        frameTick = frameTick,
-                        displayedMs = displayedMs,
-                        playbackController = playbackController,
-                        previewRenderer = previewRenderer,
-                        frameDriver = frameDriver,
-                        density = density,
-                        canUndo = canUndo,
-                        canRedo = canRedo,
-                        onUndoClick = onUndoClick,
-                        onRedoClick = onRedoClick,
-                        timelineTotalMs = timeline.total,
-                        isPlaying = isPlaying,
-                        onPlayPauseClick = onPlayPauseClick,
-                        onPlaybackStateChange = onPlaybackStateChange,
-                        onSeekScrub = onSeekScrub,
-                        snapshotHolder = snapshotHolder,
-                        previewLoadingCoordinator = previewLoadingCoordinator,
-                        localLoadingManager = localLoadingManager,
-                        isTimelineScrolling = isTimelineScrolling,
-                        onSetPlayPauseBounds = { bounds ->
-                            playPauseBoundsInRoot = bounds
-                        }
-                    )
-                    TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
-                }
-
-                Spacer(modifier = Modifier.height(3.dp))
-
-                // 4. Timeline block: constant fixed height (New Core TimelineCanvas or legacy TimelineBlock)
-                if (USE_NEW_CORE) {
-                    EditorTimelineCanvasHost(
-                        snapshotHolder = snapshotHolder,
-                        playbackController = playbackController,
-                        zoomState = zoomState,
-                        frameTick = frameTick,
-                        selection = selection,
-                        currentFocus = currentFocus,
-                        layerItems = resolvedViewModel?.layerItems ?: emptyList(),
-                        isLoaderActive = isLoaderVisible,
-                        customCoverBitmap = customCoverBitmap,
-                        selectedClipIndex = selectedClipIndex,
-                        timelineTransitions = timeline.project.transitions,
-                        resolvedViewModel = resolvedViewModel,
-                        previewRenderer = previewRenderer,
-                        frameDriver = frameDriver,
-                        isMainTrackMuted = isMainTrackMuted,
-                        onPositionTimeline = { timelineBoundsInRoot = it },
-                        onScrollingStateChanged = { isTimelineScrolling = it },
-                        // Background filmstrip thumbnails and waveforms load progressively without
-                        // blocking the editor or triggering the ThumbnailService.isPaused deadlock.
-                        onThumbnailGeneratingChanged = {},
-                        onWaveformGeneratingChanged = {},
-                        onSelectClip = onSelectClip,
-                        onSelectJunction = onSelectJunction,
-                        onDeselectAll = onDeselectAll,
-                        onApplyTransition = onApplyTransition,
-                        onAddClipsClick = onAddClipsClick,
-                        onCommitTrim = onCommitTrim,
-                        onOpenCoverDialog = { showCoverDialog = true },
-                        onSetOverlappingConflictItemIds = { overlappingConflictItemIds = it },
-                        onLongPressClip = { clipIdx ->
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                                playbackController.pause()
-                                frameDriver.wake()
-                                onPlaybackStateChange(false)
-                            }
-                            filterEffectSheets.dismissAll()
-                            isVolumeSheetVisible = false
-                            isSpeedSheetVisible = false
-                            isAdjustSheetVisible = false
-                            isBackgroundSheetVisible = false
-                            isTrimSheetVisible = false
-                            isOpacitySheetVisible = false
-                            clipReorderSheet.open(timeline.project.clips.getOrNull(clipIdx)?.id)
-                        }
-                    )
-                } else {
-                    TimelineBlock(
-                        timeline = timeline,
-                        currentMs = currentMs,
-                        selectedClipIndex = selectedClipIndex,
-                        selectedJunctionIndex = selectedJunctionIndex,
-                        onSelectClip = onSelectClip,
-                        onDeleteClip = onDeleteClip,
-                        onSelectJunction = onSelectJunction,
-                        onOpenDurationSheet = {
-                            selectedJunctionIndex?.let { j ->
-                                val currentT = timeline.project.transitions.getOrNull(j)
-                                if (currentT != null && currentT.type != TransitionType.NONE) {
-                                    onApplyTransition(currentT.type) // open sheet
-                                }
-                            }
-                        },
-                        onDeselectAll = onDeselectAll,
-                        onScrub = onSeekScrub,
-                        onAddClipsClick = onAddClipsClick,
-                        onAudioTrackClick = {
-                            Toast.makeText(context, "Coming soon", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                }
+                        filterEffectSheets.dismissAll()
+                        isVolumeSheetVisible = false
+                        isSpeedSheetVisible = false
+                        isAdjustSheetVisible = false
+                        isBackgroundSheetVisible = false
+                        isTrimSheetVisible = false
+                        isOpacitySheetVisible = false
+                        clipReorderSheet.open(timeline.project.clips.getOrNull(clipIdx)?.id)
+                    }
+                )
             }
 
             Spacer(modifier = Modifier.height(4.dp))
-
-            // 7. Bottom toolbar: 56 dp + navigation bar inset (Contextual Main vs Clip vs Overlay toolbar)
-            val activeOverlayForToolbar = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
-            val isTextOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.TEXT
-            val isPipActive = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S1_PIP_GROUP ||
-                vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S2_PIP_ITEM
-            val isPipItemSelected = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S2_PIP_ITEM
-            val selectedPipItem = if (isPipItemSelected) activeOverlayForToolbar else null
-            val isPipVideo = selectedPipItem?.type == com.flowcut.app.engine.LayerType.VIDEO
-            val currentPlayheadUs = playbackController.playhead.timeUs
-            val canSplitPip = selectedPipItem != null &&
-                currentPlayheadUs >= (selectedPipItem.startUs + 200_000L) &&
-                currentPlayheadUs <= (selectedPipItem.endUs - 200_000L)
-
-            val isFilterOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.FILTER
-            val isEffectOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.EFFECT
-            val isMosaicOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.MOSAIC
-
-            val isStickerItem = !isMosaicOverlay && (
-                vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S3_STICKER_ITEM ||
-                    activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.STICKER
-            )
-            val selectedStickerItem = if (isStickerItem) activeOverlayForToolbar else null
-            val canSplitSticker = selectedStickerItem != null &&
-                currentPlayheadUs >= (selectedStickerItem.startUs + 200_000L) &&
-                currentPlayheadUs <= (selectedStickerItem.endUs - 200_000L)
-
-            val isPipOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.IMAGE ||
-                activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.VIDEO ||
-                isPipActive
-
-            val isAudioGroupActive = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S5_AUDIO_GROUP
-            val isAudioItemSelected = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S6_AUDIO_ITEM
-            val isAudioActive = isAudioGroupActive || isAudioItemSelected
-            val selectedAudioItem = if (isAudioItemSelected) activeOverlayForToolbar else null
-            val canSplitAudio = selectedAudioItem != null &&
-                currentPlayheadUs >= (selectedAudioItem.startUs + 200_000L) &&
-                currentPlayheadUs <= (selectedAudioItem.endUs - 200_000L)
-
-            val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem || isMosaicOverlay
-            val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
 
             val dismissNonFilterSheets: () -> Unit = {
                 isVolumeSheetVisible = false
@@ -2016,386 +1174,203 @@ fun EditorScreen(
                 isPipMaskSheetVisible = false
                 isPipCropSheetVisible = false
                 isPipCutoutSheetVisible = false
+                isPipCutoutMenuActive = false
+                chromaKeySession.dismiss()
+                animationSession.dismiss()
                 isOverlayAdjustSheetVisible = false
+                isTextColorSheetVisible = false
+                isTextFontSheetVisible = false
                 isTextAdjustSheetVisible = false
                 isTextSheetVisible = false
                 isStickerSheetVisible = false
+                isAudioSoundsSheetVisible = false
+                isAudioEffectsSheetVisible = false
+                isAudioRecordSheetVisible = false
+                isAudioFadeSheetVisible = false
+                isAudioVolumeSheetVisible = false
+                isAudioSpeedSheetVisible = false
                 isAspectRatioSheetVisible = false
                 isAutoCaptionsSheetVisible = false
                 clipCropSheet.dismiss()
             }
 
-            Box(modifier = Modifier.fillMaxWidth()) {
-                BottomToolbar(
-                isClipSelected = selectedClipIndex != null,
-                isOverlaySelected = isOverlaySelectedForToolbar,
-                isPipOverlaySelected = isPipOverlay,
-                isPipActive = isPipActive,
-                isPipItemSelected = isPipItemSelected,
-                isPipVideo = isPipVideo,
-                canSplitPip = canSplitPip,
-                isAudioActive = isAudioActive,
-                isAudioItemSelected = isAudioItemSelected,
-                canSplitAudio = canSplitAudio,
-                isTextOverlaySelected = isTextOverlay,
+            EditorBottomToolbarHost(
+                context = context,
+                timeline = timeline,
+                selectedClipIndex = selectedClipIndex,
+                vmUiState = vmUiState,
+                resolvedViewModel = resolvedViewModel,
+                snapshotHolder = snapshotHolder,
+                playbackController = playbackController,
+                previewRenderer = previewRenderer,
+                frameDriver = frameDriver,
+                filterEffectSheets = filterEffectSheets,
+                chromaKeySession = chromaKeySession,
+                animationSession = animationSession,
+                clipCropSheet = clipCropSheet,
+                isLoaderVisible = isLoaderVisible,
                 isTextToolbarActive = isTextToolbarActive,
-                hasTextOverlay = resolvedViewModel?.hasTextOverlay() == true,
-                isFilterOverlaySelected = isFilterOverlay,
-                isEffectOverlaySelected = isEffectOverlay,
-                isMosaicSelected = isMosaicOverlay,
-                isStickerSelected = isStickerItem,
-                canSplitSticker = canSplitSticker,
-                onMosaicClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openMosaicFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNew = false,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
-                },
-                onAddMosaicClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openMosaicFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNew = true,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
-                },
-                onEditMosaicClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                isPipCutoutMenuActive = isPipCutoutMenuActive,
+                dismissNonFilterSheets = dismissNonFilterSheets,
+                resolveTextOverlayOrToast = resolveTextOverlayOrToast,
+                handleOpenText = handleOpenText,
+                handleOpenSticker = handleOpenSticker,
+                handleOpenTrim = handleOpenTrim,
+                handleOpenSpeed = handleOpenSpeed,
+                handleSplit = handleSplit,
+                openOverlayPicker = openOverlayPicker,
+                openReplacePicker = openReplacePicker,
+                openLocalAudioPicker = openLocalAudioPicker,
+                openExtractVideoPicker = openExtractVideoPicker,
+                onSplitClick = onSplitClick,
+                onRotateClip = onRotateClip,
+                onFlipClip = onFlipClip,
+                onDeleteClip = onDeleteClip,
+                onDeselectAll = onDeselectAll,
+                onPlaybackStateChange = onPlaybackStateChange,
+                onPlayheadUpdate = onPlayheadUpdate,
+                triggerApplyToAllPill = triggerApplyToAllPill,
+                onSetTextToolbarActive = { isTextToolbarActive = it },
+                onSetPipCutoutMenuActive = { isPipCutoutMenuActive = it },
+                onSetStickerReplaceMode = { isStickerReplaceMode = it },
+                onOpenToolSheet = { sheet, overlayId ->
+                    when (sheet) {
+                        EditorToolSheet.VOLUME -> {
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            clipCropSheet.dismiss()
+                            isVolumeSheetVisible = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openMosaicEdit(target)
-                    }
-                },
-                onAdjustMosaicClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        EditorToolSheet.ADJUST -> {
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            clipCropSheet.dismiss()
+                            isAdjustSheetVisible = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openMosaicAdjust(target)
-                    }
-                },
-                onAddStickerClick = {
-                    isStickerReplaceMode = false
-                    handleOpenSticker()
-                },
-                onStickerAnimationClick = {
-                    val overlayId = selectedStickerItem?.id ?: vmUiState?.selectedOverlayId
-                    if (overlayId != null) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
+                        EditorToolSheet.BACKGROUND -> {
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            chromaKeySession.dismiss()
+                            animationSession.dismiss()
+                            clipCropSheet.dismiss()
+                            isBackgroundSheetVisible = true
                         }
-                        activeTextOverlayId = overlayId
-                        isTextAnimationSheetVisible = true
-                    }
-                },
-                onStickerAdjustClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isOverlayAdjustSheetVisible = true
-                },
-                onStickerReplaceClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isStickerReplaceMode = true
-                    isStickerSheetVisible = true
-                },
-                onPipAdjustClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isOverlayAdjustSheetVisible = true
-                },
-                onCaptionsClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isAutoCaptionsSheetVisible = true
-                },
-                onAddFilterOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openFilterFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNewAtPlayhead = true,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
-                },
-                onEditFilterOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        EditorToolSheet.OPACITY -> {
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            clipCropSheet.dismiss()
+                            isOpacitySheetVisible = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openFilterEdit(target)
-                    }
-                },
-                onAdjustFilterOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.FILTER &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        EditorToolSheet.PIP_MASK -> {
+                            isPipCutoutSheetVisible = false
+                            isPipCutoutMenuActive = false
+                            chromaKeySession.dismiss()
+                            isPipCropSheetVisible = false
+                            isPipMaskSheetVisible = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openFilterAdjust(target)
-                    }
-                },
-                onAddEffectOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openEffectFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNewAtPlayhead = true,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
-                },
-                onEditEffectOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        EditorToolSheet.PIP_CROP -> {
+                            isPipCutoutSheetVisible = false
+                            isPipCutoutMenuActive = false
+                            chromaKeySession.dismiss()
+                            isPipMaskSheetVisible = false
+                            isPipCropSheetVisible = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openEffectEdit(target)
-                    }
-                },
-                onAdjustEffectOverlayClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
-                        ?: resolvedViewModel?.layerItems?.firstOrNull {
-                            it.type == com.flowcut.app.engine.LayerType.EFFECT &&
-                                playbackController.playhead.timeUs in it.startUs..it.endUs
+                        EditorToolSheet.PIP_CUTOUT_MENU -> {
+                            isPipMaskSheetVisible = false
+                            isPipCropSheetVisible = false
+                            isPipCutoutSheetVisible = false
+                            isPipCutoutMenuActive = true
                         }
-                    if (target != null) {
-                        resolvedViewModel?.selectOverlay(target.id)
-                        filterEffectSheets.openEffectAdjust(target)
-                    }
-                },
-                onPipCutoutClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isPipMaskSheetVisible = false
-                    isPipCropSheetVisible = false
-                    isPipCutoutSheetVisible = true
-                },
-                onPipMaskClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isPipCutoutSheetVisible = false
-                    isPipCropSheetVisible = false
-                    isPipMaskSheetVisible = true
-                },
-                onPipCropClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isPipCutoutSheetVisible = false
-                    isPipMaskSheetVisible = false
-                    isPipCropSheetVisible = true
-                },
-                onAddOverlayClick = openOverlayPicker,
-                onAudioClick = {
-                    val playheadUs = playbackController.playhead.timeUs
-                    val audioAtPlayhead = resolvedViewModel?.layerItems?.firstOrNull {
-                        it.type == com.flowcut.app.engine.LayerType.AUDIO &&
-                            playheadUs in it.startUs..it.endUs
-                    }
-                    if (audioAtPlayhead != null) {
-                        resolvedViewModel?.selectOverlay(audioAtPlayhead.id)
-                    } else {
-                        resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                    }
-                },
-                onBackToAudioGroup = {
-                    resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                },
-                onAudioSoundsClick = {
-                    isAudioSoundsSheetVisible = true
-                },
-                onAudioLocalClick = {
-                    openLocalAudioPicker()
-                },
-                onAudioEffectsClick = {
-                    isAudioEffectsSheetVisible = true
-                },
-                onAudioExtractClick = {
-                    openExtractVideoPicker()
-                },
-                onAudioRecordClick = {
-                    isAudioRecordSheetVisible = true
-                },
-                onAudioFadeClick = {
-                    isAudioFadeSheetVisible = true
-                },
-                onDeleteAudioClick = {
-                    resolvedViewModel?.deleteSelectedOverlay()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                },
-                onSplitClick = onSplitClick ?: {
-                    if (isTextToolbarMode) {
-                        val textItem = resolveTextOverlayOrToast()
-                        if (textItem != null) {
-                            val playheadUs = playbackController.playhead.timeUs
-                            resolvedViewModel?.splitOverlay(textItem.id, playheadUs)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                        EditorToolSheet.PIP_CHROMA_PREP -> {
+                            isPipMaskSheetVisible = false
+                            isPipCropSheetVisible = false
+                            isPipCutoutSheetVisible = false
                         }
-                    } else if (vmUiState?.selectedOverlayId != null) {
-                        val playheadUs = playbackController.playhead.timeUs
-                        resolvedViewModel?.splitSelectedOverlayAtPlayhead(playheadUs)
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        handleSplit()
-                    }
-                },
-                onTrimClick = handleOpenTrim,
-                onCropClick = {
-                    if (selectedClipIndex != null && selectedClipIndex in 0 until timeline.project.clips.size) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
+                        EditorToolSheet.OVERLAY_ADJUST -> {
+                            isOverlayAdjustSheetVisible = true
                         }
-                        isTrimSheetVisible = false
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isOpacitySheetVisible = false
-                        isAspectRatioSheetVisible = false
-                        filterEffectSheets.dismissAll()
-                        clipCropSheet.open()
-                    }
-                },
-                onVolumeClick = {
-                    if (isAudioItemSelected || (isPipItemSelected && isPipVideo)) {
-                        isAudioVolumeSheetVisible = true
-                    } else {
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        clipCropSheet.dismiss()
-                        isVolumeSheetVisible = true
-                    }
-                },
-                onSpeedClick = {
-                    if (isAudioItemSelected || (isPipItemSelected && isPipVideo)) {
-                        isAudioSpeedSheetVisible = true
-                    } else {
-                        handleOpenSpeed()
-                    }
-                },
-                onAdjustClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    if (isTextToolbarMode) {
-                        val textItem = resolveTextOverlayOrToast()
-                        if (textItem != null) {
-                            activeTextOverlayId = textItem.id
+                        EditorToolSheet.AUTO_CAPTIONS -> {
+                            isAutoCaptionsSheetVisible = true
+                        }
+                        EditorToolSheet.STICKER_REPLACE -> {
+                            isStickerReplaceMode = true
+                            isStickerSheetVisible = true
+                        }
+                        EditorToolSheet.AUDIO_SOUNDS -> isAudioSoundsSheetVisible = true
+                        EditorToolSheet.AUDIO_EFFECTS -> isAudioEffectsSheetVisible = true
+                        EditorToolSheet.AUDIO_RECORD -> isAudioRecordSheetVisible = true
+                        EditorToolSheet.AUDIO_FADE -> {
+                            animationSession.dismiss()
+                            isAudioFadeSheetVisible = true
+                        }
+                        EditorToolSheet.AUDIO_VOLUME -> isAudioVolumeSheetVisible = true
+                        EditorToolSheet.AUDIO_SPEED -> isAudioSpeedSheetVisible = true
+                        EditorToolSheet.CLIP_CROP -> {
+                            isTrimSheetVisible = false
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isOpacitySheetVisible = false
+                            isAspectRatioSheetVisible = false
+                            filterEffectSheets.dismissAll()
+                            clipCropSheet.open()
+                        }
+                        EditorToolSheet.TEXT_EDITOR -> {
+                            isNewTextOverlay = false
+                            editingTextOverlayId = overlayId
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            isTextColorSheetVisible = false
+                            isTextFontSheetVisible = false
+                            animationSession.dismiss()
+                            isTextAdjustSheetVisible = false
+                            isTextSheetVisible = true
+                        }
+                        EditorToolSheet.TEXT_FONT -> {
+                            activeTextOverlayId = overlayId
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            isTextColorSheetVisible = false
+                            animationSession.dismiss()
+                            isTextAdjustSheetVisible = false
+                            isTextFontSheetVisible = true
+                        }
+                        EditorToolSheet.TEXT_COLOR -> {
+                            activeTextOverlayId = overlayId
+                            isVolumeSheetVisible = false
+                            isSpeedSheetVisible = false
+                            isAdjustSheetVisible = false
+                            isBackgroundSheetVisible = false
+                            isTrimSheetVisible = false
+                            isOpacitySheetVisible = false
+                            isTextFontSheetVisible = false
+                            animationSession.dismiss()
+                            isTextAdjustSheetVisible = false
+                            isTextColorSheetVisible = true
+                        }
+                        EditorToolSheet.TEXT_ADJUST -> {
+                            activeTextOverlayId = overlayId
                             isVolumeSheetVisible = false
                             isSpeedSheetVisible = false
                             isAdjustSheetVisible = false
@@ -2405,334 +1380,22 @@ fun EditorScreen(
                             isOpacitySheetVisible = false
                             isTextColorSheetVisible = false
                             isTextFontSheetVisible = false
-                            isTextAnimationSheetVisible = false
+                            animationSession.dismiss()
                             isTextAdjustSheetVisible = true
                         }
-                    } else {
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        clipCropSheet.dismiss()
-                        isAdjustSheetVisible = true
                     }
-                },
-                onBackgroundClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    isVolumeSheetVisible = false
-                    isSpeedSheetVisible = false
-                    isAdjustSheetVisible = false
-                    isTrimSheetVisible = false
-                    isOpacitySheetVisible = false
-                    clipCropSheet.dismiss()
-                    isBackgroundSheetVisible = true
-                },
-                onRotateClick = onRotateClip ?: {
-                    if (vmUiState?.selectedOverlayId != null) {
-                        resolvedViewModel?.rotateSelectedOverlay(playbackController.playhead.timeUs)
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        resolvedViewModel?.rotateSelectedClip()
-                        if (USE_NEW_CORE) {
-                            resolvedViewModel?.let { vm ->
-                                snapshotHolder.current = vm.getSnapshot()
-                            }
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                        triggerApplyToAllPill()
-                    }
-                },
-                onFlipClick = onFlipClip ?: {
-                    if (vmUiState?.selectedOverlayId != null) {
-                        resolvedViewModel?.flipSelectedOverlay()
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else {
-                        resolvedViewModel?.flipSelectedClip()
-                        if (USE_NEW_CORE) {
-                            resolvedViewModel?.let { vm ->
-                                snapshotHolder.current = vm.getSnapshot()
-                            }
-                        }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                        triggerApplyToAllPill()
-                    }
-                },
-                onOpacityClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    if (isTextToolbarMode) {
-                        val textItem = resolveTextOverlayOrToast()
-                        if (textItem != null) {
-                            activeTextOverlayId = textItem.id
-                            isVolumeSheetVisible = false
-                            isSpeedSheetVisible = false
-                            isAdjustSheetVisible = false
-                            isOverlayAdjustSheetVisible = false
-                            isBackgroundSheetVisible = false
-                            isTrimSheetVisible = false
-                            isOpacitySheetVisible = false
-                            isTextColorSheetVisible = false
-                            isTextFontSheetVisible = false
-                            isTextAnimationSheetVisible = false
-                            isTextAdjustSheetVisible = true
-                        }
-                    } else {
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        clipCropSheet.dismiss()
-                        isOpacitySheetVisible = true
-                    }
-                },
-                onCopyClick = {
-                    if (isTextToolbarMode) {
-                        val textItem = resolveTextOverlayOrToast()
-                        if (textItem != null) {
-                            resolvedViewModel?.copySelectedOverlay()
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    } else if (vmUiState?.selectedOverlayId != null) {
-                        resolvedViewModel?.copySelectedOverlay()
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    } else if (selectedClipIndex != null) {
-                        val result = resolvedViewModel?.duplicateClip(selectedClipIndex)
-                        if (result != null) {
-                            if (USE_NEW_CORE) {
-                                snapshotHolder.current = result.newSnapshot
-                            }
-                            playbackController.seekTo(msToUs(result.newStartMs))
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    }
-                },
-                onReplaceClick = {
-                    if (selectedClipIndex != null) {
-                        openReplacePicker()
-                    }
-                },
-                onFreezeClick = {
-                    if (selectedClipIndex != null) {
-                        val playheadUs = playbackController.playhead.timeUs
-                        val result = resolvedViewModel?.freezeSelectedClip(playheadUs)
-                        if (result != null) {
-                            if (USE_NEW_CORE) {
-                                snapshotHolder.current = result.newSnapshot
-                            }
-                            playbackController.seekTo(msToUs(result.freezeStartMs))
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    }
-                },
-                onDeleteClipClick = if (isTextToolbarMode) {
-                    {
-                        val textItem = resolveTextOverlayOrToast()
-                        if (textItem != null) {
-                            resolvedViewModel?.removeLayerItem(textItem.id)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
-                        }
-                    }
-                } else if (vmUiState?.selectedOverlayId != null) {
-                    {
-                        resolvedViewModel?.deleteSelectedOverlay()
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
-                    }
-                } else selectedClipIndex?.let { k ->
-                    {
-                        onDeleteClip(k)
-                        if (USE_NEW_CORE) {
-                            resolvedViewModel?.let { vm ->
-                                snapshotHolder.current = vm.getSnapshot()
-                                frameDriver.wake()
-                            }
-                        }
-                    }
-                },
-                onClearSelection = {
-                    isTextToolbarActive = false
-                    resolvedViewModel?.setFocusMode(TimelineFocusState.S0_NONE)
-                    onDeselectAll()
-                },
-                onLockedItemClick = {
-                    Toast.makeText(context, "Coming soon", Toast.LENGTH_SHORT).show()
-                },
-                onTextClick = {
-                    val hasText = resolvedViewModel?.hasTextOverlay() == true
-                    if (!hasText) {
-                        handleOpenText()
-                    } else {
-                        isTextToolbarActive = true
-                    }
-                },
-                onAddTextClick = handleOpenText,
-                onStickerClick = handleOpenSticker,
-                onImageClick = openOverlayPicker,
-                onOverlayClick = openOverlayPicker,
-                onEditTextOverlayClick = {
-                    val textItem = resolveTextOverlayOrToast()
-                    if (textItem != null) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
-                        }
-                        isNewTextOverlay = false
-                        editingTextOverlayId = textItem.id
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        isTextColorSheetVisible = false
-                        isTextFontSheetVisible = false
-                        isTextAnimationSheetVisible = false
-                        isTextAdjustSheetVisible = false
-                        isTextSheetVisible = true
-                    }
-                },
-                onFontClick = {
-                    val textItem = resolveTextOverlayOrToast()
-                    if (textItem != null) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
-                        }
-                        activeTextOverlayId = textItem.id
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        isTextColorSheetVisible = false
-                        isTextAnimationSheetVisible = false
-                        isTextAdjustSheetVisible = false
-                        isTextFontSheetVisible = true
-                    }
-                },
-                onColorClick = {
-                    val textItem = resolveTextOverlayOrToast()
-                    if (textItem != null) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
-                        }
-                        activeTextOverlayId = textItem.id
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        isTextFontSheetVisible = false
-                        isTextAnimationSheetVisible = false
-                        isTextAdjustSheetVisible = false
-                        isTextColorSheetVisible = true
-                    }
-                },
-                onAnimationClick = {
-                    val overlayId = if (isPipItemSelected) selectedPipItem?.id else resolveTextOverlayOrToast()?.id
-                    if (overlayId != null) {
-                        if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                            playbackController.pause()
-                            frameDriver.wake()
-                            onPlaybackStateChange(false)
-                        }
-                        activeTextOverlayId = overlayId
-                        isVolumeSheetVisible = false
-                        isSpeedSheetVisible = false
-                        isAdjustSheetVisible = false
-                        isBackgroundSheetVisible = false
-                        isTrimSheetVisible = false
-                        isOpacitySheetVisible = false
-                        isTextColorSheetVisible = false
-                        isTextFontSheetVisible = false
-                        isTextAdjustSheetVisible = false
-                        isTextAnimationSheetVisible = true
-                    }
-                },
-                onFilterClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openFilterFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNewAtPlayhead = false,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
-                },
-                onEffectClick = {
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        frameDriver.wake()
-                        onPlaybackStateChange(false)
-                    }
-                    dismissNonFilterSheets()
-                    openEffectFromToolbar(
-                        state = filterEffectSheets,
-                        resolvedViewModel = resolvedViewModel,
-                        selectedOverlayId = vmUiState?.selectedOverlayId,
-                        playheadUs = playbackController.playhead.timeUs,
-                        forceNewAtPlayhead = false,
-                        onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
-                    )
                 }
             )
-            TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
         }
-    }
 
-        // Interactive Clip-to-Clip Transition Sheet (Phase 10)
-        TransitionSheetHost(
+        EditorPrimarySheetsHost(
+            selectedClipIndex = selectedClipIndex,
             selectedJunctionIndex = selectedJunctionIndex,
-            resolvedViewModel = resolvedViewModel,
-            snapshotHolder = snapshotHolder,
-            playbackController = playbackController,
-            frameDriver = frameDriver,
-            previewRenderer = previewRenderer,
-            coroutineScope = coroutineScope,
-            onDeselectAll = onDeselectAll
-        )
-
-        // Export Config Sheet (Phase 10B: Two-Step Export Flow - Step 1)
-        ExportConfigSheetHost(
+            selectedOverlayId = vmUiState?.selectedOverlayId,
+            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
+            currentProject = vmUiState?.project ?: com.flowcut.app.model.Project(),
+            timeline = timeline,
             exportSheetVisible = exportSheetVisible,
-            resolvedViewModel = resolvedViewModel,
-            timelineTotal = timeline.total,
-            onStartExport = onStartExport,
-            onCloseExportSheet = onCloseExportSheet
-        )
-
-        // Main Clip Action BottomSheets (Trim, Volume, Speed, Adjust, Background, Opacity)
-        ClipActionSheetsHost(
             isTrimSheetVisible = isTrimSheetVisible,
             trimTargetClipIndex = trimTargetClipIndex,
             isVolumeSheetVisible = isVolumeSheetVisible,
@@ -2740,13 +1403,28 @@ fun EditorScreen(
             isAdjustSheetVisible = isAdjustSheetVisible,
             isBackgroundSheetVisible = isBackgroundSheetVisible,
             isOpacitySheetVisible = isOpacitySheetVisible,
-            selectedClipIndex = selectedClipIndex,
-            currentProject = vmUiState?.project ?: com.flowcut.app.model.Project(),
+            isAspectRatioSheetVisible = isAspectRatioSheetVisible,
+            isTextSheetVisible = isTextSheetVisible,
+            editingTextOverlayId = editingTextOverlayId,
+            isNewTextOverlay = isNewTextOverlay,
+            isStickerSheetVisible = isStickerSheetVisible,
+            isStickerReplaceMode = isStickerReplaceMode,
+            isTextColorSheetVisible = isTextColorSheetVisible,
+            isTextFontSheetVisible = isTextFontSheetVisible,
+            isTextAdjustSheetVisible = isTextAdjustSheetVisible,
+            activeTextOverlayId = activeTextOverlayId,
+            customFontPaths = customFontPaths,
+            clipCropSheet = clipCropSheet,
             snapshotHolder = snapshotHolder,
             playbackController = playbackController,
             previewRenderer = previewRenderer,
             frameDriver = frameDriver,
             resolvedViewModel = resolvedViewModel,
+            coroutineScope = coroutineScope,
+            fontPickerLauncher = fontPickerLauncher,
+            onStartExport = onStartExport,
+            onCloseExportSheet = onCloseExportSheet,
+            onDeselectAll = onDeselectAll,
             onCommitTrim = onCommitTrim,
             onPlayheadUpdate = onPlayheadUpdate,
             triggerApplyToAllPill = triggerApplyToAllPill,
@@ -2755,62 +1433,8 @@ fun EditorScreen(
             onDismissSpeed = { isSpeedSheetVisible = false },
             onDismissAdjust = { isAdjustSheetVisible = false },
             onDismissBackground = { isBackgroundSheetVisible = false },
-            onDismissOpacity = { isOpacitySheetVisible = false }
-        )
-
-        // Opacity BottomSheet for selected overlay item
-        OverlayOpacitySheetHost(
-            isOpacitySheetVisible = isOpacitySheetVisible,
-            selectedClipIndex = selectedClipIndex,
-            selectedOverlayId = vmUiState?.selectedOverlayId,
-            playheadUs = playbackController.playhead.timeUs,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onDismiss = { isOpacitySheetVisible = false }
-        )
-
-        // Aspect Ratio BottomSheet
-        AspectRatioSheetHost(
-            isVisible = isAspectRatioSheetVisible,
-            activeRatioMode = vmUiState?.aspectRatioMode ?: PreviewRenderer.currentAspectRatioMode,
-            timeline = timeline,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onDismiss = { isAspectRatioSheetVisible = false }
-        )
-
-        // Main Clip Crop & Rotation Ruler BottomSheet (per-clip crop + rotation)
-        ClipCropSheetHost(
-            state = clipCropSheet,
-            selectedClipIndex = selectedClipIndex,
-            timeline = timeline,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            snapshotHolder = snapshotHolder,
-            useNewCore = USE_NEW_CORE,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onCropCommitted = { triggerApplyToAllPill() }
-        )
-
-        // Text & Sticker BottomSheets (Phase 3 Typography Suite)
-        TextAndStickerSheetsHost(
-            isTextSheetVisible = isTextSheetVisible,
-            editingTextOverlayId = editingTextOverlayId,
-            isNewTextOverlay = isNewTextOverlay,
-            isStickerSheetVisible = isStickerSheetVisible,
-            isStickerReplaceMode = isStickerReplaceMode,
-            isTextColorSheetVisible = isTextColorSheetVisible,
-            isTextFontSheetVisible = isTextFontSheetVisible,
-            isTextAnimationSheetVisible = isTextAnimationSheetVisible,
-            isTextAdjustSheetVisible = isTextAdjustSheetVisible,
-            activeTextOverlayId = activeTextOverlayId,
-            customFontPaths = customFontPaths,
-            playheadUs = playbackController.playhead.timeUs,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
+            onDismissOpacity = { isOpacitySheetVisible = false },
+            onDismissAspectRatio = { isAspectRatioSheetVisible = false },
             onCloseTextEditor = {
                 isTextSheetVisible = false
                 editingTextOverlayId = null
@@ -2825,189 +1449,1619 @@ fun EditorScreen(
                 isTextFontSheetVisible = false
                 activeTextOverlayId = null
             },
-            onPickCustomFont = {
-                fontPickerLauncher.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "*/*"))
-            },
-            onCloseTextAnimation = {
-                isTextAnimationSheetVisible = false
-                activeTextOverlayId = null
-            },
             onCloseTextAdjust = {
                 isTextAdjustSheetVisible = false
                 activeTextOverlayId = null
             }
         )
 
-        // Phase 8 Sheets: Overlay Adjust (Opacity/Brightness/Contrast/Saturation) & Auto-Captions
-        Phase8SheetsHost(
-            isOverlayAdjustVisible = isOverlayAdjustSheetVisible,
-            isAutoCaptionsVisible = isAutoCaptionsSheetVisible,
+        EditorAuxSheetsHost(
+            context = context,
+            isPlaying = isPlaying,
+            isOverlayAdjustSheetVisible = isOverlayAdjustSheetVisible,
+            isAutoCaptionsSheetVisible = isAutoCaptionsSheetVisible,
+            isPipMaskSheetVisible = isPipMaskSheetVisible,
+            isPipCropSheetVisible = isPipCropSheetVisible,
+            isPipCutoutSheetVisible = isPipCutoutSheetVisible,
+            isAudioSoundsSheetVisible = isAudioSoundsSheetVisible,
+            isAudioEffectsSheetVisible = isAudioEffectsSheetVisible,
+            isAudioRecordSheetVisible = isAudioRecordSheetVisible,
+            isAudioFadeSheetVisible = isAudioFadeSheetVisible,
+            isAudioVolumeSheetVisible = isAudioVolumeSheetVisible,
+            isAudioSpeedSheetVisible = isAudioSpeedSheetVisible,
+            showCoverDialog = showCoverDialog,
+            overlappingConflictItemIds = overlappingConflictItemIds,
             selectedOverlayId = vmUiState?.selectedOverlayId,
-            playheadUs = playbackController.playhead.timeUs,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onDismissOverlayAdjust = { isOverlayAdjustSheetVisible = false },
-            onDismissAutoCaptions = { isAutoCaptionsSheetVisible = false }
-        )
-
-        // Filter, Effect, and Mosaic Picker + Intensity Adjustment BottomSheets
-        FilterAndEffectSheetsHost(
-            state = filterEffectSheets,
-            playheadUs = playbackController.playhead.timeUs,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() }
-        )
-
-        // PIP Advanced GPU Tools BottomSheets (Mask, Crop, Cutout)
-        PipAdvancedSheetsHost(
-            isMaskVisible = isPipMaskSheetVisible,
-            isCropVisible = isPipCropSheetVisible,
-            isCutoutVisible = isPipCutoutSheetVisible,
-            selectedOverlayId = vmUiState?.selectedOverlayId,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onDismissMask = { isPipMaskSheetVisible = false },
-            onDismissCrop = { isPipCropSheetVisible = false },
-            onDismissCutout = { isPipCutoutSheetVisible = false }
-        )
-
-        // Main Clip Reorder BottomSheet (long-press drag & drop)
-        ClipReorderSheetHost(
-            state = clipReorderSheet,
             clips = timeline.project.clips,
+            filterEffectSheets = filterEffectSheets,
+            chromaKeySession = chromaKeySession,
+            animationSession = animationSession,
+            clipReorderSheet = clipReorderSheet,
             resolvedViewModel = resolvedViewModel,
             snapshotHolder = snapshotHolder,
             playbackController = playbackController,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            onSeek = onSeekScrub,
-            onSelectClip = onSelectClip
+            frameDriver = frameDriver,
+            galleryCoverPicker = galleryCoverPicker,
+            onPlaybackStateChange = onPlaybackStateChange,
+            onPlayheadUpdate = onPlayheadUpdate,
+            onSeekScrub = onSeekScrub,
+            onSelectClip = onSelectClip,
+            onDismissOverlayAdjust = { isOverlayAdjustSheetVisible = false },
+            onDismissAutoCaptions = { isAutoCaptionsSheetVisible = false },
+            onDismissPipMask = { isPipMaskSheetVisible = false },
+            onDismissPipCrop = { isPipCropSheetVisible = false },
+            onDismissPipCutout = { isPipCutoutSheetVisible = false },
+            onDismissConflictDialog = { overlappingConflictItemIds = null },
+            onDismissAudioSounds = { isAudioSoundsSheetVisible = false },
+            onDismissAudioEffects = { isAudioEffectsSheetVisible = false },
+            onDismissAudioRecord = { isAudioRecordSheetVisible = false },
+            onDismissAudioFade = { isAudioFadeSheetVisible = false },
+            onDismissAudioVolume = { isAudioVolumeSheetVisible = false },
+            onDismissAudioSpeed = { isAudioSpeedSheetVisible = false },
+            onDismissCoverDialog = { showCoverDialog = false }
         )
+    }
+}
 
-        // Overlapping Layer Conflict Picker Dialog
-        OverlappingLayerConflictDialog(
-            conflictItemIds = overlappingConflictItemIds,
-            allLayers = resolvedViewModel?.layerItems ?: emptyList(),
-            selectedOverlayId = vmUiState?.selectedOverlayId,
-            onSelectOverlay = { id ->
-                resolvedViewModel?.selectOverlay(id)
-                overlappingConflictItemIds = null
+private enum class EditorToolSheet {
+    VOLUME,
+    ADJUST,
+    BACKGROUND,
+    OPACITY,
+    PIP_MASK,
+    PIP_CROP,
+    PIP_CUTOUT_MENU,
+    PIP_CHROMA_PREP,
+    OVERLAY_ADJUST,
+    AUTO_CAPTIONS,
+    STICKER_REPLACE,
+    AUDIO_SOUNDS,
+    AUDIO_EFFECTS,
+    AUDIO_RECORD,
+    AUDIO_FADE,
+    AUDIO_VOLUME,
+    AUDIO_SPEED,
+    CLIP_CROP,
+    TEXT_EDITOR,
+    TEXT_FONT,
+    TEXT_COLOR,
+    TEXT_ADJUST
+}
+
+@Composable
+private fun EditorBottomToolbarHost(
+    context: android.content.Context,
+    timeline: ProgramTimeline,
+    selectedClipIndex: Int?,
+    vmUiState: com.flowcut.app.editor.EditorUiState?,
+    resolvedViewModel: EditorViewModel?,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: PlaybackController,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    filterEffectSheets: FilterEffectSheetState,
+    chromaKeySession: ChromaKeySessionState,
+    animationSession: LayerAnimationSessionState,
+    clipCropSheet: ClipCropSheetState,
+    isLoaderVisible: Boolean,
+    isTextToolbarActive: Boolean,
+    isPipCutoutMenuActive: Boolean,
+    dismissNonFilterSheets: () -> Unit,
+    resolveTextOverlayOrToast: () -> com.flowcut.app.engine.OverlayItem?,
+    handleOpenText: () -> Unit,
+    handleOpenSticker: () -> Unit,
+    handleOpenTrim: () -> Unit,
+    handleOpenSpeed: () -> Unit,
+    handleSplit: () -> Unit,
+    openOverlayPicker: () -> Unit,
+    openReplacePicker: () -> Unit,
+    openLocalAudioPicker: () -> Unit,
+    openExtractVideoPicker: () -> Unit,
+    onSplitClick: (() -> Unit)?,
+    onRotateClip: (() -> Unit)?,
+    onFlipClip: (() -> Unit)?,
+    onDeleteClip: (Int) -> Unit,
+    onDeselectAll: () -> Unit,
+    onPlaybackStateChange: (Boolean) -> Unit,
+    onPlayheadUpdate: (Long) -> Unit,
+    triggerApplyToAllPill: () -> Unit,
+    onSetTextToolbarActive: (Boolean) -> Unit,
+    onSetPipCutoutMenuActive: (Boolean) -> Unit,
+    onSetStickerReplaceMode: (Boolean) -> Unit,
+    onOpenToolSheet: (EditorToolSheet, String?) -> Unit
+) {
+    val activeOverlayForToolbar = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+    val isTextOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.TEXT
+    val isPipActive = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S1_PIP_GROUP ||
+        vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S2_PIP_ITEM
+    val isPipItemSelected = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S2_PIP_ITEM
+    val selectedPipItem = if (isPipItemSelected) activeOverlayForToolbar else null
+    val isPipVideo = selectedPipItem?.type == com.flowcut.app.engine.LayerType.VIDEO
+    val currentPlayheadUs = playbackController.playhead.timeUs
+    val canSplitPip = selectedPipItem != null &&
+        currentPlayheadUs >= (selectedPipItem.startUs + 200_000L) &&
+        currentPlayheadUs <= (selectedPipItem.endUs - 200_000L)
+
+    val isFilterOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.FILTER
+    val isEffectOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.EFFECT
+    val isMosaicOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.MOSAIC
+
+    val isStickerItem = !isMosaicOverlay && (
+        vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S3_STICKER_ITEM ||
+            activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.STICKER
+    )
+    val selectedStickerItem = if (isStickerItem) activeOverlayForToolbar else null
+    val canSplitSticker = selectedStickerItem != null &&
+        currentPlayheadUs >= (selectedStickerItem.startUs + 200_000L) &&
+        currentPlayheadUs <= (selectedStickerItem.endUs - 200_000L)
+
+    val isPipOverlay = activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.IMAGE ||
+        activeOverlayForToolbar?.type == com.flowcut.app.engine.LayerType.VIDEO ||
+        isPipActive
+
+    val isAudioGroupActive = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S5_AUDIO_GROUP
+    val isAudioItemSelected = vmUiState?.focusMode is com.flowcut.app.ui.timeline.TimelineFocusState.S6_AUDIO_ITEM
+    val isAudioActive = isAudioGroupActive || isAudioItemSelected
+    val selectedAudioItem = if (isAudioItemSelected) activeOverlayForToolbar else null
+    val canSplitAudio = selectedAudioItem != null &&
+        currentPlayheadUs >= (selectedAudioItem.startUs + 200_000L) &&
+        currentPlayheadUs <= (selectedAudioItem.endUs - 200_000L)
+
+    val isOverlaySelectedForToolbar = vmUiState?.selectedOverlayId != null || isPipActive || isAudioActive || isStickerItem || isMosaicOverlay
+    val isTextToolbarMode = selectedClipIndex == null && (isTextToolbarActive || (isOverlaySelectedForToolbar && isTextOverlay))
+
+    val pauseIfPlaying: () -> Unit = {
+        if (playbackController.playhead.mode == PlayMode.PLAYING) {
+            playbackController.pause()
+            frameDriver.wake()
+            onPlaybackStateChange(false)
+        }
+    }
+
+    val openOverlayAnimation: (com.flowcut.app.engine.OverlayItem?) -> Unit = { item ->
+        if (item != null) {
+            pauseIfPlaying()
+            dismissNonFilterSheets()
+            filterEffectSheets.dismissAll()
+            animationSession.openForOverlay(item)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        BottomToolbar(
+            isClipSelected = selectedClipIndex != null,
+            isOverlaySelected = isOverlaySelectedForToolbar,
+            isPipOverlaySelected = isPipOverlay,
+            isPipActive = isPipActive,
+            isPipItemSelected = isPipItemSelected,
+            isPipCutoutMenuActive = isPipCutoutMenuActive,
+            isPipVideo = isPipVideo,
+            canSplitPip = canSplitPip,
+            isAudioActive = isAudioActive,
+            isAudioItemSelected = isAudioItemSelected,
+            canSplitAudio = canSplitAudio,
+            isTextOverlaySelected = isTextOverlay,
+            isTextToolbarActive = isTextToolbarActive,
+            hasTextOverlay = resolvedViewModel?.hasTextOverlay() == true,
+            isFilterOverlaySelected = isFilterOverlay,
+            isEffectOverlaySelected = isEffectOverlay,
+            isMosaicSelected = isMosaicOverlay,
+            isStickerSelected = isStickerItem,
+            canSplitSticker = canSplitSticker,
+            onMosaicClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openMosaicFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNew = false,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
             },
-            onDismiss = { overlappingConflictItemIds = null }
+            onAddMosaicClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openMosaicFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNew = true,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
+            },
+            onEditMosaicClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openMosaicEdit(target)
+                }
+            },
+            onAdjustMosaicClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.MOSAIC }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.MOSAIC &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openMosaicAdjust(target)
+                }
+            },
+            onAddStickerClick = {
+                onSetStickerReplaceMode(false)
+                handleOpenSticker()
+            },
+            onStickerAnimationClick = {
+                val item = selectedStickerItem
+                    ?: vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                openOverlayAnimation(item)
+            },
+            onStickerAdjustClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.OVERLAY_ADJUST, null)
+            },
+            onStickerReplaceClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.STICKER_REPLACE, null)
+            },
+            onPipAdjustClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.OVERLAY_ADJUST, null)
+            },
+            onCaptionsClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.AUTO_CAPTIONS, null)
+            },
+            onAddFilterOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openFilterFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNewAtPlayhead = true,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
+            },
+            onEditFilterOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openFilterEdit(target)
+                }
+            },
+            onAdjustFilterOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.FILTER }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.FILTER &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openFilterAdjust(target)
+                }
+            },
+            onAddEffectOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openEffectFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNewAtPlayhead = true,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
+            },
+            onEditEffectOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openEffectEdit(target)
+                }
+            },
+            onAdjustEffectOverlayClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                val target = activeOverlayForToolbar?.takeIf { it.type == com.flowcut.app.engine.LayerType.EFFECT }
+                    ?: resolvedViewModel?.layerItems?.firstOrNull {
+                        it.type == com.flowcut.app.engine.LayerType.EFFECT &&
+                            playbackController.playhead.timeUs in it.startUs..it.endUs
+                    }
+                if (target != null) {
+                    resolvedViewModel?.selectOverlay(target.id)
+                    filterEffectSheets.openEffectAdjust(target)
+                }
+            },
+            onPipCutoutClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.PIP_CUTOUT_MENU, null)
+            },
+            onClosePipCutoutMenu = {
+                onSetPipCutoutMenuActive(false)
+            },
+            onPipChromaKeyClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.PIP_CHROMA_PREP, null)
+                val pipOverlay = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                if (pipOverlay != null) {
+                    chromaKeySession.openForPip(pipOverlay)
+                }
+            },
+            onPipMaskClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.PIP_MASK, null)
+            },
+            onPipCropClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.PIP_CROP, null)
+            },
+            onAddOverlayClick = openOverlayPicker,
+            onAudioClick = {
+                val playheadUs = playbackController.playhead.timeUs
+                val audioAtPlayhead = resolvedViewModel?.layerItems?.firstOrNull {
+                    it.type == com.flowcut.app.engine.LayerType.AUDIO &&
+                        playheadUs in it.startUs..it.endUs
+                }
+                if (audioAtPlayhead != null) {
+                    resolvedViewModel?.selectOverlay(audioAtPlayhead.id)
+                } else {
+                    resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                }
+            },
+            onBackToAudioGroup = {
+                resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+            },
+            onAudioSoundsClick = { onOpenToolSheet(EditorToolSheet.AUDIO_SOUNDS, null) },
+            onAudioLocalClick = openLocalAudioPicker,
+            onAudioEffectsClick = { onOpenToolSheet(EditorToolSheet.AUDIO_EFFECTS, null) },
+            onAudioExtractClick = openExtractVideoPicker,
+            onAudioRecordClick = { onOpenToolSheet(EditorToolSheet.AUDIO_RECORD, null) },
+            onAudioFadeClick = { onOpenToolSheet(EditorToolSheet.AUDIO_FADE, null) },
+            onAudioAnimationClick = {
+                val item = selectedAudioItem
+                    ?: vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                openOverlayAnimation(item)
+            },
+            onDeleteAudioClick = {
+                resolvedViewModel?.deleteSelectedOverlay()
+                previewRenderer.requestRender()
+                frameDriver.wake()
+            },
+            onSplitClick = onSplitClick ?: {
+                if (isTextToolbarMode) {
+                    val textItem = resolveTextOverlayOrToast()
+                    if (textItem != null) {
+                        val playheadUs = playbackController.playhead.timeUs
+                        resolvedViewModel?.splitOverlay(textItem.id, playheadUs)
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    }
+                } else if (vmUiState?.selectedOverlayId != null) {
+                    val playheadUs = playbackController.playhead.timeUs
+                    resolvedViewModel?.splitSelectedOverlayAtPlayhead(playheadUs)
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                } else {
+                    handleSplit()
+                }
+            },
+            onTrimClick = handleOpenTrim,
+            onCropClick = {
+                if (selectedClipIndex != null && selectedClipIndex in 0 until timeline.project.clips.size) {
+                    pauseIfPlaying()
+                    onOpenToolSheet(EditorToolSheet.CLIP_CROP, null)
+                }
+            },
+            onVolumeClick = {
+                if (isAudioItemSelected || (isPipItemSelected && isPipVideo)) {
+                    onOpenToolSheet(EditorToolSheet.AUDIO_VOLUME, null)
+                } else {
+                    onOpenToolSheet(EditorToolSheet.VOLUME, null)
+                }
+            },
+            onSpeedClick = {
+                if (isAudioItemSelected || (isPipItemSelected && isPipVideo)) {
+                    onOpenToolSheet(EditorToolSheet.AUDIO_SPEED, null)
+                } else {
+                    handleOpenSpeed()
+                }
+            },
+            onAdjustClick = {
+                pauseIfPlaying()
+                if (isTextToolbarMode) {
+                    val textItem = resolveTextOverlayOrToast()
+                    if (textItem != null) {
+                        onOpenToolSheet(EditorToolSheet.TEXT_ADJUST, textItem.id)
+                    }
+                } else {
+                    onOpenToolSheet(EditorToolSheet.ADJUST, null)
+                }
+            },
+            onBackgroundClick = {
+                pauseIfPlaying()
+                onOpenToolSheet(EditorToolSheet.BACKGROUND, null)
+            },
+            onChromaKeyClick = {
+                val idx = selectedClipIndex
+                val clip = idx?.let { timeline.project.clips.getOrNull(it) }
+                if (idx != null && clip != null) {
+                    pauseIfPlaying()
+                    dismissNonFilterSheets()
+                    filterEffectSheets.dismissAll()
+                    val currentChroma = resolvedViewModel?.getClipChromaKey(clip.id)
+                        ?: com.flowcut.app.engine.ClipChromaKey.DEFAULT
+                    chromaKeySession.openForMainClip(idx, clip.id, currentChroma)
+                }
+            },
+            onClipAnimationClick = {
+                val idx = selectedClipIndex
+                val clip = idx?.let { timeline.project.clips.getOrNull(it) }
+                if (idx != null && clip != null) {
+                    pauseIfPlaying()
+                    dismissNonFilterSheets()
+                    filterEffectSheets.dismissAll()
+                    val main = snapshotHolder.current.main
+                    val clipStartUs = if (idx in 0 until main.n) msToUs(main.startMs[idx]) else 0L
+                    val clipDurUs = if (idx in 0 until main.n) {
+                        msToUs((main.endMs[idx] - main.startMs[idx]).coerceAtLeast(1L))
+                    } else {
+                        msToUs(clip.durationMs.coerceAtLeast(100L))
+                    }
+                    val currentAnim = resolvedViewModel?.getClipAnimation(clip.id)
+                        ?: com.flowcut.app.engine.ClipAnimation.DEFAULT
+                    animationSession.openForMainClip(idx, clip.id, clipStartUs, clipDurUs, currentAnim)
+                }
+            },
+            onRotateClick = onRotateClip ?: {
+                if (vmUiState?.selectedOverlayId != null) {
+                    resolvedViewModel?.rotateSelectedOverlay(playbackController.playhead.timeUs)
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                } else {
+                    resolvedViewModel?.rotateSelectedClip()
+                    if (USE_NEW_CORE) {
+                        resolvedViewModel?.let { vm ->
+                            snapshotHolder.current = vm.getSnapshot()
+                        }
+                    }
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                    triggerApplyToAllPill()
+                }
+            },
+            onFlipClick = onFlipClip ?: {
+                if (vmUiState?.selectedOverlayId != null) {
+                    resolvedViewModel?.flipSelectedOverlay()
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                } else {
+                    resolvedViewModel?.flipSelectedClip()
+                    if (USE_NEW_CORE) {
+                        resolvedViewModel?.let { vm ->
+                            snapshotHolder.current = vm.getSnapshot()
+                        }
+                    }
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                    triggerApplyToAllPill()
+                }
+            },
+            onOpacityClick = {
+                pauseIfPlaying()
+                if (isTextToolbarMode) {
+                    val textItem = resolveTextOverlayOrToast()
+                    if (textItem != null) {
+                        onOpenToolSheet(EditorToolSheet.TEXT_ADJUST, textItem.id)
+                    }
+                } else {
+                    onOpenToolSheet(EditorToolSheet.OPACITY, null)
+                }
+            },
+            onCopyClick = {
+                if (isTextToolbarMode) {
+                    val textItem = resolveTextOverlayOrToast()
+                    if (textItem != null) {
+                        resolvedViewModel?.copySelectedOverlay()
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    }
+                } else if (vmUiState?.selectedOverlayId != null) {
+                    resolvedViewModel?.copySelectedOverlay()
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                } else if (selectedClipIndex != null) {
+                    val result = resolvedViewModel?.duplicateClip(selectedClipIndex)
+                    if (result != null) {
+                        if (USE_NEW_CORE) {
+                            snapshotHolder.current = result.newSnapshot
+                        }
+                        playbackController.seekTo(msToUs(result.newStartMs))
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    }
+                }
+            },
+            onReplaceClick = {
+                if (selectedClipIndex != null) {
+                    openReplacePicker()
+                }
+            },
+            onFreezeClick = {
+                if (selectedClipIndex != null) {
+                    val playheadUs = playbackController.playhead.timeUs
+                    val result = resolvedViewModel?.freezeSelectedClip(playheadUs)
+                    if (result != null) {
+                        if (USE_NEW_CORE) {
+                            snapshotHolder.current = result.newSnapshot
+                        }
+                        playbackController.seekTo(msToUs(result.freezeStartMs))
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    }
+                }
+            },
+            onDeleteClipClick = if (isTextToolbarMode) {
+                {
+                    val textItem = resolveTextOverlayOrToast()
+                    if (textItem != null) {
+                        resolvedViewModel?.removeLayerItem(textItem.id)
+                        previewRenderer.requestRender()
+                        frameDriver.wake()
+                    }
+                }
+            } else if (vmUiState?.selectedOverlayId != null) {
+                {
+                    resolvedViewModel?.deleteSelectedOverlay()
+                    previewRenderer.requestRender()
+                    frameDriver.wake()
+                }
+            } else selectedClipIndex?.let { k ->
+                {
+                    onDeleteClip(k)
+                    if (USE_NEW_CORE) {
+                        resolvedViewModel?.let { vm ->
+                            val newSnap = vm.getSnapshot()
+                            snapshotHolder.current = newSnap
+                            val maxUs = msToUs(newSnap.totalMs).coerceAtLeast(0L)
+                            val clampedUs = playbackController.playhead.timeUs.coerceIn(0L, maxUs)
+                            if (clampedUs != playbackController.playhead.timeUs) {
+                                playbackController.seekTo(clampedUs)
+                                onPlayheadUpdate(usToMs(clampedUs))
+                            }
+                            previewRenderer.requestAccurateSeek()
+                            previewRenderer.requestRender()
+                            frameDriver.wake()
+                        }
+                    }
+                }
+            },
+            onClearSelection = {
+                onSetTextToolbarActive(false)
+                resolvedViewModel?.setFocusMode(TimelineFocusState.S0_NONE)
+                onDeselectAll()
+            },
+            onLockedItemClick = {
+                Toast.makeText(context, "Coming soon", Toast.LENGTH_SHORT).show()
+            },
+            onTextClick = {
+                val hasText = resolvedViewModel?.hasTextOverlay() == true
+                if (!hasText) {
+                    handleOpenText()
+                } else {
+                    onSetTextToolbarActive(true)
+                }
+            },
+            onAddTextClick = handleOpenText,
+            onStickerClick = handleOpenSticker,
+            onImageClick = openOverlayPicker,
+            onOverlayClick = openOverlayPicker,
+            onEditTextOverlayClick = {
+                val textItem = resolveTextOverlayOrToast()
+                if (textItem != null) {
+                    pauseIfPlaying()
+                    onOpenToolSheet(EditorToolSheet.TEXT_EDITOR, textItem.id)
+                }
+            },
+            onFontClick = {
+                val textItem = resolveTextOverlayOrToast()
+                if (textItem != null) {
+                    pauseIfPlaying()
+                    onOpenToolSheet(EditorToolSheet.TEXT_FONT, textItem.id)
+                }
+            },
+            onColorClick = {
+                val textItem = resolveTextOverlayOrToast()
+                if (textItem != null) {
+                    pauseIfPlaying()
+                    onOpenToolSheet(EditorToolSheet.TEXT_COLOR, textItem.id)
+                }
+            },
+            onAnimationClick = {
+                val targetItem = when {
+                    isPipItemSelected -> selectedPipItem
+                    isTextToolbarMode -> resolveTextOverlayOrToast()
+                    else -> vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                }
+                openOverlayAnimation(targetItem)
+            },
+            onFilterEffectAnimationClick = {
+                val targetItem = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                openOverlayAnimation(targetItem)
+            },
+            onMosaicAnimationClick = {
+                val targetItem = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+                openOverlayAnimation(targetItem)
+            },
+            onFilterClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openFilterFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNewAtPlayhead = false,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
+            },
+            onEffectClick = {
+                pauseIfPlaying()
+                dismissNonFilterSheets()
+                openEffectFromToolbar(
+                    state = filterEffectSheets,
+                    resolvedViewModel = resolvedViewModel,
+                    selectedOverlayId = vmUiState?.selectedOverlayId,
+                    playheadUs = playbackController.playhead.timeUs,
+                    forceNewAtPlayhead = false,
+                    onCapReached = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                )
+            }
         )
+        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+    }
+}
 
-        // -----------------------------------------------------------------------------------------
-        // Audio BottomSheets (Phase C: 4-Row Audio System)
-        // -----------------------------------------------------------------------------------------
-        val currentAudioItem = vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+@Composable
+private fun EditorEngineSideEffects(
+    coreProject: com.flowcut.app.core.model.Project,
+    isPlaying: Boolean,
+    currentMs: Long,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: PlaybackController,
+    audioEngine: com.flowcut.app.audio.AudioEngine,
+    audioContributor: com.flowcut.app.audio.ClipAudioContributor,
+    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer,
+    previewLoadingCoordinator: com.flowcut.app.engine.PreviewLoadingCoordinator,
+    displayedMs: androidx.compose.runtime.MutableLongState,
+    coroutineScope: kotlinx.coroutines.CoroutineScope,
+    onPlaybackStateChangeState: androidx.compose.runtime.State<(Boolean) -> Unit>,
+    onPlayheadUpdateState: androidx.compose.runtime.State<(Long) -> Unit>
+) {
+    LaunchedEffect(coreProject) {
+        com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.SEEK_ENTER, reason = "coreProject_edit")
+        snapshotHolder.current = TimelineSnapshot(System.nanoTime(), coreProject)
+        previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
+        frameDriver.wake()
+    }
 
-        if (isAudioSoundsSheetVisible) {
-            AudioSoundsSheet(
-                context = context,
-                onAddSound = { path, title ->
-                    val vm = resolvedViewModel ?: return@AudioSoundsSheet
-                    val playheadUs = playbackController.playhead.timeUs
-                    val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
-                    val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
-                    val durUs = minOf(5_000_000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    val createdAudio = vm.addAudioOverlay(
-                        mediaPath = path,
-                        title = title,
-                        startUs = playheadUs,
-                        durationUs = durUs,
-                        audioSubType = 0
-                    )
-                    if (createdAudio != null) {
-                        vm.selectOverlay(createdAudio.id)
-                    } else {
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                    }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAudioSoundsSheetVisible = false
-                },
-                onDismiss = { isAudioSoundsSheetVisible = false }
-            )
+    EditorLifecycleEffect(
+        playbackController = playbackController,
+        audioEngine = audioEngine,
+        frameDriver = frameDriver,
+        previewRenderer = previewRenderer,
+        previewLoadingCoordinator = previewLoadingCoordinator,
+        snapshotHolder = snapshotHolder,
+        displayedMs = displayedMs,
+        vmPlayheadMs = currentMs,
+        coroutineScope = coroutineScope,
+        onPlaybackStateChangeState = onPlaybackStateChangeState,
+        onPlayheadUpdateState = onPlayheadUpdateState
+    )
+
+    DisposableEffect(frameDriver, previewRenderer, audioEngine, audioContributor, playbackController) {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        audioEngine.onAudioFocusLost = {
+            val pauseAction = {
+                if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                    playbackController.pause()
+                    onPlaybackStateChangeState.value.invoke(false)
+                }
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                pauseAction()
+            } else {
+                mainHandler.post(pauseAction)
+            }
         }
-
-        if (isAudioEffectsSheetVisible) {
-            AudioEffectsSheet(
-                context = context,
-                onAddEffect = { path, title, durSec ->
-                    val vm = resolvedViewModel ?: return@AudioEffectsSheet
-                    val playheadUs = playbackController.playhead.timeUs
-                    val durUs = (durSec * 1_000_000L).toLong().coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
-                    val createdAudio = vm.addAudioOverlay(
-                        mediaPath = path,
-                        title = title,
-                        startUs = playheadUs,
-                        durationUs = durUs,
-                        audioSubType = 0
-                    )
-                    if (createdAudio != null) {
-                        vm.selectOverlay(createdAudio.id)
-                    } else {
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                    }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAudioEffectsSheetVisible = false
-                },
-                onDismiss = { isAudioEffectsSheetVisible = false }
-            )
+        previewRenderer.startPrefetch(coroutineScope)
+        onDispose {
+            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
+            audioEngine.onAudioFocusLost = null
+            frameDriver.stop()
+            previewRenderer.release()
+            audioEngine.release()
+            audioContributor.release()
         }
+    }
 
-        if (isAudioRecordSheetVisible) {
-            AudioVoiceRecordSheet(
-                context = context,
-                onAddRecording = { path, durUs ->
-                    val vm = resolvedViewModel ?: return@AudioVoiceRecordSheet
-                    val playheadUs = playbackController.playhead.timeUs
-                    val createdAudio = vm.addAudioOverlay(
-                        mediaPath = path,
-                        title = "Voiceover",
-                        startUs = playheadUs,
-                        durationUs = durUs,
-                        audioSubType = 1
-                    )
-                    if (createdAudio != null) {
-                        vm.selectOverlay(createdAudio.id)
-                    } else {
-                        vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                    }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
-                    isAudioRecordSheetVisible = false
-                },
-                onDismiss = { isAudioRecordSheetVisible = false }
-            )
+    LaunchedEffect(previewRenderer) {
+        if (snapshotHolder.current.project.clips.isNotEmpty() && !previewRenderer.isFirstFrameLatched) {
+            com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(true)
+            try {
+                var waitedMs = 0L
+                while (snapshotHolder.current.project.clips.isNotEmpty() &&
+                    !previewRenderer.isFirstFrameLatched &&
+                    waitedMs < 1200L
+                ) {
+                    delay(50L)
+                    waitedMs += 50L
+                }
+            } finally {
+                val modeNow = playbackController.playhead.mode
+                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
+                    previewRenderer.trimPreviewMode != PlayMode.PAUSED
+                if (modeNow == PlayMode.PAUSED && !trimInteractiveActive) {
+                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
+                }
+            }
         }
+    }
 
-        AudioAdjustmentSheetsHost(
-            isFadeVisible = isAudioFadeSheetVisible,
-            isVolumeVisible = isAudioVolumeSheetVisible,
-            isSpeedVisible = isAudioSpeedSheetVisible,
-            currentAudioItem = currentAudioItem,
+    LaunchedEffect(isPlaying) {
+        if (isPlaying) {
+            if (playbackController.playhead.mode != PlayMode.PLAYING) {
+                playbackController.play()
+                frameDriver.wake()
+            }
+        } else {
+            if (playbackController.playhead.mode == PlayMode.PLAYING) {
+                playbackController.pause()
+                frameDriver.wake()
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorTransportAndTimelineSection(
+    context: android.content.Context,
+    timeline: ProgramTimeline,
+    currentMs: Long,
+    selectedClipIndex: Int?,
+    selectedJunctionIndex: Int?,
+    vmUiState: com.flowcut.app.editor.EditorUiState?,
+    resolvedViewModel: EditorViewModel?,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: PlaybackController,
+    zoomState: TimelineZoomState,
+    frameTick: androidx.compose.runtime.MutableLongState,
+    displayedMs: androidx.compose.runtime.MutableLongState,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    previewLoadingCoordinator: com.flowcut.app.engine.PreviewLoadingCoordinator,
+    localLoadingManager: com.flowcut.app.editor.LoadingStateManager,
+    density: Float,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    isPlaying: Boolean,
+    isLoaderVisible: Boolean,
+    isTimelineScrolling: Boolean,
+    isMainTrackMuted: Boolean,
+    customCoverBitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    editorImeInsets: WindowInsets,
+    localDensityForSheets: androidx.compose.ui.unit.Density,
+    hapticFeedback: androidx.compose.ui.hapticfeedback.HapticFeedback,
+    onUndoClick: () -> Unit,
+    onRedoClick: () -> Unit,
+    onPlayPauseClick: () -> Unit,
+    onPlaybackStateChange: (Boolean) -> Unit,
+    onSeekScrub: (Long) -> Unit,
+    onSelectClip: (Int) -> Unit,
+    onDeleteClip: (Int) -> Unit,
+    onSelectJunction: (Int) -> Unit,
+    onDeselectAll: () -> Unit,
+    onApplyTransition: (TransitionType) -> Unit,
+    onAddClipsClick: () -> Unit,
+    onCommitTrim: (Int, Long, Long, Long) -> Unit,
+    onSetPlayPauseBounds: (androidx.compose.ui.geometry.Rect) -> Unit,
+    onPositionTimeline: (androidx.compose.ui.geometry.Rect) -> Unit,
+    onScrollingStateChanged: (Boolean) -> Unit,
+    onOpenCoverDialog: () -> Unit,
+    onSetOverlappingConflictItemIds: (List<String>?) -> Unit,
+    onLongPressClip: (Int) -> Unit
+) {
+    val currentFocus = vmUiState?.focusMode ?: TimelineFocusState.S0_NONE
+    val selection = remember(selectedClipIndex, selectedJunctionIndex, vmUiState?.selectedOverlayId) {
+        selectedClipIndex?.let { TimelineSelection.ClipSelected(it) }
+            ?: selectedJunctionIndex?.let { TimelineSelection.JunctionSelected(it) }
+            ?: vmUiState?.selectedOverlayId?.let { TimelineSelection.OverlaySelected(it) }
+            ?: TimelineSelection.None
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                if (editorImeInsets.getBottom(localDensityForSheets) <= 0) {
+                    val bounds = coords.boundsInRoot()
+                    EditorSheetMetricsHost.updateControlBar(
+                        bottomPx = bounds.bottom,
+                        topPx = bounds.top
+                    )
+                }
+            }
+    ) {
+        TransportControlsRow(
+            vmUiState = vmUiState,
+            resolvedViewModel = resolvedViewModel,
+            selection = selection,
+            currentFocus = currentFocus,
+            frameTick = frameTick,
+            displayedMs = displayedMs,
+            playbackController = playbackController,
+            previewRenderer = previewRenderer,
+            frameDriver = frameDriver,
+            density = density,
+            canUndo = canUndo,
+            canRedo = canRedo,
+            onUndoClick = onUndoClick,
+            onRedoClick = onRedoClick,
+            timelineTotalMs = timeline.total,
+            isPlaying = isPlaying,
+            onPlayPauseClick = onPlayPauseClick,
+            onPlaybackStateChange = onPlaybackStateChange,
+            onSeekScrub = onSeekScrub,
+            snapshotHolder = snapshotHolder,
+            previewLoadingCoordinator = previewLoadingCoordinator,
+            localLoadingManager = localLoadingManager,
+            isTimelineScrolling = isTimelineScrolling,
+            onSetPlayPauseBounds = onSetPlayPauseBounds
+        )
+        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+    }
+
+    Spacer(modifier = Modifier.height(3.dp))
+
+    if (USE_NEW_CORE) {
+        EditorTimelineCanvasHost(
+            snapshotHolder = snapshotHolder,
+            playbackController = playbackController,
+            zoomState = zoomState,
+            frameTick = frameTick,
+            selection = selection,
+            currentFocus = currentFocus,
+            layerItems = resolvedViewModel?.layerItems ?: emptyList(),
+            isLoaderActive = isLoaderVisible,
+            customCoverBitmap = customCoverBitmap,
+            selectedClipIndex = selectedClipIndex,
+            timelineTransitions = timeline.project.transitions,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             frameDriver = frameDriver,
-            onDismissFade = { isAudioFadeSheetVisible = false },
-            onDismissVolume = { isAudioVolumeSheetVisible = false },
-            onDismissSpeed = { isAudioSpeedSheetVisible = false }
+            isMainTrackMuted = isMainTrackMuted,
+            onPositionTimeline = onPositionTimeline,
+            onScrollingStateChanged = onScrollingStateChanged,
+            onThumbnailGeneratingChanged = {},
+            onWaveformGeneratingChanged = {},
+            onSelectClip = onSelectClip,
+            onSelectJunction = onSelectJunction,
+            onDeselectAll = onDeselectAll,
+            onApplyTransition = onApplyTransition,
+            onAddClipsClick = onAddClipsClick,
+            onCommitTrim = onCommitTrim,
+            onOpenCoverDialog = onOpenCoverDialog,
+            onSetOverlappingConflictItemIds = onSetOverlappingConflictItemIds,
+            onLongPressClip = onLongPressClip
+        )
+    } else {
+        TimelineBlock(
+            timeline = timeline,
+            currentMs = currentMs,
+            selectedClipIndex = selectedClipIndex,
+            selectedJunctionIndex = selectedJunctionIndex,
+            onSelectClip = onSelectClip,
+            onDeleteClip = onDeleteClip,
+            onSelectJunction = onSelectJunction,
+            onOpenDurationSheet = {
+                selectedJunctionIndex?.let { j ->
+                    val currentT = timeline.project.transitions.getOrNull(j)
+                    if (currentT != null && currentT.type != TransitionType.NONE) {
+                        onApplyTransition(currentT.type)
+                    }
+                }
+            },
+            onDeselectAll = onDeselectAll,
+            onScrub = onSeekScrub,
+            onAddClipsClick = onAddClipsClick,
+            onAudioTrackClick = {
+                Toast.makeText(context, "Coming soon", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+}
+
+@Composable
+private fun EditorPrimarySheetsHost(
+    selectedClipIndex: Int?,
+    selectedJunctionIndex: Int?,
+    selectedOverlayId: String?,
+    activeRatioMode: AspectRatioMode,
+    currentProject: com.flowcut.app.model.Project,
+    timeline: ProgramTimeline,
+    exportSheetVisible: Boolean,
+    isTrimSheetVisible: Boolean,
+    trimTargetClipIndex: Int,
+    isVolumeSheetVisible: Boolean,
+    isSpeedSheetVisible: Boolean,
+    isAdjustSheetVisible: Boolean,
+    isBackgroundSheetVisible: Boolean,
+    isOpacitySheetVisible: Boolean,
+    isAspectRatioSheetVisible: Boolean,
+    isTextSheetVisible: Boolean,
+    editingTextOverlayId: String?,
+    isNewTextOverlay: Boolean,
+    isStickerSheetVisible: Boolean,
+    isStickerReplaceMode: Boolean,
+    isTextColorSheetVisible: Boolean,
+    isTextFontSheetVisible: Boolean,
+    isTextAdjustSheetVisible: Boolean,
+    activeTextOverlayId: String?,
+    customFontPaths: List<String>,
+    clipCropSheet: ClipCropSheetState,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: PlaybackController,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    resolvedViewModel: EditorViewModel?,
+    coroutineScope: kotlinx.coroutines.CoroutineScope,
+    fontPickerLauncher: androidx.activity.compose.ManagedActivityResultLauncher<Array<String>, android.net.Uri?>,
+    onStartExport: () -> Unit,
+    onCloseExportSheet: () -> Unit,
+    onDeselectAll: () -> Unit,
+    onCommitTrim: (Int, Long, Long, Long) -> Unit,
+    onPlayheadUpdate: (Long) -> Unit,
+    triggerApplyToAllPill: () -> Unit,
+    onDismissTrim: () -> Unit,
+    onDismissVolume: () -> Unit,
+    onDismissSpeed: () -> Unit,
+    onDismissAdjust: () -> Unit,
+    onDismissBackground: () -> Unit,
+    onDismissOpacity: () -> Unit,
+    onDismissAspectRatio: () -> Unit,
+    onCloseTextEditor: () -> Unit,
+    onCloseStickerPicker: () -> Unit,
+    onCloseTextColor: () -> Unit,
+    onCloseTextFont: () -> Unit,
+    onCloseTextAdjust: () -> Unit
+) {
+    TransitionSheetHost(
+        selectedJunctionIndex = selectedJunctionIndex,
+        resolvedViewModel = resolvedViewModel,
+        snapshotHolder = snapshotHolder,
+        playbackController = playbackController,
+        frameDriver = frameDriver,
+        previewRenderer = previewRenderer,
+        coroutineScope = coroutineScope,
+        onDeselectAll = onDeselectAll
+    )
+
+    ExportConfigSheetHost(
+        exportSheetVisible = exportSheetVisible,
+        resolvedViewModel = resolvedViewModel,
+        timelineTotal = timeline.total,
+        onStartExport = onStartExport,
+        onCloseExportSheet = onCloseExportSheet
+    )
+
+    ClipActionSheetsHost(
+        isTrimSheetVisible = isTrimSheetVisible,
+        trimTargetClipIndex = trimTargetClipIndex,
+        isVolumeSheetVisible = isVolumeSheetVisible,
+        isSpeedSheetVisible = isSpeedSheetVisible,
+        isAdjustSheetVisible = isAdjustSheetVisible,
+        isBackgroundSheetVisible = isBackgroundSheetVisible,
+        isOpacitySheetVisible = isOpacitySheetVisible,
+        selectedClipIndex = selectedClipIndex,
+        currentProject = currentProject,
+        snapshotHolder = snapshotHolder,
+        playbackController = playbackController,
+        previewRenderer = previewRenderer,
+        frameDriver = frameDriver,
+        resolvedViewModel = resolvedViewModel,
+        onCommitTrim = onCommitTrim,
+        onPlayheadUpdate = onPlayheadUpdate,
+        triggerApplyToAllPill = triggerApplyToAllPill,
+        onDismissTrim = onDismissTrim,
+        onDismissVolume = onDismissVolume,
+        onDismissSpeed = onDismissSpeed,
+        onDismissAdjust = onDismissAdjust,
+        onDismissBackground = onDismissBackground,
+        onDismissOpacity = onDismissOpacity
+    )
+
+    OverlayOpacitySheetHost(
+        isOpacitySheetVisible = isOpacitySheetVisible,
+        selectedClipIndex = selectedClipIndex,
+        selectedOverlayId = selectedOverlayId,
+        playheadUs = playbackController.playhead.timeUs,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onDismiss = onDismissOpacity
+    )
+
+    AspectRatioSheetHost(
+        isVisible = isAspectRatioSheetVisible,
+        activeRatioMode = activeRatioMode,
+        timeline = timeline,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onDismiss = onDismissAspectRatio
+    )
+
+    ClipCropSheetHost(
+        state = clipCropSheet,
+        selectedClipIndex = selectedClipIndex,
+        timeline = timeline,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        snapshotHolder = snapshotHolder,
+        useNewCore = USE_NEW_CORE,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onCropCommitted = { triggerApplyToAllPill() }
+    )
+
+    TextAndStickerSheetsHost(
+        isTextSheetVisible = isTextSheetVisible,
+        editingTextOverlayId = editingTextOverlayId,
+        isNewTextOverlay = isNewTextOverlay,
+        isStickerSheetVisible = isStickerSheetVisible,
+        isStickerReplaceMode = isStickerReplaceMode,
+        isTextColorSheetVisible = isTextColorSheetVisible,
+        isTextFontSheetVisible = isTextFontSheetVisible,
+        isTextAdjustSheetVisible = isTextAdjustSheetVisible,
+        activeTextOverlayId = activeTextOverlayId,
+        customFontPaths = customFontPaths,
+        playheadUs = playbackController.playhead.timeUs,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onCloseTextEditor = onCloseTextEditor,
+        onCloseStickerPicker = onCloseStickerPicker,
+        onCloseTextColor = onCloseTextColor,
+        onCloseTextFont = onCloseTextFont,
+        onPickCustomFont = {
+            fontPickerLauncher.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "*/*"))
+        },
+        onCloseTextAdjust = onCloseTextAdjust
+    )
+}
+
+@Composable
+private fun EditorAuxSheetsHost(
+    context: android.content.Context,
+    isPlaying: Boolean,
+    isOverlayAdjustSheetVisible: Boolean,
+    isAutoCaptionsSheetVisible: Boolean,
+    isPipMaskSheetVisible: Boolean,
+    isPipCropSheetVisible: Boolean,
+    isPipCutoutSheetVisible: Boolean,
+    isAudioSoundsSheetVisible: Boolean,
+    isAudioEffectsSheetVisible: Boolean,
+    isAudioRecordSheetVisible: Boolean,
+    isAudioFadeSheetVisible: Boolean,
+    isAudioVolumeSheetVisible: Boolean,
+    isAudioSpeedSheetVisible: Boolean,
+    showCoverDialog: Boolean,
+    overlappingConflictItemIds: List<String>?,
+    selectedOverlayId: String?,
+    clips: List<com.flowcut.app.model.Clip>,
+    filterEffectSheets: FilterEffectSheetState,
+    chromaKeySession: ChromaKeySessionState,
+    animationSession: LayerAnimationSessionState,
+    clipReorderSheet: ClipReorderSheetState,
+    resolvedViewModel: EditorViewModel?,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    playbackController: PlaybackController,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    galleryCoverPicker: androidx.activity.compose.ManagedActivityResultLauncher<androidx.activity.result.PickVisualMediaRequest, android.net.Uri?>,
+    onPlaybackStateChange: (Boolean) -> Unit,
+    onPlayheadUpdate: (Long) -> Unit,
+    onSeekScrub: (Long) -> Unit,
+    onSelectClip: (Int) -> Unit,
+    onDismissOverlayAdjust: () -> Unit,
+    onDismissAutoCaptions: () -> Unit,
+    onDismissPipMask: () -> Unit,
+    onDismissPipCrop: () -> Unit,
+    onDismissPipCutout: () -> Unit,
+    onDismissConflictDialog: () -> Unit,
+    onDismissAudioSounds: () -> Unit,
+    onDismissAudioEffects: () -> Unit,
+    onDismissAudioRecord: () -> Unit,
+    onDismissAudioFade: () -> Unit,
+    onDismissAudioVolume: () -> Unit,
+    onDismissAudioSpeed: () -> Unit,
+    onDismissCoverDialog: () -> Unit
+) {
+    // Phase 8 Sheets: Overlay Adjust (Opacity/Brightness/Contrast/Saturation) & Auto-Captions
+    Phase8SheetsHost(
+        isOverlayAdjustVisible = isOverlayAdjustSheetVisible,
+        isAutoCaptionsVisible = isAutoCaptionsSheetVisible,
+        selectedOverlayId = selectedOverlayId,
+        playheadUs = playbackController.playhead.timeUs,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onDismissOverlayAdjust = onDismissOverlayAdjust,
+        onDismissAutoCaptions = onDismissAutoCaptions
+    )
+
+    // Filter, Effect, and Mosaic Picker + Intensity Adjustment BottomSheets
+    FilterAndEffectSheetsHost(
+        state = filterEffectSheets,
+        playheadUs = playbackController.playhead.timeUs,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() }
+    )
+
+    // PIP Advanced GPU Tools BottomSheets (Mask, Crop, Cutout)
+    PipAdvancedSheetsHost(
+        isMaskVisible = isPipMaskSheetVisible,
+        isCropVisible = isPipCropSheetVisible,
+        isCutoutVisible = isPipCutoutSheetVisible,
+        selectedOverlayId = selectedOverlayId,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onDismissMask = onDismissPipMask,
+        onDismissCrop = onDismissPipCrop,
+        onDismissCutout = onDismissPipCutout
+    )
+
+    // Unified Chroma Key BottomSheet (shared identically by Main Clip & PIP layers)
+    ChromaKeySheetHost(
+        state = chromaKeySession,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() }
+    )
+
+    // Unified Animation BottomSheet (Main Video, Text/Pin, Sticker, PIP, Mosaic, Filter/Effect, Music/Audio)
+    LayerAnimationSheetHost(
+        state = animationSession,
+        isPlaying = isPlaying,
+        playbackController = playbackController,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onPlaybackStateChange = onPlaybackStateChange,
+        onPlayheadUpdate = onPlayheadUpdate
+    )
+
+    // Main Clip Reorder BottomSheet (long-press drag & drop)
+    ClipReorderSheetHost(
+        state = clipReorderSheet,
+        clips = clips,
+        resolvedViewModel = resolvedViewModel,
+        snapshotHolder = snapshotHolder,
+        playbackController = playbackController,
+        previewRenderer = previewRenderer,
+        onWakeFrameDriver = { frameDriver.wake() },
+        onSeek = onSeekScrub,
+        onSelectClip = onSelectClip
+    )
+
+    // Overlapping Layer Conflict Picker Dialog
+    OverlappingLayerConflictDialog(
+        conflictItemIds = overlappingConflictItemIds,
+        allLayers = resolvedViewModel?.layerItems ?: emptyList(),
+        selectedOverlayId = selectedOverlayId,
+        onSelectOverlay = { id ->
+            resolvedViewModel?.selectOverlay(id)
+            onDismissConflictDialog()
+        },
+        onDismiss = onDismissConflictDialog
+    )
+
+    // Audio BottomSheets (Phase C: 4-Row Audio System)
+    val currentAudioItem = selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
+
+    AudioCreationSheetsHost(
+        context = context,
+        isSoundsVisible = isAudioSoundsSheetVisible,
+        isEffectsVisible = isAudioEffectsSheetVisible,
+        isRecordVisible = isAudioRecordSheetVisible,
+        playbackController = playbackController,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        frameDriver = frameDriver,
+        onDismissSounds = onDismissAudioSounds,
+        onDismissEffects = onDismissAudioEffects,
+        onDismissRecord = onDismissAudioRecord
+    )
+
+    AudioAdjustmentSheetsHost(
+        isFadeVisible = isAudioFadeSheetVisible,
+        isVolumeVisible = isAudioVolumeSheetVisible,
+        isSpeedVisible = isAudioSpeedSheetVisible,
+        currentAudioItem = currentAudioItem,
+        resolvedViewModel = resolvedViewModel,
+        previewRenderer = previewRenderer,
+        frameDriver = frameDriver,
+        onDismissFade = onDismissAudioFade,
+        onDismissVolume = onDismissAudioVolume,
+        onDismissSpeed = onDismissAudioSpeed
+    )
+
+    if (showCoverDialog) {
+        CoverSelectionDialogHost(
+            context = context,
+            playbackController = playbackController,
+            resolvedViewModel = resolvedViewModel,
+            galleryCoverPicker = galleryCoverPicker,
+            onDismiss = onDismissCoverDialog
+        )
+    }
+}
+
+@Composable
+private fun EditorPreviewSection(
+    hasClips: Boolean,
+    selectedTransitionName: String?,
+    onAddClipsClick: () -> Unit,
+    glSurfaceView: android.view.View?,
+    targetCanvasAspect: Float,
+    currentRatioLabel: String,
+    openAspectRatioSheet: () -> Unit,
+    clips: List<com.flowcut.app.model.Clip>,
+    currentLoadingMessage: String,
+    isLoaderVisible: Boolean,
+    selectedClipIndex: Int?,
+    vmUiState: com.flowcut.app.editor.EditorUiState?,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: PreviewRenderer,
+    playbackController: PlaybackController,
+    frameDriver: FrameDriver,
+    snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
+    frameTick: androidx.compose.runtime.MutableLongState,
+    density: Float,
+    clipCropSheet: ClipCropSheetState,
+    chromaKeySession: ChromaKeySessionState,
+    showApplyToAll: Boolean,
+    isAppliedToAll: Boolean,
+    accentColor: Color,
+    triggerApplyToAllPill: () -> Unit,
+    onToggleApplyToAll: () -> Unit,
+    isTextToolbarActive: Boolean,
+    onDeselectPreviewOverlay: () -> Unit,
+    onDeleteOverlayFromPreview: () -> Unit,
+    onEditTextOverlayFromPreview: (String) -> Unit,
+    onDuplicateOverlayFromPreview: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier.background(Color(0xFF0E0F13))
+    ) {
+        PreviewBox(
+            hasClips = hasClips,
+            selectedTransitionName = selectedTransitionName,
+            onAddVideoClick = onAddClipsClick,
+            glSurfaceView = glSurfaceView,
+            targetCanvasAspect = targetCanvasAspect,
+            aspectRatioLabel = currentRatioLabel,
+            onRatioClick = openAspectRatioSheet,
+            modifier = Modifier.fillMaxSize()
         )
 
-        if (showCoverDialog) {
-            CoverSelectionDialogHost(
-                context = context,
-                playbackController = playbackController,
-                resolvedViewModel = resolvedViewModel,
-                galleryCoverPicker = galleryCoverPicker,
-                onDismiss = { showCoverDialog = false }
+        // Instant thumbnail placeholder ONLY on initial cold launch before first GL frame ever latches
+        FirstClipThumbnailOverlay(
+            isFirstFrameLatched = previewRenderer.hasEverLatchedPreviewFrame || previewRenderer.isFirstFrameLatched,
+            clips = clips,
+            targetCanvasAspect = targetCanvasAspect
+        )
+
+        // Android Default Native Loader (CircularProgressIndicator + "Processing...")
+        FlowCutLoadingIndicator(
+            modifier = Modifier.align(Alignment.Center),
+            message = currentLoadingMessage,
+            isVisible = isLoaderVisible
+        )
+
+        val activeOverlayId = vmUiState?.selectedOverlayId
+        val activeOverlay = if (activeOverlayId != null) resolvedViewModel?.getOverlayItem(activeOverlayId) else null
+        val activeOverlayState = rememberUpdatedState(activeOverlay)
+        val animEvaluator = remember { com.flowcut.app.engine.AnimatedTransformEvaluator() }
+        val isSelectedOverlayActiveAtPlayhead by remember(activeOverlayId) {
+            derivedStateOf {
+                val ov = activeOverlayState.value
+                if (ov == null) {
+                    false
+                } else {
+                    @Suppress("UNUSED_VARIABLE")
+                    val tick = frameTick.longValue
+                    val playheadUs = playbackController.playhead.timeUs
+                    com.flowcut.app.editor.isOverlayActiveAtTime(ov.startUs, ov.endUs, playheadUs)
+                }
+            }
+        }
+
+        // On-Preview Tap Detector to select any PIP/Text/Sticker quad or deselect Text/Overlay when tapping empty Preview space
+        val isSpatialOverlayBoxActive = !clipCropSheet.isVisible &&
+            !chromaKeySession.isVisible &&
+            selectedClipIndex == null &&
+            isSelectedOverlayActiveAtPlayhead &&
+            activeOverlay != null &&
+            activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
+            activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
+            activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
+            activeOverlayId != null
+
+        if (hasClips && selectedClipIndex == null && !isSpatialOverlayBoxActive && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+            val currentTapAspectState by rememberUpdatedState(targetCanvasAspect)
+            val currentTapVmState by rememberUpdatedState(resolvedViewModel)
+            val currentSelectedOverlayIdState by rememberUpdatedState(vmUiState?.selectedOverlayId)
+            val currentTextToolbarActiveState by rememberUpdatedState(isTextToolbarActive)
+            val currentOnDeselectPreviewOverlay by rememberUpdatedState(onDeselectPreviewOverlay)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { tapOffset ->
+                            val playheadUs = playbackController.playhead.timeUs
+                            val curVm = currentTapVmState
+                            val hit = hitTestPreviewOverlays(
+                                tapPos = tapOffset,
+                                outerW = size.width.toFloat(),
+                                outerH = size.height.toFloat(),
+                                overlayItems = curVm?.layerItems ?: emptyList(),
+                                playheadUs = playheadUs,
+                                canvasAspect = currentTapAspectState,
+                                density = density,
+                                bakedAspectProvider = { ov ->
+                                    previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                                        ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
+                                }
+                            )
+                            if (hit != null) {
+                                val newFocus = when (hit.type) {
+                                    com.flowcut.app.engine.LayerType.IMAGE, com.flowcut.app.engine.LayerType.VIDEO ->
+                                        TimelineFocusState.S2_PIP_ITEM(hit.id)
+                                    com.flowcut.app.engine.LayerType.STICKER, com.flowcut.app.engine.LayerType.MOSAIC ->
+                                        TimelineFocusState.S3_STICKER_ITEM(hit.id)
+                                    com.flowcut.app.engine.LayerType.TEXT ->
+                                        TimelineFocusState.S4_TEXT_ITEM(hit.id)
+                                    com.flowcut.app.engine.LayerType.FILTER, com.flowcut.app.engine.LayerType.EFFECT ->
+                                        TimelineFocusState.S7_FILTER_EFFECT_ITEM(hit.id)
+                                    else -> TimelineFocusState.S0_NONE
+                                }
+                                curVm?.selectOverlay(hit.id)
+                                curVm?.setFocusMode(newFocus)
+                                previewRenderer.selectedOverlayIdForPreview = hit.id
+                                previewRenderer.requestRender()
+                                frameDriver.wake()
+                            } else if (shouldDeselectOverlayOnEmptyPreviewTap(
+                                    hasHitOverlay = false,
+                                    isInsideSelectedBox = false,
+                                    selectedOverlayId = currentSelectedOverlayIdState,
+                                    isTextToolbarActive = currentTextToolbarActiveState
+                                )
+                            ) {
+                                currentOnDeselectPreviewOverlay()
+                            }
+                        }
+                    }
             )
         }
+
+        // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop or Chroma Key tool is open)
+        if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+            val activeClip = vmUiState?.project?.clips?.getOrNull(selectedClipIndex)
+            val activeClipId = activeClip?.id
+            if (activeClipId != null) {
+                PreviewClipTransformOverlay(
+                    activeClipId = activeClipId,
+                    activeClip = activeClip,
+                    selectedClipIndex = selectedClipIndex,
+                    resolvedViewModel = resolvedViewModel,
+                    previewRenderer = previewRenderer,
+                    frameDriver = frameDriver,
+                    snapshotHolder = snapshotHolder,
+                    triggerApplyToAllPill = { triggerApplyToAllPill() },
+                    targetCanvasAspect = targetCanvasAspect
+                )
+            }
+        }
+
+        // On-Preview Interactive Custom Crop overlay (drag edges/corners/interior or pinch directly on Preview)
+        if (hasClips && clipCropSheet.isVisible && clipCropSheet.isCustomCropActive) {
+            PreviewCustomCropOverlay(
+                cropRect = clipCropSheet.customCropRect,
+                targetCanvasAspect = targetCanvasAspect,
+                clipDisplayWidth = clipCropSheet.activeClipDisplayWidth,
+                clipDisplayHeight = clipCropSheet.activeClipDisplayHeight,
+                rotationDeg = clipCropSheet.liveRotationDeg,
+                isFlippedH = clipCropSheet.liveIsFlippedH,
+                onCropChange = { updatedRect ->
+                    clipCropSheet.updateCustomCropFromPreview(updatedRect)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // On-Preview Interactive Chroma Key Color Picker Loupe (shared by Main Clip & PIP layers)
+        PreviewChromaColorPickerHost(
+            hasClips = hasClips,
+            state = chromaKeySession,
+            targetCanvasAspect = targetCanvasAspect,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // On-Preview Free Transform Gestures overlay when a visual spatial Overlay Item (Text/Sticker/Mosaic/PIP) is selected and active
+        if (hasClips && isSpatialOverlayBoxActive && activeOverlay != null && activeOverlayId != null) {
+            PreviewOverlayTransformBox(
+                activeOverlayId = activeOverlayId,
+                activeOverlay = activeOverlay,
+                targetCanvasAspect = targetCanvasAspect,
+                resolvedViewModel = resolvedViewModel,
+                previewRenderer = previewRenderer,
+                frameDriver = frameDriver,
+                playbackController = playbackController,
+                animEvaluator = animEvaluator,
+                frameTick = frameTick,
+                isTextToolbarActive = isTextToolbarActive,
+                onDeselectOverlay = onDeselectPreviewOverlay,
+                onDeleteOverlay = onDeleteOverlayFromPreview,
+                onEditTextOverlay = onEditTextOverlayFromPreview,
+                onDuplicateOverlay = onDuplicateOverlayFromPreview
+            )
+        }
+
+        // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
+        if (hasClips && selectedClipIndex != null && showApplyToAll && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+            PreviewApplyToAllButton(
+                isApplied = isAppliedToAll,
+                accentColor = accentColor,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 8.dp, bottom = 10.dp),
+                onClick = onToggleApplyToAll
+            )
+        }
+
+        // Touch blocker over preview area while loader is active
+        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+    }
+}
+
+@Composable
+private fun AudioCreationSheetsHost(
+    context: android.content.Context,
+    isSoundsVisible: Boolean,
+    isEffectsVisible: Boolean,
+    isRecordVisible: Boolean,
+    playbackController: PlaybackController,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver,
+    onDismissSounds: () -> Unit,
+    onDismissEffects: () -> Unit,
+    onDismissRecord: () -> Unit
+) {
+    if (isSoundsVisible) {
+        AudioSoundsSheet(
+            context = context,
+            onAddSound = { path, title ->
+                val vm = resolvedViewModel ?: return@AudioSoundsSheet
+                val playheadUs = playbackController.playhead.timeUs
+                val totalUs = msToUs(vm.uiState.value.project.clips.sumOf { it.durationMs })
+                val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
+                val durUs = minOf(5_000_000L, remainingUs).coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
+                val createdAudio = vm.addAudioOverlay(
+                    mediaPath = path,
+                    title = title,
+                    startUs = playheadUs,
+                    durationUs = durUs,
+                    audioSubType = 0
+                )
+                if (createdAudio != null) {
+                    vm.selectOverlay(createdAudio.id)
+                } else {
+                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                }
+                previewRenderer.requestRender()
+                frameDriver.wake()
+                onDismissSounds()
+            },
+            onDismiss = onDismissSounds
+        )
+    }
+
+    if (isEffectsVisible) {
+        AudioEffectsSheet(
+            context = context,
+            onAddEffect = { path, title, durSec ->
+                val vm = resolvedViewModel ?: return@AudioEffectsSheet
+                val playheadUs = playbackController.playhead.timeUs
+                val durUs = (durSec * 1_000_000L).toLong().coerceAtLeast(com.flowcut.app.engine.OverlayItem.MIN_DURATION_US)
+                val createdAudio = vm.addAudioOverlay(
+                    mediaPath = path,
+                    title = title,
+                    startUs = playheadUs,
+                    durationUs = durUs,
+                    audioSubType = 0
+                )
+                if (createdAudio != null) {
+                    vm.selectOverlay(createdAudio.id)
+                } else {
+                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                }
+                previewRenderer.requestRender()
+                frameDriver.wake()
+                onDismissEffects()
+            },
+            onDismiss = onDismissEffects
+        )
+    }
+
+    if (isRecordVisible) {
+        AudioVoiceRecordSheet(
+            context = context,
+            onAddRecording = { path, durUs ->
+                val vm = resolvedViewModel ?: return@AudioVoiceRecordSheet
+                val playheadUs = playbackController.playhead.timeUs
+                val createdAudio = vm.addAudioOverlay(
+                    mediaPath = path,
+                    title = "Voiceover",
+                    startUs = playheadUs,
+                    durationUs = durUs,
+                    audioSubType = 1
+                )
+                if (createdAudio != null) {
+                    vm.selectOverlay(createdAudio.id)
+                } else {
+                    vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                }
+                previewRenderer.requestRender()
+                frameDriver.wake()
+                onDismissRecord()
+            },
+            onDismiss = onDismissRecord
+        )
     }
 }
 
@@ -4208,7 +4262,6 @@ private fun TextAndStickerSheetsHost(
     isStickerReplaceMode: Boolean = false,
     isTextColorSheetVisible: Boolean,
     isTextFontSheetVisible: Boolean,
-    isTextAnimationSheetVisible: Boolean,
     isTextAdjustSheetVisible: Boolean,
     activeTextOverlayId: String?,
     customFontPaths: List<String>,
@@ -4221,7 +4274,6 @@ private fun TextAndStickerSheetsHost(
     onCloseTextColor: () -> Unit,
     onCloseTextFont: () -> Unit,
     onPickCustomFont: () -> Unit,
-    onCloseTextAnimation: () -> Unit,
     onCloseTextAdjust: () -> Unit
 ) {
     val context = LocalContext.current
@@ -4447,6 +4499,7 @@ private fun TextAndStickerSheetsHost(
             val origLabelAlpha = remember(targetId) { textItem.labelAlpha }
             val origBorderColor = remember(targetId) { textItem.borderColorArgb }
             val origBorderAlpha = remember(targetId) { textItem.borderAlpha }
+            val origBorderThickness = remember(targetId) { textItem.borderThickness }
             val origShadowColor = remember(targetId) { textItem.shadowColorArgb }
             val origShadowAlpha = remember(targetId) { textItem.shadowAlpha }
 
@@ -4457,15 +4510,16 @@ private fun TextAndStickerSheetsHost(
                 initialLabelAlpha = textItem.labelAlpha,
                 initialBorderColor = textItem.borderColorArgb,
                 initialBorderAlpha = textItem.borderAlpha,
+                initialBorderThickness = textItem.borderThickness,
                 initialShadowColor = textItem.shadowColorArgb,
                 initialShadowAlpha = textItem.shadowAlpha,
-                onLiveChange = { tc, ta, lc, la, bc, ba, sc, sa ->
-                    resolvedViewModel?.liveUpdateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa)
+                onLiveChange = { tc, ta, lc, la, bc, ba, bt, sc, sa ->
+                    resolvedViewModel?.liveUpdateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa, bt)
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                 },
-                onDone = { tc, ta, lc, la, bc, ba, sc, sa ->
-                    resolvedViewModel?.updateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa)
+                onDone = { tc, ta, lc, la, bc, ba, bt, sc, sa ->
+                    resolvedViewModel?.updateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa, bt)
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
                     onCloseTextColor()
@@ -4476,7 +4530,8 @@ private fun TextAndStickerSheetsHost(
                         origTextColor, origTextAlpha,
                         origLabelColor, origLabelAlpha,
                         origBorderColor, origBorderAlpha,
-                        origShadowColor, origShadowAlpha
+                        origShadowColor, origShadowAlpha,
+                        origBorderThickness
                     )
                     previewRenderer.requestRender()
                     onWakeFrameDriver()
@@ -4521,46 +4576,6 @@ private fun TextAndStickerSheetsHost(
             )
         } else {
             onCloseTextFont()
-        }
-    }
-
-    // Text Animation BottomSheet (Phase 3 Typography Suite)
-    if (isTextAnimationSheetVisible && activeTextOverlayId != null) {
-        val targetId = activeTextOverlayId
-        val textItem = resolvedViewModel?.getOverlayItem(targetId)
-        if (textItem != null) {
-            val origInType = remember(targetId) { textItem.animInType }
-            val origInDur = remember(targetId) { textItem.animInDurationUs }
-            val origOutType = remember(targetId) { textItem.animOutType }
-            val origOutDur = remember(targetId) { textItem.animOutDurationUs }
-            val origLoopType = remember(targetId) { textItem.animLoopType }
-
-            TextAnimationSheet(
-                initialAnimInType = textItem.animInType,
-                initialAnimInDurationUs = textItem.animInDurationUs,
-                initialAnimOutType = textItem.animOutType,
-                initialAnimOutDurationUs = textItem.animOutDurationUs,
-                initialAnimLoopType = textItem.animLoopType,
-                onLiveChange = { inType, inDur, outType, outDur, loopType ->
-                    resolvedViewModel?.liveUpdateTextAnimation(targetId, inType, inDur, outType, outDur, loopType)
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                },
-                onDone = { inType, inDur, outType, outDur, loopType ->
-                    resolvedViewModel?.updateTextAnimation(targetId, inType, inDur, outType, outDur, loopType)
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                    onCloseTextAnimation()
-                },
-                onCancel = {
-                    resolvedViewModel?.liveUpdateTextAnimation(targetId, origInType, origInDur, origOutType, origOutDur, origLoopType)
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                    onCloseTextAnimation()
-                }
-            )
-        } else {
-            onCloseTextAnimation()
         }
     }
 
@@ -5677,6 +5692,8 @@ private fun PreviewOverlayTransformBox(
     playbackController: com.flowcut.app.core.playback.PlaybackController,
     animEvaluator: com.flowcut.app.engine.AnimatedTransformEvaluator,
     frameTick: androidx.compose.runtime.MutableLongState,
+    isTextToolbarActive: Boolean,
+    onDeselectOverlay: () -> Unit,
     onDeleteOverlay: () -> Unit,
     onEditTextOverlay: (String) -> Unit,
     onDuplicateOverlay: () -> Unit
@@ -5708,6 +5725,8 @@ private fun PreviewOverlayTransformBox(
     val currentCanvasAspectState by rememberUpdatedState(targetCanvasAspect)
     val currentViewModelState by rememberUpdatedState(resolvedViewModel)
     val currentMeasuredTextAspectState by rememberUpdatedState(measuredActiveTextAspect)
+    val currentTextToolbarActive by rememberUpdatedState(isTextToolbarActive)
+    val currentOnDeselect by rememberUpdatedState(onDeselectOverlay)
     val currentOnDelete by rememberUpdatedState(onDeleteOverlay)
     val currentOnEditText by rememberUpdatedState(onEditTextOverlay)
     val currentOnDuplicate by rememberUpdatedState(onDuplicateOverlay)
@@ -6184,6 +6203,14 @@ private fun PreviewOverlayTransformBox(
                                             previewRenderer.selectedOverlayIdForPreview = hit.id
                                             previewRenderer.requestRender()
                                             frameDriver.wake()
+                                        } else if (shouldDeselectOverlayOnEmptyPreviewTap(
+                                                hasHitOverlay = hit != null,
+                                                isInsideSelectedBox = insideSelectedBox,
+                                                selectedOverlayId = activeOverlayId,
+                                                isTextToolbarActive = currentTextToolbarActive
+                                            )
+                                        ) {
+                                            currentOnDeselect()
                                         }
                                     }
                                 }

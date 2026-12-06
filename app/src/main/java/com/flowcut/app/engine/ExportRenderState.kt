@@ -16,6 +16,8 @@ data class ExportRenderState(
     val clipTransforms: Map<String, ClipTransform> = emptyMap(),
     val clipColorAdjusts: Map<String, ClipColorAdjust> = emptyMap(),
     val clipBackgrounds: Map<String, ClipBackground> = emptyMap(),
+    val clipChromaKeys: Map<String, ClipChromaKey> = emptyMap(),
+    val clipAnimations: Map<String, ClipAnimation> = emptyMap(),
     val liveFilterOverrides: Map<String, ClipFilterState> = emptyMap(),
     val junctionTransitionTypes: Map<Int, Int> = emptyMap(),
     val clipVolumes: Map<String, Float> = emptyMap(),
@@ -36,6 +38,16 @@ data class ExportRenderState(
     fun getClipBackground(clipId: String?): ClipBackground {
         if (clipId == null) return ClipBackground.DEFAULT
         return clipBackgrounds[clipId] ?: ClipBackground.DEFAULT
+    }
+
+    fun getClipChromaKey(clipId: String?): ClipChromaKey {
+        if (clipId == null) return ClipChromaKey.DEFAULT
+        return clipChromaKeys[clipId] ?: ClipChromaKey.DEFAULT
+    }
+
+    fun getClipAnimation(clipId: String?): ClipAnimation {
+        if (clipId == null) return ClipAnimation.DEFAULT
+        return clipAnimations[clipId] ?: ClipAnimation.DEFAULT
     }
 
     fun getLiveFilterOverride(clipId: String?): ClipFilterState? {
@@ -70,6 +82,8 @@ data class ExportRenderState(
                 clipTransforms = HashMap(RenderStateStore.clipTransforms),
                 clipColorAdjusts = HashMap(RenderStateStore.clipColorAdjusts),
                 clipBackgrounds = HashMap(RenderStateStore.clipBackgrounds),
+                clipChromaKeys = HashMap(RenderStateStore.clipChromaKeys),
+                clipAnimations = HashMap(RenderStateStore.clipAnimations),
                 liveFilterOverrides = HashMap(RenderStateStore.liveFilterOverrides),
                 junctionTransitionTypes = HashMap(RenderStateStore.junctionTransitionTypes),
                 clipVolumes = HashMap(RenderStateStore.clipVolumes),
@@ -90,7 +104,9 @@ data class ExportRenderState(
             junctionTransitions: Map<Int, Int>,
             volumes: Map<String, Float>,
             isMainTrackMuted: Boolean,
-            layerItems: List<OverlayItem>
+            layerItems: List<OverlayItem>,
+            chromaKeys: Map<String, ClipChromaKey> = emptyMap(),
+            animations: Map<String, ClipAnimation> = emptyMap()
         ): ExportRenderState {
             val itemsCopy = ArrayList(layerItems)
             val plan = CompiledLayerPlan.compile(itemsCopy)
@@ -101,6 +117,8 @@ data class ExportRenderState(
                 clipTransforms = HashMap(transforms),
                 clipColorAdjusts = HashMap(colorAdjusts),
                 clipBackgrounds = HashMap(backgrounds),
+                clipChromaKeys = HashMap(chromaKeys),
+                clipAnimations = HashMap(animations),
                 liveFilterOverrides = HashMap(liveFilterOverrides),
                 junctionTransitionTypes = HashMap(junctionTransitions),
                 clipVolumes = HashMap(volumes),

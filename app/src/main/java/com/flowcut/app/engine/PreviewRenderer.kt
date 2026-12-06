@@ -7,6 +7,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.flowcut.app.core.feature.FeatureRegistry
@@ -41,11 +42,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Live preview resolution (720x1280, 9:16 portrait).
@@ -357,7 +360,7 @@ class PreviewRenderer(
     override val pendingSurfaceFramesCountA: Int get() = this.pendingSurfaceFramesA.get()
     override val pendingSurfaceFramesCountB: Int get() = this.pendingSurfaceFramesB.get()
     override val pendingSeekInfo: String get() = "accuratePending=$forceAccurateSeekPending, waiting=$isWaitingForFrame, trimPreview=$trimPreviewTimeUs"
-    override val isSuspended: Boolean get() = isSuspendedForExport
+    override val isSuspended: Boolean get() = isSuspendedForExport || isSuspendedForLifecycle
     override val stateMachineState: String get() = "waiting=$isWaitingForFrame, latched=$isFirstFrameLatched"
 
     private val renderer = TransitionRenderer(context?.cacheDir)
@@ -397,6 +400,19 @@ class PreviewRenderer(
 
     @Volatile
     var isFirstFrameLatched: Boolean = false
+        set(value) {
+            field = value
+            if (value) {
+                hasEverLatchedPreviewFrame = true
+            }
+        }
+
+    /**
+     * Stays true across background/resume decoder releases so FirstClipThumbnailOverlay
+     * only covers initial cold start and never flashes Clip 0 frame 0 when resuming from Recent Apps.
+     */
+    @Volatile
+    var hasEverLatchedPreviewFrame: Boolean = false
 
     @Volatile
     var isWaitingForFrame: Boolean = false
@@ -414,12 +430,116 @@ class PreviewRenderer(
     @Volatile
     var renderedFrames: Long = 0L
     private val animEvaluator = AnimatedTransformEvaluator()
+    private val animatedClipTransformA = ClipTransform()
+    private val animatedClipTransformB = ClipTransform()
     private var surfaceTextureA: SurfaceTexture? = null
     private var surfaceTextureB: SurfaceTexture? = null
 
     private var frameSourceA: FrameSource? = null
     private var frameSourceB: FrameSource? = null
     private val prewarmGuard = PreviewPrewarmGuard()
+
+    private class ColorSampleRequest(
+        val normX: Float,
+        val normY: Float,
+        val includeOverlays: Boolean,
+        val onSampled: (Int) -> Unit
+    )
+
+    private val mainUiHandler: Handler? = context?.let { Handler(Looper.getMainLooper()) }
+    private val pendingColorSample = AtomicReference<ColorSampleRequest?>(null)
+    private val colorSampleBuffer: ByteBuffer = ByteBuffer.allocateDirect(3 * 3 * 4)
+    private val colorSampleBytes: ByteArray = ByteArray(3 * 3 * 4)
+
+    /**
+     * Requests a real-time 3x3 averaged RGB color sample from the un-keyed preview frame at
+     * normalized coordinates ([normX], [normY]) in [0f..1f] (top-left origin).
+     *
+     * Runs strictly on the GL thread immediately before the final keyed draw in [onDrawFrame],
+     * guaranteeing zero visual flicker, zero extra FBO VRAM, and exact transform alignment for
+     * both Main Clip ([includeOverlays] = false) and PIP ([includeOverlays] = true) layers.
+     */
+    fun requestPreviewColorSample(
+        normX: Float,
+        normY: Float,
+        includeOverlays: Boolean,
+        onSampled: (Int) -> Unit
+    ) {
+        val nx = ChromaKeyMath.clampSampleNormCoord(normX)
+        val ny = ChromaKeyMath.clampSampleNormCoord(normY)
+        pendingColorSample.set(ColorSampleRequest(nx, ny, includeOverlays, onSampled))
+        safeRequestRender()
+    }
+
+    private fun readPixelPatchArgb(normX: Float, normY: Float): Int {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return ClipChromaKey.DEFAULT_KEY_COLOR_ARGB
+        val px = (normX * (viewportWidth - 1).coerceAtLeast(0)).toInt().coerceIn(0, viewportWidth - 1)
+        val py = ((1.0f - normY) * (viewportHeight - 1).coerceAtLeast(0)).toInt().coerceIn(0, viewportHeight - 1)
+        val readW = minOf(3, viewportWidth)
+        val readH = minOf(3, viewportHeight)
+        val startX = (px - readW / 2).coerceIn(0, (viewportWidth - readW).coerceAtLeast(0))
+        val startY = (py - readH / 2).coerceIn(0, (viewportHeight - readH).coerceAtLeast(0))
+        colorSampleBuffer.clear()
+        GLES30.glReadPixels(startX, startY, readW, readH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, colorSampleBuffer)
+        val pixelCount = readW * readH
+        colorSampleBuffer.rewind()
+        colorSampleBuffer.get(colorSampleBytes, 0, pixelCount * 4)
+        return ChromaKeyMath.averageRgbaPatchToArgb(colorSampleBytes, pixelCount)
+    }
+
+    private fun consumePendingColorSampleIfNeeded(
+        tUs: Long,
+        restoreScissor: Boolean,
+        restoreScissorRect: IntArray?
+    ) {
+        val req = pendingColorSample.getAndSet(null) ?: return
+        if (viewportWidth <= 0 || viewportHeight <= 0) return
+        val prevMainSuppress = renderer.forceDisableMainClipChroma
+        val prevOverlaySuppress = renderer.forceDisableOverlayChroma
+        try {
+            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            if (req.includeOverlays) {
+                // PIP sampling: suppress overlay chroma so the selected PIP renders un-keyed on top.
+                renderer.forceDisableOverlayChroma = true
+                renderer.draw(drawSpec)
+                renderOverlaysStage(tUs)
+            } else {
+                // Main Clip sampling: suppress main clip chroma and omit overlays to read pure clip pixels.
+                renderer.forceDisableMainClipChroma = true
+                renderer.draw(drawSpec)
+            }
+            val sampledArgb = readPixelPatchArgb(req.normX, req.normY)
+            val handler = mainUiHandler
+            if (handler != null) {
+                handler.post { req.onSampled(sampledArgb) }
+            } else {
+                req.onSampled(sampledArgb)
+            }
+        } catch (_: Throwable) {
+            // Never abort GL rendering if readback fails on an edge driver state
+        } finally {
+            renderer.forceDisableMainClipChroma = prevMainSuppress
+            renderer.forceDisableOverlayChroma = prevOverlaySuppress
+            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            GLES30.glDisable(GLES30.GL_BLEND)
+            GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            if (restoreScissor && restoreScissorRect != null) {
+                GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+                GLES30.glScissor(
+                    restoreScissorRect[0],
+                    restoreScissorRect[1],
+                    restoreScissorRect[2],
+                    restoreScissorRect[3]
+                )
+            }
+        }
+    }
 
     /**
      * Settles the current paused frame cleanly (used when a paused seek guard times out
@@ -862,6 +982,9 @@ class PreviewRenderer(
 
     @Volatile
     var isSuspendedForExport: Boolean = false
+
+    @Volatile
+    var isSuspendedForLifecycle: Boolean = false
 
     init {
         activeInstance = this
@@ -1456,6 +1579,10 @@ class PreviewRenderer(
             if (isReleased) return
             lastResolvedLayerPlan = null
             lastResolvedLayerPlanTimeUs = Long.MIN_VALUE
+            if (isSuspendedForLifecycle) {
+                isWaitingForFrame = false
+                return
+            }
             if (isSuspendedForExport) {
                 PreviewEventLog.onBlackoutClearBranch("isSuspendedForExport", "isSuspended=true")
                 GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
@@ -1486,6 +1613,7 @@ class PreviewRenderer(
             if (clips.isEmpty()) {
                 PreviewEventLog.onBlackoutClearBranch("clips_empty", "clipCount=0")
                 isFirstFrameLatched = false
+                hasEverLatchedPreviewFrame = false
                 isWaitingForFrame = false
                 GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
@@ -1564,8 +1692,8 @@ class PreviewRenderer(
                     val isOutgoingOnSlotB = (currentClipIndexB == frame.clipAIndex && frameSourceB?.clip?.id == clipA.id && currentClipIndexA != frame.clipAIndex)
                     drawSpec.swapTextures = isOutgoingOnSlotB
 
-                    val transformA = getClipTransform(clipA.id)
-                    val transformB = getClipTransform(clipB.id)
+                    val transformA = evaluateClipTransform(clipA.id, frame.clipAIndex, s, frame.tUs, animatedClipTransformA)
+                    val transformB = evaluateClipTransform(clipB.id, frame.clipBIndex, s, frame.tUs, animatedClipTransformB)
                     val latchWaitMs = if (isPlayingMode) 2L else 6L
 
                     if (isOutgoingOnSlotB) {
@@ -1972,7 +2100,8 @@ class PreviewRenderer(
                         bgParamsA[2] = 0f
                         bgParamsA[3] = if (bgA.blurLevel > 0.01f) bgA.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                     }
-                    if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
+                    val chromaA = getClipChromaKey(clipA.id)
+                    if (bgModeA != 0 && !chromaA.isEffectivelyActive && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
                         bgModeA = 0
                     }
 
@@ -1986,7 +2115,8 @@ class PreviewRenderer(
                         bgParamsB[2] = 0f
                         bgParamsB[3] = if (bgB.blurLevel > 0.01f) bgB.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                     }
-                    if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight, aScreen)) {
+                    val chromaB = getClipChromaKey(clipB.id)
+                    if (bgModeB != 0 && !chromaB.isEffectivelyActive && isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight, aScreen)) {
                         bgModeB = 0
                     }
 
@@ -2049,6 +2179,14 @@ class PreviewRenderer(
                         drawSpec.bgModeB = bgModeB
                         drawSpec.bgParamsA = bgParamsA
                         drawSpec.bgParamsB = bgParamsB
+                        drawSpec.chromaEnabledA = chromaA.enabled
+                        drawSpec.chromaColorArgbA = chromaA.colorArgb
+                        drawSpec.chromaThresholdA = chromaA.threshold
+                        drawSpec.chromaBlendA = chromaA.shadow
+                        drawSpec.chromaEnabledB = chromaB.enabled
+                        drawSpec.chromaColorArgbB = chromaB.colorArgb
+                        drawSpec.chromaThresholdB = chromaB.threshold
+                        drawSpec.chromaBlendB = chromaB.shadow
                         drawSpec.aspectRatio = if (canvasAspectRatio > 0f) canvasAspectRatio else if (viewportHeight > 0) viewportWidth.toFloat() / viewportHeight.toFloat() else (9.0f / 16.0f)
 
                         if (isOutgoingOnSlotB) {
@@ -2078,6 +2216,7 @@ class PreviewRenderer(
                         }
 
                         resolveFilterAndEffect(if (easedP < 0.5f) clipA else clipB, frame.tUs)
+                        consumePendingColorSampleIfNeeded(frame.tUs, restoreScissor = false, restoreScissorRect = null)
                         val drawCpuStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                         PreviewEventLog.onVideoDrawn()
                         renderer.draw(drawSpec)
@@ -2348,8 +2487,16 @@ class PreviewRenderer(
                     stA.getTransformMatrix(rawMatA)
                     latchedClipIdA = clipA.id
                     isFirstFrameLatched = true
-                    isWaitingForFrame = false
-                    prewarmGuard.onFrameLatched(0)
+                    val stillSeekingExactA = !isPlayingMode && fsA != null && (
+                        fsA.prewarmStage < 3 || fsA.isCatchingUpFromSeek
+                    )
+                    if (stillSeekingExactA) {
+                        isWaitingForFrame = true
+                        safeRequestRender()
+                    } else {
+                        isWaitingForFrame = false
+                        prewarmGuard.onFrameLatched(0)
+                    }
                     if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                         val ts = stA.timestamp
                         if (ts != lastSeenTexTimestampA) {
@@ -2370,7 +2517,8 @@ class PreviewRenderer(
             } else if (fsA?.didReleaseOutputBuffer == true && !isPlayingMode) {
                 safeRequestRender()
             }
-            val transformA = getClipTransform(clipA.id)
+            val clipAnimA = getClipAnimation(clipA.id)
+            val transformA = evaluateClipTransform(clipA.id, frame.clipAIndex, s, frame.tUs, animatedClipTransformA)
             applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
             calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
 
@@ -2392,11 +2540,14 @@ class PreviewRenderer(
                 bgParamsA[2] = 0f
                 bgParamsA[3] = if (bgA.blurLevel > 0.01f) bgA.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
             }
-            if (bgModeA != 0 && isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
+            val chromaA = getClipChromaKey(clipA.id)
+            if (bgModeA != 0 && !chromaA.isEffectivelyActive && !clipAnimA.isActive && transformA.opacity >= 0.999f &&
+                isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
+            ) {
                 bgModeA = 0
             }
 
-            val needsScissor = (bgModeA == 0) &&
+            val needsScissor = (bgModeA == 0) && !chromaA.isEffectivelyActive && !clipAnimA.isActive && transformA.opacity >= 0.999f &&
                 computeScissorRect(viewportWidth, viewportHeight, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect, aScreen)
             val baseStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
             GlPassScope.runPass(
@@ -2436,6 +2587,14 @@ class PreviewRenderer(
                 drawSpec.bgModeB = 0
                 drawSpec.bgParamsA = bgParamsA
                 drawSpec.bgParamsB = null
+                drawSpec.chromaEnabledA = chromaA.enabled
+                drawSpec.chromaColorArgbA = chromaA.colorArgb
+                drawSpec.chromaThresholdA = chromaA.threshold
+                drawSpec.chromaBlendA = chromaA.shadow
+                drawSpec.chromaEnabledB = false
+                drawSpec.chromaColorArgbB = ClipChromaKey.DEFAULT_KEY_COLOR_ARGB
+                drawSpec.chromaThresholdB = 0.0f
+                drawSpec.chromaBlendB = 0.0f
                 drawSpec.aspectRatio = if (canvasAspectRatio > 0f) canvasAspectRatio else if (viewportHeight > 0) viewportWidth.toFloat() / viewportHeight.toFloat() else (9.0f / 16.0f)
                 lastActiveVideoTexId = renderer.textureIdA()
                 Matrix.multiplyMM(lastActiveVideoMat, 0, matA, 0, fgNormMatA, 0)
@@ -2443,6 +2602,7 @@ class PreviewRenderer(
                 lastActiveCrop[1] = cropA[1]
 
                 resolveFilterAndEffect(clipA, frame.tUs)
+                consumePendingColorSampleIfNeeded(frame.tUs, restoreScissor = needsScissor, restoreScissorRect = scissorRect)
                 val drawCpuStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                 PreviewEventLog.onVideoDrawn()
                 renderer.draw(drawSpec)
@@ -2621,8 +2781,16 @@ class PreviewRenderer(
                     stB.getTransformMatrix(rawMatB)
                     latchedClipIdB = clipA.id
                     isFirstFrameLatched = true
-                    isWaitingForFrame = false
-                    prewarmGuard.onFrameLatched(1)
+                    val stillSeekingExactB = !isPlayingMode && fsB != null && (
+                        fsB.prewarmStage < 3 || fsB.isCatchingUpFromSeek
+                    )
+                    if (stillSeekingExactB) {
+                        isWaitingForFrame = true
+                        safeRequestRender()
+                    } else {
+                        isWaitingForFrame = false
+                        prewarmGuard.onFrameLatched(1)
+                    }
                     if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
                         val ts = stB.timestamp
                         if (ts != lastSeenTexTimestampB) {
@@ -2643,7 +2811,8 @@ class PreviewRenderer(
             } else if (fsB?.didReleaseOutputBuffer == true && !isPlayingMode) {
                 safeRequestRender()
             }
-            val transformB = getClipTransform(clipA.id)
+            val clipAnimB = getClipAnimation(clipA.id)
+            val transformB = evaluateClipTransform(clipA.id, frame.clipAIndex, s, frame.tUs, animatedClipTransformB)
             applyClipCropToTexMatrix(rawMatB, matB, clipA.displayWidth, clipA.displayHeight, transformB, cropUvMat)
             calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformB, cropB)
 
@@ -2665,11 +2834,14 @@ class PreviewRenderer(
                 bgParamsB[2] = 0f
                 bgParamsB[3] = if (bgB.blurLevel > 0.01f) bgB.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
             }
-            if (bgModeB != 0 && isForegroundCoveringCanvas(transformB, clipA.displayWidth, clipA.displayHeight, aScreen)) {
+            val chromaB = getClipChromaKey(clipA.id)
+            if (bgModeB != 0 && !chromaB.isEffectivelyActive && !clipAnimB.isActive && transformB.opacity >= 0.999f &&
+                isForegroundCoveringCanvas(transformB, clipA.displayWidth, clipA.displayHeight, aScreen)
+            ) {
                 bgModeB = 0
             }
 
-            val needsScissor = (bgModeB == 0) &&
+            val needsScissor = (bgModeB == 0) && !chromaB.isEffectivelyActive && !clipAnimB.isActive && transformB.opacity >= 0.999f &&
                 computeScissorRect(viewportWidth, viewportHeight, transformB, clipA.displayWidth, clipA.displayHeight, scissorRect, aScreen)
             val baseStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
             GlPassScope.runPass(
@@ -2709,6 +2881,14 @@ class PreviewRenderer(
                 drawSpec.bgModeB = bgModeB
                 drawSpec.bgParamsA = null
                 drawSpec.bgParamsB = bgParamsB
+                drawSpec.chromaEnabledA = false
+                drawSpec.chromaColorArgbA = ClipChromaKey.DEFAULT_KEY_COLOR_ARGB
+                drawSpec.chromaThresholdA = 0.0f
+                drawSpec.chromaBlendA = 0.0f
+                drawSpec.chromaEnabledB = chromaB.enabled
+                drawSpec.chromaColorArgbB = chromaB.colorArgb
+                drawSpec.chromaThresholdB = chromaB.threshold
+                drawSpec.chromaBlendB = chromaB.shadow
                 drawSpec.aspectRatio = if (canvasAspectRatio > 0f) canvasAspectRatio else if (viewportHeight > 0) viewportWidth.toFloat() / viewportHeight.toFloat() else (9.0f / 16.0f)
                 lastActiveVideoTexId = renderer.textureIdB()
                 Matrix.multiplyMM(lastActiveVideoMat, 0, matB, 0, fgNormMatB, 0)
@@ -2716,6 +2896,7 @@ class PreviewRenderer(
                 lastActiveCrop[1] = cropB[1]
 
                 resolveFilterAndEffect(clipA, frame.tUs)
+                consumePendingColorSampleIfNeeded(frame.tUs, restoreScissor = needsScissor, restoreScissorRect = scissorRect)
                 val drawCpuStartNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && playhead.mode == PlayMode.PLAYING) System.nanoTime() else 0L
                 PreviewEventLog.onVideoDrawn()
                 renderer.draw(drawSpec)
@@ -2878,6 +3059,29 @@ class PreviewRenderer(
         }
     }
 
+    private fun evaluateClipTransform(
+        clipId: String?,
+        clipIndex: Int,
+        snapshot: TimelineSnapshot,
+        timelineUs: Long,
+        outScratch: ClipTransform
+    ): ClipTransform {
+        val base = getClipTransform(clipId)
+        val anim = getClipAnimation(clipId)
+        if (!anim.isActive) return base
+        val startUs = if (clipIndex in 0 until snapshot.main.n) msToUs(snapshot.main.startMs[clipIndex]) else 0L
+        val endUs = if (clipIndex in 0 until snapshot.main.n) msToUs(snapshot.main.endMs[clipIndex]) else startUs
+        val durUs = (endUs - startUs).coerceAtLeast(1L)
+        val localUs = (timelineUs - startUs).coerceIn(0L, durUs)
+        return LayerAnimationEvaluator.applyClipAnimation(
+            base = base,
+            anim = anim,
+            localUs = localUs,
+            clipDurationUs = durUs,
+            outTransform = outScratch
+        )
+    }
+
     internal fun resolveFilterAndEffect(clip: com.flowcut.app.core.model.Clip?, tUs: Long) {
         // Snapshot plan once per frame so Base Pass + OverlayStagePass evaluate the exact same plan and reuse activeLayerSet (Rule R10 / P5)
         val plan = currentLayerPlan
@@ -2984,12 +3188,58 @@ class PreviewRenderer(
 
     fun resumeFromExport() {
         isSuspendedForExport = false
+        prewarmGuard.resetAll()
+        lastPausedTargetUs = -1L
+        forceAccurateSeekPending = true
         onRenderRequested?.invoke()
         glSurfaceView?.requestRender()
     }
 
+    /**
+     * Halts all background decoding, prefetching, PIP retrievers, and watchdog activity when the
+     * app moves to Recent Apps / background, preserving [hasEverLatchedPreviewFrame] so resume
+     * restores the exact last frame without flashing Clip 0.
+     */
+    fun suspendForLifecycle() {
+        isSuspendedForLifecycle = true
+        isWaitingForFrame = false
+        stopPrefetch()
+        PreviewWatchdog.stop()
+        val gl = glSurfaceView
+        if (gl != null) {
+            try {
+                gl.queueEvent {
+                    releaseDecoders(synchronous = true)
+                    try { overlayTextureCache.suspendVideoDecoders() } catch (_: Throwable) {}
+                }
+            } catch (_: Throwable) {
+                releaseDecoders(synchronous = true)
+                try { overlayTextureCache.suspendVideoDecoders() } catch (_: Throwable) {}
+            }
+        } else {
+            releaseDecoders(synchronous = true)
+            try { overlayTextureCache.suspendVideoDecoders() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Resumes preview rendering cleanly from background and forces an exact-frame decode at
+     * the restored playhead position instead of stopping on an earlier keyframe.
+     */
+    fun resumeFromLifecycle() {
+        isSuspendedForLifecycle = false
+        prewarmGuard.resetAll()
+        lastPausedTargetUs = -1L
+        pausedCatchUpAttempts = 0
+        forceAccurateSeekPending = true
+        isWaitingForFrame = true
+        PreviewWatchdog.start(this)
+        safeRequestRender()
+    }
+
     fun release() {
         isReleased = true
+        hasEverLatchedPreviewFrame = false
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -3146,6 +3396,30 @@ class PreviewRenderer(
         fun syncBackgrounds(bgs: Map<String, ClipBackground>) =
             RenderStateStore.syncBackgrounds(bgs)
 
+        val clipChromaKeys: ConcurrentHashMap<String, ClipChromaKey>
+            get() = RenderStateStore.clipChromaKeys
+
+        fun getClipChromaKey(clipId: String?): ClipChromaKey =
+            RenderStateStore.getClipChromaKey(clipId)
+
+        fun setClipChromaKey(clipId: String, chroma: ClipChromaKey) =
+            RenderStateStore.setClipChromaKey(clipId, chroma)
+
+        fun syncChromaKeys(chromaKeys: Map<String, ClipChromaKey>) =
+            RenderStateStore.syncChromaKeys(chromaKeys)
+
+        val clipAnimations: ConcurrentHashMap<String, ClipAnimation>
+            get() = RenderStateStore.clipAnimations
+
+        fun getClipAnimation(clipId: String?): ClipAnimation =
+            RenderStateStore.getClipAnimation(clipId)
+
+        fun setClipAnimation(clipId: String, anim: ClipAnimation) =
+            RenderStateStore.setClipAnimation(clipId, anim)
+
+        fun syncAnimations(animations: Map<String, ClipAnimation>) =
+            RenderStateStore.syncAnimations(animations)
+
         val liveFilterOverrides: ConcurrentHashMap<String, ClipFilterState>
             get() = RenderStateStore.liveFilterOverrides
 
@@ -3206,11 +3480,37 @@ class PreviewRenderer(
                         val item = plan.items.getOrNull(idx) ?: continue
                         if (item.type == LayerType.FILTER) {
                             filterId = item.filterPresetId
-                            filterInt = if (item.filterPresetId == 0) 0f else item.filterIntensity
+                            val baseInt = if (item.filterPresetId == 0) 0f else item.filterIntensity
+                            val mult = if (item.animInType > 0 || item.animOutType > 0 || item.animLoopType > 0) {
+                                LayerAnimationEvaluator.evaluateFilterEffectIntensityMultiplier(
+                                    inType = item.animInType,
+                                    inDurationUs = item.animInDurationUs,
+                                    outType = item.animOutType,
+                                    outDurationUs = item.animOutDurationUs,
+                                    loopType = item.animLoopType,
+                                    loopDurationUs = item.animLoopDurationUs,
+                                    localUs = (tUs - item.startUs).coerceIn(0L, item.durationUs),
+                                    layerDurationUs = item.durationUs
+                                )
+                            } else 1.0f
+                            filterInt = baseInt * mult
                         }
                         if (item.type == LayerType.EFFECT) {
                             effectId = item.effectPresetId
-                            effectInt = if (item.effectPresetId == 0) 0f else item.effectIntensity
+                            val baseInt = if (item.effectPresetId == 0) 0f else item.effectIntensity
+                            val mult = if (item.animInType > 0 || item.animOutType > 0 || item.animLoopType > 0) {
+                                LayerAnimationEvaluator.evaluateFilterEffectIntensityMultiplier(
+                                    inType = item.animInType,
+                                    inDurationUs = item.animInDurationUs,
+                                    outType = item.animOutType,
+                                    outDurationUs = item.animOutDurationUs,
+                                    loopType = item.animLoopType,
+                                    loopDurationUs = item.animLoopDurationUs,
+                                    localUs = (tUs - item.startUs).coerceIn(0L, item.durationUs),
+                                    layerDurationUs = item.durationUs
+                                )
+                            } else 1.0f
+                            effectInt = baseInt * mult
                         }
                     }
                 }

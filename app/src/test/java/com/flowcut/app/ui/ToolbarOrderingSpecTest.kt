@@ -70,7 +70,7 @@ class ToolbarOrderingSpecTest {
     @Test
     fun audioToolOptionsMatchExactSpec() {
         assertEquals(
-            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Copy", "Caption"),
+            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Animation", "Copy", "Caption"),
             ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS
         )
         assertEquals(

@@ -20,6 +20,9 @@ object BackgroundWorkGate {
     private var interactiveActive: Boolean = false
 
     @Volatile
+    private var appBackgrounded: Boolean = false
+
+    @Volatile
     private var lastInteractiveEndedNs: Long = 0L
 
     /**
@@ -35,28 +38,41 @@ object BackgroundWorkGate {
     }
 
     /**
+     * Suspends all heavy background decoding/indexing/thumbnail coroutines while the app
+     * is in Recent Apps or backgrounded, preventing unnecessary CPU/GPU/battery drain.
+     */
+    fun setAppBackgrounded(backgrounded: Boolean) {
+        appBackgrounded = backgrounded
+    }
+
+    fun isAppBackgrounded(): Boolean = appBackgrounded
+
+    /**
      * Returns true when heavy background work (MediaMetadataRetriever, Waveform MediaCodec,
      * KeyframeIndex MediaExtractor, JPEG disk compression) should yield to keep scrolling
-     * and playback at a stable 60 FPS.
+     * and playback at a stable 60 FPS, or pause completely while app is backgrounded.
      */
     fun shouldDeferHeavyWork(nowNs: Long = System.nanoTime()): Boolean {
-        if (interactiveActive) return true
+        if (appBackgrounded || interactiveActive) return true
         val endedNs = lastInteractiveEndedNs
         if (endedNs == 0L) return false
         return (nowNs - endedNs) < SETTLE_COOLDOWN_NS
     }
 
     /**
-     * Suspends background coroutines while interactive scrolling/playback or settle cooldown is active.
+     * Suspends background coroutines while app is backgrounded, interactive scrolling/playback,
+     * or settle cooldown is active.
      */
     suspend fun awaitIdle(pollMs: Long = 32L) {
         while (shouldDeferHeavyWork()) {
-            delay(pollMs)
+            delay(if (appBackgrounded) 120L else pollMs)
         }
     }
 
     fun resetForTest() {
         interactiveActive = false
+        appBackgrounded = false
         lastInteractiveEndedNs = 0L
     }
 }
+

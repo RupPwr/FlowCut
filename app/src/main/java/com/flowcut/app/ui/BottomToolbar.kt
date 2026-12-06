@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Crop
@@ -104,12 +106,18 @@ object ToolbarOrderingSpec {
         "Filter",
         "Effect",
         "Background",
+        "Chroma Key",
+        "Animation",
         "Rotate",
         "Flip",
         "Opacity",
         "Copy",
         "Replace",
         "Freeze"
+    )
+
+    val PIP_CUTOUT_OPTIONS: List<String> = listOf(
+        "Chroma Key"
     )
 
     val TEXT_OPTIONS: List<String> = listOf(
@@ -158,6 +166,7 @@ object ToolbarOrderingSpec {
         "Volume",
         "Delete",
         "Fade",
+        "Animation",
         "Copy",
         "Caption"
     )
@@ -175,6 +184,7 @@ object ToolbarOrderingSpec {
 enum class ToolbarMode {
     S0_MAIN,
     S1_S2_PIP,
+    S2_PIP_CUTOUT,
     S3_STICKER,
     S4_TEXT,
     S5_AUDIO_GROUP,
@@ -231,6 +241,7 @@ fun BottomToolbar(
     isPipOverlaySelected: Boolean = false,
     isPipActive: Boolean = false,
     isPipItemSelected: Boolean = false,
+    isPipCutoutMenuActive: Boolean = false,
     isPipVideo: Boolean = false,
     canSplitPip: Boolean = true,
     isAudioActive: Boolean = false,
@@ -268,6 +279,8 @@ fun BottomToolbar(
     onSpeedClick: () -> Unit = {},
     onAdjustClick: () -> Unit = {},
     onBackgroundClick: () -> Unit = {},
+    onChromaKeyClick: () -> Unit = {},
+    onClipAnimationClick: () -> Unit = {},
     onRotateClick: () -> Unit = {},
     onFlipClick: () -> Unit = {},
     onOpacityClick: () -> Unit = {},
@@ -285,6 +298,7 @@ fun BottomToolbar(
     onAudioExtractClick: () -> Unit = {},
     onAudioRecordClick: () -> Unit = {},
     onAudioFadeClick: () -> Unit = {},
+    onAudioAnimationClick: () -> Unit = {},
     onDeleteAudioClick: () -> Unit = {},
     onTextClick: () -> Unit = {},
     onStickerClick: () -> Unit = {},
@@ -295,7 +309,11 @@ fun BottomToolbar(
     onFontClick: () -> Unit = {},
     onColorClick: () -> Unit = {},
     onAnimationClick: () -> Unit = {},
+    onFilterEffectAnimationClick: () -> Unit = {},
+    onMosaicAnimationClick: () -> Unit = {},
     onPipCutoutClick: () -> Unit = {},
+    onClosePipCutoutMenu: () -> Unit = {},
+    onPipChromaKeyClick: () -> Unit = {},
     onPipMaskClick: () -> Unit = {},
     onPipCropClick: () -> Unit = {},
     onFilterClick: () -> Unit = {},
@@ -310,6 +328,7 @@ fun BottomToolbar(
         isMosaicSelected -> ToolbarMode.S8_MOSAIC
         isStickerSelected -> ToolbarMode.S3_STICKER
         isOverlaySelected && (isFilterOverlaySelected || isEffectOverlaySelected) -> ToolbarMode.S7_FILTER_EFFECT
+        isPipActive && isPipItemSelected && isPipCutoutMenuActive -> ToolbarMode.S2_PIP_CUTOUT
         isPipActive -> ToolbarMode.S1_S2_PIP
         isAudioActive -> if (isAudioItemSelected) ToolbarMode.S6_AUDIO_ITEM else ToolbarMode.S5_AUDIO_GROUP
         isOverlaySelected -> ToolbarMode.SELECTED_OVERLAY
@@ -362,6 +381,8 @@ fun BottomToolbar(
                             onFilterClick = onFilterClick,
                             onEffectClick = onEffectClick,
                             onBackgroundClick = onBackgroundClick,
+                            onChromaKeyClick = onChromaKeyClick,
+                            onAnimationClick = onClipAnimationClick,
                             onRotateClick = onRotateClick,
                             onFlipClick = onFlipClick,
                             onOpacityClick = onOpacityClick,
@@ -404,6 +425,7 @@ fun BottomToolbar(
                             onAddClick = onAddMosaicClick,
                             onEditClick = onEditMosaicClick,
                             onAdjustClick = onAdjustMosaicClick,
+                            onAnimationClick = onMosaicAnimationClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
                             onDeleteOverlayClick = { onDeleteClipClick?.invoke() }
@@ -420,6 +442,7 @@ fun BottomToolbar(
                             },
                             onEditClick = if (isFilterOverlaySelected) onEditFilterOverlayClick else onEditEffectOverlayClick,
                             onAdjustClick = if (isFilterOverlaySelected) onAdjustFilterOverlayClick else onAdjustEffectOverlayClick,
+                            onAnimationClick = onFilterEffectAnimationClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
                             onDeleteOverlayClick = { onDeleteClipClick?.invoke() }
@@ -447,6 +470,12 @@ fun BottomToolbar(
                             onAdjustClick = onPipAdjustClick
                         )
                     }
+                    ToolbarMode.S2_PIP_CUTOUT -> {
+                        PipCutoutToolbarContent(
+                            onBackClick = onClosePipCutoutMenu,
+                            onChromaKeyClick = onPipChromaKeyClick
+                        )
+                    }
                     ToolbarMode.S5_AUDIO_GROUP, ToolbarMode.S6_AUDIO_ITEM -> {
                         AudioToolbarContent(
                             isAudioItemSelected = isAudioItemSelected,
@@ -455,6 +484,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onVolumeClick = onVolumeClick,
                             onAudioFadeClick = onAudioFadeClick,
+                            onAnimationClick = onAudioAnimationClick,
                             onSpeedClick = onSpeedClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
@@ -474,6 +504,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onAddOverlayClick = onAddOverlayClick,
                             onEditTextOverlayClick = onEditTextOverlayClick,
+                            onAnimationClick = onAnimationClick,
                             onSplitClick = onSplitClick,
                             onCopyClick = onCopyClick,
                             onOpacityClick = onOpacityClick,
@@ -515,6 +546,8 @@ private fun SelectedClipToolbar(
     onFilterClick: () -> Unit,
     onEffectClick: () -> Unit,
     onBackgroundClick: () -> Unit,
+    onChromaKeyClick: () -> Unit,
+    onAnimationClick: () -> Unit,
     onRotateClick: () -> Unit,
     onFlipClick: () -> Unit,
     onOpacityClick: () -> Unit,
@@ -636,7 +669,23 @@ private fun SelectedClipToolbar(
                 minWidth = 58.dp,
                 onClick = onBackgroundClick
             )
-            // 11. Rotate
+            // 11. Chroma Key (immediately after Background)
+            ToolbarActionButton(
+                icon = Icons.Default.Colorize,
+                label = "Chroma Key",
+                tint = colors.textPrimary,
+                minWidth = 64.dp,
+                onClick = onChromaKeyClick
+            )
+            // 12. Animation (In / Out / Loop)
+            ToolbarActionButton(
+                icon = Icons.Default.Animation,
+                label = "Animation",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAnimationClick
+            )
+            // 13. Rotate
             ToolbarActionButton(
                 icon = Icons.AutoMirrored.Filled.RotateRight,
                 label = "Rotate",
@@ -921,6 +970,7 @@ private fun FilterEffectToolbarContent(
     onAddClick: () -> Unit,
     onEditClick: () -> Unit,
     onAdjustClick: () -> Unit = {},
+    onAnimationClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
     onDeleteOverlayClick: () -> Unit
@@ -986,6 +1036,13 @@ private fun FilterEffectToolbarContent(
                 onClick = onAdjustClick
             )
             ToolbarActionButton(
+                icon = Icons.Default.Animation,
+                label = "Animation",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAnimationClick
+            )
+            ToolbarActionButton(
                 icon = Icons.AutoMirrored.Filled.CallSplit,
                 label = "Split",
                 tint = colors.textPrimary,
@@ -1013,6 +1070,7 @@ private fun MosaicToolbarContent(
     onAddClick: () -> Unit,
     onEditClick: () -> Unit,
     onAdjustClick: () -> Unit = {},
+    onAnimationClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
     onDeleteOverlayClick: () -> Unit
@@ -1078,6 +1136,13 @@ private fun MosaicToolbarContent(
                 onClick = onAdjustClick
             )
             ToolbarActionButton(
+                icon = Icons.Default.Animation,
+                label = "Animation",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAnimationClick
+            )
+            ToolbarActionButton(
                 icon = Icons.AutoMirrored.Filled.CallSplit,
                 label = "Split",
                 tint = colors.textPrimary,
@@ -1094,6 +1159,63 @@ private fun MosaicToolbarContent(
                 label = "Delete",
                 tint = colors.danger,
                 onClick = onDeleteOverlayClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun PipCutoutToolbarContent(
+    onBackClick: () -> Unit,
+    onChromaKeyClick: () -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Back chevron returning to the PIP toolbar
+        Box(
+            modifier = Modifier
+                .width(48.dp)
+                .fillMaxHeight()
+                .clickable { onBackClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back to PIP Tools",
+                tint = colors.textPrimary,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+
+        // Vertical separator
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(24.dp)
+                .background(colors.border)
+        )
+
+        // Cutout tool menu (currently contains Chroma Key only)
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ToolbarActionButton(
+                icon = Icons.Default.Colorize,
+                label = "Chroma Key",
+                tint = colors.textPrimary,
+                minWidth = 64.dp,
+                onClick = onChromaKeyClick
             )
         }
     }
@@ -1289,6 +1411,7 @@ private fun AudioToolbarContent(
     onClearSelection: () -> Unit,
     onVolumeClick: () -> Unit,
     onAudioFadeClick: () -> Unit,
+    onAnimationClick: () -> Unit = {},
     onSpeedClick: () -> Unit,
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
@@ -1386,7 +1509,15 @@ private fun AudioToolbarContent(
                     tint = colors.textPrimary,
                     onClick = onAudioFadeClick
                 )
-                // 7. Copy
+                // 7. Animation (In / Out / Loop audio envelope)
+                ToolbarActionButton(
+                    icon = Icons.Default.Animation,
+                    label = "Animation",
+                    tint = colors.textPrimary,
+                    minWidth = 56.dp,
+                    onClick = onAnimationClick
+                )
+                // 8. Copy
                 ToolbarActionButton(
                     icon = Icons.Default.ContentCopy,
                     label = "Copy",
@@ -1497,6 +1628,7 @@ private fun SelectedOverlayToolbar(
     onClearSelection: () -> Unit,
     onAddOverlayClick: () -> Unit,
     onEditTextOverlayClick: () -> Unit,
+    onAnimationClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onCopyClick: () -> Unit,
     onOpacityClick: () -> Unit,
@@ -1604,6 +1736,15 @@ private fun SelectedOverlayToolbar(
                             )
                         }
                     }
+
+                    // Animation Action
+                    ToolbarActionButton(
+                        icon = Icons.Default.Animation,
+                        label = "Animation",
+                        tint = colors.textPrimary,
+                        minWidth = 56.dp,
+                        onClick = onAnimationClick
+                    )
 
                     // Split Action
                     Column(

@@ -51,7 +51,15 @@ data class DrawSpec(
     var clipContrast: Float = 1f,
     var clipSaturation: Float = 1f,
     var clipWarmth: Float = 0f,
-    var clipVignette: Float = 0f
+    var clipVignette: Float = 0f,
+    var chromaEnabledA: Boolean = false,
+    var chromaColorArgbA: Int = ClipChromaKey.DEFAULT_KEY_COLOR_ARGB,
+    var chromaThresholdA: Float = 0.0f,
+    var chromaBlendA: Float = 0.0f,
+    var chromaEnabledB: Boolean = false,
+    var chromaColorArgbB: Int = ClipChromaKey.DEFAULT_KEY_COLOR_ARGB,
+    var chromaThresholdB: Float = 0.0f,
+    var chromaBlendB: Float = 0.0f
 )
 
 class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, MosaicDrawer {
@@ -68,6 +76,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
     @Volatile
     private var unlimitedLazyCompile = false
+
+    // GL-thread-only temporary bypass flags used strictly during un-keyed color-picker sampling passes.
+    var forceDisableMainClipChroma: Boolean = false
+    var forceDisableOverlayChroma: Boolean = false
 
     private var glRenderer: String = ""
     private var glVersion: String = ""
@@ -108,6 +120,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         var uEffectPresetIdLoc = -1
         var uEffectIntensityLoc = -1
         var uTimeSecLoc = -1
+        var uChromaEnabledALoc = -1
+        var uChromaKeyRgbALoc = -1
+        var uChromaThresholdALoc = -1
+        var uChromaBlendALoc = -1
     }
 
     private class TransitionUniforms {
@@ -147,6 +163,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         var uEffectPresetIdLoc = -1
         var uEffectIntensityLoc = -1
         var uTimeSecLoc = -1
+        var uChromaEnabledALoc = -1
+        var uChromaKeyRgbALoc = -1
+        var uChromaThresholdALoc = -1
+        var uChromaBlendALoc = -1
+        var uChromaEnabledBLoc = -1
+        var uChromaKeyRgbBLoc = -1
+        var uChromaThresholdBLoc = -1
+        var uChromaBlendBLoc = -1
     }
 
     private val baseUniforms = BaseUniforms()
@@ -329,8 +353,30 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uniform float uEffectIntensity;
         uniform float uTimeSec;
 
+        uniform int uChromaEnabledA;
+        uniform vec3 uChromaKeyRgbA;
+        uniform float uChromaThresholdA;
+        uniform float uChromaBlendA;
+
         in vec2 vUV;
         out vec4 outColor;
+
+        float computeChromaAlpha(vec3 rgb, int enabled, vec3 keyRgb, float threshold, float shadowParam) {
+            if (enabled == 0 || threshold <= 0.001) return 1.0;
+            float y1 = dot(rgb, vec3(0.299, 0.587, 0.114));
+            float cb1 = (rgb.b - y1) * 0.564;
+            float cr1 = (rgb.r - y1) * 0.713;
+            float yKey = dot(keyRgb, vec3(0.299, 0.587, 0.114));
+            float cbKey = (keyRgb.b - yKey) * 0.564;
+            float crKey = (keyRgb.r - yKey) * 0.713;
+            float chromaDist = length(vec2(cb1 - cbKey, cr1 - crKey));
+            float lumaDiff = abs(y1 - yKey);
+            float shadowNorm = clamp(shadowParam / 0.40, 0.0, 1.0);
+            float lumaWeight = mix(0.55, 0.18, shadowNorm);
+            float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+            float feather = mix(0.02, 0.14, shadowNorm);
+            return smoothstep(threshold, threshold + feather, totalDist);
+        }
 
         vec4 applyColorAdjust(samplerExternalOES tex, vec2 uv, vec4 adj0, vec4 adj1, vec4 adj2, vec2 texelSize) {
             if (dot(abs(adj0), vec4(1.0)) == 0.0 &&
@@ -459,6 +505,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatA * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+                if (uChromaEnabledA == 1) {
+                    fgAlpha *= computeChromaAlpha(fg.rgb, uChromaEnabledA, uChromaKeyRgbA, uChromaThresholdA, uChromaBlendA);
+                }
             }
             if (fgAlpha >= 0.999) {
                 return fg;
@@ -662,8 +711,34 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uniform float uEffectIntensity;
         uniform float uTimeSec;
 
+        uniform int uChromaEnabledA;
+        uniform vec3 uChromaKeyRgbA;
+        uniform float uChromaThresholdA;
+        uniform float uChromaBlendA;
+        uniform int uChromaEnabledB;
+        uniform vec3 uChromaKeyRgbB;
+        uniform float uChromaThresholdB;
+        uniform float uChromaBlendB;
+
         in vec2 vUV;
         out vec4 outColor;
+
+        float computeChromaAlpha(vec3 rgb, int enabled, vec3 keyRgb, float threshold, float shadowParam) {
+            if (enabled == 0 || threshold <= 0.001) return 1.0;
+            float y1 = dot(rgb, vec3(0.299, 0.587, 0.114));
+            float cb1 = (rgb.b - y1) * 0.564;
+            float cr1 = (rgb.r - y1) * 0.713;
+            float yKey = dot(keyRgb, vec3(0.299, 0.587, 0.114));
+            float cbKey = (keyRgb.b - yKey) * 0.564;
+            float crKey = (keyRgb.r - yKey) * 0.713;
+            float chromaDist = length(vec2(cb1 - cbKey, cr1 - crKey));
+            float lumaDiff = abs(y1 - yKey);
+            float shadowNorm = clamp(shadowParam / 0.40, 0.0, 1.0);
+            float lumaWeight = mix(0.55, 0.18, shadowNorm);
+            float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+            float feather = mix(0.02, 0.14, shadowNorm);
+            return smoothstep(threshold, threshold + feather, totalDist);
+        }
 
         vec4 applyColorAdjust(samplerExternalOES tex, vec2 uv, vec4 adj0, vec4 adj1, vec4 adj2, vec2 texelSize) {
             if (dot(abs(adj0), vec4(1.0)) == 0.0 &&
@@ -804,6 +879,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatA * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, uAdjA2, uTexelSize);
+                if (uChromaEnabledA == 1) {
+                    fgAlpha *= computeChromaAlpha(fg.rgb, uChromaEnabledA, uChromaKeyRgbA, uChromaThresholdA, uChromaBlendA);
+                }
             }
             if (fgAlpha >= 0.999) {
                 return fg;
@@ -857,6 +935,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fgAlpha > 0.0) {
                 vec2 texUv = (uMatB * vec4(clamp(fgCoord, 0.0, 1.0), 0.0, 1.0)).xy;
                 fg = applyColorAdjust(uTexB, texUv, uAdjB0, uAdjB1, uAdjB2, uTexelSize);
+                if (uChromaEnabledB == 1) {
+                    fgAlpha *= computeChromaAlpha(fg.rgb, uChromaEnabledB, uChromaKeyRgbB, uChromaThresholdB, uChromaBlendB);
+                }
             }
             if (fgAlpha >= 0.999) {
                 return fg;
@@ -1141,11 +1222,20 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec4 texColor = texture(uOverlayTex, vTexUV);
 
             float chromaAlpha = 1.0;
-            if (uChromaEnabled == 1) {
-                vec3 diff = texColor.rgb - uChromaKeyRgb;
-                float colorDist = sqrt(dot(diff * vec3(0.299, 0.587, 0.114), diff));
-                float blend = max(uChromaBlend, 0.005);
-                chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + blend, colorDist);
+            if (uChromaEnabled == 1 && uChromaThreshold > 0.001) {
+                float y1 = dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
+                float cb1 = (texColor.b - y1) * 0.564;
+                float cr1 = (texColor.r - y1) * 0.713;
+                float yKey = dot(uChromaKeyRgb, vec3(0.299, 0.587, 0.114));
+                float cbKey = (uChromaKeyRgb.b - yKey) * 0.564;
+                float crKey = (uChromaKeyRgb.r - yKey) * 0.713;
+                float chromaDist = length(vec2(cb1 - cbKey, cr1 - crKey));
+                float lumaDiff = abs(y1 - yKey);
+                float shadowNorm = clamp(uChromaBlend / 0.40, 0.0, 1.0);
+                float lumaWeight = mix(0.55, 0.18, shadowNorm);
+                float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+                float feather = mix(0.02, 0.14, shadowNorm);
+                chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
             }
 
             float maskAlpha = 1.0;
@@ -1461,6 +1551,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         gradeEffectUniforms.uEffectPresetIdLoc = GLES30.glGetUniformLocation(p, "uEffectPresetId")
         gradeEffectUniforms.uEffectIntensityLoc = GLES30.glGetUniformLocation(p, "uEffectIntensity")
         gradeEffectUniforms.uTimeSecLoc = GLES30.glGetUniformLocation(p, "uTimeSec")
+        gradeEffectUniforms.uChromaEnabledALoc = GLES30.glGetUniformLocation(p, "uChromaEnabledA")
+        gradeEffectUniforms.uChromaKeyRgbALoc = GLES30.glGetUniformLocation(p, "uChromaKeyRgbA")
+        gradeEffectUniforms.uChromaThresholdALoc = GLES30.glGetUniformLocation(p, "uChromaThresholdA")
+        gradeEffectUniforms.uChromaBlendALoc = GLES30.glGetUniformLocation(p, "uChromaBlendA")
         return gradeEffectUniforms.programId
     }
 
@@ -1539,6 +1633,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         transitionUniforms.uEffectPresetIdLoc = GLES30.glGetUniformLocation(p, "uEffectPresetId")
         transitionUniforms.uEffectIntensityLoc = GLES30.glGetUniformLocation(p, "uEffectIntensity")
         transitionUniforms.uTimeSecLoc = GLES30.glGetUniformLocation(p, "uTimeSec")
+        transitionUniforms.uChromaEnabledALoc = GLES30.glGetUniformLocation(p, "uChromaEnabledA")
+        transitionUniforms.uChromaKeyRgbALoc = GLES30.glGetUniformLocation(p, "uChromaKeyRgbA")
+        transitionUniforms.uChromaThresholdALoc = GLES30.glGetUniformLocation(p, "uChromaThresholdA")
+        transitionUniforms.uChromaBlendALoc = GLES30.glGetUniformLocation(p, "uChromaBlendA")
+        transitionUniforms.uChromaEnabledBLoc = GLES30.glGetUniformLocation(p, "uChromaEnabledB")
+        transitionUniforms.uChromaKeyRgbBLoc = GLES30.glGetUniformLocation(p, "uChromaKeyRgbB")
+        transitionUniforms.uChromaThresholdBLoc = GLES30.glGetUniformLocation(p, "uChromaThresholdB")
+        transitionUniforms.uChromaBlendBLoc = GLES30.glGetUniformLocation(p, "uChromaBlendB")
     }
 
     private fun getOrCompileOverlayProgram(): Int {
@@ -1647,7 +1749,12 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             }
         }
 
-        val hasGradeOrEffect = spec.filterPresetId != 0 || spec.effectPresetId != 0 || hasActiveColorAdjust(spec, isSlotBPrimary)
+        val hasActiveChroma = !forceDisableMainClipChroma && if (isSlotBPrimary) {
+            spec.chromaEnabledB && spec.chromaThresholdB > ClipChromaKey.MIN_ACTIVE_THRESHOLD
+        } else {
+            spec.chromaEnabledA && spec.chromaThresholdA > ClipChromaKey.MIN_ACTIVE_THRESHOLD
+        }
+        val hasGradeOrEffect = spec.filterPresetId != 0 || spec.effectPresetId != 0 || hasActiveColorAdjust(spec, isSlotBPrimary) || hasActiveChroma
         if (hasGradeOrEffect) {
             val prog = getOrCompileGradeEffectProgram()
             if (prog == gradeEffectUniforms.programId && prog != 0) {
@@ -1756,6 +1863,19 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1i(gradeEffectUniforms.uEffectPresetIdLoc, spec.effectPresetId)
         GLES30.glUniform1f(gradeEffectUniforms.uEffectIntensityLoc, spec.effectIntensity)
         GLES30.glUniform1f(gradeEffectUniforms.uTimeSecLoc, spec.timeSec)
+        val chromaEnabled = !forceDisableMainClipChroma && if (isSlotBPrimary) spec.chromaEnabledB else spec.chromaEnabledA
+        val chromaArgb = if (isSlotBPrimary) spec.chromaColorArgbB else spec.chromaColorArgbA
+        val chromaThreshold = if (isSlotBPrimary) spec.chromaThresholdB else spec.chromaThresholdA
+        val chromaBlend = if (isSlotBPrimary) spec.chromaBlendB else spec.chromaBlendA
+        GLES30.glUniform1i(gradeEffectUniforms.uChromaEnabledALoc, if (chromaEnabled) 1 else 0)
+        GLES30.glUniform3f(
+            gradeEffectUniforms.uChromaKeyRgbALoc,
+            ((chromaArgb shr 16) and 0xFF) / 255.0f,
+            ((chromaArgb shr 8) and 0xFF) / 255.0f,
+            (chromaArgb and 0xFF) / 255.0f
+        )
+        GLES30.glUniform1f(gradeEffectUniforms.uChromaThresholdALoc, chromaThreshold)
+        GLES30.glUniform1f(gradeEffectUniforms.uChromaBlendALoc, chromaBlend)
 
         GLES30.glBindVertexArray(vaoId)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
@@ -1854,6 +1974,26 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1i(transitionUniforms.uEffectPresetIdLoc, spec.effectPresetId)
         GLES30.glUniform1f(transitionUniforms.uEffectIntensityLoc, spec.effectIntensity)
         GLES30.glUniform1f(transitionUniforms.uTimeSecLoc, spec.timeSec)
+        val effChromaA = !forceDisableMainClipChroma && spec.chromaEnabledA
+        val effChromaB = !forceDisableMainClipChroma && spec.chromaEnabledB
+        GLES30.glUniform1i(transitionUniforms.uChromaEnabledALoc, if (effChromaA) 1 else 0)
+        GLES30.glUniform3f(
+            transitionUniforms.uChromaKeyRgbALoc,
+            ((spec.chromaColorArgbA shr 16) and 0xFF) / 255.0f,
+            ((spec.chromaColorArgbA shr 8) and 0xFF) / 255.0f,
+            (spec.chromaColorArgbA and 0xFF) / 255.0f
+        )
+        GLES30.glUniform1f(transitionUniforms.uChromaThresholdALoc, spec.chromaThresholdA)
+        GLES30.glUniform1f(transitionUniforms.uChromaBlendALoc, spec.chromaBlendA)
+        GLES30.glUniform1i(transitionUniforms.uChromaEnabledBLoc, if (effChromaB) 1 else 0)
+        GLES30.glUniform3f(
+            transitionUniforms.uChromaKeyRgbBLoc,
+            ((spec.chromaColorArgbB shr 16) and 0xFF) / 255.0f,
+            ((spec.chromaColorArgbB shr 8) and 0xFF) / 255.0f,
+            (spec.chromaColorArgbB and 0xFF) / 255.0f
+        )
+        GLES30.glUniform1f(transitionUniforms.uChromaThresholdBLoc, spec.chromaThresholdB)
+        GLES30.glUniform1f(transitionUniforms.uChromaBlendBLoc, spec.chromaBlendB)
 
         GLES30.glBindVertexArray(vaoId)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
@@ -1922,7 +2062,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1f(uMaskFeatherLoc, maskFeather)
         GLES30.glUniform1i(uMaskInvertLoc, if (maskInvert) 1 else 0)
 
-        GLES30.glUniform1i(uChromaEnabledLoc, if (chromaEnabled) 1 else 0)
+        val effOverlayChroma = chromaEnabled && !forceDisableOverlayChroma
+        GLES30.glUniform1i(uChromaEnabledLoc, if (effOverlayChroma) 1 else 0)
         val r = ((chromaColorArgb shr 16) and 0xFF) / 255.0f
         val g = ((chromaColorArgb shr 8) and 0xFF) / 255.0f
         val b = (chromaColorArgb and 0xFF) / 255.0f

@@ -32,7 +32,9 @@ import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.AnimatedTransformEvaluator
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.BackgroundType
+import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
+import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.CompiledLayerPlan
@@ -307,6 +309,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     // Per-clip canvas background (NONE, COLOR, BLUR)
     val clipBackgrounds = mutableMapOf<String, ClipBackground>()
 
+    // Per-clip chroma key configuration (shared engine & UI behavior with PIP chroma key)
+    val clipChromaKeys = mutableMapOf<String, ClipChromaKey>()
+
+    // Per-clip IN / OUT / LOOP animations for Main Video Clips
+    val clipAnimations = mutableMapOf<String, ClipAnimation>()
+
     // Multi-layer Overlay Items
     private var preSheetAspectRatioMode: AspectRatioMode = AspectRatioMode.RATIO_9_16
     private var isAspectRatioUserLocked: Boolean = false
@@ -465,6 +473,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private var pendingBackgroundUndoSnapshot: EditorUndoSnapshot? = null
+    private var pendingChromaKeyUndoSnapshot: EditorUndoSnapshot? = null
+    private var pendingAnimationUndoSnapshot: EditorUndoSnapshot? = null
     private var pendingColorAdjustUndoSnapshot: EditorUndoSnapshot? = null
     private var pendingOverlayUndoSnapshot: EditorUndoSnapshot? = null
     private var preOverlaySessionSelectedId: String? = null
@@ -671,6 +681,80 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun getClipBackground(clipId: String): ClipBackground =
         clipBackgrounds[clipId] ?: ClipBackground.DEFAULT
+
+    fun getClipChromaKey(clipId: String): ClipChromaKey =
+        clipChromaKeys[clipId] ?: ClipChromaKey.DEFAULT
+
+    fun setClipChromaKeyLive(clipIndex: Int, chromaKey: ClipChromaKey) {
+        val clip = _uiState.value.project.clips.getOrNull(clipIndex) ?: return
+        if (pendingChromaKeyUndoSnapshot == null) {
+            pendingChromaKeyUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
+        }
+        clipChromaKeys[clip.id] = chromaKey
+        RenderStateStore.setClipChromaKey(clip.id, chromaKey)
+    }
+
+    fun commitClipChromaKey(clipIndex: Int, chromaKey: ClipChromaKey) {
+        val currentProject = _uiState.value.project
+        val clip = currentProject.clips.getOrNull(clipIndex) ?: return
+
+        val preEdit = pendingChromaKeyUndoSnapshot
+        pendingChromaKeyUndoSnapshot = null
+        if (preEdit != null) {
+            pushCapturedUndoSnapshot(preEdit)
+        } else {
+            pushUndoState(projectSnapshot = currentProject)
+        }
+
+        clipChromaKeys[clip.id] = chromaKey
+        RenderStateStore.setClipChromaKey(clip.id, chromaKey)
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun discardPendingChromaKeyUndo() {
+        pendingChromaKeyUndoSnapshot = null
+    }
+
+    fun getClipAnimation(clipId: String): ClipAnimation =
+        clipAnimations[clipId] ?: ClipAnimation.DEFAULT
+
+    fun setClipAnimationLive(clipIndex: Int, animation: ClipAnimation) {
+        val clip = _uiState.value.project.clips.getOrNull(clipIndex) ?: return
+        if (pendingAnimationUndoSnapshot == null) {
+            pendingAnimationUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
+        }
+        if (animation.isActive) {
+            clipAnimations[clip.id] = animation
+        } else {
+            clipAnimations.remove(clip.id)
+        }
+        RenderStateStore.setClipAnimation(clip.id, animation)
+    }
+
+    fun commitClipAnimation(clipIndex: Int, animation: ClipAnimation) {
+        val currentProject = _uiState.value.project
+        val clip = currentProject.clips.getOrNull(clipIndex) ?: return
+
+        val preEdit = pendingAnimationUndoSnapshot
+        pendingAnimationUndoSnapshot = null
+        if (preEdit != null) {
+            pushCapturedUndoSnapshot(preEdit)
+        } else {
+            pushUndoState(projectSnapshot = currentProject)
+        }
+
+        if (animation.isActive) {
+            clipAnimations[clip.id] = animation
+        } else {
+            clipAnimations.remove(clip.id)
+        }
+        RenderStateStore.setClipAnimation(clip.id, animation)
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun discardPendingAnimationUndo() {
+        pendingAnimationUndoSnapshot = null
+    }
 
     fun commitClipBackground(clipIndex: Int, background: ClipBackground) {
         val currentProject = _uiState.value.project
@@ -2037,18 +2121,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         textColor: Int, textAlpha: Float,
         labelColor: Int, labelAlpha: Float,
         borderColor: Int, borderAlpha: Float,
-        shadowColor: Int, shadowAlpha: Float
+        shadowColor: Int, shadowAlpha: Float,
+        borderThickness: Float? = null
     ): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
         val updated = item.copy(
             textColorArgb = textColor,
-            textAlpha = textAlpha,
+            textAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(textAlpha),
             labelColorArgb = labelColor,
-            labelAlpha = labelAlpha,
+            labelAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(labelAlpha),
             borderColorArgb = borderColor,
-            borderAlpha = borderAlpha,
+            borderAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderAlpha),
+            borderThickness = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderThickness ?: item.borderThickness),
             shadowColorArgb = shadowColor,
-            shadowAlpha = shadowAlpha
+            shadowAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(shadowAlpha)
         )
         return updateLayerItem(updated)
     }
@@ -2058,7 +2144,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         textColor: Int, textAlpha: Float,
         labelColor: Int, labelAlpha: Float,
         borderColor: Int, borderAlpha: Float,
-        shadowColor: Int, shadowAlpha: Float
+        shadowColor: Int, shadowAlpha: Float,
+        borderThickness: Float? = null
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
@@ -2066,13 +2153,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val cur = _layerItems[idx]
         val updated = cur.copy(
             textColorArgb = textColor,
-            textAlpha = textAlpha,
+            textAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(textAlpha),
             labelColorArgb = labelColor,
-            labelAlpha = labelAlpha,
+            labelAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(labelAlpha),
             borderColorArgb = borderColor,
-            borderAlpha = borderAlpha,
+            borderAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderAlpha),
+            borderThickness = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderThickness ?: cur.borderThickness),
             shadowColorArgb = shadowColor,
-            shadowAlpha = shadowAlpha
+            shadowAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(shadowAlpha)
         )
         _layerItems[idx] = updated
         syncLayerPlan(audioChanged = false, scheduleSave = false)
@@ -2126,15 +2214,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         inDurUs: Long,
         outType: Int,
         outDurUs: Long,
-        loopType: Int
+        loopType: Int,
+        loopDurUs: Long = ClipAnimation.DEFAULT_LOOP_DURATION_US
     ): Boolean {
         val item = _layerItems.firstOrNull { it.id == itemId } ?: return false
         val updated = item.copy(
             animInType = inType,
-            animInDurationUs = inDurUs,
+            animInDurationUs = inDurUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
             animOutType = outType,
-            animOutDurationUs = outDurUs,
-            animLoopType = loopType
+            animOutDurationUs = outDurUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+            animLoopType = loopType,
+            animLoopDurationUs = loopDurUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US)
         )
         return updateLayerItem(updated)
     }
@@ -2145,7 +2235,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         inDurUs: Long,
         outType: Int,
         outDurUs: Long,
-        loopType: Int
+        loopType: Int,
+        loopDurUs: Long = ClipAnimation.DEFAULT_LOOP_DURATION_US
     ) {
         val idx = _layerItems.indexOfFirst { it.id == itemId }
         if (idx < 0) return
@@ -2153,12 +2244,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val cur = _layerItems[idx]
         _layerItems[idx] = cur.copy(
             animInType = inType,
-            animInDurationUs = inDurUs,
+            animInDurationUs = inDurUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
             animOutType = outType,
-            animOutDurationUs = outDurUs,
-            animLoopType = loopType
+            animOutDurationUs = outDurUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+            animLoopType = loopType,
+            animLoopDurationUs = loopDurUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US)
         )
-        syncLayerPlan(audioChanged = false, scheduleSave = false)
+        syncLayerPlan(audioChanged = (cur.type == LayerType.AUDIO), scheduleSave = false)
     }
 
     fun updateTextAdjust(
@@ -2677,6 +2769,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         transforms = clipTransforms,
         colorAdjusts = clipColorAdjusts,
         backgrounds = clipBackgrounds,
+        chromaKeys = clipChromaKeys,
+        animations = clipAnimations,
         layerItems = _layerItems,
         aspectRatioMode = aspectRatioSnapshot,
         junctionTransitionModes = junctionModesSnapshot
@@ -2952,13 +3046,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // Only recompile PreviewRenderer's layer plan when the trimmed item affects the stationary playhead frame.
+        // Uses strict half-open [startUs, endUs) matching CompiledLayerPlan.resolveAt so Pin Text never lingers outside its range.
         val needsPreviewUpdate = if (currentPlayheadUs == Long.MIN_VALUE) {
             true
         } else {
-            val wasVisible = currentPlayheadUs in prevStartUs..prevEndUs
-            val isVisible = currentPlayheadUs in newStartUs..newEndUs
-            (wasVisible != isVisible) ||
-                (isVisible && (item.type == LayerType.VIDEO || trimAnchorKeyframes.isNotEmpty()))
+            val wasVisible = isOverlayActiveAtTime(prevStartUs, prevEndUs, currentPlayheadUs)
+            val isVisible = isOverlayActiveAtTime(newStartUs, newEndUs, currentPlayheadUs)
+            val hasDynamicTimelineEffect = item.type == LayerType.VIDEO ||
+                trimAnchorKeyframes.isNotEmpty() ||
+                item.animInType > 0 ||
+                item.animOutType > 0 ||
+                item.animLoopType > 0
+            (wasVisible != isVisible) || (isVisible && hasDynamicTimelineEffect)
         }
         if (!needsPreviewUpdate) return false
 
@@ -4059,6 +4158,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 clipTransforms.remove(oldClip.id)
                 clipColorAdjusts.remove(oldClip.id)
                 clipBackgrounds.remove(oldClip.id)
+                clipChromaKeys.remove(oldClip.id)
+                clipAnimations.remove(oldClip.id)
                 RenderStateStore.removeClipMetadata(oldClip.id)
             }
         }
@@ -4652,11 +4753,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipColorAdjusts[newClipId] = ClipColorAdjust.DEFAULT
         clipBackgrounds.remove(oldClip.id)
         clipBackgrounds[newClipId] = ClipBackground.DEFAULT
+        clipChromaKeys.remove(oldClip.id)
+        clipChromaKeys[newClipId] = ClipChromaKey.DEFAULT
+        clipAnimations.remove(oldClip.id)
 
         RenderStateStore.removeClipMetadata(oldClip.id)
         RenderStateStore.setClipTransform(newClipId, ClipTransform.DEFAULT)
         RenderStateStore.setClipColorAdjust(newClipId, ClipColorAdjust.DEFAULT)
         RenderStateStore.setClipBackground(newClipId, ClipBackground.DEFAULT)
+        RenderStateStore.setClipChromaKey(newClipId, ClipChromaKey.DEFAULT)
+        RenderStateStore.setClipAnimation(newClipId, ClipAnimation.DEFAULT)
         RenderStateStore.setClipVolume(newClipId, origVol)
 
         reconcileLayerItemsToProject(newProject)
@@ -5038,6 +5144,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val transformsDraft = clipTransforms.mapValues { it.value.toDraft() }
         val colorAdjustsDraft = clipColorAdjusts.mapValues { it.value.toDraft() }
         val backgroundsDraft = clipBackgrounds.mapValues { it.value.toDraft() }
+        val chromaKeysDraft = clipChromaKeys.mapValues { it.value.toDraft() }
+        val animationsDraft = clipAnimations.mapValues { it.value.toDraft() }
         val filterStatesDraft = currProject.clips.associate { it.id to it.renderParams.filter.toDraft() }
         val junctionsDraft = mutableMapOf<Int, JunctionTransitionDraft>()
         val maxJunctions = maxOf(0, currProject.clips.size - 1)
@@ -5069,6 +5177,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             clipTransforms = transformsDraft,
             clipColorAdjusts = colorAdjustsDraft,
             clipBackgrounds = backgroundsDraft,
+            clipChromaKeys = chromaKeysDraft,
+            clipAnimations = animationsDraft,
             clipFilterStates = filterStatesDraft,
             junctionTransitions = junctionsDraft,
             layerItems = layersDraft
@@ -5255,10 +5365,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipBackgrounds[fromClipId] = origBg
         clipBackgrounds[toClipId] = origBg
 
+        val origChroma = clipChromaKeys[fromClipId] ?: ClipChromaKey.DEFAULT
+        clipChromaKeys[fromClipId] = origChroma
+        clipChromaKeys[toClipId] = origChroma
+
+        val origAnim = clipAnimations[fromClipId] ?: ClipAnimation.DEFAULT
+        if (origAnim.isActive) {
+            clipAnimations[fromClipId] = origAnim
+            clipAnimations[toClipId] = origAnim
+        } else {
+            clipAnimations.remove(toClipId)
+        }
+
         RenderStateStore.setClipVolume(fromClipId, origVol)
         RenderStateStore.setClipTransform(fromClipId, origTransform)
         RenderStateStore.setClipColorAdjust(fromClipId, origAdjust)
         RenderStateStore.setClipBackground(fromClipId, origBg)
+        RenderStateStore.setClipChromaKey(fromClipId, origChroma)
+        RenderStateStore.setClipAnimation(fromClipId, origAnim)
         RenderStateStore.copyClipMetadata(fromClipId, toClipId, overrideVolume)
     }
 
@@ -5278,7 +5402,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             mainTrackMuted = mainTrackMuted,
             layerPlan = plan,
             aspectRatioMode = aspectRatioMode,
-            firstClip = project.clips.firstOrNull()
+            firstClip = project.clips.firstOrNull(),
+            chromaKeys = clipChromaKeys,
+            animations = clipAnimations
         )
         val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
         ClipAudioContributor.syncAudioOverlays(audioOverlays)
@@ -5342,6 +5468,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         clipBackgrounds.clear()
         clipBackgrounds.putAll(draft.clipBackgrounds.mapValues { it.value.toDomain() })
+
+        clipChromaKeys.clear()
+        clipChromaKeys.putAll(draft.clipChromaKeys.mapValues { it.value.toDomain() })
+
+        clipAnimations.clear()
+        clipAnimations.putAll(draft.clipAnimations.mapValues { it.value.toDomain() })
 
         // Restore Junction Transitions
         junctionTransitionModes.clear()
@@ -5416,6 +5548,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipTransforms.clear()
         clipColorAdjusts.clear()
         clipBackgrounds.clear()
+        clipChromaKeys.clear()
+        clipAnimations.clear()
+        pendingChromaKeyUndoSnapshot = null
+        pendingAnimationUndoSnapshot = null
         _layerItems.clear()
         preSheetAspectRatioMode = AspectRatioMode.RATIO_9_16
         isAspectRatioUserLocked = false
@@ -5596,6 +5732,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipTransforms.remove(deletedId)
         clipColorAdjusts.remove(deletedId)
         clipBackgrounds.remove(deletedId)
+        clipChromaKeys.remove(deletedId)
+        clipAnimations.remove(deletedId)
         RenderStateStore.removeClipMetadata(deletedId)
         val newProject = ProgramTimeline.deleteClip(currentProject, index)
         val shiftedModes = shiftJunctionModesOnDeleteClip(junctionTransitionModes, index, currentProject.clips.size)
@@ -5606,13 +5744,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         RenderStateStore.isMainTrackMuted = isAllMuted
         reconcileLayerItemsToProject(newProject)
         updateProject(newProject, recordUndo = false)
+        val nextSelectedClipIndex = resolveSelectionIndexAfterClipDelete(
+            deletedIndex = index,
+            remainingClipCount = newProject.clips.size
+        )
+        val newTotalMs = getSnapshot().totalMs.coerceAtLeast(0L)
         _uiState.update {
             it.copy(
-                selectedClipIndex = null,
+                selectedClipIndex = nextSelectedClipIndex,
                 selectedJunctionIndex = null,
                 selectedOverlayId = null,
                 focusMode = TimelineFocusState.S0_NONE,
-                isMainTrackMuted = isAllMuted
+                isMainTrackMuted = isAllMuted,
+                currentMs = it.currentMs.coerceIn(0L, newTotalMs)
             )
         }
     }
@@ -5802,6 +5946,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             clipTransforms.clear()
             clipColorAdjusts.clear()
             clipBackgrounds.clear()
+            clipChromaKeys.clear()
+            clipAnimations.clear()
+            pendingChromaKeyUndoSnapshot = null
+            pendingAnimationUndoSnapshot = null
             _layerItems.clear()
             preSheetAspectRatioMode = AspectRatioMode.RATIO_9_16
             isAspectRatioUserLocked = false
@@ -6903,6 +7051,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipBackgrounds.clear()
         clipBackgrounds.putAll(restored.backgrounds)
 
+        clipChromaKeys.clear()
+        clipChromaKeys.putAll(restored.chromaKeys)
+        clipAnimations.clear()
+        clipAnimations.putAll(restored.animations)
+        pendingChromaKeyUndoSnapshot = null
+        pendingAnimationUndoSnapshot = null
+
         _layerItems.clear()
         _layerItems.addAll(restored.layerItems)
 
@@ -7063,7 +7218,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             junctionTransitions = junctionTransitionModes,
             volumes = clipVolumes,
             isMainTrackMuted = mainTrackMuted,
-            layerItems = _layerItems.toList()
+            layerItems = _layerItems.toList(),
+            chromaKeys = clipChromaKeys,
+            animations = clipAnimations
         )
 
         val snapshot = getSnapshot()
@@ -7284,4 +7441,29 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         previewEngine?.release()
     }
 }
+
+/**
+ * Pure selection resolver when deleting a clip at [deletedIndex] from the Main Clip Layer.
+ * Automatically selects the immediately following clip; if none exists, selects the previous clip,
+ * or null when no clips remain.
+ */
+internal fun resolveSelectionIndexAfterClipDelete(
+    deletedIndex: Int,
+    remainingClipCount: Int
+): Int? {
+    if (remainingClipCount <= 0) return null
+    val safeDeleted = deletedIndex.coerceAtLeast(0)
+    return if (safeDeleted < remainingClipCount) safeDeleted else remainingClipCount - 1
+}
+
+/**
+ * Strict half-open visibility check [startUs, endUs) matching CompiledLayerPlan.resolveAt
+ * so Pin / Text layers never render or linger outside their timeline duration range.
+ */
+internal fun isOverlayActiveAtTime(
+    startUs: Long,
+    endUs: Long,
+    timeUs: Long
+): Boolean = endUs > startUs && timeUs >= startUs && timeUs < endUs
+
 

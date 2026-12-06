@@ -159,6 +159,7 @@ class OverlayTextureCache(
         h = 31 * h + item.labelAlpha.toBits()
         h = 31 * h + item.borderColorArgb
         h = 31 * h + item.borderAlpha.toBits()
+        h = 31 * h + item.borderThickness.toBits()
         h = 31 * h + item.shadowColorArgb
         h = 31 * h + item.shadowAlpha.toBits()
         h = 31 * h + item.fontName.hashCode()
@@ -469,7 +470,7 @@ class OverlayTextureCache(
                 .build()
 
             val textH = layout.height.coerceAtLeast(1)
-            val strokeOffset = ((item.borderAlpha.coerceIn(0f, 1f) * 20f).toInt() + 16) * scale
+            val strokeOffset = TextBorderMath.resolveBorderPaddingPx(item.borderThickness, item.borderAlpha) * scale
             val padX = if (hasLabel) (64f * scale).toInt() else (40f * scale + strokeOffset).toInt()
             val padY = if (hasLabel) (44f * scale).toInt() else (28f * scale + strokeOffset).toInt()
 
@@ -774,69 +775,44 @@ class OverlayTextureCache(
 
         val textPaintFlags = Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
 
-        // 2. Border / Stroke Outline with dynamic stroke width up to 20px
-        if (item.borderAlpha > 0.01f) {
-            val borderA = (item.borderAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
-            val borderColor = (item.borderColorArgb and 0x00FFFFFF) or (borderA shl 24)
-            val dynamicStrokeWidth = (item.borderAlpha.coerceIn(0f, 1f) * 20f).coerceAtLeast(1.5f) * effScale
-            val strokePaint = TextPaint(textPaintFlags).apply {
-                color = borderColor
-                textSize = textPaint.textSize
-                this.typeface = textPaint.typeface
-                letterSpacing = textPaint.letterSpacing
-                isFakeBoldText = textPaint.isFakeBoldText
-                style = Paint.Style.STROKE
-                strokeWidth = dynamicStrokeWidth
-                strokeJoin = Paint.Join.ROUND
-                strokeCap = Paint.Cap.ROUND
-            }
-            val strokeLayout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, strokePaint, textW)
-                .setAlignment(alignment)
-                .setLineSpacing(0f, lineSpacingMultiplier)
-                .setIncludePad(true)
-                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
-                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-                .build()
+        // 2. Border / Stroke Outline (strictly invisible at 0% opacity or 0% thickness; thickness independent of opacity)
+        if (TextBorderMath.isBorderVisible(item.borderAlpha, item.borderThickness)) {
+            val borderColor = TextBorderMath.resolveBorderColorArgb(item.borderColorArgb, item.borderAlpha)
+            val dynamicStrokeWidth = TextBorderMath.resolveBorderStrokeWidthPx(
+                borderThickness = item.borderThickness,
+                borderAlpha = item.borderAlpha,
+                effScale = effScale
+            )
+            if (dynamicStrokeWidth > 0f) {
+                val strokePaint = TextPaint(textPaintFlags).apply {
+                    color = borderColor
+                    textSize = textPaint.textSize
+                    this.typeface = textPaint.typeface
+                    letterSpacing = textPaint.letterSpacing
+                    isFakeBoldText = textPaint.isFakeBoldText
+                    style = Paint.Style.STROKE
+                    strokeWidth = dynamicStrokeWidth
+                    strokeJoin = Paint.Join.ROUND
+                    strokeCap = Paint.Cap.ROUND
+                }
+                val strokeLayout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, strokePaint, textW)
+                    .setAlignment(alignment)
+                    .setLineSpacing(0f, lineSpacingMultiplier)
+                    .setIncludePad(true)
+                    .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
+                    .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                    .build()
 
-            canvas.save()
-            canvas.translate(padX.toFloat(), padY.toFloat())
-            strokeLayout.draw(canvas)
-            canvas.restore()
-        } else if (item.bgStyle == 0 && item.labelAlpha <= 0.01f && item.shadowAlpha <= 0.01f) {
-            val strokePaint = TextPaint(textPaintFlags).apply {
-                color = 0xEE000000.toInt()
-                textSize = textPaint.textSize
-                this.typeface = textPaint.typeface
-                letterSpacing = textPaint.letterSpacing
-                isFakeBoldText = textPaint.isFakeBoldText
-                style = Paint.Style.STROKE
-                strokeWidth = 10f * effScale
-                strokeJoin = Paint.Join.ROUND
-                strokeCap = Paint.Cap.ROUND
-                setShadowLayer(
-                    (8f * effScale).coerceAtMost(64f),
-                    2f * effScale,
-                    4f * effScale,
-                    0x88000000.toInt()
-                )
+                canvas.save()
+                canvas.translate(padX.toFloat(), padY.toFloat())
+                strokeLayout.draw(canvas)
+                canvas.restore()
             }
-            val strokeLayout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, strokePaint, textW)
-                .setAlignment(alignment)
-                .setLineSpacing(0f, lineSpacingMultiplier)
-                .setIncludePad(true)
-                .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE)
-                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-                .build()
-
-            canvas.save()
-            canvas.translate(padX.toFloat(), padY.toFloat())
-            strokeLayout.draw(canvas)
-            canvas.restore()
         }
 
         // 3. Drop Shadow with dynamic radius up to 22f and (8f, 8f) offset
-        if (item.shadowAlpha > 0.01f) {
-            val shadowA = (item.shadowAlpha.coerceIn(0f, 1f) * 255f).roundToInt()
+        if (item.shadowAlpha >= TextBorderMath.MIN_VISIBLE_EPSILON) {
+            val shadowA = (item.shadowAlpha.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(1, 255)
             val shadowColor = (item.shadowColorArgb and 0x00FFFFFF) or (shadowA shl 24)
             val shadowRadius = ((item.shadowAlpha.coerceIn(0f, 1f) * 22f).coerceAtLeast(1f) * effScale).coerceAtMost(96f)
             textPaint.setShadowLayer(shadowRadius, 8f * effScale, 8f * effScale, shadowColor)
@@ -1375,6 +1351,31 @@ class OverlayTextureCache(
         videoStates.clear()
     }
 
+    /**
+     * Releases native PIP MediaMetadataRetriever instances and pending video bitmaps when the app
+     * moves to the background, while keeping the cache reusable on resume.
+     */
+    fun suspendVideoDecoders() {
+        retrieverPool.clearPool()
+        val glActive = hasCurrentGlContext()
+        for (vState in videoStates.values) {
+            if (vState.texEntry.texId > 0) {
+                if (glActive) {
+                    tempTexIds[0] = vState.texEntry.texId
+                    GLES20.glDeleteTextures(1, tempTexIds, 0)
+                }
+                vState.texEntry.texId = 0
+            }
+            synchronized(vState.lock) {
+                vState.removed = true
+                vState.backBitmap?.recycle()
+                vState.backBitmap = null
+                vState.hasDirtyBitmap = false
+            }
+        }
+        videoStates.clear()
+    }
+
     fun release() {
         isReleased = true
         onFrameReady = null
@@ -1523,8 +1524,7 @@ private class RetrieverPool(private val maxEntries: Int = 4) {
     }
 
     @Synchronized
-    fun release() {
-        released = true
+    fun clearPool() {
         for (e in entries) {
             synchronized(e.lock) {
                 try {
@@ -1534,6 +1534,12 @@ private class RetrieverPool(private val maxEntries: Int = 4) {
             }
         }
         entries.clear()
+    }
+
+    @Synchronized
+    fun release() {
+        released = true
+        clearPool()
     }
 }
 

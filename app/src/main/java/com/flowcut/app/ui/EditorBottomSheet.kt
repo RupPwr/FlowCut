@@ -1,6 +1,7 @@
 package com.flowcut.app.ui
 
-import androidx.compose.foundation.BorderStroke
+import android.graphics.drawable.ColorDrawable
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,11 +20,11 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,11 +33,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
 
 /**
  * Three-tier Editor Screen bottom sheet classification:
@@ -60,6 +67,9 @@ object EditorBottomSheetTokens {
     val CornerRadius = FlowCutCorners.SheetTop
     val Shape = FlowCutShapes.BottomSheet
     val BorderWidth = 0.75.dp
+    val SideBorderWidth = 0.dp
+    val HorizontalMargin = 0.dp
+    const val DrawSideBorders = false
     val ShadowElevation = 12.dp
 
     const val SmallHeightDp = 232f
@@ -70,6 +80,76 @@ object EditorBottomSheetTokens {
     const val MaxLargeHeightDp = 620f
     const val MinSmallLargeGapDp = 40f
     const val MinSmallHeightDp = 180f
+}
+
+/**
+ * Draws ONLY the top rounded hairline border of an edge-to-edge bottom sheet, with strictly
+ * zero left, right, or bottom side borders so the sheet sits flush against screen edges.
+ */
+internal fun Modifier.editorBottomSheetTopBorder(
+    color: Color,
+    strokeWidth: Dp = EditorBottomSheetTokens.BorderWidth,
+    cornerRadius: Dp = EditorBottomSheetTokens.CornerRadius
+): Modifier = drawWithContent {
+    drawContent()
+    val sw = strokeWidth.toPx()
+    if (sw <= 0f || size.width <= 0f || size.height <= 0f) return@drawWithContent
+    val halfStroke = sw * 0.5f
+    val r = cornerRadius.toPx().coerceIn(0f, minOf(size.width * 0.5f, size.height))
+    val path = Path().apply {
+        if (r > halfStroke) {
+            arcTo(
+                rect = Rect(
+                    left = halfStroke,
+                    top = halfStroke,
+                    right = (r * 2f) - halfStroke,
+                    bottom = (r * 2f) - halfStroke
+                ),
+                startAngleDegrees = 180f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = true
+            )
+            lineTo(size.width - r, halfStroke)
+            arcTo(
+                rect = Rect(
+                    left = size.width - (r * 2f) + halfStroke,
+                    top = halfStroke,
+                    right = size.width - halfStroke,
+                    bottom = (r * 2f) - halfStroke
+                ),
+                startAngleDegrees = 270f,
+                sweepAngleDegrees = 90f,
+                forceMoveTo = false
+            )
+        } else {
+            moveTo(0f, halfStroke)
+            lineTo(size.width, halfStroke)
+        }
+    }
+    drawPath(
+        path = path,
+        color = color,
+        style = Stroke(width = sw)
+    )
+}
+
+/**
+ * Ensures any Dialog window hosting an edge-to-edge bottom sheet spans 100% of the screen width
+ * with zero platform dialog margins or decor inset padding on all Android versions.
+ */
+@Composable
+internal fun ConfigureEdgeToEdgeSheetDialogWindow() {
+    val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+    SideEffect {
+        dialogWindow?.let { window ->
+            window.setLayout(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT
+            )
+            window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+            window.decorView.setPadding(0, 0, 0, 0)
+        }
+    }
 }
 
 /**
@@ -311,6 +391,7 @@ fun EditorBottomSheet(
     val localDensity = LocalDensity.current
     val densityValue = localDensity.density
     val metrics = LocalEditorSheetMetrics.current ?: EditorSheetMetricsHost.current
+    ConfigureEdgeToEdgeSheetDialogWindow()
 
     var localContainerHeightPx by remember { mutableFloatStateOf(0f) }
     val localNavBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
@@ -417,10 +498,11 @@ fun EditorBottomSheet(
             )
         }
 
-        // Uniform bottom sheet panel
+        // Uniform edge-to-edge bottom sheet panel (top hairline only, zero left/right side borders)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .editorBottomSheetTopBorder(colors.borderStrong)
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() }
@@ -429,7 +511,7 @@ fun EditorBottomSheet(
             color = colors.surface1,
             tonalElevation = 0.dp,
             shadowElevation = EditorBottomSheetTokens.ShadowElevation,
-            border = BorderStroke(EditorBottomSheetTokens.BorderWidth, colors.borderStrong)
+            border = null
         ) {
             Column(
                 modifier = Modifier

@@ -4,7 +4,9 @@ import android.content.Context
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.BackgroundType
+import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
+import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipFilterState
 import com.flowcut.app.engine.ClipTransform
@@ -109,6 +111,24 @@ data class ClipBackgroundDraft(
 )
 
 @Serializable
+data class ClipChromaKeyDraft(
+    val enabled: Boolean = false,
+    val colorArgb: Int = ClipChromaKey.DEFAULT_KEY_COLOR_ARGB,
+    val threshold: Float = 0.0f,
+    val shadow: Float = 0.0f
+)
+
+@Serializable
+data class ClipAnimationDraft(
+    val inType: Int = 0,
+    val inDurationUs: Long = ClipAnimation.DEFAULT_IN_OUT_DURATION_US,
+    val outType: Int = 0,
+    val outDurationUs: Long = ClipAnimation.DEFAULT_IN_OUT_DURATION_US,
+    val loopType: Int = 0,
+    val loopDurationUs: Long = ClipAnimation.DEFAULT_LOOP_DURATION_US
+)
+
+@Serializable
 data class ClipFilterStateDraft(
     val filterPresetId: Int = 0,
     val filterIntensity: Float = 0.8f,
@@ -151,6 +171,7 @@ data class OverlayItemDraft(
     val labelAlpha: Float = 0.0f,
     val borderColorArgb: Int = 0xFF000000.toInt(),
     val borderAlpha: Float = 0.0f,
+    val borderThickness: Float = com.flowcut.app.engine.TextBorderMath.DEFAULT_BORDER_THICKNESS,
     val shadowColorArgb: Int = 0xFF000000.toInt(),
     val shadowAlpha: Float = 0.6f,
     val fontName: String = "Roboto-Medium",
@@ -167,6 +188,7 @@ data class OverlayItemDraft(
     val animOutType: Int = 0,
     val animOutDurationUs: Long = 500_000L,
     val animLoopType: Int = 0,
+    val animLoopDurationUs: Long = ClipAnimation.DEFAULT_LOOP_DURATION_US,
     val mediaPath: String = "",
     val intrinsicWidth: Int = 0,
     val intrinsicHeight: Int = 0,
@@ -224,6 +246,8 @@ data class FullProjectDraft(
     val clipTransforms: Map<String, ClipTransformDraft> = emptyMap(),
     val clipColorAdjusts: Map<String, ClipColorAdjustDraft> = emptyMap(),
     val clipBackgrounds: Map<String, ClipBackgroundDraft> = emptyMap(),
+    val clipChromaKeys: Map<String, ClipChromaKeyDraft> = emptyMap(),
+    val clipAnimations: Map<String, ClipAnimationDraft> = emptyMap(),
     val clipFilterStates: Map<String, ClipFilterStateDraft> = emptyMap(),
     val junctionTransitions: Map<Int, JunctionTransitionDraft> = emptyMap(),
     val layerItems: List<OverlayItemDraft> = emptyList()
@@ -428,6 +452,38 @@ fun ClipBackground.toDraft(): ClipBackgroundDraft = ClipBackgroundDraft(
     gradientIndex = gradientIndex
 )
 
+fun ClipChromaKeyDraft.toDomain(): ClipChromaKey = ClipChromaKey(
+    enabled = enabled,
+    colorArgb = colorArgb,
+    threshold = threshold.coerceIn(0f, ClipChromaKey.MAX_THRESHOLD),
+    shadow = shadow.coerceIn(0f, ClipChromaKey.MAX_SHADOW)
+)
+
+fun ClipChromaKey.toDraft(): ClipChromaKeyDraft = ClipChromaKeyDraft(
+    enabled = enabled,
+    colorArgb = colorArgb,
+    threshold = threshold.coerceIn(0f, ClipChromaKey.MAX_THRESHOLD),
+    shadow = shadow.coerceIn(0f, ClipChromaKey.MAX_SHADOW)
+)
+
+fun ClipAnimationDraft.toDomain(): ClipAnimation = ClipAnimation(
+    inType = inType.coerceAtLeast(0),
+    inDurationUs = inDurationUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+    outType = outType.coerceAtLeast(0),
+    outDurationUs = outDurationUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+    loopType = loopType.coerceAtLeast(0),
+    loopDurationUs = loopDurationUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US)
+)
+
+fun ClipAnimation.toDraft(): ClipAnimationDraft = ClipAnimationDraft(
+    inType = inType.coerceAtLeast(0),
+    inDurationUs = inDurationUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+    outType = outType.coerceAtLeast(0),
+    outDurationUs = outDurationUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
+    loopType = loopType.coerceAtLeast(0),
+    loopDurationUs = loopDurationUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US)
+)
+
 fun ClipFilterStateDraft.toDomain(): ClipFilterState = ClipFilterState(
     filterPresetId = filterPresetId,
     filterIntensity = filterIntensity,
@@ -479,7 +535,8 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         labelColorArgb = labelColorArgb,
         labelAlpha = labelAlpha,
         borderColorArgb = borderColorArgb,
-        borderAlpha = borderAlpha,
+        borderAlpha = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderAlpha),
+        borderThickness = com.flowcut.app.engine.TextBorderMath.normalizeFraction(borderThickness),
         shadowColorArgb = shadowColorArgb,
         shadowAlpha = shadowAlpha,
         fontName = fontName,
@@ -496,6 +553,7 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         animOutType = animOutType,
         animOutDurationUs = animOutDurationUs,
         animLoopType = animLoopType,
+        animLoopDurationUs = animLoopDurationUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US),
         mediaPath = mediaPath,
         intrinsicWidth = intrinsicWidth,
         intrinsicHeight = intrinsicHeight,
@@ -551,6 +609,7 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     labelAlpha = labelAlpha,
     borderColorArgb = borderColorArgb,
     borderAlpha = borderAlpha,
+    borderThickness = borderThickness,
     shadowColorArgb = shadowColorArgb,
     shadowAlpha = shadowAlpha,
     fontName = fontName,
@@ -567,6 +626,7 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     animOutType = animOutType,
     animOutDurationUs = animOutDurationUs,
     animLoopType = animLoopType,
+    animLoopDurationUs = animLoopDurationUs.coerceIn(ClipAnimation.MIN_LOOP_DURATION_US, ClipAnimation.MAX_LOOP_DURATION_US),
     mediaPath = mediaPath,
     intrinsicWidth = intrinsicWidth,
     intrinsicHeight = intrinsicHeight,

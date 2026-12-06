@@ -513,18 +513,19 @@ fun TextColorSheet(
     initialLabelAlpha: Float = 0.0f,
     initialBorderColor: Int = 0xFF000000.toInt(),
     initialBorderAlpha: Float = 0.0f,
+    initialBorderThickness: Float = com.flowcut.app.engine.TextBorderMath.DEFAULT_BORDER_THICKNESS,
     initialShadowColor: Int = 0xFF000000.toInt(),
     initialShadowAlpha: Float = 0.6f,
     onLiveChange: (
         textColor: Int, textAlpha: Float,
         labelColor: Int, labelAlpha: Float,
-        borderColor: Int, borderAlpha: Float,
+        borderColor: Int, borderAlpha: Float, borderThickness: Float,
         shadowColor: Int, shadowAlpha: Float
     ) -> Unit,
     onDone: (
         textColor: Int, textAlpha: Float,
         labelColor: Int, labelAlpha: Float,
-        borderColor: Int, borderAlpha: Float,
+        borderColor: Int, borderAlpha: Float, borderThickness: Float,
         shadowColor: Int, shadowAlpha: Float
     ) -> Unit,
     onCancel: () -> Unit,
@@ -532,49 +533,81 @@ fun TextColorSheet(
 ) {
     val focusManager = LocalFocusManager.current
     var textColor by remember { mutableIntStateOf(initialTextColor) }
-    var textAlpha by remember { mutableFloatStateOf(initialTextAlpha) }
+    var textAlpha by remember { mutableFloatStateOf(com.flowcut.app.engine.TextBorderMath.normalizeFraction(initialTextAlpha)) }
     var labelColor by remember { mutableIntStateOf(initialLabelColor) }
-    var labelAlpha by remember { mutableFloatStateOf(initialLabelAlpha) }
+    var labelAlpha by remember { mutableFloatStateOf(com.flowcut.app.engine.TextBorderMath.normalizeFraction(initialLabelAlpha)) }
     var borderColor by remember { mutableIntStateOf(initialBorderColor) }
-    var borderAlpha by remember { mutableFloatStateOf(initialBorderAlpha) }
+    var borderAlpha by remember { mutableFloatStateOf(com.flowcut.app.engine.TextBorderMath.normalizeFraction(initialBorderAlpha)) }
+    var borderThickness by remember { mutableFloatStateOf(com.flowcut.app.engine.TextBorderMath.normalizeFraction(initialBorderThickness)) }
+    var userZeroedBorderOpacity by remember { mutableStateOf(false) }
     var shadowColor by remember { mutableIntStateOf(initialShadowColor) }
-    var shadowAlpha by remember { mutableFloatStateOf(initialShadowAlpha) }
+    var shadowAlpha by remember { mutableFloatStateOf(com.flowcut.app.engine.TextBorderMath.normalizeFraction(initialShadowAlpha)) }
 
     var activeTab by remember { mutableIntStateOf(0) } // 0: TEXT, 1: LABEL, 2: BORDER, 3: SHADOW
 
     fun notifyChange() {
-        onLiveChange(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
+        onLiveChange(
+            textColor, textAlpha,
+            labelColor, labelAlpha,
+            borderColor, borderAlpha, borderThickness,
+            shadowColor, shadowAlpha
+        )
     }
 
     fun pickColor(colorArgb: Int) {
         when (activeTab) {
             0 -> {
                 textColor = colorArgb
-                if (textAlpha <= 0.01f) textAlpha = 1.0f
+                if (textAlpha < com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON) textAlpha = 1.0f
             }
             1 -> {
                 labelColor = colorArgb
-                if (labelAlpha <= 0.01f) labelAlpha = 1.0f
+                if (labelAlpha < com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON) labelAlpha = 1.0f
             }
             2 -> {
                 borderColor = colorArgb
-                if (borderAlpha <= 0.01f) borderAlpha = 1.0f
+                val (nextAlpha, nextThickness) = com.flowcut.app.engine.TextBorderMath.resolveOnBorderColorPick(
+                    currentAlpha = borderAlpha,
+                    currentThickness = borderThickness
+                )
+                borderAlpha = nextAlpha
+                borderThickness = nextThickness
+                userZeroedBorderOpacity = false
             }
             3 -> {
                 shadowColor = colorArgb
-                if (shadowAlpha <= 0.01f) shadowAlpha = 0.8f
+                if (shadowAlpha < com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON) shadowAlpha = 0.8f
             }
         }
         notifyChange()
     }
 
     fun changeAlpha(newAlpha: Float) {
+        val snapped = com.flowcut.app.engine.TextBorderMath.normalizeFraction(newAlpha)
         when (activeTab) {
-            0 -> textAlpha = newAlpha
-            1 -> labelAlpha = newAlpha
-            2 -> borderAlpha = newAlpha
-            3 -> shadowAlpha = newAlpha
+            0 -> textAlpha = snapped
+            1 -> labelAlpha = snapped
+            2 -> {
+                borderAlpha = snapped
+                userZeroedBorderOpacity = (snapped < com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
+                borderThickness = com.flowcut.app.engine.TextBorderMath.resolveThicknessOnOpacityChange(
+                    currentThickness = borderThickness,
+                    newAlpha = snapped
+                )
+            }
+            3 -> shadowAlpha = snapped
         }
+        notifyChange()
+    }
+
+    fun changeBorderThickness(newThickness: Float) {
+        val snapped = com.flowcut.app.engine.TextBorderMath.normalizeFraction(newThickness)
+        borderThickness = snapped
+        borderAlpha = com.flowcut.app.engine.TextBorderMath.resolveAlphaOnThicknessChange(
+            currentAlpha = borderAlpha,
+            newThickness = snapped,
+            userZeroedOpacity = userZeroedBorderOpacity
+        )
         notifyChange()
     }
 
@@ -635,7 +668,12 @@ fun TextColorSheet(
                 IconButton(
                     onClick = {
                         focusManager.clearFocus()
-                        onDone(textColor, textAlpha, labelColor, labelAlpha, borderColor, borderAlpha, shadowColor, shadowAlpha)
+                        onDone(
+                            textColor, textAlpha,
+                            labelColor, labelAlpha,
+                            borderColor, borderAlpha, borderThickness,
+                            shadowColor, shadowAlpha
+                        )
                     },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
@@ -657,13 +695,14 @@ fun TextColorSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val borderVisible = com.flowcut.app.engine.TextBorderMath.isBorderVisible(borderAlpha, borderThickness)
                 val tabs = listOf(
-                    Triple("TEXT", textColor, textAlpha),
-                    Triple("LABEL", labelColor, labelAlpha),
-                    Triple("BORDER", borderColor, borderAlpha),
-                    Triple("SHADOW", shadowColor, shadowAlpha)
+                    Triple("TEXT", textColor, textAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                    Triple("LABEL", labelColor, labelAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                    Triple("BORDER", borderColor, borderVisible),
+                    Triple("SHADOW", shadowColor, shadowAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
                 )
-                tabs.forEachIndexed { index, (title, tabColor, tabAlpha) ->
+                tabs.forEachIndexed { index, (title, tabColor, isEffectActive) ->
                     val isTabSelected = activeTab == index
                     Surface(
                         modifier = Modifier
@@ -687,7 +726,7 @@ fun TextColorSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
-                            if (tabAlpha > 0.01f) {
+                            if (isEffectActive) {
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
@@ -718,20 +757,56 @@ fun TextColorSheet(
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Unified RGB Color Mixer with clickable Color Preview opening Top Color Palette
                 FlowCutRgbColorControl(
                     colorArgb = currentSelectedColor,
                     onColorChange = { pickedArgb -> pickColor(pickedArgb) },
-                    verticalSpacing = 12.dp
+                    verticalSpacing = 10.dp
                 )
+
+                // Independent Border Thickness Slider (visible on BORDER tab)
+                if (activeTab == 2) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Thickness",
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.width(58.dp)
+                        )
+                        FlowCutSlider(
+                            value = borderThickness,
+                            onValueChange = { changeBorderThickness(it) },
+                            valueRange = 0.0f..1.0f,
+                            valueLabel = "${(borderThickness * 100).roundToInt()}%",
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${(borderThickness * 100).roundToInt()}%",
+                            color = PINK_RED_ACCENT,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(42.dp)
+                        )
+                    }
+                }
 
                 // Compact Inline Opacity Slider
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp),
+                        .height(36.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -740,7 +815,9 @@ fun TextColorSheet(
                         color = Color.White.copy(alpha = 0.78f),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(46.dp)
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.width(58.dp)
                     )
                     FlowCutSlider(
                         value = currentSelectedAlpha,
@@ -755,7 +832,7 @@ fun TextColorSheet(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.End,
-                        modifier = Modifier.width(46.dp)
+                        modifier = Modifier.width(42.dp)
                     )
                 }
             }

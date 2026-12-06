@@ -2,7 +2,9 @@ package com.flowcut.app.editor
 
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
+import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.OverlayItem
@@ -59,6 +61,8 @@ data class EditorUndoSnapshot(
     val transforms: Map<String, ClipTransform> = emptyMap(),
     val colorAdjusts: Map<String, ClipColorAdjust> = emptyMap(),
     val backgrounds: Map<String, ClipBackground> = emptyMap(),
+    val chromaKeys: Map<String, ClipChromaKey> = emptyMap(),
+    val animations: Map<String, ClipAnimation> = emptyMap(),
     val layerItems: List<OverlayItem> = emptyList(),
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.RATIO_9_16,
     val junctionTransitionModes: Map<Int, Int> = emptyMap()
@@ -70,6 +74,8 @@ data class EditorUndoSnapshot(
         transforms = transforms.mapValuesTo(HashMap(transforms.size)) { (_, v) -> v.copy() },
         colorAdjusts = HashMap(colorAdjusts),
         backgrounds = HashMap(backgrounds),
+        chromaKeys = HashMap(chromaKeys),
+        animations = HashMap(animations),
         layerItems = layerItems.mapTo(ArrayList(layerItems.size)) { item ->
             item.copy(
                 transform = item.transform.copy(),

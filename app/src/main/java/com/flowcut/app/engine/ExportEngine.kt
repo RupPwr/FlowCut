@@ -880,8 +880,12 @@ class ExportEngine(private val context: Context) {
             val legacyClips = Array(projectClips.size) { idx -> PreviewRenderer.toLegacyClip(projectClips[idx]) }
             val cachedTransforms = Array(projectClips.size) { idx -> renderState.getClipTransform(projectClips[idx].id) }
             val cachedBackgrounds = Array(projectClips.size) { idx -> renderState.getClipBackground(projectClips[idx].id) }
+            val cachedChromaKeys = Array(projectClips.size) { idx -> renderState.getClipChromaKey(projectClips[idx].id) }
+            val cachedAnimations = Array(projectClips.size) { idx -> renderState.getClipAnimation(projectClips[idx].id) }
             val cachedColorAdjusts = Array(projectClips.size) { idx -> renderState.getClipColorAdjust(projectClips[idx].id) }
             val cachedFilterOverrides = Array(projectClips.size) { idx -> renderState.getLiveFilterOverride(projectClips[idx].id) }
+            val exportAnimTransformA = ClipTransform()
+            val exportAnimTransformB = ClipTransform()
 
             // Step 6: Render frame-by-frame loop with lockstep audio blocks, pause/resume gate, and adaptive thermal/RAM pacing
             var lastPacingCheckMs = SystemClock.uptimeMillis()
@@ -1012,7 +1016,22 @@ class ExportEngine(private val context: Context) {
                 }
 
                 val aScreen = (width.toFloat() / height.toFloat()).coerceAtLeast(0.01f)
-                val transformA = cachedTransforms[res.clipAIndex]
+                val baseTransformA = cachedTransforms[res.clipAIndex]
+                val clipAnimA = cachedAnimations[res.clipAIndex]
+                val transformA = if (clipAnimA.isActive && res.clipAIndex in 0 until snapshot.main.n) {
+                    val clipAStartUs = snapshot.main.startMs[res.clipAIndex] * 1000L
+                    val clipAEndUs = snapshot.main.endMs[res.clipAIndex] * 1000L
+                    val clipADurUs = (clipAEndUs - clipAStartUs).coerceAtLeast(1L)
+                    LayerAnimationEvaluator.applyClipAnimation(
+                        base = baseTransformA,
+                        anim = clipAnimA,
+                        localUs = (res.tUs - clipAStartUs).coerceIn(0L, clipADurUs),
+                        clipDurationUs = clipADurUs,
+                        outTransform = exportAnimTransformA
+                    )
+                } else {
+                    baseTransformA
+                }
                 PreviewRenderer.computeFgNormMatrix(fgNormMatA, transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
                 PreviewRenderer.applyClipCropToTexMatrix(rawMatA, matA, clipA.displayWidth, clipA.displayHeight, transformA, cropUvMat)
                 PreviewRenderer.calculateClipCrop(clipA.displayWidth, clipA.displayHeight, transformA, cropA)
@@ -1028,7 +1047,10 @@ class ExportEngine(private val context: Context) {
                     bgParamsA[2] = 0f
                     bgParamsA[3] = if (bgA.blurLevel > 0.01f) bgA.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                 }
-                if (bgModeA != 0 && PreviewRenderer.isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)) {
+                val chromaA = cachedChromaKeys[res.clipAIndex]
+                if (bgModeA != 0 && !chromaA.isEffectivelyActive && !clipAnimA.isActive && transformA.opacity >= 0.999f &&
+                    PreviewRenderer.isForegroundCoveringCanvas(transformA, clipA.displayWidth, clipA.displayHeight, aScreen)
+                ) {
                     bgModeA = 0
                 }
 
@@ -1083,7 +1105,22 @@ class ExportEngine(private val context: Context) {
                         duplicatesB++
                     }
 
-                    val transformB = cachedTransforms[res.clipBIndex]
+                    val baseTransformB = cachedTransforms[res.clipBIndex]
+                    val clipAnimB = cachedAnimations[res.clipBIndex]
+                    val transformB = if (clipAnimB.isActive && res.clipBIndex in 0 until snapshot.main.n) {
+                        val clipBStartUs = snapshot.main.startMs[res.clipBIndex] * 1000L
+                        val clipBEndUs = snapshot.main.endMs[res.clipBIndex] * 1000L
+                        val clipBDurUs = (clipBEndUs - clipBStartUs).coerceAtLeast(1L)
+                        LayerAnimationEvaluator.applyClipAnimation(
+                            base = baseTransformB,
+                            anim = clipAnimB,
+                            localUs = (res.tUs - clipBStartUs).coerceIn(0L, clipBDurUs),
+                            clipDurationUs = clipBDurUs,
+                            outTransform = exportAnimTransformB
+                        )
+                    } else {
+                        baseTransformB
+                    }
                     opacityB = transformB.opacity
                     PreviewRenderer.computeFgNormMatrix(fgNormMatB, transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
                     PreviewRenderer.applyClipCropToTexMatrix(rawMatB, matB, clipB.displayWidth, clipB.displayHeight, transformB, cropUvMat)
@@ -1100,7 +1137,10 @@ class ExportEngine(private val context: Context) {
                         bgParamsB[2] = 0f
                         bgParamsB[3] = if (bgB.blurLevel > 0.01f) bgB.blurLevel.coerceIn(0.01f, 1.0f) else 0.5f
                     }
-                    if (bgModeB != 0 && PreviewRenderer.isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight, aScreen)) {
+                    val chromaB = cachedChromaKeys[res.clipBIndex]
+                    if (bgModeB != 0 && !chromaB.isEffectivelyActive && !clipAnimB.isActive && transformB.opacity >= 0.999f &&
+                        PreviewRenderer.isForegroundCoveringCanvas(transformB, clipB.displayWidth, clipB.displayHeight, aScreen)
+                    ) {
                         bgModeB = 0
                     }
                 } else {
@@ -1181,10 +1221,20 @@ class ExportEngine(private val context: Context) {
                 drawSpec.effectPresetId = resolvedFilter.effectPresetId
                 drawSpec.effectIntensity = resolvedFilter.effectIntensity
                 drawSpec.timeSec = timeSec
+                val chromaSpecB = if (isTransition) cachedChromaKeys[res.clipBIndex] else ClipChromaKey.DEFAULT
+                drawSpec.chromaEnabledA = chromaA.enabled
+                drawSpec.chromaColorArgbA = chromaA.colorArgb
+                drawSpec.chromaThresholdA = chromaA.threshold
+                drawSpec.chromaBlendA = chromaA.shadow
+                drawSpec.chromaEnabledB = chromaSpecB.enabled
+                drawSpec.chromaColorArgbB = chromaSpecB.colorArgb
+                drawSpec.chromaThresholdB = chromaSpecB.threshold
+                drawSpec.chromaBlendB = chromaSpecB.shadow
 
                 // Match PreviewRenderer exactly: never scissor during active transitions (Clip B may have
-                // different dimensions/transforms, and Slide/Zoom animate across the full canvas).
-                val needsScissor = !isTransition && (bgModeA == 0) &&
+                // different dimensions/transforms, and Slide/Zoom animate across the full canvas),
+                // and never scissor away background regions when chroma keying is active.
+                val needsScissor = !isTransition && (bgModeA == 0) && !chromaA.isEffectivelyActive && !clipAnimA.isActive && transformA.opacity >= 0.999f &&
                     PreviewRenderer.computeScissorRect(width, height, transformA, clipA.displayWidth, clipA.displayHeight, scissorRect)
                 if (needsScissor) {
                     GLES30.glEnable(GLES30.GL_SCISSOR_TEST)

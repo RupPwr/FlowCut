@@ -983,4 +983,21 @@ object TimelineHitTester {
 
         return TimelineSelection.None
     }
+
+    /**
+     * Computes the exact right clip boundary for the Row B Pin Bar text snippet so text never
+     * overflows past the Pin Layer's [startX, endX] range or collides with its duration badge.
+     */
+    fun computePinBarSnippetClipRight(
+        startX: Float,
+        endX: Float,
+        badgeLeft: Float,
+        showDurationBadge: Boolean,
+        gapPx: Float
+    ): Float {
+        val safeEnd = endX.coerceAtLeast(startX)
+        val maxRight = if (showDurationBadge) (badgeLeft - gapPx) else (safeEnd - gapPx)
+        return maxRight.coerceIn(startX, safeEnd)
+    }
 }
+

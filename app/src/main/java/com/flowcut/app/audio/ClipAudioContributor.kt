@@ -766,6 +766,9 @@ class ClipAudioContributor(
                 val rampFrames = 32
 
                 val baseGain = computeEffectiveGain(item.volume)
+                val hasAudioAnim = (item.type == LayerType.AUDIO) &&
+                    (item.animInType > 0 || item.animOutType > 0 || item.animLoopType > 0)
+                val itemDurUs = item.durationUs
 
                 for (f in 0 until framesToRender) {
                     val sampleLocalUs = localItemUs + (f.toLong() * 1_000_000L) / 48000L
@@ -784,6 +787,21 @@ class ClipAudioContributor(
                         1.0f
                     }
 
+                    val animGain = if (hasAudioAnim) {
+                        com.flowcut.app.engine.LayerAnimationEvaluator.evaluateAudioAnimationGain(
+                            inType = item.animInType,
+                            inDurationUs = item.animInDurationUs,
+                            outType = item.animOutType,
+                            outDurationUs = item.animOutDurationUs,
+                            loopType = item.animLoopType,
+                            loopDurationUs = item.animLoopDurationUs,
+                            localUs = sampleLocalUs,
+                            layerDurationUs = itemDurUs
+                        )
+                    } else {
+                        1.0f
+                    }
+
                     val microInGain = if (needsStartMicroRamp && f < rampFrames) {
                         f.toFloat() / rampFrames.toFloat()
                     } else 1.0f
@@ -793,7 +811,7 @@ class ClipAudioContributor(
                         remainingFrames.toFloat() / rampFrames.toFloat()
                     } else 1.0f
 
-                    val effectiveGain = baseGain * fadeInGain * fadeOutGain * microInGain * microOutGain
+                    val effectiveGain = baseGain * fadeInGain * fadeOutGain * animGain * microInGain * microOutGain
                     val dstIdx = (frameOffset + f) shl 1
                     val srcIdx = f shl 1
                     out[dstIdx] += scratch[srcIdx] * effectiveGain

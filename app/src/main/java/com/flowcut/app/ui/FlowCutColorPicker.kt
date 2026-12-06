@@ -546,6 +546,12 @@ fun FlowCutColorPaletteBottomSheet(
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         SideEffect {
             dialogWindow?.let { window ->
+                window.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT
+                )
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                window.decorView.setPadding(0, 0, 0, 0)
                 window.setDimAmount(0f)
                 window.setWindowAnimations(0)
                 window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
@@ -597,6 +603,7 @@ fun FlowCutColorPaletteBottomSheet(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .editorBottomSheetTopBorder(colors.borderStrong)
                         .clickable(
                             indication = null,
                             interactionSource = remember { MutableInteractionSource() }
@@ -605,7 +612,7 @@ fun FlowCutColorPaletteBottomSheet(
                     color = colors.surface1,
                     tonalElevation = 0.dp,
                     shadowElevation = EditorBottomSheetTokens.ShadowElevation,
-                    border = BorderStroke(EditorBottomSheetTokens.BorderWidth, colors.borderStrong)
+                    border = null
                 ) {
                     Column(
                         modifier = Modifier

@@ -30,6 +30,8 @@ object RenderStateStore {
     val clipTransforms = ConcurrentHashMap<String, ClipTransform>()
     val clipColorAdjusts = ConcurrentHashMap<String, ClipColorAdjust>()
     val clipBackgrounds = ConcurrentHashMap<String, ClipBackground>()
+    val clipChromaKeys = ConcurrentHashMap<String, ClipChromaKey>()
+    val clipAnimations = ConcurrentHashMap<String, ClipAnimation>()
     val liveFilterOverrides = ConcurrentHashMap<String, ClipFilterState>()
     val junctionTransitionTypes = ConcurrentHashMap<Int, Int>()
     val clipVolumes = ConcurrentHashMap<String, Float>()
@@ -141,6 +143,38 @@ object RenderStateStore {
         clipBackgrounds.putAll(bgs)
     }
 
+    fun getClipChromaKey(clipId: String?): ClipChromaKey {
+        if (clipId == null) return ClipChromaKey.DEFAULT
+        return clipChromaKeys[clipId] ?: ClipChromaKey.DEFAULT
+    }
+
+    fun setClipChromaKey(clipId: String, chroma: ClipChromaKey) {
+        clipChromaKeys[clipId] = chroma
+    }
+
+    fun syncChromaKeys(chromaKeys: Map<String, ClipChromaKey>) {
+        clipChromaKeys.clear()
+        clipChromaKeys.putAll(chromaKeys)
+    }
+
+    fun getClipAnimation(clipId: String?): ClipAnimation {
+        if (clipId == null) return ClipAnimation.DEFAULT
+        return clipAnimations[clipId] ?: ClipAnimation.DEFAULT
+    }
+
+    fun setClipAnimation(clipId: String, animation: ClipAnimation) {
+        if (animation.isActive) {
+            clipAnimations[clipId] = animation
+        } else {
+            clipAnimations.remove(clipId)
+        }
+    }
+
+    fun syncAnimations(animations: Map<String, ClipAnimation>) {
+        clipAnimations.clear()
+        clipAnimations.putAll(animations)
+    }
+
     fun setLiveFilterOverride(clipId: String, filter: ClipFilterState) {
         liveFilterOverrides[clipId] = filter
     }
@@ -191,6 +225,8 @@ object RenderStateStore {
         clipTransforms.remove(clipId)
         clipColorAdjusts.remove(clipId)
         clipBackgrounds.remove(clipId)
+        clipChromaKeys.remove(clipId)
+        clipAnimations.remove(clipId)
         liveFilterOverrides.remove(clipId)
         clipVolumes.remove(clipId)
     }
@@ -202,6 +238,13 @@ object RenderStateStore {
         clipTransforms[targetClipId] = getClipTransform(sourceClipId)
         clipColorAdjusts[targetClipId] = getClipColorAdjust(sourceClipId)
         clipBackgrounds[targetClipId] = getClipBackground(sourceClipId)
+        clipChromaKeys[targetClipId] = getClipChromaKey(sourceClipId)
+        val srcAnim = getClipAnimation(sourceClipId)
+        if (srcAnim.isActive) {
+            clipAnimations[targetClipId] = srcAnim
+        } else {
+            clipAnimations.remove(targetClipId)
+        }
         clipVolumes[targetClipId] = (overrideVolume ?: getClipVolume(sourceClipId)).coerceIn(0.0f, 2.0f)
     }
 
@@ -218,11 +261,15 @@ object RenderStateStore {
         mainTrackMuted: Boolean,
         layerPlan: CompiledLayerPlan,
         aspectRatioMode: AspectRatioMode,
-        firstClip: Any? = null
+        firstClip: Any? = null,
+        chromaKeys: Map<String, ClipChromaKey> = emptyMap(),
+        animations: Map<String, ClipAnimation> = emptyMap()
     ) {
         syncTransforms(transforms)
         syncColorAdjusts(colorAdjusts)
         syncBackgrounds(backgrounds)
+        syncChromaKeys(chromaKeys)
+        syncAnimations(animations)
         syncJunctionTransitions(junctionTransitions)
         syncVolumes(volumes)
         isMainTrackMuted = mainTrackMuted
@@ -234,6 +281,8 @@ object RenderStateStore {
         clipTransforms.clear()
         clipColorAdjusts.clear()
         clipBackgrounds.clear()
+        clipChromaKeys.clear()
+        clipAnimations.clear()
         clearLiveFilterOverride()
         junctionTransitionTypes.clear()
         clipVolumes.clear()
