@@ -200,20 +200,15 @@ class TextBorderAndBottomSheetAuditTest {
         assertFalse(EditorBottomSheetTokens.DrawSideBorders)
         assertTrue(EditorBottomSheetTokens.BorderWidth > 0.dp)
 
-        // Vertical positioning math remains completely unchanged
+        // Strictly two-tier vertical positioning math: COMPACT = LARGE / 2, LARGE = below Control Bar
         assertEquals(
-            EditorBottomSheetTokens.SmallHeightDp,
-            EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.SMALL, 304f),
+            152f,
+            EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.COMPACT, 304f),
             0.01f
         )
         assertEquals(
             304f,
             EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.LARGE, 304f),
-            0.01f
-        )
-        assertEquals(
-            338f,
-            EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.CONTROL_BAR, 304f, 338f),
             0.01f
         )
     }

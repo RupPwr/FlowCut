@@ -202,7 +202,7 @@ fun StickerPickerSheet(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
         modifier = modifier
     ) {

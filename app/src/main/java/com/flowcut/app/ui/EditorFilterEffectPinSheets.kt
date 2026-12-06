@@ -390,7 +390,7 @@ internal fun FilterPinLayerSheet(
     val activePresetName = FilterSheetUiSpec.resolveFilterPresetName(selectedPresetId)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         modifier = modifier
     ) {
@@ -530,7 +530,7 @@ internal fun FilterIntensityAdjustSheet(
     val isModifiedFromDefault = abs(currentIntensity - FilterSheetUiSpec.DEFAULT_INTENSITY) > 0.005f
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,
@@ -781,7 +781,7 @@ internal fun EffectPinLayerSheet(
     val activePresetName = FilterSheetUiSpec.resolveEffectPresetName(selectedPresetId)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         modifier = modifier
     ) {
@@ -929,7 +929,7 @@ internal fun EffectIntensityAdjustSheet(
     val isModifiedFromDefault = abs(currentIntensity - FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY) > 0.005f
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,
@@ -1185,7 +1185,7 @@ internal fun MosaicPinLayerSheet(
     val activeStyleName = FilterSheetUiSpec.resolveMosaicStyleName(selectedStyle)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         modifier = modifier
     ) {
@@ -1334,7 +1334,7 @@ internal fun MosaicIntensityAdjustSheet(
             abs(currentFeather - FilterSheetUiSpec.DEFAULT_MOSAIC_FEATHER) > 0.005f
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

@@ -501,7 +501,7 @@ internal fun ClipReorderBottomSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
         modifier = modifier
     ) {

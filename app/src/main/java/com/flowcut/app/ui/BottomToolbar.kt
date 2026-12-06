@@ -172,7 +172,6 @@ object ToolbarOrderingSpec {
     )
 
     val AUDIO_GROUP_OPTIONS: List<String> = listOf(
-        "Sounds",
         "Local",
         "Effects",
         "Extract",
@@ -1574,14 +1573,7 @@ private fun AudioToolbarContent(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 1. Sounds
-                ToolbarActionButton(
-                    icon = Icons.Default.LibraryMusic,
-                    label = "Sounds",
-                    tint = colors.accent,
-                    onClick = onAudioSoundsClick
-                )
-                // 2. Local
+                // 1. Local
                 ToolbarActionButton(
                     icon = Icons.Default.FolderOpen,
                     label = "Local",
@@ -1962,13 +1954,7 @@ private fun MainToolbarContent(
             icon = Icons.Default.TextFields,
             label = "Text",
             tint = colors.textPrimary,
-            onClick = {
-                if (!hasTextOverlay) {
-                    onAddTextClick()
-                } else {
-                    onTextClick()
-                }
-            }
+            onClick = onTextClick
         )
         // 4. Sticker
         ToolbarActionButton(

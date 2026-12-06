@@ -155,7 +155,7 @@ fun AdjustSheetUi(
     val valueReadout = if (selectedTool.isBipolar && currentUiValue > 0) "+$currentUiValue" else "$currentUiValue"
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

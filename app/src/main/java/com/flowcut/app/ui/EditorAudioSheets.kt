@@ -89,7 +89,7 @@ internal fun CoverSelectionSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onDismiss,
         wrapContentHeight = true,
         scrollContent = true,
@@ -692,7 +692,7 @@ internal fun AudioVoiceRecordSheet(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = {
             abortActiveRecording(deleteFile = true)
             onDismiss()
@@ -840,7 +840,7 @@ internal fun AudioFadeSheet(
     var fadeOutSec by remember(item.id) { mutableFloatStateOf((item.fadeOutUs / 1_000_000f).coerceIn(0f, maxFadeSec)) }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onDismiss,
         wrapContentHeight = true,
         scrollContent = true,
@@ -902,7 +902,7 @@ internal fun AudioVolumeSheet(
     var volume by remember(item.id) { mutableFloatStateOf(item.volume) }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onDismiss,
         wrapContentHeight = true,
         scrollContent = true,
@@ -953,7 +953,7 @@ internal fun AudioSpeedSheet(
     var speed by remember(item.id) { mutableFloatStateOf(item.speed) }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onDismiss,
         wrapContentHeight = true,
         scrollContent = true,

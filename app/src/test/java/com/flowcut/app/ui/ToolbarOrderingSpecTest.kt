@@ -74,9 +74,62 @@ class ToolbarOrderingSpecTest {
             ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS
         )
         assertEquals(
-            listOf("Sounds", "Local", "Effects", "Extract", "Record", "Caption"),
+            listOf("Local", "Effects", "Extract", "Record", "Caption"),
             ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS
         )
+        assertFalse(ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS.contains("Sounds"))
+    }
+
+    @Test
+    fun mainToolbarTextClickDirectlyActivatesEditTextWhenNoTextLayerAtPlayhead() {
+        val stickerUnderPlayhead = OverlayItem(
+            id = "stk_1",
+            type = LayerType.STICKER,
+            laneIndex = 0,
+            zIndex = 2,
+            startUs = 0L,
+            endUs = 4_000_000L
+        )
+        val textLow = OverlayItem(
+            id = "txt_1",
+            type = LayerType.TEXT,
+            laneIndex = 0,
+            zIndex = 1,
+            startUs = 1_000_000L,
+            endUs = 3_000_000L,
+            text = "Hello"
+        )
+        val textHigh = OverlayItem(
+            id = "txt_2",
+            type = LayerType.TEXT,
+            laneIndex = 1,
+            zIndex = 5,
+            startUs = 1_500_000L,
+            endUs = 3_000_000L,
+            text = "Top"
+        )
+
+        // No text layers at all -> activate Edit Text directly
+        assertTrue(shouldActivateEditTextOnMainTextClick(emptyList(), 0L))
+        assertTrue(shouldActivateEditTextOnMainTextClick(listOf(stickerUnderPlayhead), 1_000_000L))
+
+        val layers = listOf(stickerUnderPlayhead, textLow, textHigh)
+
+        // Playhead before text range -> activate Edit Text directly
+        assertTrue(shouldActivateEditTextOnMainTextClick(layers, 500_000L))
+        assertNull(findTextOverlayAtPlayhead(layers, 500_000L))
+
+        // Playhead inside single text range -> select that text layer (do not open new Edit Text)
+        assertFalse(shouldActivateEditTextOnMainTextClick(layers, 1_200_000L))
+        assertEquals("txt_1", findTextOverlayAtPlayhead(layers, 1_200_000L)?.id)
+
+        // Playhead inside overlapping text ranges -> pick highest zIndex text layer
+        assertFalse(shouldActivateEditTextOnMainTextClick(layers, 2_000_000L))
+        assertEquals("txt_2", findTextOverlayAtPlayhead(layers, 2_000_000L)?.id)
+
+        // Playhead at or past exact endUs -> no active text under playhead -> activate Edit Text directly
+        assertTrue(shouldActivateEditTextOnMainTextClick(layers, 3_000_000L))
+        assertTrue(shouldActivateEditTextOnMainTextClick(layers, 5_000_000L))
     }
 
     @Test

@@ -69,7 +69,7 @@ fun TextEditorUi(
     BackHandler { onDismiss() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
         modifier = modifier,
         applyImePadding = true,

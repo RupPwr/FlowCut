@@ -70,6 +70,30 @@ internal fun shouldDeselectOverlayOnEmptyPreviewTap(
 ): Boolean = !hasHitOverlay && !isInsideSelectedBox && (selectedOverlayId != null || isTextToolbarActive)
 
 /**
+ * Finds the top-most Text layer actively visible under [playheadUs] using strict [startUs, endUs) range semantics.
+ */
+internal fun findTextOverlayAtPlayhead(
+    layers: List<com.flowcut.app.engine.OverlayItem>,
+    playheadUs: Long
+): com.flowcut.app.engine.OverlayItem? = layers
+    .filter {
+        it.type == com.flowcut.app.engine.LayerType.TEXT &&
+            it.endUs > it.startUs &&
+            playheadUs >= it.startUs &&
+            playheadUs < it.endUs
+    }
+    .maxByOrNull { it.zIndex }
+
+/**
+ * Pure decision rule for tapping the Main Toolbar "Text" button:
+ * when no Text layer exists under [playheadUs], directly activate Edit Text.
+ */
+internal fun shouldActivateEditTextOnMainTextClick(
+    layers: List<com.flowcut.app.engine.OverlayItem>,
+    playheadUs: Long
+): Boolean = findTextOverlayAtPlayhead(layers, playheadUs) == null
+
+/**
  * Pure playhead restore resolver when returning from Recent Apps / background.
  * Prefers the exact microsecond position saved on ON_PAUSE/ON_STOP, falls back to the
  * live controller playhead or ViewModel playhead, and clamps strictly to [0, totalDurationUs].

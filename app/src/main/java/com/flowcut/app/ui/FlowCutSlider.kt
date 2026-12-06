@@ -217,7 +217,7 @@ object FlowCutSliderMath {
  * Canonical geometry tokens for the unified FlowCut slider (anchored to the Chroma Key reference).
  */
 object FlowCutSliderTokens {
-    val RowHeight = 30.dp
+    val RowHeight = 28.dp
     val TrackHeight = 2.8.dp
     val ThumbRadius = 7.dp
     val PressedHaloRadius = 12.dp

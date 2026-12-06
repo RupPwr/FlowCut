@@ -137,7 +137,7 @@ fun OpacitySheet(
     val percentageInt = (sliderOpacity * 100f).roundToInt().coerceIn(0, 100)
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

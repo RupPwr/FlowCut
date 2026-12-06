@@ -193,7 +193,7 @@ fun BackgroundSheet(
     }
 
     EditorBottomSheet(
-        size = if (selectedTab == BackgroundTab.COLOR) EditorSheetSize.LARGE else EditorSheetSize.SMALL,
+        size = if (selectedTab == BackgroundTab.COLOR) EditorSheetSize.LARGE else EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         applyImePadding = selectedTab == BackgroundTab.COLOR,
         wrapContentHeight = true,

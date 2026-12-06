@@ -1471,6 +1471,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return _layerItems.any { it.type == LayerType.TEXT }
     }
 
+    fun findTextOverlayAtPlayhead(playheadUs: Long): OverlayItem? {
+        return _layerItems
+            .filter {
+                it.type == LayerType.TEXT &&
+                    it.endUs > it.startUs &&
+                    playheadUs >= it.startUs &&
+                    playheadUs < it.endUs
+            }
+            .maxByOrNull { it.zIndex }
+    }
+
     fun addTextOverlay(
         text: String = "",
         textColorArgb: Int = 0xFFFFFFFF.toInt(),

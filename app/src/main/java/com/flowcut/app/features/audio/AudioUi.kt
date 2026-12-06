@@ -146,7 +146,7 @@ fun VolumeSheetUi(
     val isClipMuted = sliderVolume <= 0.0001f
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

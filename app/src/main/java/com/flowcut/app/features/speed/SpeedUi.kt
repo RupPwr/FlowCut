@@ -183,7 +183,7 @@ fun SpeedSheetUi(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

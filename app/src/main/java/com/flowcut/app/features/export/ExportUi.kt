@@ -55,7 +55,7 @@ fun ExportSheetUi(
     BackHandler(enabled = !isExporting) { onDismiss() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = { if (!isExporting) onDismiss() },
         wrapContentHeight = true,
         scrollContent = true

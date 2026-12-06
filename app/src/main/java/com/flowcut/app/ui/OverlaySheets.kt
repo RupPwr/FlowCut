@@ -284,7 +284,7 @@ fun TextEditorSheet(
         )
     ) {
         EditorBottomSheet(
-            size = EditorSheetSize.CONTROL_BAR,
+            size = EditorSheetSize.LARGE,
             onDismiss = onCancel,
             modifier = modifier,
             applyImePadding = true,
@@ -603,7 +603,7 @@ fun TextColorSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         applyImePadding = true,
         wrapContentHeight = true,
@@ -811,7 +811,7 @@ fun TextFontSheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         modifier = modifier
     ) {
@@ -1046,7 +1046,7 @@ fun TextAnimationSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         modifier = modifier
     ) {
@@ -1602,7 +1602,7 @@ fun FilterSheet(
     val activePresetName = FilterSheetUiSpec.resolveFilterPresetName(selectedPresetId)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         modifier = modifier
     ) {
@@ -1721,7 +1721,7 @@ fun EffectSheet(
     val activePresetName = FilterSheetUiSpec.resolveEffectPresetName(selectedPresetId)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         modifier = modifier
     ) {
@@ -1799,7 +1799,7 @@ fun PipMaskSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onCancel,
         wrapContentHeight = true,
         scrollContent = true,
@@ -2617,7 +2617,7 @@ fun AutoCaptionsSheet(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EditorBottomSheet(
-            size = EditorSheetSize.CONTROL_BAR,
+            size = EditorSheetSize.LARGE,
             onDismiss = handleDismiss,
             modifier = modifier,
             applyImePadding = true
@@ -3048,7 +3048,7 @@ fun MosaicSheet(
     val activeStyleName = FilterSheetUiSpec.resolveMosaicStyleName(style)
 
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = {
             onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
             onDismiss()
@@ -3128,7 +3128,7 @@ fun AspectRatioSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onCancel,
         wrapContentHeight = true,
         scrollContent = true,
@@ -3603,7 +3603,7 @@ fun TransitionSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onCancel,
         wrapContentHeight = true,
         scrollContent = true
@@ -3774,7 +3774,7 @@ fun ClipAdjustSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onCancel,
         wrapContentHeight = true,
         scrollContent = true
@@ -3823,8 +3823,8 @@ fun ClipAdjustSheet(
                     val isSelected = selectedParamIndex == idx
                     Column(
                         modifier = Modifier
-                            .width(70.dp)
-                            .height(66.dp)
+                            .width(64.dp)
+                            .height(54.dp)
                             .clip(FlowCutShapes.Control)
                             .background(if (isSelected) colors.bgAccent else colors.surface2)
                             .border(

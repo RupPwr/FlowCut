@@ -382,7 +382,7 @@ fun ChromaKeySheet(
     BackHandler { onCancel() }
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onCancel,
         wrapContentHeight = true,
         scrollContent = true,
@@ -397,7 +397,8 @@ fun ChromaKeySheet(
                     end = EditorBottomSheetTokens.HorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
-                )
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
             // Row 1: Pick color + circular color-filled eyedropper button
             Row(
@@ -409,12 +410,12 @@ fun ChromaKeySheet(
                     color = colors.textPrimary.copy(alpha = 0.9f),
                     fontSize = EditorBottomSheetTokens.LabelFontSize,
                     fontWeight = FontWeight.Normal,
-                    modifier = Modifier.width(86.dp)
+                    modifier = Modifier.width(EditorBottomSheetTokens.LabelWidth)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(30.dp)
                         .clip(CircleShape)
                         .background(Color(pickedColorArgb))
                         .border(
@@ -429,12 +430,10 @@ fun ChromaKeySheet(
                         imageVector = Icons.Default.Colorize,
                         contentDescription = "Pick color",
                         tint = Color.White,
-                        modifier = Modifier.size(19.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
-
-            Spacer(modifier = Modifier.height(18.dp))
 
             // Row 2: Strength slider (0..100) using unified themed FlowCutSlider
             EditorSheetSliderRow(
@@ -448,11 +447,8 @@ fun ChromaKeySheet(
                 },
                 valueRange = 0f..100f,
                 valueText = strengthPercent.toString(),
-                valueWidth = 34.dp,
                 showValueBubble = false
             )
-
-            Spacer(modifier = Modifier.height(14.dp))
 
             // Row 3: Shadow slider (0..100) using unified themed FlowCutSlider
             EditorSheetSliderRow(
@@ -466,11 +462,8 @@ fun ChromaKeySheet(
                 },
                 valueRange = 0f..100f,
                 valueText = shadowPercent.toString(),
-                valueWidth = 34.dp,
                 showValueBubble = false
             )
-
-            Spacer(modifier = Modifier.height(14.dp))
 
             // Row 4: Unified Chroma-reference bottom action bar (Reset | Chroma ? | Checkmark)
             EditorSheetBottomBar(

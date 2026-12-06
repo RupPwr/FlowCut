@@ -444,7 +444,7 @@ fun TrimSheetUi(
 
     val trackMarginDp = 24.dp
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleClose,
         wrapContentHeight = true,
         scrollContent = true,

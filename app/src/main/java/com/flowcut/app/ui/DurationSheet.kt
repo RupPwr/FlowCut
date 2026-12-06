@@ -50,7 +50,7 @@ fun DurationSheet(
     val steps = ((maxSec - minSec) / 0.1f).roundToInt() - 1
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = onDismiss,
         wrapContentHeight = true,
         scrollContent = true,

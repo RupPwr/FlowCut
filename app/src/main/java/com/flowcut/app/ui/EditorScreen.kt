@@ -2072,10 +2072,12 @@ private fun EditorBottomToolbarHost(
                 Toast.makeText(context, "Coming soon", Toast.LENGTH_SHORT).show()
             },
             onTextClick = {
-                val hasText = resolvedViewModel?.hasTextOverlay() == true
-                if (!hasText) {
+                val playheadUs = playbackController.playhead.timeUs
+                val textAtPlayhead = resolvedViewModel?.findTextOverlayAtPlayhead(playheadUs)
+                if (textAtPlayhead == null) {
                     handleOpenText()
                 } else {
+                    resolvedViewModel.selectOverlay(textAtPlayhead.id)
                     onSetTextToolbarActive(true)
                 }
             },
@@ -4123,7 +4125,7 @@ private fun OverlayOpacitySheetHost(
     val percent = (sliderOpacity * 100f).roundToInt().coerceIn(0, 100)
 
     EditorBottomSheet(
-        size = EditorSheetSize.SMALL,
+        size = EditorSheetSize.COMPACT,
         onDismiss = handleCancelOpacity,
         wrapContentHeight = true,
         scrollContent = true,
@@ -4623,11 +4625,7 @@ private fun Phase8SheetsHost(
                     onWakeFrameDriver()
                     onDismissOverlayAdjust()
                 },
-                sheetSize = if (overlayItem.type == com.flowcut.app.engine.LayerType.STICKER) {
-                    EditorSheetSize.CONTROL_BAR
-                } else {
-                    EditorSheetSize.LARGE
-                }
+                sheetSize = EditorSheetSize.LARGE
             )
         } else {
             onDismissOverlayAdjust()
