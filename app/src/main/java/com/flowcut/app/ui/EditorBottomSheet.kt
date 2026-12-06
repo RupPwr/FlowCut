@@ -249,6 +249,18 @@ object EditorBottomSheetMath {
     }
 
     /**
+     * Returns true when [size] uses a strict fixed height ([EditorSheetSize.LARGE], top edge
+     * flush directly below the Control Bar).
+     */
+    fun isFixedHeight(size: EditorSheetSize): Boolean = size == EditorSheetSize.LARGE
+
+    /**
+     * Returns true when [size] uses a strict maximum height limit ([EditorSheetSize.COMPACT],
+     * wrapping smaller when content is shorter and never exceeding `(Main Toolbar + Timeline) / 2`).
+     */
+    fun isStrictMaxHeight(size: EditorSheetSize): Boolean = size == EditorSheetSize.COMPACT
+
+    /**
      * Resolves the canonical height (in dp, above navigation bar insets) for the requested tier:
      * - [EditorSheetSize.LARGE] = FIXED exact `(Main Toolbar + Timeline Area)` right below Control Bar.
      * - [EditorSheetSize.COMPACT] = STRICT MAXIMUM `(Main Toolbar + Timeline Area) / 2`.
@@ -606,7 +618,7 @@ fun EditorBottomSheet(
                     .fillMaxWidth()
                     .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
-                        if (isCompact || wrapContentHeight) {
+                        if (EditorBottomSheetMath.isStrictMaxHeight(size)) {
                             Modifier.heightIn(max = adaptiveMaxHeightDp)
                         } else {
                             Modifier.height(adaptiveMaxHeightDp)

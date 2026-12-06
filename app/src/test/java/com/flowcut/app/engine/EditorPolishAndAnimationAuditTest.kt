@@ -558,24 +558,24 @@ class EditorPolishAndAnimationAuditTest {
     }
 
     @Test
-    fun animationSheetUiSpecEnforcesFiveColumnCleanConsistentLayout() {
-        assertEquals(5, LayerAnimationSheetUiSpec.GRID_COLUMNS)
+    fun animationSheetUiSpecEnforcesFourColumnCleanConsistentLayout() {
+        assertEquals(4, LayerAnimationSheetUiSpec.GRID_COLUMNS)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
 
-        // Spacing & padding match the unified Filter/Effect/Mosaic 5-column bottom sheet contract
+        // Spacing & padding match the unified 4-column bottom sheet contract
         assertEquals(FilterSheetUiSpec.GRID_SPACING, LayerAnimationSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, LayerAnimationSheetUiSpec.SHEET_TOP_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING)
         assertEquals(FilterSheetUiSpec.SECTION_SPACING, LayerAnimationSheetUiSpec.SECTION_SPACING)
 
-        // Verify compact row counts under 5-column layout (zero wasted trailing rows)
+        // Verify row counts under universal 4-column layout
         fun rowCount(count: Int): Int = (count + LayerAnimationSheetUiSpec.GRID_COLUMNS - 1) / LayerAnimationSheetUiSpec.GRID_COLUMNS
-        assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_IN.size))
-        assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_OUT.size))
+        assertEquals(3, rowCount(LayerAnimationPresets.VISUAL_IN.size))
+        assertEquals(3, rowCount(LayerAnimationPresets.VISUAL_OUT.size))
         assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_LOOP.size))
-        assertEquals(1, rowCount(LayerAnimationPresets.FILTER_IN.size))
-        assertEquals(1, rowCount(LayerAnimationPresets.AUDIO_IN.size))
+        assertEquals(2, rowCount(LayerAnimationPresets.FILTER_IN.size))
+        assertEquals(2, rowCount(LayerAnimationPresets.AUDIO_IN.size))
     }
 }

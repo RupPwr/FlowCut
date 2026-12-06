@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -64,16 +65,16 @@ enum class LayerAnimationTargetType {
 
 /**
  * Pure layout constants for the unified Animation Bottom Sheet.
- * Mirrors the 5-column square-grid density and clean surface discipline of Filter/Effect/Mosaic sheets.
+ * Mirrors the universal 4-column square-grid density and clean surface discipline across all scrolling tools.
  */
 object LayerAnimationSheetUiSpec {
-    const val GRID_COLUMNS = 5
+    const val GRID_COLUMNS = EditorBottomSheetTokens.GridColumns
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
     val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
     val SHEET_TOP_PADDING = FilterSheetUiSpec.SHEET_TOP_PADDING
     val SHEET_BOTTOM_PADDING = FilterSheetUiSpec.SHEET_BOTTOM_PADDING
     val SECTION_SPACING = FilterSheetUiSpec.SECTION_SPACING
-    val TAB_SPACING = 6.dp
+    val TAB_SPACING = EditorBottomSheetTokens.GridSpacing
     const val SHOW_UNSELECTED_ITEM_BACKGROUND = false
     const val SHOW_BOTTOM_PLAY_PAUSE_BUTTON = false
 }
@@ -676,13 +677,12 @@ fun LayerAnimationSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -712,7 +712,7 @@ fun LayerAnimationSheet(
                 }
             }
 
-            // 5-Column Square Grid with clean transparent unselected items (selected-only background box)
+            // 4-Column Square Grid with clean transparent unselected items (selected-only background box)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(LayerAnimationSheetUiSpec.GRID_COLUMNS),
                 contentPadding = PaddingValues(0.dp),
@@ -720,7 +720,7 @@ fun LayerAnimationSheet(
                 verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
+                    .weight(1f)
             ) {
                 items(presets, key = { "${targetType.name}_${activeTab}_${it.id}" }) { preset ->
                     AnimationPresetSquareItem(

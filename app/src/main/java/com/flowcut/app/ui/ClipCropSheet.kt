@@ -838,13 +838,12 @@ fun ClipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
-        wrapContentHeight = CropSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -856,7 +855,7 @@ fun ClipCropSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
+                    .weight(1f)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.SECTION_SPACING)
             ) {

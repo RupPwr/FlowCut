@@ -166,20 +166,27 @@ class UniversalBottomSheetDesignTest {
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = true))
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = false, hasExplicitSurface = true))
 
-        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, no wasted vertical void, preserved dimensions
-        assertTrue(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, Fixed Large sheet, preserved dimensions
+        assertFalse(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_ALIGNMENT_BOX)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_FORMAT_BOX)
         assertEquals(46.dp, TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
         assertEquals(8.dp, TextAdjustSheetUiSpec.HORIZONTAL_GAP)
+
+        // Strict two-tier bottom sheet sizing policy: Compact = strict max height, Large = fixed height
+        assertTrue(EditorBottomSheetMath.isStrictMaxHeight(EditorSheetSize.COMPACT))
+        assertFalse(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.COMPACT))
+        assertTrue(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.LARGE))
+        assertFalse(EditorBottomSheetMath.isStrictMaxHeight(EditorSheetSize.LARGE))
     }
 
     @Test
     fun textToolbarFontIconsAndColorSheetUiSpecsAreConsistent() {
-        // 1. Font section uses 5-column square grid consistent with Filter/Effect/Mosaic/Animation sheets
-        assertEquals(5, TextFontSheetUiSpec.GRID_COLUMNS)
-        assertTrue(TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT)
-        assertEquals(FilterSheetUiSpec.GRID_SPACING, TextFontSheetUiSpec.GRID_SPACING)
+        // 1. Font section uses universal 4-column square grid in Fixed Large Bottom Sheet
+        assertEquals(4, TextFontSheetUiSpec.GRID_COLUMNS)
+        assertEquals(EditorBottomSheetTokens.GridColumns, TextFontSheetUiSpec.GRID_COLUMNS)
+        assertFalse(TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertEquals(EditorBottomSheetTokens.GridSpacing, TextFontSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, TextFontSheetUiSpec.SHEET_TOP_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, TextFontSheetUiSpec.SHEET_BOTTOM_PADDING)
@@ -220,7 +227,7 @@ class UniversalBottomSheetDesignTest {
         assertTrue(ToolbarOrderingSpec.STICKER_TOOLBAR_UNIFORM_WHITE_ICONS)
         assertTrue(ToolbarOrderingSpec.STICKER_OPTIONS.containsAll(listOf("Add", "Animation", "Adjust", "Delete")))
 
-        // 3. Sticker Adjust sub-tool aligns identically with Text Adjust (wrap-content height & control spacing)
+        // 3. Sticker Adjust sub-tool aligns identically with Text Adjust
         assertEquals(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT, OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertEquals(EditorBottomSheetTokens.ControlSpacing, OverlayAdjustSheetUiSpec.CONTROL_SPACING)
     }
@@ -235,11 +242,12 @@ class UniversalBottomSheetDesignTest {
             )
         )
 
-        // 2. Ratio Bottom Sheet uses 5-column square grid with clean backgrounds and zero dead space
-        assertEquals(5, RatioSheetUiSpec.GRID_COLUMNS)
-        assertTrue(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // 2. Ratio Bottom Sheet uses universal 4-column square grid in Fixed Large Bottom Sheet
+        assertEquals(4, RatioSheetUiSpec.GRID_COLUMNS)
+        assertEquals(EditorBottomSheetTokens.GridColumns, RatioSheetUiSpec.GRID_COLUMNS)
+        assertFalse(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(RatioSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
-        assertEquals(FilterSheetUiSpec.GRID_SPACING, RatioSheetUiSpec.GRID_SPACING)
+        assertEquals(EditorBottomSheetTokens.GridSpacing, RatioSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, RatioSheetUiSpec.SHEET_TOP_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, RatioSheetUiSpec.SHEET_BOTTOM_PADDING)
@@ -255,16 +263,16 @@ class UniversalBottomSheetDesignTest {
         assertEquals(RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING, CropSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(RatioSheetUiSpec.SECTION_SPACING, CropSheetUiSpec.SECTION_SPACING)
 
-        // 4. Mask, Animation, and Adjust Bottom Sheets share consistent clean layout & zero wasted space
-        assertEquals(5, MaskSheetUiSpec.GRID_COLUMNS)
-        assertTrue(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // 4. Mask, Animation, and Adjust Bottom Sheets share universal 4-column grid & Fixed Large sizing
+        assertEquals(4, MaskSheetUiSpec.GRID_COLUMNS)
+        assertFalse(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(MaskSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
-        assertEquals(FilterSheetUiSpec.GRID_SPACING, MaskSheetUiSpec.GRID_SPACING)
+        assertEquals(EditorBottomSheetTokens.GridSpacing, MaskSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SECTION_SPACING, MaskSheetUiSpec.SECTION_SPACING)
 
-        assertEquals(5, LayerAnimationSheetUiSpec.GRID_COLUMNS)
+        assertEquals(4, LayerAnimationSheetUiSpec.GRID_COLUMNS)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
-        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
     }
 }

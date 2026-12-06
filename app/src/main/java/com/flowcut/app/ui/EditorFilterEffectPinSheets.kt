@@ -72,19 +72,20 @@ import kotlin.math.roundToInt
  * Pure layout constants and deterministic helpers for the unified Filter, Effect, and Mosaic sheets.
  */
 object FilterSheetUiSpec {
-    const val GRID_COLUMNS = 5
-    val GRID_SPACING = 6.dp
-    val SHEET_HORIZONTAL_PADDING = 10.dp
-    val SHEET_TOP_PADDING = 8.dp
-    val SHEET_BOTTOM_PADDING = 4.dp
-    val SECTION_SPACING = 6.dp
+    const val GRID_COLUMNS = EditorBottomSheetTokens.GridColumns
+    val GRID_SPACING = EditorBottomSheetTokens.GridSpacing
+    val SHEET_HORIZONTAL_PADDING = EditorBottomSheetTokens.CompactHorizontalPadding
+    val SHEET_TOP_PADDING = EditorBottomSheetTokens.TopPadding
+    val SHEET_BOTTOM_PADDING = EditorBottomSheetTokens.BottomPadding
+    val SECTION_SPACING = EditorBottomSheetTokens.SectionSpacing
     val TILE_CORNER_RADIUS = FlowCutCorners.Control
     val TILE_ICON_SIZE = 20.dp
     val TILE_ICON_BOTTOM_OFFSET = 12.dp
-    val TILE_SELECTION_BADGE_SIZE = 14.dp
-    val TILE_SELECTION_CHECK_SIZE = 9.dp
-    val ACTION_ICON_BUTTON_SIZE = 32.dp
-    val ACTION_ICON_SIZE = 18.dp
+    val TILE_SELECTION_BADGE_SIZE = EditorBottomSheetTokens.SelectionBadgeSize
+    val TILE_SELECTION_CHECK_SIZE = 10.dp
+    val ACTION_ICON_BUTTON_SIZE = EditorBottomSheetTokens.ActionIconButtonSize
+    val ACTION_ICON_SIZE = EditorBottomSheetTokens.ActionIconSize
+    val CONFIRM_ICON_SIZE = EditorBottomSheetTokens.ConfirmIconSize
     val ACTION_ICON_GAP = 4.dp
     val ACTION_ICON_CORNER_RADIUS = FlowCutCorners.Control
 
@@ -358,7 +359,8 @@ private fun ToolSheetIconAction(
     contentDescription: String,
     tint: Color,
     onClick: () -> Unit,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    iconSize: androidx.compose.ui.unit.Dp = FilterSheetUiSpec.ACTION_ICON_SIZE
 ) {
     Box(
         modifier = Modifier
@@ -371,7 +373,7 @@ private fun ToolSheetIconAction(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (enabled) tint else tint.copy(alpha = 0.35f),
-            modifier = Modifier.size(FilterSheetUiSpec.ACTION_ICON_SIZE)
+            modifier = Modifier.size(iconSize)
         )
     }
 }
@@ -446,15 +448,15 @@ internal fun ToolGridSheetActionBar(
                 icon = Icons.Default.Check,
                 contentDescription = "Apply",
                 tint = colors.accent,
-                onClick = onConfirmClick
+                onClick = onConfirmClick,
+                iconSize = FilterSheetUiSpec.CONFIRM_ICON_SIZE
             )
         }
     }
 }
 
 /**
- * Shared 5-column square-grid bottom sheet scaffold for Filter, Effect, and Mosaic tools.
- * Hugs its grid rows cleanly up to the Control Bar ceiling so zero unnecessary empty space appears.
+ * Shared 4-column square-grid Fixed Large bottom sheet scaffold for Filter, Effect, and Mosaic tools.
  */
 @Composable
 internal fun PresetGridBottomSheet(
@@ -471,12 +473,11 @@ internal fun PresetGridBottomSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
-        wrapContentHeight = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -489,7 +490,7 @@ internal fun PresetGridBottomSheet(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
+                    .weight(1f),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
