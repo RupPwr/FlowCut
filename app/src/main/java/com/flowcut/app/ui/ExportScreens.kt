@@ -153,229 +153,177 @@ fun ExportConfigSheet(
 
     BackHandler { onDismiss() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
         scrimColor = Color.Black.copy(alpha = 0.45f),
-        wrapContentHeight = true
+        wrapContentHeight = true,
+        scrollContent = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Top Header: Cancel (✕), Title ("Export Settings"), and Export button
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(36.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(34.dp)
+            // Slider 1 — Resolution (Quality)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "Export Settings",
-                    color = Color.White,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                FlowCutGradientButton(
-                    onClick = {
-                        onStartExport(currentResolution, currentFps, targetBitrateBps)
-                    },
-                    modifier = Modifier.height(32.dp),
-                    shape = FlowCutShapes.Control,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Export",
-                        tint = Color.White,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Export",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
+                        text = "Resolution",
+                        color = colors.textPrimary.copy(alpha = 0.88f),
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = currentResolutionLabel,
+                        color = colors.accent,
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // All 3 sliders + compact plain-text export summary
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // Slider 1 — Resolution (Quality)
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Resolution",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = currentResolutionLabel,
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    FlowCutSlider(
-                        value = resolutionIndex,
-                        onValueChange = { newVal ->
-                            resolutionIndex = newVal
-                        },
-                        valueRange = 0f..3f,
-                        steps = 2,
-                        valueLabel = currentResolutionLabel,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        resolutionOptions.forEachIndexed { idx, pair ->
-                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 3)
-
-                            Text(
-                                text = pair.second,
-                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
-                                fontSize = 10.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-
-                // Slider 2 — Frame Rate (FPS)
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Frame Rate",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "${currentFps} FPS",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    FlowCutSlider(
-                        value = fpsIndex,
-                        onValueChange = { newVal ->
-                            fpsIndex = newVal
-                        },
-                        valueRange = 0f..4f,
-                        steps = 3,
-                        valueLabel = "$currentFps",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        fpsOptions.forEachIndexed { idx, fpsVal ->
-                            val isSelected = idx == fpsIndex.roundToInt().coerceIn(0, 4)
-
-                            Text(
-                                text = "$fpsVal",
-                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
-                                fontSize = 10.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-
-                // Slider 3 — Quality / Bitrate
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Quality",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "$currentQualityLabel • ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    FlowCutSlider(
-                        value = qualityIndex,
-                        onValueChange = { newVal ->
-                            qualityIndex = newVal
-                        },
-                        valueRange = 0f..4f,
-                        steps = 3,
-                        valueLabel = currentQualityLabel,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        qualityOptions.forEachIndexed { idx, qPair ->
-                            val isSelected = idx == qualityIndex.roundToInt().coerceIn(0, 4)
-
-                            Text(
-                                text = qPair.second,
-                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.6f),
-                                fontSize = 10.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        }
-                    }
-                }
-
-                // Compact plain-text export details (Duration & Estimated Size) with no box or background
-                Text(
-                    text = "Duration: $formattedDuration  •  Est. Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB",
-                    color = Color.White.copy(alpha = 0.62f),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
+                FlowCutSlider(
+                    value = resolutionIndex,
+                    onValueChange = { newVal -> resolutionIndex = newVal },
+                    valueRange = 0f..3f,
+                    steps = 2,
+                    valueLabel = currentResolutionLabel,
+                    modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    resolutionOptions.forEachIndexed { idx, pair ->
+                        val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 3)
+                        Text(
+                            text = pair.second,
+                            color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
             }
+
+            // Slider 2 — Frame Rate (FPS)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Frame Rate",
+                        color = colors.textPrimary.copy(alpha = 0.88f),
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "$currentFps FPS",
+                        color = colors.accent,
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                FlowCutSlider(
+                    value = fpsIndex,
+                    onValueChange = { newVal -> fpsIndex = newVal },
+                    valueRange = 0f..4f,
+                    steps = 3,
+                    valueLabel = "$currentFps",
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    fpsOptions.forEachIndexed { idx, fpsVal ->
+                        val isSelected = idx == fpsIndex.roundToInt().coerceIn(0, 4)
+                        Text(
+                            text = "$fpsVal",
+                            color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+
+            // Slider 3 — Quality / Bitrate
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Quality",
+                        color = colors.textPrimary.copy(alpha = 0.88f),
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "$currentQualityLabel • ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
+                        color = colors.accent,
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                FlowCutSlider(
+                    value = qualityIndex,
+                    onValueChange = { newVal -> qualityIndex = newVal },
+                    valueRange = 0f..4f,
+                    steps = 3,
+                    valueLabel = currentQualityLabel,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    qualityOptions.forEachIndexed { idx, qPair ->
+                        val isSelected = idx == qualityIndex.roundToInt().coerceIn(0, 4)
+                        Text(
+                            text = qPair.second,
+                            color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+
+            // Compact export summary
+            Text(
+                text = "Duration: $formattedDuration  •  Est. Size: ~${String.format(Locale.US, "%.1f", approxSizeMb)} MB",
+                color = colors.textSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            EditorSheetBottomBar(
+                title = "Export",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    onStartExport(currentResolution, currentFps, targetBitrateBps)
+                },
+                confirmContentDescription = "Export"
+            )
         }
     }
 }

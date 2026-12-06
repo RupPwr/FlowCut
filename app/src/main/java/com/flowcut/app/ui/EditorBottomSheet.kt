@@ -2,12 +2,18 @@ package com.flowcut.app.ui
 
 import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,11 +23,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
@@ -33,21 +49,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
 
 /**
  * Three-tier Editor Screen bottom sheet classification:
- * - [SMALL]: Uniform, compact fixed height for single-slider / single-row tools.
+ * - [SMALL]: Compact adaptive height for single-slider / single-row / dual-control tools.
  * - [LARGE]: Full timeline coverage whose top edge attaches directly below the Control Bar.
  * - [CONTROL_BAR]: Extended coverage whose top edge aligns flush with the top of the Control Bar,
  *   keeping the Video Preview completely visible while maximizing workspace for tool controls.
@@ -60,8 +83,8 @@ enum class EditorSheetSize {
 
 /**
  * Single source of truth for the Editor Screen bottom sheet design system.
- * Enforces subtle, structured corners (not overly rounded), consistent surface/border,
- * and deterministic Small/Large/Control-Bar heights.
+ * Anchored to the Chroma Key reference bottom sheet's clean spacing, edge-to-edge geometry,
+ * typography, icon sizing, and adaptive height rules.
  */
 object EditorBottomSheetTokens {
     val CornerRadius = FlowCutCorners.SheetTop
@@ -72,6 +95,27 @@ object EditorBottomSheetTokens {
     const val DrawSideBorders = false
     val ShadowElevation = 12.dp
 
+    // Chroma-reference universal sheet chrome & spacing tokens
+    val HorizontalPadding = 20.dp
+    val CompactHorizontalPadding = 16.dp
+    val TopPadding = 14.dp
+    val BottomPadding = 10.dp
+    val ControlSpacing = 14.dp
+    val SectionSpacing = 12.dp
+    val SideBySideSliderGap = 14.dp
+    val ActionBarHeight = 42.dp
+    val ActionIconButtonSize = 40.dp
+    val ActionIconSize = 22.dp
+    val ConfirmIconSize = 24.dp
+    val LabelWidth = 74.dp
+    val ValueReadoutWidth = 42.dp
+    val ChipHeight = 32.dp
+    val TabHeight = 34.dp
+    val TitleFontSize = 15.sp
+    val LabelFontSize = 13.5.sp
+    val CompactLabelFontSize = 12.5.sp
+    val ValueFontSize = 13.5.sp
+
     const val SmallHeightDp = 232f
     const val DefaultLargeHeightDp = 304f
     const val DefaultControlBarHeightDp = 338f
@@ -80,6 +124,13 @@ object EditorBottomSheetTokens {
     const val MaxLargeHeightDp = 620f
     const val MinSmallLargeGapDp = 40f
     const val MinSmallHeightDp = 180f
+
+    const val AdaptiveMinSmallCapDp = 160f
+    const val AdaptiveMinLargeCapDp = 220f
+    const val AdaptiveMinControlBarCapDp = 240f
+    const val AdaptiveSmallViewportRatio = 0.54f
+    const val AdaptiveLargeViewportRatio = 0.68f
+    const val AdaptiveControlBarViewportRatio = 0.74f
 }
 
 /**
@@ -276,6 +327,66 @@ object EditorBottomSheetMath {
         val maxAllowedDp = availableAboveImeDp.coerceAtLeast(140f)
         return desiredHeightDp.coerceAtMost(maxAllowedDp)
     }
+
+    /**
+     * Computes the safe maximum height ceiling (in dp, excluding bottom system bar inset)
+     * for adaptive (`wrapContentHeight = true`) bottom sheets so compact tools hug their content
+     * tightly while larger tools never collide with the preview, status bar, or open IME on any
+     * screen size (compact, standard, tall, or split-screen).
+     */
+    fun computeAdaptiveMaxHeightDp(
+        size: EditorSheetSize,
+        resolvedTierHeightDp: Float,
+        containerHeightPx: Float,
+        statusBarTopPx: Float,
+        navBarBottomPx: Float,
+        imeBottomPx: Float,
+        density: Float
+    ): Float {
+        val tierPreferredMax = when (size) {
+            EditorSheetSize.SMALL -> maxOf(resolvedTierHeightDp, 280f)
+            EditorSheetSize.LARGE -> maxOf(resolvedTierHeightDp, 380f)
+            EditorSheetSize.CONTROL_BAR -> maxOf(resolvedTierHeightDp, 440f)
+        }.coerceAtMost(EditorBottomSheetTokens.MaxLargeHeightDp)
+
+        if (containerHeightPx <= 0f || density <= 0f) {
+            return tierPreferredMax
+        }
+
+        val bottomInsetPx = maxOf(navBarBottomPx.coerceAtLeast(0f), imeBottomPx.coerceAtLeast(0f))
+        val availableViewportDp =
+            ((containerHeightPx - statusBarTopPx.coerceAtLeast(0f) - bottomInsetPx) / density) - 16f
+        if (availableViewportDp <= 0f) {
+            return tierPreferredMax
+        }
+
+        if (imeBottomPx > 0f) {
+            return minOf(tierPreferredMax, availableViewportDp.coerceAtLeast(140f))
+        }
+
+        val (ratio, minCap) = when (size) {
+            EditorSheetSize.SMALL -> EditorBottomSheetTokens.AdaptiveSmallViewportRatio to EditorBottomSheetTokens.AdaptiveMinSmallCapDp
+            EditorSheetSize.LARGE -> EditorBottomSheetTokens.AdaptiveLargeViewportRatio to EditorBottomSheetTokens.AdaptiveMinLargeCapDp
+            EditorSheetSize.CONTROL_BAR -> EditorBottomSheetTokens.AdaptiveControlBarViewportRatio to EditorBottomSheetTokens.AdaptiveMinControlBarCapDp
+        }
+        val viewportBoundedCap = (availableViewportDp * ratio).coerceAtLeast(minOf(minCap, availableViewportDp))
+        return minOf(tierPreferredMax, viewportBoundedCap).coerceAtLeast(140f)
+    }
+
+    /**
+     * Pure width calculation for each slider column inside a side-by-side horizontal slider pair
+     * (e.g., Border Thickness & Opacity), guaranteeing neither slider is cramped or clipped across
+     * narrow (320-360dp), standard (390-412dp), and tablet displays.
+     */
+    fun computeSideBySideSliderWidthDp(
+        sheetWidthDp: Float,
+        horizontalPaddingDp: Float = EditorBottomSheetTokens.HorizontalPadding.value,
+        gapDp: Float = EditorBottomSheetTokens.SideBySideSliderGap.value
+    ): Float {
+        if (sheetWidthDp <= 0f) return 0f
+        val usable = sheetWidthDp - (horizontalPaddingDp.coerceAtLeast(0f) * 2f) - gapDp.coerceAtLeast(0f)
+        return (usable * 0.5f).coerceAtLeast(0f)
+    }
 }
 
 @Immutable
@@ -365,13 +476,12 @@ internal object EditorSheetMetricsHost {
 }
 
 /**
- * Uniform Editor Screen Bottom Sheet container.
- *
- * Strictly scoped to the Editor Screen layout:
- * - Subtle 10.dp top corners with consistent surface and crisp hairline border.
- * - Fixed, uniform height for [EditorSheetSize.SMALL] sheets.
- * - Control-Bar-bottom-anchored height for [EditorSheetSize.LARGE] sheets covering the full Timeline.
- * - Control-Bar-top-anchored height for [EditorSheetSize.CONTROL_BAR] sheets extending right up to the Preview.
+ * Uniform Edge-to-Edge Editor Screen Bottom Sheet container anchored to the Chroma Key reference
+ * design language:
+ * - Zero left/right side margins or borders, crisp top hairline border with 6.dp top corners.
+ * - Supports adaptive wrapping (`wrapContentHeight = true`) bounded safely by viewport & IME height
+ *   so compact tools hug their controls while complex tools stay scrollable and never clip.
+ * - Preserves deterministic Control-Bar-anchored sizing for full-timeline picker sheets.
  */
 @Composable
 fun EditorBottomSheet(
@@ -464,6 +574,16 @@ fun EditorBottomSheet(
         imeAdjustedHeightFloat.dp
     }
 
+    val adaptiveMaxHeightDp = EditorBottomSheetMath.computeAdaptiveMaxHeightDp(
+        size = size,
+        resolvedTierHeightDp = resolvedHeightDp.value,
+        containerHeightPx = effectiveContainerPx,
+        statusBarTopPx = localStatusBarTopPx,
+        navBarBottomPx = localNavBarBottomPx,
+        imeBottomPx = if (applyImePadding) localImeBottomPx else 0f,
+        density = densityValue
+    ).dp
+
     val bottomSystemBarInsets = if (applyImePadding) {
         // When keyboard opens, exclude IME from navigationBars so the sheet rests flush on top of the keyboard
         WindowInsets.navigationBars.exclude(WindowInsets.ime)
@@ -519,14 +639,327 @@ fun EditorBottomSheet(
                     .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
                         when {
-                            wrapContentHeight -> Modifier
+                            wrapContentHeight -> Modifier.heightIn(max = adaptiveMaxHeightDp)
                             fitContent -> Modifier.heightIn(min = resolvedHeightDp)
                             else -> Modifier.height(resolvedHeightDp)
                         }
                     )
-                    .then(if (scrollContent && !fitContent && !wrapContentHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                    .then(if (scrollContent && !fitContent) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 content = content
             )
         }
+    }
+}
+
+/**
+ * Chroma-reference horizontal slider row shared across all FlowCut bottom sheets:
+ * `[Label]` — `[Themed FlowCutSlider]` — `[Right-aligned Value Readout]`
+ */
+@Composable
+fun EditorSheetSliderRow(
+    label: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueText: String,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    enabled: Boolean = true,
+    onValueChangeFinished: (() -> Unit)? = null,
+    labelWidth: Dp = EditorBottomSheetTokens.LabelWidth,
+    valueWidth: Dp = EditorBottomSheetTokens.ValueReadoutWidth,
+    showValueBubble: Boolean = true,
+    accentValueText: Boolean = false
+) {
+    val colors = FlowCutTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.42f),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = colors.textPrimary.copy(alpha = 0.9f),
+            fontSize = EditorBottomSheetTokens.LabelFontSize,
+            fontWeight = FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.width(labelWidth)
+        )
+        FlowCutSlider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            steps = steps,
+            enabled = enabled,
+            onValueChangeFinished = onValueChangeFinished,
+            valueLabel = valueText,
+            showValueBubble = showValueBubble,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 8.dp)
+        )
+        Text(
+            text = valueText,
+            color = if (accentValueText) colors.accent else colors.textPrimary.copy(alpha = 0.9f),
+            fontSize = EditorBottomSheetTokens.ValueFontSize,
+            fontWeight = if (accentValueText) FontWeight.SemiBold else FontWeight.Normal,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(valueWidth)
+        )
+    }
+}
+
+/**
+ * Compact half-width slider block designed for Side-by-Side Horizontal slider pairs
+ * (such as Border Thickness & Opacity). Keeps the label and value readout cleanly aligned
+ * above a full-width themed [FlowCutSlider] so neither slider is ever cramped or clipped.
+ */
+@Composable
+fun EditorSheetCompactSliderColumn(
+    label: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueText: String,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    enabled: Boolean = true,
+    onValueChangeFinished: (() -> Unit)? = null,
+    showValueBubble: Boolean = true
+) {
+    val colors = FlowCutTheme.colors
+    Column(
+        modifier = modifier.alpha(if (enabled) 1f else 0.42f),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = label,
+                color = colors.textPrimary.copy(alpha = 0.88f),
+                fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = valueText,
+                color = colors.accent,
+                fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        FlowCutSlider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            steps = steps,
+            enabled = enabled,
+            onValueChangeFinished = onValueChangeFinished,
+            valueLabel = valueText,
+            showValueBubble = showValueBubble,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+/**
+ * Chroma-reference bottom action bar shared consistently across tool bottom sheets:
+ * `[Left Dismiss/Reset Icon]` — `[Center Tool Title + Optional Badge / ? Help]` — `[Optional Extra + Right Checkmark]`
+ */
+@Composable
+fun EditorSheetBottomBar(
+    title: String,
+    onLeadingClick: () -> Unit,
+    onConfirm: () -> Unit,
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector = Icons.Default.Close,
+    leadingContentDescription: String = "Cancel",
+    confirmContentDescription: String = "Apply",
+    badgeText: String? = null,
+    onHelpClick: (() -> Unit)? = null,
+    leadingExtra: (@Composable RowScope.() -> Unit)? = null,
+    trailingExtra: (@Composable RowScope.() -> Unit)? = null
+) {
+    val colors = FlowCutTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(EditorBottomSheetTokens.ActionBarHeight)
+    ) {
+        Row(
+            modifier = Modifier.align(Alignment.CenterStart),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            IconButton(
+                onClick = onLeadingClick,
+                modifier = Modifier.size(EditorBottomSheetTokens.ActionIconButtonSize)
+            ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = leadingContentDescription,
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(EditorBottomSheetTokens.ActionIconSize)
+                )
+            }
+            if (leadingExtra != null) {
+                leadingExtra()
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .then(
+                    if (onHelpClick != null) {
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onHelpClick)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    } else {
+                        Modifier.padding(horizontal = 8.dp)
+                    }
+                )
+        ) {
+            Text(
+                text = title,
+                color = colors.textPrimary.copy(alpha = 0.88f),
+                fontSize = EditorBottomSheetTokens.TitleFontSize,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!badgeText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = badgeText,
+                    color = colors.accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.bgAccent)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            if (onHelpClick != null) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(colors.textMuted),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "?",
+                        color = colors.surface1,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 11.sp
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            if (trailingExtra != null) {
+                trailingExtra()
+            }
+            IconButton(
+                onClick = onConfirm,
+                modifier = Modifier.size(EditorBottomSheetTokens.ActionIconButtonSize)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = confirmContentDescription,
+                    tint = colors.accent,
+                    modifier = Modifier.size(EditorBottomSheetTokens.ConfirmIconSize)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Consistent themed toggle / action chip for compact bottom-sheet tool actions
+ * (e.g., Reset, Apply to All, Mute, quick presets).
+ */
+@Composable
+fun EditorSheetToggleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    isDanger: Boolean = false
+) {
+    val colors = FlowCutTheme.colors
+    val activeAccent = if (isDanger) colors.danger else colors.accent
+    val bgColor = when {
+        selected && isDanger -> colors.danger.copy(alpha = 0.16f)
+        selected -> colors.bgAccent
+        else -> colors.surface2
+    }
+    val borderColor = if (selected) activeAccent else colors.border
+    val contentColor = when {
+        !enabled -> colors.textMuted
+        selected -> activeAccent
+        isDanger -> colors.danger
+        else -> colors.textPrimary.copy(alpha = 0.88f)
+    }
+
+    Row(
+        modifier = modifier
+            .height(EditorBottomSheetTokens.ChipHeight)
+            .clip(FlowCutShapes.Control)
+            .background(bgColor)
+            .border(
+                BorderStroke(if (selected) 1.2.dp else 0.75.dp, borderColor),
+                FlowCutShapes.Control
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentColor,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+        }
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }

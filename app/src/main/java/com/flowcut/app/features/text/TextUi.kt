@@ -48,6 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorBottomSheetTokens
+import com.flowcut.app.ui.EditorSheetBottomBar
 import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutRgbColorControl
 import com.flowcut.app.ui.FlowCutTheme
@@ -76,38 +78,18 @@ fun TextEditorUi(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                )
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                    Icon(imageVector = Icons.Default.Close, contentDescription = "Cancel", tint = colors.textPrimary)
-                }
-
-                Text(text = "Edit Text", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-
-                IconButton(
-                    onClick = {
-                        onCommit(currentText, currentStyle)
-                        onDismiss()
-                    },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(imageVector = Icons.Default.Check, contentDescription = "Done", tint = colors.accent)
-                }
-            }
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
+                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding)
             ) {
-                Spacer(modifier = Modifier.height(10.dp))
-
                 OutlinedTextField(
                     value = currentText,
                     onValueChange = { currentText = it },
@@ -123,7 +105,7 @@ fun TextEditorUi(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(EditorBottomSheetTokens.SectionSpacing))
 
                 FlowCutRgbColorControl(
                     colorArgb = currentStyle.color.toArgb(),
@@ -133,6 +115,18 @@ fun TextEditorUi(
                     verticalSpacing = 10.dp
                 )
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            EditorSheetBottomBar(
+                title = "Edit Text",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    onCommit(currentText, currentStyle)
+                    onDismiss()
+                },
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+            )
         }
     }
 }

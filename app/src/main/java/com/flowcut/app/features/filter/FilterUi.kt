@@ -152,146 +152,139 @@ fun AdjustSheetUi(
         (currentNormalized * 100f).roundToInt().coerceIn(0, 100)
     }
 
-    val headerTitle = if (selectedTool.isBipolar) {
-        if (currentUiValue > 0) "${selectedTool.title} +$currentUiValue" else "${selectedTool.title} $currentUiValue"
-    } else {
-        "${selectedTool.title} $currentUiValue"
-    }
+    val valueReadout = if (selectedTool.isBipolar && currentUiValue > 0) "+$currentUiValue" else "$currentUiValue"
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
-        Column(modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 8.dp, bottom = 10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    IconButton(onClick = handleClose, modifier = Modifier.size(36.dp)) {
-                        Icon(imageVector = Icons.Default.Close, contentDescription = "Cancel", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = com.flowcut.app.ui.EditorBottomSheetTokens.HorizontalPadding,
+                    end = com.flowcut.app.ui.EditorBottomSheetTokens.HorizontalPadding,
+                    top = com.flowcut.app.ui.EditorBottomSheetTokens.TopPadding,
+                    bottom = com.flowcut.app.ui.EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(com.flowcut.app.ui.EditorBottomSheetTokens.SectionSpacing)
+        ) {
+            var lastSnappedZero by remember(selectedTool) { mutableStateOf(false) }
+
+            com.flowcut.app.ui.EditorSheetSliderRow(
+                label = selectedTool.title,
+                value = currentUiValue.toFloat(),
+                onValueChange = { newVal ->
+                    val snappedVal = if (selectedTool.isBipolar) {
+                        if (kotlin.math.abs(newVal) < 2.0f) 0f else newVal
+                    } else {
+                        if (newVal < 2.0f) 0f else newVal
                     }
 
-                    Text(text = headerTitle, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            onClick = {
-                                val currentVal = FilterLogic.getToolValue(currentAdjust, selectedTool)
-                                val newAdjust = if (kotlin.math.abs(currentVal) > 0.001f) {
-                                    FilterLogic.withToolValue(currentAdjust, selectedTool, 0f)
-                                } else ClipColorAdjust.DEFAULT
-                                currentAdjust = newAdjust
-                                applyLive(newAdjust, isApplyToAll)
-                            },
-                            shape = com.flowcut.app.ui.FlowCutShapes.Control,
-                            color = colors.surface2,
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Box(modifier = Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                                Text(text = "Reset", color = colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-
-                        Surface(
-                            onClick = {
-                                isApplyToAll = !isApplyToAll
-                                applyLive(currentAdjust, isApplyToAll)
-                            },
-                            shape = com.flowcut.app.ui.FlowCutShapes.Control,
-                            color = if (isApplyToAll) colors.accent.copy(alpha = 0.2f) else colors.surface2,
-                            border = BorderStroke(1.dp, if (isApplyToAll) colors.accent else Color.Transparent),
-                            modifier = Modifier.height(28.dp)
-                        ) {
-                            Row(modifier = Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Icon(imageVector = Icons.Default.DoneAll, contentDescription = "Apply to All", tint = if (isApplyToAll) colors.accent else colors.textSecondary, modifier = Modifier.size(14.dp))
-                                Text(text = "All", color = if (isApplyToAll) colors.accent else colors.textSecondary, fontSize = 11.sp, fontWeight = if (isApplyToAll) FontWeight.Bold else FontWeight.Normal)
-                            }
-                        }
-
-                        IconButton(onClick = handleDone, modifier = Modifier.size(36.dp)) {
-                            Icon(imageVector = Icons.Default.Check, contentDescription = "Done", tint = colors.accent, modifier = Modifier.size(24.dp))
-                        }
+                    if (snappedVal == 0f && !lastSnappedZero) {
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        lastSnappedZero = true
+                    } else if (snappedVal != 0f) {
+                        lastSnappedZero = false
                     }
-                }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                    val newNormalized = if (selectedTool.isBipolar) {
+                        (snappedVal / 50f).coerceIn(-1.0f, 1.0f)
+                    } else {
+                        (snappedVal / 100f).coerceIn(0.0f, 1.0f)
+                    }
 
-                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-                    if (selectedTool.isBipolar) {
+                    val newAdjust = FilterLogic.withToolValue(currentAdjust, selectedTool, newNormalized)
+                    currentAdjust = newAdjust
+                    applyLive(newAdjust, isApplyToAll)
+                },
+                valueRange = if (selectedTool.isBipolar) -50f..50f else 0f..100f,
+                valueText = valueReadout,
+                labelWidth = 78.dp,
+                valueWidth = 38.dp,
+                accentValueText = true
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (tool in AdjustTool.values()) {
+                    val isSelected = tool == selectedTool
+                    val toolVal = FilterLogic.getToolValue(currentAdjust, tool)
+                    val isActive = kotlin.math.abs(toolVal) > 0.01f
+
+                    Column(
+                        modifier = Modifier
+                            .width(62.dp)
+                            .clip(com.flowcut.app.ui.FlowCutShapes.Control)
+                            .clickable { selectedTool = tool }
+                            .background(if (isSelected) colors.bgAccent else Color.Transparent)
+                            .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = tool.icon,
+                            contentDescription = tool.title,
+                            tint = if (isSelected) colors.accent else if (isActive) colors.textPrimary else colors.textSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = tool.title,
+                            color = if (isSelected) colors.accent else if (isActive) colors.textPrimary else colors.textSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
                         Box(
                             modifier = Modifier
-                                .width(2.dp)
-                                .height(14.dp)
-                                .background(colors.border, RoundedCornerShape(1.dp))
+                                .size(4.dp)
+                                .background(if (isActive) colors.accent else Color.Transparent, shape = CircleShape)
                         )
-                    }
-
-                    var lastSnappedZero by remember(selectedTool) { mutableStateOf(false) }
-
-                    FlowCutSlider(
-                        value = currentUiValue.toFloat(),
-                        onValueChange = { newVal ->
-                            val snappedVal = if (selectedTool.isBipolar) {
-                                if (kotlin.math.abs(newVal) < 2.0f) 0f else newVal
-                            } else {
-                                if (newVal < 2.0f) 0f else newVal
-                            }
-
-                            if (snappedVal == 0f && !lastSnappedZero) {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                lastSnappedZero = true
-                            } else if (snappedVal != 0f) {
-                                lastSnappedZero = false
-                            }
-
-                            val newNormalized = if (selectedTool.isBipolar) {
-                                (snappedVal / 50f).coerceIn(-1.0f, 1.0f)
-                            } else {
-                                (snappedVal / 100f).coerceIn(0.0f, 1.0f)
-                            }
-
-                            val newAdjust = FilterLogic.withToolValue(currentAdjust, selectedTool, newNormalized)
-                            currentAdjust = newAdjust
-                            applyLive(newAdjust, isApplyToAll)
-                        },
-                        valueRange = if (selectedTool.isBipolar) -50f..50f else 0f..100f,
-                        valueLabel = if (selectedTool.isBipolar && currentUiValue > 0) "+$currentUiValue" else "$currentUiValue",
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    for (tool in AdjustTool.values()) {
-                        val isSelected = tool == selectedTool
-                        val toolVal = FilterLogic.getToolValue(currentAdjust, tool)
-                        val isActive = kotlin.math.abs(toolVal) > 0.01f
-
-                        Column(
-                            modifier = Modifier
-                                .width(62.dp)
-                                .clip(com.flowcut.app.ui.FlowCutShapes.Control)
-                                .clickable { selectedTool = tool }
-                                .background(if (isSelected) colors.surface2 else Color.Transparent)
-                                .padding(vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(imageVector = tool.icon, contentDescription = tool.title, tint = if (isSelected) colors.accent else if (isActive) colors.textPrimary else colors.textSecondary, modifier = Modifier.size(22.dp))
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = tool.title, color = if (isSelected) colors.accent else if (isActive) colors.textPrimary else colors.textSecondary, fontSize = 10.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Box(modifier = Modifier.size(4.dp).background(if (isActive) Color(0xFF00E5FF) else Color.Transparent, shape = CircleShape))
-                        }
                     }
                 }
             }
+
+            com.flowcut.app.ui.EditorSheetBottomBar(
+                title = "Adjust",
+                onLeadingClick = handleClose,
+                onConfirm = handleDone,
+                leadingExtra = {
+                    com.flowcut.app.ui.EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        onClick = {
+                            val currentVal = FilterLogic.getToolValue(currentAdjust, selectedTool)
+                            val newAdjust = if (kotlin.math.abs(currentVal) > 0.001f) {
+                                FilterLogic.withToolValue(currentAdjust, selectedTool, 0f)
+                            } else ClipColorAdjust.DEFAULT
+                            currentAdjust = newAdjust
+                            applyLive(newAdjust, isApplyToAll)
+                        }
+                    )
+                },
+                trailingExtra = {
+                    com.flowcut.app.ui.EditorSheetToggleChip(
+                        label = "All",
+                        icon = Icons.Default.DoneAll,
+                        selected = isApplyToAll,
+                        onClick = {
+                            isApplyToAll = !isApplyToAll
+                            applyLive(currentAdjust, isApplyToAll)
+                        }
+                    )
+                }
+            )
+        }
     }
 }

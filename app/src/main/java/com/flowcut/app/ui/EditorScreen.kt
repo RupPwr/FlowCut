@@ -4111,140 +4111,73 @@ private fun OverlayOpacitySheetHost(
         }
     }
 
-    EditorBottomSheet(
-        size = if (activeOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
-            EditorSheetSize.CONTROL_BAR
-        } else {
-            EditorSheetSize.SMALL
-        },
-        onDismiss = {
-            if (!isCommitted) {
-                isCommitted = true
-                resolvedViewModel.cancelOverlayEditSession()
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
-            }
-            onDismiss()
+    val handleCancelOpacity = {
+        if (!isCommitted) {
+            isCommitted = true
+            resolvedViewModel.cancelOverlayEditSession()
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
         }
+        onDismiss()
+    }
+    val percent = (sliderOpacity * 100f).roundToInt().coerceIn(0, 100)
+
+    EditorBottomSheet(
+        size = EditorSheetSize.SMALL,
+        onDismiss = handleCancelOpacity,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header: Close (✕), Title + live %, Reset (100%), Done (✓)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = {
-                        if (!isCommitted) {
-                            isCommitted = true
-                            resolvedViewModel.cancelOverlayEditSession()
-                            previewRenderer.requestRender()
-                            onWakeFrameDriver()
-                        }
-                        onDismiss()
-                    },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = colors.textSecondary
-                    )
-                }
+            EditorSheetSliderRow(
+                label = "Opacity",
+                value = sliderOpacity,
+                onValueChange = { newOp ->
+                    sliderOpacity = newOp
+                    resolvedViewModel.setOverlayOpacityLive(activeOverlayId, newOp, sessionPlayheadUs)
+                    previewRenderer.requestRender()
+                    onWakeFrameDriver()
+                },
+                valueRange = 0.0f..1.0f,
+                valueText = "$percent%",
+                accentValueText = true
+            )
 
-                val percent = (sliderOpacity * 100f).roundToInt()
-                Text(
-                    text = "Opacity $percent%",
-                    color = colors.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(
+            EditorSheetBottomBar(
+                title = "Opacity",
+                onLeadingClick = handleCancelOpacity,
+                onConfirm = {
+                    isCommitted = true
+                    resolvedViewModel.commitOverlayOpacity(activeOverlayId, sliderOpacity, sessionPlayheadUs)
+                    previewRenderer.requestRender()
+                    onWakeFrameDriver()
+                    onDismiss()
+                },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        enabled = sliderOpacity < 0.999f,
                         onClick = {
                             sliderOpacity = 1.0f
                             resolvedViewModel.setOverlayOpacityLive(activeOverlayId, 1.0f, sessionPlayheadUs)
                             previewRenderer.requestRender()
                             onWakeFrameDriver()
                         }
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = colors.accent,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    IconButton(
-                        onClick = {
-                            isCommitted = true
-                            resolvedViewModel.commitOverlayOpacity(activeOverlayId, sliderOpacity, sessionPlayheadUs)
-                            previewRenderer.requestRender()
-                            onWakeFrameDriver()
-                            onDismiss()
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = colors.accent
-                        )
-                    }
+                    )
                 }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Slider: 0% to 100%
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "0%",
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                FlowCutSlider(
-                    value = sliderOpacity,
-                    onValueChange = { newOp ->
-                        sliderOpacity = newOp
-                        resolvedViewModel.setOverlayOpacityLive(activeOverlayId, newOp, sessionPlayheadUs)
-                        previewRenderer.requestRender()
-                        onWakeFrameDriver()
-                    },
-                    onValueChangeFinished = {
-                        // Commit only when Done (✓) is tapped so Cancel reverts cleanly without polluting Undo (C3)
-                    },
-                    valueRange = 0.0f..1.0f,
-                    valueLabel = "${(sliderOpacity * 100f).roundToInt()}",
-                    modifier = Modifier.weight(1f)
-                )
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Text(
-                    text = "100%",
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
+            )
         }
     }
 }

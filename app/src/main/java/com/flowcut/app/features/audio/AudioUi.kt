@@ -148,105 +148,78 @@ fun VolumeSheetUi(
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 8.dp, bottom = 12.dp, start = 16.dp, end = 16.dp)
+                .padding(
+                    start = com.flowcut.app.ui.EditorBottomSheetTokens.HorizontalPadding,
+                    end = com.flowcut.app.ui.EditorBottomSheetTokens.HorizontalPadding,
+                    top = com.flowcut.app.ui.EditorBottomSheetTokens.TopPadding,
+                    bottom = com.flowcut.app.ui.EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(com.flowcut.app.ui.EditorBottomSheetTokens.SectionSpacing)
         ) {
+            com.flowcut.app.ui.EditorSheetSliderRow(
+                label = "Volume",
+                value = sliderVolume,
+                onValueChange = { newVal ->
+                    sliderVolume = newVal
+                    if (newVal > 0.0001f) lastNonZeroVolume = newVal
+                    applyLive(newVal, isApplyToAll)
+                },
+                valueRange = 0f..2.0f,
+                valueText = "$percentageInt%",
+                valueWidth = 46.dp,
+                accentValueText = true
+            )
+
             Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(onClick = handleClose, modifier = Modifier.size(36.dp)) {
-                    Icon(imageVector = Icons.Default.Close, contentDescription = "Discard volume and close", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(text = "Volume", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text(text = "$percentageInt%", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
-
-                IconButton(onClick = handleDone, modifier = Modifier.size(36.dp)) {
-                    Icon(imageVector = Icons.Default.Check, contentDescription = "Commit volume", tint = colors.accent, modifier = Modifier.size(22.dp))
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center
-            ) {
-                FlowCutSlider(
-                    value = sliderVolume,
-                    onValueChange = { newVal ->
-                        sliderVolume = newVal
-                        if (newVal > 0.0001f) lastNonZeroVolume = newVal
-                        applyLive(newVal, isApplyToAll)
+                com.flowcut.app.ui.EditorSheetToggleChip(
+                    label = if (isClipMuted) "Unmute" else "Mute",
+                    icon = if (isClipMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                    selected = isClipMuted,
+                    isDanger = isClipMuted,
+                    onClick = {
+                        if (isClipMuted) {
+                            val restored = if (lastNonZeroVolume > 0.0001f) lastNonZeroVolume else 1.0f
+                            sliderVolume = restored
+                            applyLive(restored, isApplyToAll)
+                        } else {
+                            lastNonZeroVolume = sliderVolume
+                            sliderVolume = 0f
+                            applyLive(0f, isApplyToAll)
+                        }
                     },
-                    valueRange = 0f..2.0f,
-                    valueLabel = "$percentageInt%",
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.weight(1f)
                 )
 
-                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(text = "0%", color = colors.textSecondary, fontSize = 11.sp)
-                    Text(text = "100%", color = if (percentageInt == 100) colors.accent else colors.textSecondary, fontSize = 11.sp, fontWeight = if (percentageInt == 100) FontWeight.Bold else FontWeight.Normal)
-                    Text(text = "200%", color = colors.textSecondary, fontSize = 11.sp)
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f).height(40.dp).clip(com.flowcut.app.ui.FlowCutShapes.Control)
-                            .background(if (isClipMuted) colors.surface2 else colors.surface0)
-                            .border(width = 1.dp, color = if (isClipMuted) colors.danger else colors.border, shape = com.flowcut.app.ui.FlowCutShapes.Control)
-                            .clickable {
-                                if (isClipMuted) {
-                                    val restored = if (lastNonZeroVolume > 0.0001f) lastNonZeroVolume else 1.0f
-                                    sliderVolume = restored
-                                    applyLive(restored, isApplyToAll)
-                                } else {
-                                    lastNonZeroVolume = sliderVolume
-                                    sliderVolume = 0f
-                                    applyLive(0f, isApplyToAll)
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            Icon(imageVector = if (isClipMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, contentDescription = if (isClipMuted) "Unmute" else "Mute", tint = if (isClipMuted) colors.danger else colors.textPrimary, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = if (isClipMuted) "Unmute" else "Mute", color = if (isClipMuted) colors.danger else colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f).height(40.dp).clip(com.flowcut.app.ui.FlowCutShapes.Control)
-                            .background(if (isApplyToAll) colors.accent.copy(alpha = 0.15f) else colors.surface0)
-                            .border(width = 1.dp, color = if (isApplyToAll) colors.accent else colors.border, shape = com.flowcut.app.ui.FlowCutShapes.Control)
-                            .clickable {
-                                isApplyToAll = !isApplyToAll
-                                applyLive(sliderVolume, isApplyToAll)
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            Icon(imageVector = Icons.Default.DoneAll, contentDescription = "Apply to All", tint = if (isApplyToAll) colors.accent else colors.textPrimary, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = "Apply to All", color = if (isApplyToAll) colors.accent else colors.textPrimary, fontSize = 13.sp, fontWeight = if (isApplyToAll) FontWeight.SemiBold else FontWeight.Medium)
-                        }
-                    }
-                }
+                com.flowcut.app.ui.EditorSheetToggleChip(
+                    label = "Apply to All",
+                    icon = Icons.Default.DoneAll,
+                    selected = isApplyToAll,
+                    onClick = {
+                        isApplyToAll = !isApplyToAll
+                        applyLive(sliderVolume, isApplyToAll)
+                    },
+                    modifier = Modifier.weight(1f)
+                )
             }
+
+            com.flowcut.app.ui.EditorSheetBottomBar(
+                title = "Volume",
+                onLeadingClick = handleClose,
+                leadingContentDescription = "Discard volume and close",
+                onConfirm = handleDone,
+                confirmContentDescription = "Commit volume"
+            )
         }
     }
 }

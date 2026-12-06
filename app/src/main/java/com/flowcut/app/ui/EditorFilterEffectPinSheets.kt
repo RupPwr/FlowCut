@@ -397,70 +397,21 @@ internal fun FilterPinLayerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Top Header Row (Cancel, Title, Done)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Filters",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activePresetName",
-                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            // 4-Column Grid of Uniform Square Filter Boxes (Intensity slider moved to Filter Adjust sheet)
+            // 4-Column Grid of Uniform Square Filter Boxes (Intensity slider lives in Filter Adjust sheet)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -478,6 +429,13 @@ internal fun FilterPinLayerSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Filters",
+                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }
@@ -567,188 +525,80 @@ internal fun FilterIntensityAdjustSheet(
         }
     }
 
+    val colors = FlowCutTheme.colors
     val percent = FilterSheetUiSpec.intensityPercent(currentIntensity)
     val isModifiedFromDefault = abs(currentIntensity - FilterSheetUiSpec.DEFAULT_INTENSITY) > 0.005f
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 6.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header Row: Close, Title + Active Filter Name, Reset, Done
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(40.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
+            EditorSheetSliderRow(
+                label = "Intensity",
+                value = currentIntensity,
+                onValueChange = { newVal -> applyLiveIntensity(newVal) },
+                valueRange = 0f..1f,
+                valueText = "$percent%",
+                accentValueText = true
+            )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Filter Adjust",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $presetName",
-                        color = if (safePresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    TextButton(
-                        onClick = { applyLiveIntensity(FilterSheetUiSpec.DEFAULT_INTENSITY) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = if (isModifiedFromDefault) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            // Intensity Slider Section
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Filter Intensity",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$percent%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "0%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    FlowCutSlider(
-                        value = currentIntensity,
-                        onValueChange = { newVal -> applyLiveIntensity(newVal) },
-                        valueRange = 0f..1f,
-                        valueLabel = "$percent",
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "100%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                if (safePresetId == 0) {
-                    Text(
-                        text = "Select a filter preset to preview intensity changes",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            if (safePresetId == 0) {
+                Text(
+                    text = "Select a filter preset to preview intensity changes",
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // Quick Precision Intensity Chips
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
                     val stepPercent = FilterSheetUiSpec.intensityPercent(step)
                     val isActive = abs(currentIntensity - step) < 0.02f
-                    Surface(
+                    EditorSheetToggleChip(
+                        label = "$stepPercent%",
+                        selected = isActive,
                         onClick = { applyLiveIntensity(step) },
-                        shape = FlowCutShapes.Control,
-                        color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
-                        border = BorderStroke(
-                            width = if (isActive) 1.dp else 0.5.dp,
-                            color = if (isActive) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "$stepPercent%",
-                                color = if (isActive) PINK_RED_ACCENT else Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
-                            )
-                        }
-                    }
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Filter",
+                badgeText = presetName,
+                onLeadingClick = handleClose,
+                onConfirm = handleDone,
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        enabled = isModifiedFromDefault,
+                        onClick = { applyLiveIntensity(FilterSheetUiSpec.DEFAULT_INTENSITY) }
+                    )
+                }
+            )
         }
     }
 }
@@ -938,70 +788,21 @@ internal fun EffectPinLayerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Top Header Row (Cancel, Title + Active Effect, Done)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Effects",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activePresetName",
-                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            // 4-Column Grid of Uniform Square Effect Boxes (Intensity slider moved to Effect Adjust sheet)
+            // 4-Column Grid of Uniform Square Effect Boxes (Intensity slider lives in Effect Adjust sheet)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1019,6 +820,13 @@ internal fun EffectPinLayerSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Effects",
+                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }
@@ -1116,188 +924,80 @@ internal fun EffectIntensityAdjustSheet(
         }
     }
 
+    val colors = FlowCutTheme.colors
     val percent = FilterSheetUiSpec.intensityPercent(currentIntensity)
     val isModifiedFromDefault = abs(currentIntensity - FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY) > 0.005f
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 6.dp, bottom = 12.dp, start = 14.dp, end = 14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header Row: Close, Title + Active Effect Name, Reset, Done
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(40.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
+            EditorSheetSliderRow(
+                label = "Intensity",
+                value = currentIntensity,
+                onValueChange = { newVal -> applyLiveIntensity(newVal) },
+                valueRange = 0f..1f,
+                valueText = "$percent%",
+                accentValueText = true
+            )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Effect Adjust",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $presetName",
-                        color = if (safePresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    TextButton(
-                        onClick = { applyLiveIntensity(FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = if (isModifiedFromDefault) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            // Intensity Slider Section
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Effect Intensity",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$percent%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "0%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    FlowCutSlider(
-                        value = currentIntensity,
-                        onValueChange = { newVal -> applyLiveIntensity(newVal) },
-                        valueRange = 0f..1f,
-                        valueLabel = "$percent",
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "100%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                if (safePresetId == 0) {
-                    Text(
-                        text = "Select an effect preset to preview intensity changes",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            if (safePresetId == 0) {
+                Text(
+                    text = "Select an effect preset to preview intensity changes",
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // Quick Precision Intensity Chips
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
                     val stepPercent = FilterSheetUiSpec.intensityPercent(step)
                     val isActive = abs(currentIntensity - step) < 0.02f
-                    Surface(
+                    EditorSheetToggleChip(
+                        label = "$stepPercent%",
+                        selected = isActive,
                         onClick = { applyLiveIntensity(step) },
-                        shape = FlowCutShapes.Control,
-                        color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
-                        border = BorderStroke(
-                            width = if (isActive) 1.dp else 0.5.dp,
-                            color = if (isActive) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "$stepPercent%",
-                                color = if (isActive) PINK_RED_ACCENT else Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
-                            )
-                        }
-                    }
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Effect",
+                badgeText = presetName,
+                onLeadingClick = handleClose,
+                onConfirm = handleDone,
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        enabled = isModifiedFromDefault,
+                        onClick = { applyLiveIntensity(FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY) }
+                    )
+                }
+            )
         }
     }
 }
@@ -1492,70 +1192,21 @@ internal fun MosaicPinLayerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Top Header Row (Cancel, Title + Active Mosaic Style, Done)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Mosaic",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activeStyleName",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            // 4-Column Grid of Uniform Square Mosaic Boxes (Intensity slider moved to Mosaic Adjust sheet)
+            // 4-Column Grid of Uniform Square Mosaic Boxes (Intensity slider lives in Mosaic Adjust sheet)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1573,6 +1224,13 @@ internal fun MosaicPinLayerSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Mosaic",
+                badgeText = activeStyleName,
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }
@@ -1678,222 +1336,77 @@ internal fun MosaicIntensityAdjustSheet(
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 6.dp, bottom = 10.dp, start = 14.dp, end = 14.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header Row: Close, Title + Active Mosaic Style, Reset, Done
+            EditorSheetSliderRow(
+                label = "Intensity",
+                value = currentIntensity,
+                onValueChange = { newVal -> applyLive(newVal, currentFeather) },
+                valueRange = FilterSheetUiSpec.MIN_MOSAIC_INTENSITY..1f,
+                valueText = "$intensityPercent%",
+                accentValueText = true
+            )
+
+            EditorSheetSliderRow(
+                label = "Feather",
+                value = currentFeather,
+                onValueChange = { newVal -> applyLive(currentIntensity, newVal) },
+                valueRange = 0f..FilterSheetUiSpec.MAX_MOSAIC_FEATHER,
+                valueText = "$featherPercent%",
+                accentValueText = true
+            )
+
+            // Quick Precision Intensity Chips
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
+                for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
+                    val stepPercent = FilterSheetUiSpec.intensityPercent(step)
+                    val isActive = abs(currentIntensity - step) < 0.02f
+                    EditorSheetToggleChip(
+                        label = "$stepPercent%",
+                        selected = isActive,
+                        onClick = { applyLive(step, currentFeather) },
+                        modifier = Modifier.weight(1f)
                     )
                 }
+            }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Mosaic Adjust",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $styleName",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    TextButton(
+            EditorSheetBottomBar(
+                title = "Mosaic",
+                badgeText = styleName,
+                onLeadingClick = handleClose,
+                onConfirm = handleDone,
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        enabled = isModifiedFromDefault,
                         onClick = {
                             applyLive(
                                 FilterSheetUiSpec.DEFAULT_MOSAIC_INTENSITY,
                                 FilterSheetUiSpec.DEFAULT_MOSAIC_FEATHER
                             )
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = if (isModifiedFromDefault) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    IconButton(
-                        onClick = handleDone,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Mosaic Intensity Slider Section (10%..100%)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Mosaic Intensity",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$intensityPercent%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "10%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    FlowCutSlider(
-                        value = currentIntensity,
-                        onValueChange = { newVal -> applyLive(newVal, currentFeather) },
-                        valueRange = FilterSheetUiSpec.MIN_MOSAIC_INTENSITY..1f,
-                        valueLabel = "$intensityPercent",
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "100%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                // Quick Precision Intensity Chips
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
-                        val stepPercent = FilterSheetUiSpec.intensityPercent(step)
-                        val isActive = abs(currentIntensity - step) < 0.02f
-                        Surface(
-                            onClick = { applyLive(step, currentFeather) },
-                            shape = FlowCutShapes.Control,
-                            color = if (isActive) PINK_RED_ACCENT.copy(alpha = 0.20f) else DARK_CARD_BG,
-                            border = BorderStroke(
-                                width = if (isActive) 1.dp else 0.5.dp,
-                                color = if (isActive) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(26.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "$stepPercent%",
-                                    color = if (isActive) PINK_RED_ACCENT else Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
-                                )
-                            }
                         }
-                    }
-                }
-
-                // Compact Feather / Edge Softness Slider (0%..100%)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Feather",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "$featherPercent%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
                     )
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "0%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    FlowCutSlider(
-                        value = currentFeather,
-                        onValueChange = { newVal -> applyLive(currentIntensity, newVal) },
-                        valueRange = 0f..FilterSheetUiSpec.MAX_MOSAIC_FEATHER,
-                        valueLabel = "$featherPercent",
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "100%",
-                        color = Color(0xFF8E8E93),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
+            )
         }
     }
 }

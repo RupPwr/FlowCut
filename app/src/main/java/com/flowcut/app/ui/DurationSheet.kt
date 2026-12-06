@@ -46,28 +46,29 @@ fun DurationSheet(
 
     BackHandler { onDismiss() }
 
+    val formattedSec = String.format(Locale.US, "%.1f", sliderValue)
+    val steps = ((maxSec - minSec) / 0.1f).roundToInt() - 1
+
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
-        onDismiss = onDismiss
+        onDismiss = onDismiss,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Title: "{Type name} · {d} s" (16 sp medium)
-            val formattedSec = String.format(Locale.US, "%.1f", sliderValue)
-            Text(
-                text = "${transitionType.displayName} · $formattedSec s",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                color = colors.textPrimary
-            )
-
-            // Slider: min 0.3, max = maxDuration, step 0.1 s
-            val steps = ((maxSec - minSec) / 0.1f).roundToInt() - 1
-            FlowCutSlider(
+            EditorSheetSliderRow(
+                label = "Duration",
                 value = sliderValue,
                 onValueChange = { newVal ->
                     val rounded = (newVal * 10f).roundToInt() / 10f
@@ -80,40 +81,26 @@ fun DurationSheet(
                 },
                 valueRange = minSec..maxSec,
                 steps = if (steps > 0) steps else 0,
-                valueLabel = "${formattedSec}s"
+                valueText = "${formattedSec}s",
+                accentValueText = true
             )
 
-            // Buttons: left "Remove transition" (danger text button), right "Done" (gradient filled button)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(
-                    onClick = {
-                        onRemoveTransition()
-                        onDismiss()
-                    }
-                ) {
-                    Text(
-                        text = "Remove transition",
-                        color = colors.danger,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+            EditorSheetToggleChip(
+                label = "Remove transition",
+                selected = false,
+                isDanger = true,
+                onClick = {
+                    onRemoveTransition()
+                    onDismiss()
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
 
-                FlowCutGradientButton(
-                    onClick = onDismiss,
-                    shape = FlowCutShapes.Control
-                ) {
-                    Text(
-                        text = "Done",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
+            EditorSheetBottomBar(
+                title = transitionType.displayName,
+                onLeadingClick = onDismiss,
+                onConfirm = onDismiss
+            )
         }
     }
 }

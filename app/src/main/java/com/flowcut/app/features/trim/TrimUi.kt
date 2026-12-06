@@ -56,6 +56,8 @@ import com.flowcut.app.shared.BackgroundWorkGate
 import com.flowcut.app.shared.SharedConstants
 import com.flowcut.app.shared.TimeFormatters
 import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorBottomSheetTokens
+import com.flowcut.app.ui.EditorSheetBottomBar
 import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutTheme
 import com.flowcut.app.ui.media.ThumbnailService
@@ -440,66 +442,23 @@ fun TrimSheetUi(
     val displayInUs = TrimLogic.timelineDurationUsForRange(0L, tempInUs, speedNum, speedDen)
     val displayOutUs = TrimLogic.timelineDurationUsForRange(0L, tempOutUs, speedNum, speedDen)
 
-    val trackMarginDp = 28.dp
+    val trackMarginDp = 24.dp
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 6.dp, bottom = 10.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .padding(
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(onClick = handleClose) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Discard trim and close",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Text(
-                        text = when {
-                            isGlobal -> "Trim Timeline"
-                            isFreezeClip -> "Trim Freeze"
-                            else -> "Trim Clip"
-                        },
-                        color = colors.textPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "${TimeFormatters.formatDurationUs(selectedTimelineDurationUs)} / ${TimeFormatters.formatDurationUs(maxTimelineDurationUs)}",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Normal
-                    )
-                }
-
-                IconButton(onClick = handleDone) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Commit trim",
-                        tint = colors.accent,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-
             TrimTrackCanvas(
                 tempInUs = tempInUs,
                 tempOutUs = tempOutUs,
@@ -534,7 +493,7 @@ fun TrimSheetUi(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 38.dp)
                     .padding(horizontal = trackMarginDp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
@@ -542,7 +501,8 @@ fun TrimSheetUi(
                 Text(
                     text = "In ${TimeFormatters.formatDurationUs(displayInUs)}",
                     color = colors.textSecondary,
-                    fontSize = 11.sp
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
                 )
 
                 IconButton(
@@ -565,9 +525,24 @@ fun TrimSheetUi(
                 Text(
                     text = "Out ${TimeFormatters.formatDurationUs(displayOutUs)}",
                     color = colors.textSecondary,
-                    fontSize = 11.sp
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
+
+            EditorSheetBottomBar(
+                title = when {
+                    isGlobal -> "Trim Timeline"
+                    isFreezeClip -> "Trim Freeze"
+                    else -> "Trim Clip"
+                },
+                badgeText = "${TimeFormatters.formatDurationUs(selectedTimelineDurationUs)} / ${TimeFormatters.formatDurationUs(maxTimelineDurationUs)}",
+                onLeadingClick = handleClose,
+                onConfirm = handleDone,
+                leadingContentDescription = "Discard trim and close",
+                confirmContentDescription = "Commit trim",
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+            )
         }
     }
 }

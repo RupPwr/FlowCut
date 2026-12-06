@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -55,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -89,105 +91,92 @@ internal fun CoverSelectionSheet(
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onDismiss,
+        wrapContentHeight = true,
+        scrollContent = true,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            // Option 1: Use Current Frame
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.surface2, FlowCutShapes.Control)
+                    .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                    .clickable { onSelectCurrentFrame() }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.VideoFile,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
                     Text(
-                        text = "Select Cover",
+                        text = "Use Current Frame",
                         color = colors.textPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Option 1: Use Current Frame
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.surface1, FlowCutShapes.Control)
-                        .clickable { onSelectCurrentFrame() }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.VideoFile,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(24.dp)
+                    Text(
+                        text = "Set cover to timeline video frame at $currentPlayheadTimeFormatted",
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp
                     )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column {
-                        Text(
-                            text = "Use Current Frame",
-                            color = colors.textPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Set cover to timeline video frame at $currentPlayheadTimeFormatted",
-                            color = colors.textSecondary,
-                            fontSize = 11.5.sp
-                        )
-                    }
                 }
+            }
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // Option 2: Choose from Gallery
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.surface1, FlowCutShapes.Control)
-                        .clickable { onChooseGallery() }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Image,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(24.dp)
+            // Option 2: Choose from Gallery
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.surface2, FlowCutShapes.Control)
+                    .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                    .clickable { onChooseGallery() }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Image,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Choose from Gallery",
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column {
-                        Text(
-                            text = "Choose from Gallery",
-                            color = colors.textPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Pick a custom photo or thumbnail from your device",
-                            color = colors.textSecondary,
-                            fontSize = 11.5.sp
-                        )
-                    }
+                    Text(
+                        text = "Pick a custom photo or thumbnail from your device",
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp
+                    )
                 }
+            }
 
-                Spacer(modifier = Modifier.height(8.dp))
+            EditorSheetBottomBar(
+                title = "Select Cover",
+                onLeadingClick = onDismiss,
+                onConfirm = onDismiss
+            )
         }
     }
 }
@@ -285,50 +274,40 @@ internal fun AudioSoundsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Sound Collection",
-                    color = colors.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                IconButton(onClick = {
-                    stopPreview()
-                    onDismiss()
-                }) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-
                 beats.forEach { beat ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 6.dp),
+                            .clip(FlowCutShapes.Control)
+                            .background(colors.surface2)
+                            .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             val isPlaying = previewingId == beat.id
                             IconButton(
+                                modifier = Modifier.size(34.dp),
                                 onClick = {
                                     if (isPlaying) {
                                         stopPreview()
@@ -384,7 +363,7 @@ internal fun AudioSoundsSheet(
                                 )
                             }
                             Column {
-                                Text(beat.title, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(beat.title, color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                                 Text(beat.genre, color = colors.textSecondary, fontSize = 11.sp)
                             }
                         }
@@ -411,14 +390,26 @@ internal fun AudioSoundsSheet(
                             Text(
                                 text = "USE",
                                 color = Color.White,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
                     }
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Sound Collection",
+                onLeadingClick = {
+                    stopPreview()
+                    onDismiss()
+                },
+                onConfirm = {
+                    stopPreview()
+                    onDismiss()
+                }
+            )
         }
     }
 }
@@ -478,40 +469,24 @@ internal fun AudioEffectsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Sound Effects",
-                    color = colors.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                IconButton(onClick = {
-                    stopPreview()
-                    onDismiss()
-                }) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                }
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
                 effects.chunked(2).forEach { rowFxs ->
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         rowFxs.forEach { fx ->
@@ -534,8 +509,8 @@ internal fun AudioEffectsSheet(
                                         }
                                     },
                                 shape = FlowCutShapes.Control,
-                                color = colors.surface1,
-                                border = BorderStroke(1.dp, colors.border)
+                                color = colors.surface2,
+                                border = BorderStroke(0.75.dp, colors.border)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -611,6 +586,18 @@ internal fun AudioEffectsSheet(
                     }
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Sound Effects",
+                onLeadingClick = {
+                    stopPreview()
+                    onDismiss()
+                },
+                onConfirm = {
+                    stopPreview()
+                    onDismiss()
+                }
+            )
         }
     }
 }
@@ -705,144 +692,138 @@ internal fun AudioVoiceRecordSheet(
     }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.SMALL,
         onDismiss = {
             abortActiveRecording(deleteFile = true)
             onDismiss()
         },
+        wrapContentHeight = true,
+        scrollContent = true,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Voiceover Recording",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = {
-                        abortActiveRecording(deleteFile = true)
-                        onDismiss()
-                    }) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                }
+            // Timer text: "00:03.2"
+            val min = elapsedMs / 60000L
+            val sec = (elapsedMs % 60000L) / 1000.0
+            val timerStr = String.format(Locale.US, "%02d:%04.1f", min, sec)
+            Text(
+                text = timerStr,
+                color = if (isRecording) colors.accent else colors.textPrimary,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Bold
+            )
 
-                Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = errorMessage ?: if (isRecording) "Recording... Tap to Stop & Add" else "Tap button to record",
+                color = if (errorMessage != null) colors.danger else colors.textSecondary,
+                fontSize = 12.sp
+            )
 
-                // Timer text: "00:03.2"
-                val min = elapsedMs / 60000L
-                val sec = (elapsedMs % 60000L) / 1000.0
-                val timerStr = String.format(Locale.US, "%02d:%04.1f", min, sec)
-                Text(
-                    text = timerStr,
-                    color = if (isRecording) colors.accent else colors.textPrimary,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            // Big circular Record / Stop button
+            Box(
+                modifier = Modifier
+                    .size(68.dp)
+                    .clip(RoundedCornerShape(34.dp))
+                    .background(colors.danger)
+                    .clickable {
+                        if (!isRecording) {
+                            val hasPerm = ContextCompat.checkSelfPermission(
+                                context,
+                                android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = errorMessage ?: if (isRecording) "Recording... Tap to Stop & Add" else "Tap red button to record",
-                    color = if (errorMessage != null) Color(0xFFEF4444) else colors.textSecondary,
-                    fontSize = 12.sp
-                )
+                            if (!hasPerm) {
+                                permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                                return@clickable
+                            }
 
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // Big circular Record / Stop button
-                Box(
-                    modifier = Modifier
-                        .size(72.dp)
-                        .background(Color(0xFFEF4444), RoundedCornerShape(36.dp))
-                        .clickable {
-                            if (!isRecording) {
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context,
-                                    android.Manifest.permission.RECORD_AUDIO
-                                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-
-                                if (!hasPerm) {
-                                    permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                                    return@clickable
-                                }
-
-                                errorMessage = null
-                                elapsedMs = 0L
-                                val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
-                                recordFile = outFile
-                                val startedRecorder = try {
-                                    // Prefer 48 kHz to match FlowCut's native AudioEngine; fall back to 44.1 kHz on devices that require it.
-                                    try {
-                                        createAndStartRecorder(outFile, 48_000)
-                                    } catch (_: Exception) {
-                                        if (outFile.exists()) outFile.delete()
-                                        createAndStartRecorder(outFile, 44_100)
-                                    }
+                            errorMessage = null
+                            elapsedMs = 0L
+                            val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
+                            recordFile = outFile
+                            val startedRecorder = try {
+                                try {
+                                    createAndStartRecorder(outFile, 48_000)
                                 } catch (_: Exception) {
                                     if (outFile.exists()) outFile.delete()
-                                    recordFile = null
-                                    null
+                                    createAndStartRecorder(outFile, 44_100)
                                 }
-
-                                if (startedRecorder != null) {
-                                    activeRecorder = startedRecorder
-                                    isRecording = true
-                                } else {
-                                    errorMessage = "Microphone unavailable. Close other recording apps and try again."
-                                    Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
-                                }
-                            } else {
-                                isRecording = false
-                                var stopSucceeded = true
-                                try {
-                                    activeRecorder?.stop()
-                                } catch (_: Exception) {
-                                    stopSucceeded = false
-                                }
-                                try {
-                                    activeRecorder?.release()
-                                } catch (_: Exception) {}
-                                activeRecorder = null
-
-                                val finalFile = recordFile
-                                val recordedMs = elapsedMs
-                                val durUs = (recordedMs * 1000L).coerceAtLeast(OverlayItem.MIN_DURATION_US)
-                                if (stopSucceeded && recordedMs >= 200L && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
-                                    onAddRecording(finalFile.absolutePath, durUs)
-                                } else {
-                                    try { finalFile?.delete() } catch (_: Exception) {}
-                                    recordFile = null
-                                    elapsedMs = 0L
-                                    errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
-                                    Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
-                                }
+                            } catch (_: Exception) {
+                                if (outFile.exists()) outFile.delete()
+                                recordFile = null
+                                null
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (isRecording) {
-                        Box(modifier = Modifier.size(24.dp).background(Color.White, RoundedCornerShape(4.dp)))
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = "Record",
-                            tint = Color.White,
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
+
+                            if (startedRecorder != null) {
+                                activeRecorder = startedRecorder
+                                isRecording = true
+                            } else {
+                                errorMessage = "Microphone unavailable. Close other recording apps and try again."
+                                Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            isRecording = false
+                            var stopSucceeded = true
+                            try {
+                                activeRecorder?.stop()
+                            } catch (_: Exception) {
+                                stopSucceeded = false
+                            }
+                            try {
+                                activeRecorder?.release()
+                            } catch (_: Exception) {}
+                            activeRecorder = null
+
+                            val finalFile = recordFile
+                            val recordedMs = elapsedMs
+                            val durUs = (recordedMs * 1000L).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+                            if (stopSucceeded && recordedMs >= 200L && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
+                                onAddRecording(finalFile.absolutePath, durUs)
+                            } else {
+                                try { finalFile?.delete() } catch (_: Exception) {}
+                                recordFile = null
+                                elapsedMs = 0L
+                                errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
+                                Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (isRecording) {
+                    Box(modifier = Modifier.size(22.dp).background(Color.White, RoundedCornerShape(4.dp)))
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "Record",
+                        tint = Color.White,
+                        modifier = Modifier.size(34.dp)
+                    )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            EditorSheetBottomBar(
+                title = "Voiceover",
+                onLeadingClick = {
+                    abortActiveRecording(deleteFile = true)
+                    onDismiss()
+                },
+                onConfirm = {
+                    abortActiveRecording(deleteFile = true)
+                    onDismiss()
+                }
+            )
         }
     }
 }
@@ -859,79 +840,55 @@ internal fun AudioFadeSheet(
     var fadeOutSec by remember(item.id) { mutableFloatStateOf((item.fadeOutUs / 1_000_000f).coerceIn(0f, maxFadeSec)) }
 
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+        size = EditorSheetSize.SMALL,
         onDismiss = onDismiss,
-        scrimColor = Color.Black.copy(alpha = 0.45f)
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                    Text(
-                        text = "Fade",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = {
-                        onUpdateFade((fadeInSec * 1_000_000L).toLong(), (fadeOutSec * 1_000_000L).toLong())
-                        onDismiss()
-                    }) {
-                        Icon(Icons.Default.Check, contentDescription = "Done", tint = colors.accent)
-                    }
+            EditorSheetSliderRow(
+                label = "Fade in",
+                value = fadeInSec,
+                onValueChange = {
+                    fadeInSec = it
+                    onUpdateFade((it * 1_000_000L).toLong(), (fadeOutSec * 1_000_000L).toLong())
+                },
+                valueRange = 0f..maxFadeSec,
+                valueText = String.format(Locale.US, "%.1fs", fadeInSec),
+                accentValueText = true
+            )
+
+            EditorSheetSliderRow(
+                label = "Fade out",
+                value = fadeOutSec,
+                onValueChange = {
+                    fadeOutSec = it
+                    onUpdateFade((fadeInSec * 1_000_000L).toLong(), (it * 1_000_000L).toLong())
+                },
+                valueRange = 0f..maxFadeSec,
+                valueText = String.format(Locale.US, "%.1fs", fadeOutSec),
+                accentValueText = true
+            )
+
+            EditorSheetBottomBar(
+                title = "Fade",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    onUpdateFade((fadeInSec * 1_000_000L).toLong(), (fadeOutSec * 1_000_000L).toLong())
+                    onDismiss()
                 }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Fade In Slider
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Fade in", color = colors.textPrimary, fontSize = 14.sp)
-                    Text(String.format(Locale.US, "%.1fs", fadeInSec), color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                }
-                FlowCutSlider(
-                    value = fadeInSec,
-                    onValueChange = {
-                        fadeInSec = it
-                        onUpdateFade((it * 1_000_000L).toLong(), (fadeOutSec * 1_000_000L).toLong())
-                    },
-                    valueRange = 0f..maxFadeSec,
-                    valueLabel = String.format(Locale.US, "%.1fs", fadeInSec)
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // Fade Out Slider
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Fade out", color = colors.textPrimary, fontSize = 14.sp)
-                    Text(String.format(Locale.US, "%.1fs", fadeOutSec), color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                }
-                FlowCutSlider(
-                    value = fadeOutSec,
-                    onValueChange = {
-                        fadeOutSec = it
-                        onUpdateFade((fadeInSec * 1_000_000L).toLong(), (it * 1_000_000L).toLong())
-                    },
-                    valueRange = 0f..maxFadeSec,
-                    valueLabel = String.format(Locale.US, "%.1fs", fadeOutSec)
-                )
+            )
         }
     }
 }
@@ -942,71 +899,47 @@ internal fun AudioVolumeSheet(
     onUpdateVolume: (volume: Float) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val colors = FlowCutTheme.colors
     var volume by remember(item.id) { mutableFloatStateOf(item.volume) }
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onDismiss,
-        scrimColor = Color.Black.copy(alpha = 0.45f)
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                    Text(
-                        text = "Volume",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = {
-                        onUpdateVolume(volume)
-                        onDismiss()
-                    }) {
-                        Icon(Icons.Default.Check, contentDescription = "Done", tint = colors.accent)
-                    }
+            EditorSheetSliderRow(
+                label = "Volume",
+                value = volume,
+                onValueChange = {
+                    volume = it
+                    onUpdateVolume(it)
+                },
+                valueRange = 0.0f..2.0f,
+                valueText = "${(volume * 100f).roundToInt()}%",
+                valueWidth = 46.dp,
+                accentValueText = true
+            )
+
+            EditorSheetBottomBar(
+                title = "Volume",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    onUpdateVolume(volume)
+                    onDismiss()
                 }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Level", color = colors.textPrimary, fontSize = 14.sp)
-                    Text("${(volume * 100f).roundToInt()}%", color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                }
-
-                FlowCutSlider(
-                    value = volume,
-                    onValueChange = {
-                        volume = it
-                        onUpdateVolume(it)
-                    },
-                    valueRange = 0.0f..2.0f,
-                    valueLabel = "${(volume * 100f).roundToInt()}%"
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("0%", color = colors.textSecondary, fontSize = 11.sp)
-                    Text("100%", color = colors.textSecondary, fontSize = 11.sp)
-                    Text("200%", color = colors.textSecondary, fontSize = 11.sp)
-                }
+            )
         }
     }
 }
@@ -1017,72 +950,47 @@ internal fun AudioSpeedSheet(
     onUpdateSpeed: (speed: Float) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val colors = FlowCutTheme.colors
     var speed by remember(item.id) { mutableFloatStateOf(item.speed) }
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onDismiss,
-        scrimColor = Color.Black.copy(alpha = 0.45f)
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textPrimary)
-                    }
-                    Text(
-                        text = "Speed",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = {
-                        onUpdateSpeed(speed)
-                        onDismiss()
-                    }) {
-                        Icon(Icons.Default.Check, contentDescription = "Done", tint = colors.accent)
-                    }
+            EditorSheetSliderRow(
+                label = "Speed",
+                value = speed,
+                onValueChange = {
+                    speed = it
+                    onUpdateSpeed(it)
+                },
+                valueRange = 0.2f..4.0f,
+                valueText = String.format(Locale.US, "%.1fx", speed),
+                valueWidth = 44.dp,
+                accentValueText = true
+            )
+
+            EditorSheetBottomBar(
+                title = "Speed",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    onUpdateSpeed(speed)
+                    onDismiss()
                 }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Speed", color = colors.textPrimary, fontSize = 14.sp)
-                    Text(String.format(Locale.US, "%.1fx", speed), color = colors.accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                }
-
-                FlowCutSlider(
-                    value = speed,
-                    onValueChange = {
-                        speed = it
-                        onUpdateSpeed(it)
-                    },
-                    valueRange = 0.2f..4.0f,
-                    valueLabel = String.format(Locale.US, "%.1fx", speed)
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("0.2x", color = colors.textSecondary, fontSize = 11.sp)
-                    Text("1.0x", color = colors.textSecondary, fontSize = 11.sp)
-                    Text("2.0x", color = colors.textSecondary, fontSize = 11.sp)
-                    Text("4.0x", color = colors.textSecondary, fontSize = 11.sp)
-                }
+            )
         }
     }
 }

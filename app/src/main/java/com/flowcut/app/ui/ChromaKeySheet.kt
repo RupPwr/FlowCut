@@ -61,13 +61,6 @@ import com.flowcut.app.engine.PreviewAspectFitMath
 import com.flowcut.app.engine.PreviewRenderer
 import kotlin.math.roundToInt
 
-private val ChromaAccentPink = Color(0xFFE93A62)
-private val ChromaInactiveTrack = Color(0xFF4A4A50)
-private val ChromaLabelColor = Color(0xFFE6E6EA)
-private val ChromaTitleColor = Color(0xFFC4C4CC)
-private val ChromaHelpBadgeBg = Color(0xFF6B6B74)
-private val ChromaSheetBg = Color(0xFF161618)
-
 enum class ChromaKeyTargetType {
     MAIN_CLIP,
     PIP_OVERLAY
@@ -381,6 +374,7 @@ fun ChromaKeySheet(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = FlowCutTheme.colors
     val strengthPercent = ChromaKeyMath.thresholdToStrengthPercent(threshold)
     val shadowPercent = ChromaKeyMath.blendToShadowPercent(shadow)
     var showHelpDialog by remember { mutableStateOf(false) }
@@ -391,14 +385,19 @@ fun ChromaKeySheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onCancel,
         wrapContentHeight = true,
+        scrollContent = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ChromaSheetBg)
-                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                )
         ) {
             // Row 1: Pick color + circular color-filled eyedropper button
             Row(
@@ -407,8 +406,8 @@ fun ChromaKeySheet(
             ) {
                 Text(
                     text = "Pick color",
-                    color = ChromaLabelColor,
-                    fontSize = 14.sp,
+                    color = colors.textPrimary.copy(alpha = 0.9f),
+                    fontSize = EditorBottomSheetTokens.LabelFontSize,
                     fontWeight = FontWeight.Normal,
                     modifier = Modifier.width(86.dp)
                 )
@@ -420,7 +419,7 @@ fun ChromaKeySheet(
                         .background(Color(pickedColorArgb))
                         .border(
                             width = if (isColorPickerActive) 2.dp else 1.5.dp,
-                            color = Color.White,
+                            color = if (isColorPickerActive) colors.accent else colors.textPrimary,
                             shape = CircleShape
                         )
                         .clickable { onToggleColorPicker() },
@@ -435,103 +434,58 @@ fun ChromaKeySheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
-            // Row 2: Strength slider (0..100)
-            ChromaSliderRow(
+            // Row 2: Strength slider (0..100) using unified themed FlowCutSlider
+            EditorSheetSliderRow(
                 label = "Strength",
-                valuePercent = strengthPercent,
-                onValueChange = { pct ->
+                value = strengthPercent.toFloat(),
+                onValueChange = { raw ->
+                    val pct = raw.roundToInt().coerceIn(0, 100)
                     val nextThreshold = ChromaKeyMath.strengthPercentToThreshold(pct)
                     val nextEnabled = pct > 0
                     onStrengthChange(nextThreshold, nextEnabled)
-                }
-            )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // Row 3: Shadow slider (0..100)
-            ChromaSliderRow(
-                label = "Shadow",
-                valuePercent = shadowPercent,
-                onValueChange = { pct ->
-                    val nextShadow = ChromaKeyMath.shadowPercentToBlend(pct)
-                    val nextEnabled = chromaEnabled || strengthPercent > 0
-                    onShadowChange(nextShadow, nextEnabled)
-                }
+                },
+                valueRange = 0f..100f,
+                valueText = strengthPercent.toString(),
+                valueWidth = 34.dp,
+                showValueBubble = false
             )
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Row 4: Bottom action bar (Reset | Chroma ? | Checkmark)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = onReset,
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "Reset Chroma Key",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
+            // Row 3: Shadow slider (0..100) using unified themed FlowCutSlider
+            EditorSheetSliderRow(
+                label = "Shadow",
+                value = shadowPercent.toFloat(),
+                onValueChange = { raw ->
+                    val pct = raw.roundToInt().coerceIn(0, 100)
+                    val nextShadow = ChromaKeyMath.shadowPercentToBlend(pct)
+                    val nextEnabled = chromaEnabled || strengthPercent > 0
+                    onShadowChange(nextShadow, nextEnabled)
+                },
+                valueRange = 0f..100f,
+                valueText = shadowPercent.toString(),
+                valueWidth = 34.dp,
+                showValueBubble = false
+            )
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .clickable { showHelpDialog = true }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = "Chroma",
-                        color = ChromaTitleColor,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .background(ChromaHelpBadgeBg),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "?",
-                            color = ChromaSheetBg,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 11.sp
-                        )
-                    }
-                }
+            Spacer(modifier = Modifier.height(14.dp))
 
-                IconButton(
-                    onClick = onDone,
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Apply Chroma Key",
-                        tint = Color.White,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-            }
+            // Row 4: Unified Chroma-reference bottom action bar (Reset | Chroma ? | Checkmark)
+            EditorSheetBottomBar(
+                title = "Chroma",
+                onLeadingClick = onReset,
+                leadingIcon = Icons.Default.Refresh,
+                leadingContentDescription = "Reset Chroma Key",
+                onConfirm = onDone,
+                confirmContentDescription = "Apply Chroma Key",
+                onHelpClick = { showHelpDialog = true }
+            )
         }
     }
 
     if (showHelpDialog) {
-        val colors = FlowCutTheme.colors
         AlertDialog(
             onDismissRequest = { showHelpDialog = false },
             containerColor = colors.surface1,
@@ -553,116 +507,9 @@ fun ChromaKeySheet(
             },
             confirmButton = {
                 TextButton(onClick = { showHelpDialog = false }) {
-                    Text("Got it", color = ChromaAccentPink, fontWeight = FontWeight.SemiBold)
+                    Text("Got it", color = colors.accent, fontWeight = FontWeight.SemiBold)
                 }
             }
-        )
-    }
-}
-
-@Composable
-private fun ChromaSliderRow(
-    label: String,
-    valuePercent: Int,
-    onValueChange: (Int) -> Unit
-) {
-    val clamped = valuePercent.coerceIn(0, 100)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            color = ChromaLabelColor,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Normal,
-            modifier = Modifier.width(74.dp)
-        )
-        ChromaCompactSlider(
-            valuePercent = clamped,
-            onValueChange = onValueChange,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 8.dp)
-        )
-        Text(
-            text = clamped.toString(),
-            color = ChromaLabelColor,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Normal,
-            textAlign = TextAlign.End,
-            modifier = Modifier.width(34.dp)
-        )
-    }
-}
-
-@Composable
-private fun ChromaCompactSlider(
-    valuePercent: Int,
-    onValueChange: (Int) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var trackWidthPx by remember { mutableIntStateOf(1) }
-    val latestOnValueChange by rememberUpdatedState(onValueChange)
-
-    fun updateFromX(xPx: Float) {
-        val w = trackWidthPx.coerceAtLeast(1).toFloat()
-        val frac = (xPx / w).coerceIn(0f, 1f)
-        latestOnValueChange((frac * 100f).roundToInt().coerceIn(0, 100))
-    }
-
-    Canvas(
-        modifier = modifier
-            .height(30.dp)
-            .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
-            .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    updateFromX(offset.x)
-                }
-            }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragStart = { offset -> updateFromX(offset.x) },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        updateFromX(change.position.x)
-                    }
-                )
-            }
-    ) {
-        val thumbRadius = 7.dp.toPx()
-        val trackHeight = 2.6.dp.toPx()
-        val centerY = size.height / 2f
-        val startX = thumbRadius
-        val endX = (size.width - thumbRadius).coerceAtLeast(startX)
-        val usableWidth = (endX - startX).coerceAtLeast(1f)
-        val frac = (valuePercent.coerceIn(0, 100) / 100f)
-        val thumbX = startX + usableWidth * frac
-
-        // Inactive track
-        drawRoundRect(
-            color = ChromaInactiveTrack,
-            topLeft = Offset(startX, centerY - trackHeight / 2f),
-            size = Size(usableWidth, trackHeight),
-            cornerRadius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
-        )
-
-        // Active pink-red track
-        val activeWidth = (thumbX - startX).coerceAtLeast(0f)
-        if (activeWidth > 0f) {
-            drawRoundRect(
-                color = ChromaAccentPink,
-                topLeft = Offset(startX, centerY - trackHeight / 2f),
-                size = Size(activeWidth, trackHeight),
-                cornerRadius = CornerRadius(trackHeight / 2f, trackHeight / 2f)
-            )
-        }
-
-        // Solid pink-red circular thumb
-        drawCircle(
-            color = ChromaAccentPink,
-            radius = thumbRadius,
-            center = Offset(thumbX, centerY)
         )
     }
 }

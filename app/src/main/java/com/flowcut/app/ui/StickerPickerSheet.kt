@@ -209,64 +209,15 @@ fun StickerPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Compact Header Row (Close ✕ | Title | Simple Done ✓)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-            ) {
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = if (isReplaceMode) "Replace Sticker" else "Stickers",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-
-                val activeSelection = selectedSticker
-                val canApply = activeSelection != null
-                IconButton(
-                    onClick = {
-                        if (activeSelection != null) {
-                            applySelected(activeSelection)
-                        } else {
-                            onDismiss()
-                        }
-                    },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = if (canApply) PINK_RED_ACCENT else Color.White.copy(alpha = 0.5f),
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // 2. Scrollable Icon-Only Category Strip (Custom | Recent | 9 Standard Emoji Categories)
+            // 1. Scrollable Icon-Only Category Strip (Custom | Recent | 9 Standard Emoji Categories)
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -282,10 +233,10 @@ fun StickerPickerSheet(
                             .height(34.dp)
                             .clickable { activeCategory = category },
                         shape = FlowCutShapes.Control,
-                        color = if (isSelectedTab) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                        color = if (isSelectedTab) colors.bgAccent else colors.surface2,
                         border = BorderStroke(
                             width = if (isSelectedTab) 1.5.dp else 0.75.dp,
-                            color = if (isSelectedTab) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                            color = if (isSelectedTab) colors.accent else colors.border
                         )
                     ) {
                         Box(
@@ -295,7 +246,7 @@ fun StickerPickerSheet(
                             Icon(
                                 imageVector = stickerCategoryIcon(category),
                                 contentDescription = category.label,
-                                tint = if (isSelectedTab) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
+                                tint = if (isSelectedTab) colors.accent else colors.textSecondary,
                                 modifier = Modifier.size(if (isSelectedTab) 20.dp else 18.dp)
                             )
                         }
@@ -303,11 +254,8 @@ fun StickerPickerSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // 3. Main Content Grid filling 100% of remaining Control-Bar height
+            // 2. Main Content Grid filling 100% of remaining Control-Bar height
             if (activeCategory == StickerCategory.CUSTOM) {
-                // Compact management bar for Custom Stickers
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -318,52 +266,27 @@ fun StickerPickerSheet(
                     Text(
                         text = if (totalCustomCount > 0) {
                             if (isManageMode) "Tap ✕ on any custom sticker to remove"
-                            else "Tap a sticker to preview, then tap Done to apply"
+                            else "Tap a sticker to preview, then tap ✓ to apply"
                         } else {
                             "Import PNG/JPG stickers or add keyboard emojis"
                         },
-                        color = Color.White.copy(alpha = 0.62f),
+                        color = colors.textSecondary,
                         fontSize = 11.sp,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
 
                     if (totalCustomCount > 0) {
-                        Surface(
-                            modifier = Modifier
-                                .height(24.dp)
-                                .clickable { isManageMode = !isManageMode },
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (isManageMode) PINK_RED_ACCENT.copy(alpha = 0.18f) else DARK_CARD_BG,
-                            border = BorderStroke(
-                                0.75.dp,
-                                if (isManageMode) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (isManageMode) Icons.Default.Check else Icons.Default.DeleteOutline,
-                                    contentDescription = if (isManageMode) "Done Managing" else "Manage Custom Stickers",
-                                    tint = if (isManageMode) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = if (isManageMode) "Done" else "Manage",
-                                    color = if (isManageMode) PINK_RED_ACCENT else Color.White.copy(alpha = 0.82f),
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1
-                                )
-                            }
-                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        EditorSheetToggleChip(
+                            label = if (isManageMode) "Done" else "Manage",
+                            selected = isManageMode,
+                            icon = if (isManageMode) Icons.Default.Check else Icons.Default.DeleteOutline,
+                            onClick = { isManageMode = !isManageMode }
+                        )
                     }
                 }
-
-                Spacer(modifier = Modifier.height(6.dp))
 
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
@@ -375,7 +298,6 @@ fun StickerPickerSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Action Tile 1: Import from Gallery
                     item(key = "action_import_gallery") {
                         CustomStickerActionTile(
                             icon = Icons.Default.AddPhotoAlternate,
@@ -385,7 +307,6 @@ fun StickerPickerSheet(
                         )
                     }
 
-                    // Action Tile 2: Add Custom Keyboard Emoji
                     item(key = "action_add_keyboard_emoji") {
                         CustomStickerActionTile(
                             icon = Icons.Default.EmojiEmotions,
@@ -395,7 +316,6 @@ fun StickerPickerSheet(
                         )
                     }
 
-                    // User's imported Gallery Custom Image Stickers
                     items(
                         items = customImageStickers,
                         key = { path -> "custom_img:$path" }
@@ -429,7 +349,6 @@ fun StickerPickerSheet(
                         )
                     }
 
-                    // User's saved Custom Keyboard Emoji Stickers
                     items(
                         items = customEmojiStickers,
                         key = { glyph -> "custom_emoji:$glyph" }
@@ -462,7 +381,6 @@ fun StickerPickerSheet(
                     }
                 }
             } else {
-                // Real Standard Keyboard Emojis Grid (7 columns, clean borderless Gboard-style layout with zero background cards)
                 val emojis = remember(activeCategory, recentEmojiStickers) {
                     StickerCatalogLogic.resolveEmojisForCategory(activeCategory, recentEmojiStickers)
                 }
@@ -473,7 +391,7 @@ fun StickerPickerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(vertical = 4.dp),
+                    contentPadding = PaddingValues(vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -508,13 +426,27 @@ fun StickerPickerSheet(
                                         .width(16.dp)
                                         .height(2.5.dp)
                                         .clip(CircleShape)
-                                        .background(PINK_RED_ACCENT)
+                                        .background(colors.accent)
                                 )
                             }
                         }
                     }
                 }
             }
+
+            // 3. Chroma-reference bottom action bar (Cancel ✕ | Stickers | Done ✓)
+            val activeSelection = selectedSticker
+            EditorSheetBottomBar(
+                title = if (isReplaceMode) "Replace Sticker" else "Stickers",
+                onLeadingClick = onDismiss,
+                onConfirm = {
+                    if (activeSelection != null) {
+                        applySelected(activeSelection)
+                    } else {
+                        onDismiss()
+                    }
+                }
+            )
         }
     }
 

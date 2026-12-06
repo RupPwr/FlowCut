@@ -213,34 +213,34 @@ object FlowCutSliderMath {
     }
 }
 
+/**
+ * Canonical geometry tokens for the unified FlowCut slider (anchored to the Chroma Key reference).
+ */
+object FlowCutSliderTokens {
+    val RowHeight = 30.dp
+    val TrackHeight = 2.8.dp
+    val ThumbRadius = 7.dp
+    val PressedHaloRadius = 12.dp
+    val BubbleHeight = 28.dp
+    val BubbleMinWidth = 40.dp
+    val BubbleShadowPad = 8.dp
+    val BubbleGapAboveSlider = 4.dp
+}
+
 // Pre-allocated immutable visual constants to prevent per-frame object churn during 60/90/120fps drags
 private val ActiveTrackGradientColors = listOf(FlowCutAccentStart, FlowCutAccentEnd)
-private val ThumbOuterRimColors = listOf(
-    Color(0xFFFFFFFF),
-    Color(0xFFE6E8EC),
-    Color(0xFFBFC3CA)
-)
-private val ThumbInnerSilverColors = listOf(
-    Color(0xFF9DA1A9),
-    Color(0xFFC7CBD1),
-    Color(0xFFF3F5F8)
-)
-private val ThumbShadowOuterColor = Color(0x24000000)
-private val ThumbShadowMidColor = Color(0x3D000000)
-private val ThumbShadowInnerColor = Color(0x4D000000)
-private val ThumbHairlineRimColor = Color(0x40000000)
+private val ThumbDropShadowColor = Color(0x33000000)
 private val BubbleShape = RoundedCornerShape(50)
-private val BubbleAmbientShadowColor = Color(0x59000000)
-private val BubbleSpotShadowColor = Color(0x73000000)
-private val BubbleTextColor = Color(0xFF111114)
+private val BubbleAmbientShadowColor = Color(0x4D000000)
+private val BubbleSpotShadowColor = Color(0x66000000)
 
-private val SliderTrackRowHeightDp = 36.dp
-private val BubbleHeightDp = 30.dp
-private val BubbleMinWidthDp = 42.dp
-private val BubbleShadowPadDp = 8.dp
-private val BubbleGapAboveSliderDp = 4.dp
-private val ThumbRadiusDp = 12.5.dp
-private val TrackHeightDp = 7.dp
+private val SliderTrackRowHeightDp = FlowCutSliderTokens.RowHeight
+private val BubbleHeightDp = FlowCutSliderTokens.BubbleHeight
+private val BubbleMinWidthDp = FlowCutSliderTokens.BubbleMinWidth
+private val BubbleShadowPadDp = FlowCutSliderTokens.BubbleShadowPad
+private val BubbleGapAboveSliderDp = FlowCutSliderTokens.BubbleGapAboveSlider
+private val ThumbRadiusDp = FlowCutSliderTokens.ThumbRadius
+private val TrackHeightDp = FlowCutSliderTokens.TrackHeight
 
 private val OverlayBubblePopupProperties = PopupProperties(
     focusable = false,
@@ -284,13 +284,14 @@ private class SliderBubblePopupPositionProvider(
 }
 
 /**
- * Custom high-FPS FlowCut Slider matching the studio reference design:
- * - Thin, fully rounded track with inactive dark bar and active Left-to-Right Blue Gradient (#0251C0 -> #297CE8)
- * - Circular metallic silver/white gradient thumb with subtle outer highlight bevel and drop shadow
- * - Floating white rounded value bubble rendered as a zero-layout-space Overlay Popup ONLY while dragging,
- *   appearing cleanly on top of surrounding UI elements and hiding immediately on finger release
+ * Unified high-FPS FlowCut Slider modeled after the Chroma Key reference design and styled
+ * exclusively with the FlowCut app theme:
+ * - Sleek thin rounded track (2.8dp) with theme-adaptive inactive track and active FlowCut Blue
+ *   Accent Gradient (#0251C0 -> #297CE8)
+ * - Clean solid circular accent thumb (7dp radius) with responsive press scale & subtle accent halo
+ * - Optional zero-layout-space overlay value popup shown while dragging
  * - Draw-phase thumb tracking + GPU-accelerated bubble translation + VSYNC-coalesced value updates
- *   for silky 60/90/120fps responsiveness across Android 11+ devices without wasted relayouts
+ *   for smooth 60/90/120fps responsiveness across Android 11+ devices
  */
 @Composable
 fun FlowCutSlider(
@@ -304,11 +305,20 @@ fun FlowCutSlider(
     valueLabel: String? = null,
     showTrack: Boolean = true,
     showValueBubble: Boolean = true,
-    inactiveTrackColor: Color = Color(0xFF2D2D30)
+    inactiveTrackColor: Color = Color.Unspecified
 ) {
+    val colors = FlowCutTheme.colors
     val density = LocalDensity.current
     val coercedValue = value.coerceIn(valueRange.start, valueRange.endInclusive)
     val externalFraction = FlowCutSliderMath.valueToFraction(coercedValue, valueRange)
+
+    val resolvedInactiveTrackColor = if (inactiveTrackColor != Color.Unspecified) {
+        inactiveTrackColor
+    } else {
+        colors.borderStrong
+    }
+    val thumbFillColor = colors.accent
+    val thumbHaloColor = colors.accent.copy(alpha = 0.24f)
 
     val latestOnValueChange by rememberUpdatedState(onValueChange)
     val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
@@ -316,7 +326,9 @@ fun FlowCutSlider(
     val latestSteps by rememberUpdatedState(steps)
     val latestEnabled by rememberUpdatedState(enabled)
     val latestShowTrack by rememberUpdatedState(showTrack)
-    val latestInactiveTrackColor by rememberUpdatedState(inactiveTrackColor)
+    val latestInactiveTrackColor by rememberUpdatedState(resolvedInactiveTrackColor)
+    val latestThumbFillColor by rememberUpdatedState(thumbFillColor)
+    val latestThumbHaloColor by rememberUpdatedState(thumbHaloColor)
     val latestValueLabelState = rememberUpdatedState(valueLabel)
 
     val externalFractionState = remember { mutableFloatStateOf(externalFraction) }
@@ -334,7 +346,7 @@ fun FlowCutSlider(
 
     // Keep State<Float> reference (not delegated) so thumb scale animation ONLY invalidates draw phase
     val thumbScaleState = animateFloatAsState(
-        targetValue = if (isDraggingState.value) 1.07f else 1.0f,
+        targetValue = if (isDraggingState.value) 1.14f else 1.0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
@@ -373,7 +385,7 @@ fun FlowCutSlider(
         modifier = modifier
             .fillMaxWidth()
             .height(SliderTrackRowHeightDp)
-            .alpha(if (enabled) 1f else 0.45f)
+            .alpha(if (enabled) 1f else 0.42f)
             .onSizeChanged { intSize ->
                 if (sliderWidthPxState.intValue != intSize.width) {
                     sliderWidthPxState.intValue = intSize.width
@@ -489,38 +501,18 @@ fun FlowCutSlider(
             }
             .drawWithCache {
                 val cachedThumbRadiusPx = ThumbRadiusDp.toPx()
+                val cachedHaloRadiusPx = FlowCutSliderTokens.PressedHaloRadius.toPx()
                 val cachedTrackHeightPx = TrackHeightDp.toPx()
                 val halfTrackHeightPx = cachedTrackHeightPx * 0.5f
                 val corner = CornerRadius(halfTrackHeightPx, halfTrackHeightPx)
                 val trackStartPx = cachedThumbRadiusPx
                 val trackEndPx = (size.width - cachedThumbRadiusPx).coerceAtLeast(trackStartPx)
                 val trackSpanPx = trackEndPx - trackStartPx
-                val visualTrackLeft = (trackStartPx - cachedThumbRadiusPx * 0.72f).coerceAtLeast(0f)
-                val visualTrackRight = (trackEndPx + cachedThumbRadiusPx * 0.72f).coerceAtMost(size.width)
-                val visualTrackWidth = (visualTrackRight - visualTrackLeft).coerceAtLeast(0f)
                 val centerY = size.height * 0.5f
                 val trackTopY = centerY - halfTrackHeightPx
-
-                val shadow1Radius = cachedThumbRadiusPx + 2.5.dp.toPx()
-                val shadow1Offset = Offset(0f, 2.2.dp.toPx())
-                val shadow2Radius = cachedThumbRadiusPx + 1.2.dp.toPx()
-                val shadow2Offset = Offset(0f, 1.4.dp.toPx())
-                val shadow3Offset = Offset(0f, 0.8.dp.toPx())
-
-                // Pre-cached metallic thumb brushes centered at local origin (0, 0)
-                val outerRimBrush = Brush.verticalGradient(
-                    colors = ThumbOuterRimColors,
-                    startY = -cachedThumbRadiusPx,
-                    endY = cachedThumbRadiusPx
-                )
-                val innerRadius = (cachedThumbRadiusPx - 2.3.dp.toPx())
-                    .coerceAtLeast(cachedThumbRadiusPx * 0.72f)
-                val innerSilverBrush = Brush.verticalGradient(
-                    colors = ThumbInnerSilverColors,
-                    startY = -innerRadius,
-                    endY = innerRadius
-                )
-                val hairlineStroke = Stroke(width = 0.75.dp.toPx())
+                val shadowOffset = Offset(0f, 1.dp.toPx())
+                val shadowRadius = cachedThumbRadiusPx + 0.8.dp.toPx()
+                val customTrackRingStroke = Stroke(width = 1.8.dp.toPx())
 
                 onDrawBehind {
                     val activeFraction = if (isDraggingState.value) {
@@ -530,33 +522,33 @@ fun FlowCutSlider(
                     }
                     val thumbCenterX = trackStartPx + activeFraction * trackSpanPx
 
-                    if (latestShowTrack && visualTrackWidth > 0f) {
-                        // Inactive thin rounded track
+                    if (latestShowTrack && trackSpanPx > 0f) {
+                        // Inactive sleek thin rounded track
                         drawRoundRect(
                             color = latestInactiveTrackColor,
-                            topLeft = Offset(visualTrackLeft, trackTopY),
-                            size = Size(visualTrackWidth, cachedTrackHeightPx),
+                            topLeft = Offset(trackStartPx, trackTopY),
+                            size = Size(trackSpanPx, cachedTrackHeightPx),
                             cornerRadius = corner
                         )
 
-                        // Active thin rounded track with smooth Left-to-Right Blue Gradient (#0251C0 -> #297CE8)
-                        val activeWidth = (thumbCenterX - visualTrackLeft).coerceIn(0f, visualTrackWidth)
+                        // Active thin rounded track with FlowCut Theme Blue Gradient (#0251C0 -> #297CE8)
+                        val activeWidth = (thumbCenterX - trackStartPx).coerceIn(0f, trackSpanPx)
                         if (activeWidth > 0.5f) {
                             val activeBrush = Brush.horizontalGradient(
                                 colors = ActiveTrackGradientColors,
-                                startX = visualTrackLeft,
-                                endX = (visualTrackLeft + activeWidth).coerceAtLeast(visualTrackLeft + 1f)
+                                startX = trackStartPx,
+                                endX = (trackStartPx + activeWidth).coerceAtLeast(trackStartPx + 1f)
                             )
                             drawRoundRect(
                                 brush = activeBrush,
-                                topLeft = Offset(visualTrackLeft, trackTopY),
+                                topLeft = Offset(trackStartPx, trackTopY),
                                 size = Size(activeWidth, cachedTrackHeightPx),
                                 cornerRadius = corner
                             )
                         }
                     }
 
-                    // GPU-transformed metallic silver/white circular thumb with layered shadow
+                    // Clean Chroma-reference circular accent thumb with subtle press halo
                     val scaleFactor = thumbScaleState.value
                     withTransform({
                         translate(left = thumbCenterX, top = centerY)
@@ -564,37 +556,32 @@ fun FlowCutSlider(
                             scale(scaleX = scaleFactor, scaleY = scaleFactor, pivot = Offset.Zero)
                         }
                     }) {
+                        if (isDraggingState.value) {
+                            drawCircle(
+                                color = latestThumbHaloColor,
+                                radius = cachedHaloRadiusPx,
+                                center = Offset.Zero
+                            )
+                        }
                         drawCircle(
-                            color = ThumbShadowOuterColor,
-                            radius = shadow1Radius,
-                            center = shadow1Offset
+                            color = ThumbDropShadowColor,
+                            radius = shadowRadius,
+                            center = shadowOffset
                         )
                         drawCircle(
-                            color = ThumbShadowMidColor,
-                            radius = shadow2Radius,
-                            center = shadow2Offset
-                        )
-                        drawCircle(
-                            color = ThumbShadowInnerColor,
-                            radius = cachedThumbRadiusPx,
-                            center = shadow3Offset
-                        )
-                        drawCircle(
-                            brush = outerRimBrush,
+                            color = latestThumbFillColor,
                             radius = cachedThumbRadiusPx,
                             center = Offset.Zero
                         )
-                        drawCircle(
-                            brush = innerSilverBrush,
-                            radius = innerRadius,
-                            center = Offset.Zero
-                        )
-                        drawCircle(
-                            color = ThumbHairlineRimColor,
-                            radius = cachedThumbRadiusPx,
-                            center = Offset.Zero,
-                            style = hairlineStroke
-                        )
+                        // High-contrast crisp white rim when riding over colorful RGB gradient tracks
+                        if (!latestShowTrack) {
+                            drawCircle(
+                                color = Color.White,
+                                radius = cachedThumbRadiusPx,
+                                center = Offset.Zero,
+                                style = customTrackRingStroke
+                            )
+                        }
                     }
                 }
             }
@@ -643,6 +630,7 @@ private fun FlowCutSliderValuePopup(
     fractionProvider: () -> Float,
     textProvider: () -> String
 ) {
+    val colors = FlowCutTheme.colors
     val density = LocalDensity.current
     val shadowPadPx = with(density) { BubbleShadowPadDp.roundToPx() }
     val gapPx = with(density) { BubbleGapAboveSliderDp.roundToPx() }
@@ -704,24 +692,30 @@ private fun FlowCutSliderValuePopup(
                         ambientColor = BubbleAmbientShadowColor,
                         spotColor = BubbleSpotShadowColor
                     )
-                    .background(Color.White, BubbleShape)
+                    .background(colors.accent, BubbleShape)
                     .widthIn(min = BubbleMinWidthDp)
                     .height(BubbleHeightDp)
-                    .padding(horizontal = 11.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                FlowCutSliderBubbleText(textProvider = textProvider)
+                FlowCutSliderBubbleText(
+                    textProvider = textProvider,
+                    textColor = colors.onAccent
+                )
             }
         }
     }
 }
 
 @Composable
-private fun FlowCutSliderBubbleText(textProvider: () -> String) {
+private fun FlowCutSliderBubbleText(
+    textProvider: () -> String,
+    textColor: Color
+) {
     Text(
         text = textProvider(),
-        color = BubbleTextColor,
-        fontSize = 13.5.sp,
+        color = textColor,
+        fontSize = 12.5.sp,
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         softWrap = false

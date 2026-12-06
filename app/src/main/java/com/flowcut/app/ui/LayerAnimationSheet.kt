@@ -600,95 +600,19 @@ fun LayerAnimationSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header: Cancel | Animation + Layer Tag | Play/Pause | Reset | Done
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel Animation",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Animation",
-                        color = colors.textPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = targetLabel,
-                        color = colors.accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(colors.accent.copy(alpha = 0.16f))
-                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    IconButton(
-                        onClick = onTogglePlayPreview,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause Preview" else "Play Preview",
-                            tint = colors.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onReset,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Reset Animation",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onDone,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Apply Animation",
-                            tint = colors.accent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
             // 3 Tabs: In | Out | Loop
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(FlowCutShapes.Control)
                     .background(colors.surface2)
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -703,16 +627,16 @@ fun LayerAnimationSheet(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
+                            .height(EditorBottomSheetTokens.TabHeight - 4.dp)
+                            .clip(FlowCutShapes.Control)
                             .background(if (selected) colors.accent else Color.Transparent)
-                            .clickable { onTabSelected(idx) }
-                            .padding(vertical = 8.dp),
+                            .clickable { onTabSelected(idx) },
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = label,
-                            color = if (selected) Color.White else colors.textSecondary,
+                            color = if (selected) colors.onAccent else colors.textSecondary,
                             fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                         )
@@ -722,14 +646,12 @@ fun LayerAnimationSheet(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(if (selected) Color.White else colors.accent)
+                                    .background(if (selected) colors.onAccent else colors.accent)
                             )
                         }
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
 
             // Preset grid (4 columns)
             LazyVerticalGrid(
@@ -738,21 +660,21 @@ fun LayerAnimationSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 96.dp, max = 148.dp)
+                    .heightIn(min = 92.dp, max = 144.dp)
             ) {
                 items(presets, key = { "${targetType.name}_${activeTab}_${it.id}" }) { preset ->
                     val isSelected = selectedPresetId == preset.id
                     Box(
                         modifier = Modifier
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .height(42.dp)
+                            .clip(FlowCutShapes.Control)
                             .background(
-                                if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface2
+                                if (isSelected) colors.bgAccent else colors.surface2
                             )
                             .border(
-                                width = if (isSelected) 1.5.dp else 1.dp,
+                                width = if (isSelected) 1.25.dp else 0.75.dp,
                                 color = if (isSelected) colors.accent else colors.border,
-                                shape = RoundedCornerShape(8.dp)
+                                shape = FlowCutShapes.Control
                             )
                             .clickable { onPresetSelected(activeTab, preset.id) }
                             .padding(horizontal = 4.dp),
@@ -772,49 +694,60 @@ fun LayerAnimationSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            // Duration / Cycle Speed Slider (unified Chroma-reference FlowCutSlider)
+            EditorSheetSliderRow(
+                label = sliderLabel,
+                value = currentDurSec,
+                onValueChange = { sec ->
+                    val us = (sec * 1_000_000f).toLong()
+                    onDurationChanged(activeTab, us)
+                },
+                onValueChangeFinished = {
+                    onDurationChangeFinished(activeTab)
+                },
+                valueRange = sliderRange,
+                enabled = sliderEnabled,
+                valueText = String.format(Locale.US, "%.2fs", currentDurSec),
+                labelWidth = 82.dp,
+                valueWidth = 46.dp,
+                accentValueText = true
+            )
 
-            // Duration / Cycle Speed Slider (always available for In, Out, and Loop)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alpha(if (sliderEnabled) 1f else 0.4f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = sliderLabel,
-                    color = colors.textSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.width(80.dp)
-                )
-                Slider(
-                    value = currentDurSec,
-                    onValueChange = { sec ->
-                        val us = (sec * 1_000_000f).toLong()
-                        onDurationChanged(activeTab, us)
-                    },
-                    onValueChangeFinished = {
-                        onDurationChangeFinished(activeTab)
-                    },
-                    valueRange = sliderRange,
-                    enabled = sliderEnabled,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.surface2
-                    )
-                )
-                Text(
-                    text = String.format(Locale.US, "%.2fs", currentDurSec),
-                    color = colors.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.width(46.dp)
-                )
-            }
+            // Chroma-reference Bottom Action Bar (Close ✕ + Reset | Animation [Layer] | Play/Pause + Check ✓)
+            EditorSheetBottomBar(
+                title = "Animation",
+                badgeText = targetLabel,
+                onLeadingClick = onCancel,
+                leadingContentDescription = "Cancel Animation",
+                onConfirm = onDone,
+                confirmContentDescription = "Apply Animation",
+                leadingExtra = {
+                    IconButton(
+                        onClick = onReset,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Reset Animation",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                },
+                trailingExtra = {
+                    IconButton(
+                        onClick = onTogglePlayPreview,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (isPlaying) "Pause Preview" else "Play Preview",
+                            tint = colors.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            )
         }
     }
 }

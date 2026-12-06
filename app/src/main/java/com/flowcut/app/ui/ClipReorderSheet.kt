@@ -498,6 +498,8 @@ internal fun ClipReorderBottomSheet(
 
     BackHandler { handleCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.CONTROL_BAR,
         onDismiss = handleCancel,
@@ -506,74 +508,36 @@ internal fun ClipReorderBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                )
         ) {
-            // Top Header: Close (✕), Title + Count, Done (✓)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(
-                    onClick = handleCancel,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text(
-                            text = "Reorder Clips",
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = "• ${workingClips.size}",
-                            color = if (hasChanges) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
-                    }
+                Text(
+                    text = if (workingClips.size > 1) {
+                        "Long press & drag to reorder"
+                    } else {
+                        "Add more clips to reorder"
+                    },
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (hasChanges) {
                     Text(
-                        text = if (workingClips.size > 1) {
-                            "Long press & drag to reorder"
-                        } else {
-                            "Add more clips to reorder"
-                        },
-                        color = Color(0xFF8E8E93),
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
+                        text = "Modified",
+                        color = colors.accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                 }
             }
@@ -583,7 +547,7 @@ internal fun ClipReorderBottomSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding, vertical = 10.dp)
             ) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(ClipReorderLogic.GRID_COLUMNS),
@@ -727,6 +691,14 @@ internal fun ClipReorderBottomSheet(
                     }
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Reorder Clips",
+                badgeText = "${workingClips.size}",
+                onLeadingClick = handleCancel,
+                onConfirm = handleDone,
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+            )
         }
     }
 }

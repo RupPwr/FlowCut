@@ -818,81 +818,34 @@ fun ClipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         allowBackgroundInteraction = isCustomCrop,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 8.dp)
+                .fillMaxWidth()
+                .padding(
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header: [✕]   CROP   [✓]
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleCancel,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "CROP",
-                    color = colors.textPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = colors.accent,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(colors.border)
-            )
-
             // Section 1: Per-Clip Crop Options (Original + On-Preview Custom + All Preset Ratios)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp, bottom = 10.dp)
-            ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                        .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "Crop Format",
                         color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                        fontWeight = FontWeight.Medium
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -900,51 +853,39 @@ fun ClipCropSheet(
                     ) {
                         Text(
                             text = if (isCustomCrop) {
-                                "Custom  ·  ${ClipCropMath.formatCustomCropReadout(customCropRect)}"
+                                "Custom · ${ClipCropMath.formatCustomCropReadout(customCropRect)}"
                             } else {
-                                "${selectedRatio.label}  ·  ${ClipCropMath.subtitleForAspectRatio(selectedRatio)}"
+                                "${selectedRatio.label} · ${ClipCropMath.subtitleForAspectRatio(selectedRatio)}"
                             },
                             color = if (isCustomCrop) colors.accent else colors.textMuted,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium
                         )
                         if (isCustomCrop && ClipCropMath.isCustomCropModified(customCropRect)) {
-                            Box(
-                                modifier = Modifier
-                                    .height(22.dp)
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(colors.surface2)
-                                    .border(0.75.dp, colors.border, RoundedCornerShape(5.dp))
-                                    .clickable(role = Role.Button) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        customCropRect = ClipCropMath.CustomCropRect.FULL
-                                        latestOnLiveChange(
-                                            AspectRatioMode.ORIGINAL,
-                                            rotationAngleState.floatValue,
-                                            true,
-                                            ClipCropMath.CustomCropRect.FULL
-                                        )
-                                    }
-                                    .padding(horizontal = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "Reset",
-                                    color = colors.textPrimary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
+                            EditorSheetToggleChip(
+                                label = "Reset",
+                                selected = false,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    customCropRect = ClipCropMath.CustomCropRect.FULL
+                                    latestOnLiveChange(
+                                        AspectRatioMode.ORIGINAL,
+                                        rotationAngleState.floatValue,
+                                        true,
+                                        ClipCropMath.CustomCropRect.FULL
+                                    )
+                                }
+                            )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 LazyRow(
                     state = ratioListState,
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    contentPadding = PaddingValues(horizontal = EditorBottomSheetTokens.HorizontalPadding),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     // 1. Original
@@ -1031,11 +972,8 @@ fun ClipCropSheet(
 
             // Section 2: Precision Rotation Ruler (always available alongside on-preview Custom Crop)
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(top = 6.dp),
-                verticalArrangement = Arrangement.Center
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 RotationControlRow(
                     angleState = rotationAngleState,
@@ -1051,8 +989,6 @@ fun ClipCropSheet(
                     }
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
-
                 RotationRuler(
                     angleState = rotationAngleState,
                     surfaceColor = colors.surface1,
@@ -1066,10 +1002,17 @@ fun ClipCropSheet(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(60.dp)
+                        .height(58.dp)
                         .padding(horizontal = 12.dp)
                 )
             }
+
+            EditorSheetBottomBar(
+                title = "Crop",
+                onLeadingClick = handleCancel,
+                onConfirm = handleDone,
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+            )
         }
     }
 }

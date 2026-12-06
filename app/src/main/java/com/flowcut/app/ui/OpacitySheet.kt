@@ -139,141 +139,66 @@ fun OpacitySheet(
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = handleClose,
+        wrapContentHeight = true,
+        scrollContent = true,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 8.dp, bottom = 14.dp, start = 16.dp, end = 16.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-                // 1. Header Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    // Left Close (✕) button
-                    IconButton(onClick = handleClose) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Cancel",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+            EditorSheetSliderRow(
+                label = "Opacity",
+                value = sliderOpacity,
+                onValueChange = { newVal ->
+                    sliderOpacity = newVal
+                    applyLive(newVal, isApplyToAll)
+                },
+                valueRange = 0.0f..1.0f,
+                valueText = "$percentageInt%",
+                accentValueText = true
+            )
 
-                    // Center Title + live percentage
-                    Text(
-                        text = "Opacity $percentageInt%",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                EditorSheetToggleChip(
+                    label = "Reset",
+                    selected = false,
+                    enabled = sliderOpacity < 0.999f,
+                    onClick = {
+                        sliderOpacity = 1.0f
+                        applyLive(1.0f, isApplyToAll)
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                EditorSheetToggleChip(
+                    label = "Apply to All",
+                    icon = Icons.Default.DoneAll,
+                    selected = isApplyToAll,
+                    onClick = {
+                        isApplyToAll = !isApplyToAll
+                        applyLive(sliderOpacity, isApplyToAll)
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
 
-                    // Right Actions (Reset, Apply to All, Done ✓)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        // Reset to 100%
-                        TextButton(
-                            onClick = {
-                                sliderOpacity = 1.0f
-                                applyLive(1.0f, isApplyToAll)
-                            }
-                        ) {
-                            Text(
-                                text = "Reset",
-                                color = if (sliderOpacity < 0.999f) colors.accent else colors.textSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-
-                        // Apply to All toggle pill
-                        Surface(
-                            shape = FlowCutShapes.Control,
-                            color = if (isApplyToAll) colors.accent.copy(alpha = 0.2f) else colors.surface2,
-                            border = BorderStroke(1.dp, if (isApplyToAll) colors.accent else Color.Transparent),
-                            modifier = Modifier
-                                .clickable {
-                                    isApplyToAll = !isApplyToAll
-                                    applyLive(sliderOpacity, isApplyToAll)
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DoneAll,
-                                    contentDescription = "Apply to All",
-                                    tint = if (isApplyToAll) colors.accent else colors.textSecondary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "All",
-                                    fontSize = 11.sp,
-                                    color = if (isApplyToAll) colors.accent else colors.textSecondary,
-                                    fontWeight = if (isApplyToAll) FontWeight.Bold else FontWeight.Normal
-                                )
-                            }
-                        }
-
-                        // Done (✓) button
-                        IconButton(onClick = handleDone) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = "Done",
-                                tint = colors.accent,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 2. Continuous Slider (0% to 100%)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "0%",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    FlowCutSlider(
-                        value = sliderOpacity,
-                        onValueChange = { newVal ->
-                            sliderOpacity = newVal
-                            applyLive(newVal, isApplyToAll)
-                        },
-                        valueRange = 0.0f..1.0f,
-                        valueLabel = "$percentageInt",
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    Text(
-                        text = "100%",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+            EditorSheetBottomBar(
+                title = "Opacity",
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }

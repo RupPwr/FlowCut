@@ -293,50 +293,15 @@ fun TextEditorSheet(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 6.dp, bottom = 12.dp, start = 16.dp, end = 16.dp)
+                    .padding(
+                        start = EditorBottomSheetTokens.HorizontalPadding,
+                        end = EditorBottomSheetTokens.HorizontalPadding,
+                        top = EditorBottomSheetTokens.TopPadding,
+                        bottom = EditorBottomSheetTokens.BottomPadding
+                    ),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                // 1. Header Row (Cancel ✕, Title, Done ✓)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    IconButton(onClick = onCancel) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Cancel",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-
-                    Text(
-                        text = "Edit Text",
-                        color = colors.textPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    IconButton(
-                        onClick = {
-                            val finalTxt = textFieldValue.text
-                            onDone(finalTxt, selectedColorArgb, selectedBgStyle)
-                        }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = colors.accent,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // 2. Fixed-dimension Text Input Box whose text shifts upward as new lines are added
+                // 1. Fixed-dimension Text Input Box whose text shifts upward as new lines are added
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -355,7 +320,7 @@ fun TextEditorSheet(
                             .fillMaxWidth()
                             .height(fixedBoxHeight)
                             .clip(boxShape)
-                            .background(colors.surface1)
+                            .background(colors.surface2)
                             .border(
                                 width = (
                                     if (isTextFieldFocused) TextBoxUpwardShiftMath.FOCUSED_BORDER_WIDTH_DP
@@ -433,6 +398,16 @@ fun TextEditorSheet(
                         }
                     }
                 }
+
+                // 2. Chroma-reference bottom action bar
+                EditorSheetBottomBar(
+                    title = "Edit Text",
+                    onLeadingClick = onCancel,
+                    onConfirm = {
+                        val finalTxt = textFieldValue.text
+                        onDone(finalTxt, selectedColorArgb, selectedBgStyle)
+                    }
+                )
             }
         }
     }
@@ -611,6 +586,7 @@ fun TextColorSheet(
         notifyChange()
     }
 
+    val colors = FlowCutTheme.colors
     val currentSelectedColor = when (activeTab) {
         0 -> textColor
         1 -> labelColor
@@ -630,67 +606,22 @@ fun TextColorSheet(
         size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
         applyImePadding = true,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 6.dp, bottom = 10.dp, start = 12.dp, end = 12.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Header Row (Close ✕ | Color Title | Done ✓)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-            ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "Color",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-
-                IconButton(
-                    onClick = {
-                        focusManager.clearFocus()
-                        onDone(
-                            textColor, textAlpha,
-                            labelColor, labelAlpha,
-                            borderColor, borderAlpha, borderThickness,
-                            shadowColor, shadowAlpha
-                        )
-                    },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Compact 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
+            // 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -707,16 +638,16 @@ fun TextColorSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(32.dp)
+                            .height(EditorBottomSheetTokens.TabHeight)
                             .clickable {
                                 focusManager.clearFocus()
                                 activeTab = index
                             },
                         shape = FlowCutShapes.Control,
-                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                        color = if (isTabSelected) colors.bgAccent else colors.surface2,
                         border = BorderStroke(
-                            width = if (isTabSelected) 1.5.dp else 0.75.dp,
-                            color = if (isTabSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                            width = if (isTabSelected) 1.25.dp else 0.75.dp,
+                            color = if (isTabSelected) colors.accent else colors.border
                         )
                     ) {
                         Row(
@@ -732,13 +663,13 @@ fun TextColorSheet(
                                         .size(6.dp)
                                         .clip(CircleShape)
                                         .background(Color(tabColor or 0xFF000000.toInt()))
-                                        .border(0.5.dp, Color.White.copy(alpha = 0.55f), CircleShape)
+                                        .border(0.5.dp, colors.textPrimary.copy(alpha = 0.55f), CircleShape)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                             }
                             Text(
                                 text = title,
-                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                                color = if (isTabSelected) colors.accent else colors.textSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
@@ -749,93 +680,63 @@ fun TextColorSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            // Unified RGB Color Mixer with clickable Color Preview opening Color Palette
+            FlowCutRgbColorControl(
+                colorArgb = currentSelectedColor,
+                onColorChange = { pickedArgb -> pickColor(pickedArgb) },
+                verticalSpacing = 10.dp
+            )
 
-            // RGB Mixer Body (fills available height cleanly with scroll fallback on small viewports)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Unified RGB Color Mixer with clickable Color Preview opening Top Color Palette
-                FlowCutRgbColorControl(
-                    colorArgb = currentSelectedColor,
-                    onColorChange = { pickedArgb -> pickColor(pickedArgb) },
-                    verticalSpacing = 10.dp
-                )
-
-                // Independent Border Thickness Slider (visible on BORDER tab)
-                if (activeTab == 2) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(36.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Thickness",
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.width(58.dp)
-                        )
-                        FlowCutSlider(
-                            value = borderThickness,
-                            onValueChange = { changeBorderThickness(it) },
-                            valueRange = 0.0f..1.0f,
-                            valueLabel = "${(borderThickness * 100).roundToInt()}%",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(borderThickness * 100).roundToInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.End,
-                            modifier = Modifier.width(42.dp)
-                        )
-                    }
-                }
-
-                // Compact Inline Opacity Slider
+            // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
+            // single full-width Chroma-style slider row for Text / Label / Shadow tabs.
+            if (activeTab == 2) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(36.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SideBySideSliderGap),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Opacity",
-                        color = Color.White.copy(alpha = 0.78f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.width(58.dp)
-                    )
-                    FlowCutSlider(
-                        value = currentSelectedAlpha,
-                        onValueChange = { changeAlpha(it) },
+                    EditorSheetCompactSliderColumn(
+                        label = "Thickness",
+                        value = borderThickness,
+                        onValueChange = { changeBorderThickness(it) },
                         valueRange = 0.0f..1.0f,
-                        valueLabel = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                        valueText = "${(borderThickness * 100).roundToInt()}%",
                         modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = "${(currentSelectedAlpha * 100).roundToInt()}%",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.width(42.dp)
+                    EditorSheetCompactSliderColumn(
+                        label = "Opacity",
+                        value = borderAlpha,
+                        onValueChange = { changeAlpha(it) },
+                        valueRange = 0.0f..1.0f,
+                        valueText = "${(borderAlpha * 100).roundToInt()}%",
+                        modifier = Modifier.weight(1f)
                     )
                 }
+            } else {
+                EditorSheetSliderRow(
+                    label = "Opacity",
+                    value = currentSelectedAlpha,
+                    onValueChange = { changeAlpha(it) },
+                    valueRange = 0.0f..1.0f,
+                    valueText = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                    accentValueText = true
+                )
             }
+
+            // Chroma-reference Bottom Action Bar (Close ✕ | Color | Done ✓)
+            EditorSheetBottomBar(
+                title = "Color",
+                onLeadingClick = onCancel,
+                onConfirm = {
+                    focusManager.clearFocus()
+                    onDone(
+                        textColor, textAlpha,
+                        labelColor, labelAlpha,
+                        borderColor, borderAlpha, borderThickness,
+                        shadowColor, shadowAlpha
+                    )
+                }
+            )
         }
     }
 }
@@ -917,85 +818,14 @@ fun TextFontSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Header Row (Close ✕ | Font Title | + Import & Done ✓)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-            ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "Font",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-
-                Row(
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clickable { onPickCustomFont() },
-                        shape = FlowCutShapes.Control,
-                        color = DARK_CARD_BG,
-                        border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Import Font (.ttf, .otf)",
-                                tint = PINK_RED_ACCENT,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Import",
-                                color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = { onDone(selectedFontName, selectedCustomPath) },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Done",
-                            tint = PINK_RED_ACCENT,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
             // 4-Column Vertical Grid filling the full available bottom sheet height
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
@@ -1003,7 +833,7 @@ fun TextFontSheet(
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(
@@ -1043,6 +873,20 @@ fun TextFontSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Font",
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(selectedFontName, selectedCustomPath) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Import",
+                        selected = false,
+                        icon = Icons.Default.Add,
+                        onClick = onPickCustomFont
+                    )
+                }
+            )
         }
     }
 }
@@ -1055,16 +899,17 @@ private fun FontGridBox(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
+    val colors = FlowCutTheme.colors
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .height(62.dp)
             .clickable(onClick = onClick),
         shape = FlowCutShapes.Control,
-        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+        color = if (isSelected) colors.bgAccent else colors.surface2,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+            color = if (isSelected) colors.accent else colors.border
         )
     ) {
         Box(
@@ -1076,7 +921,7 @@ private fun FontGridBox(
                 Icon(
                     imageVector = Icons.Default.Check,
                     contentDescription = "Selected",
-                    tint = PINK_RED_ACCENT,
+                    tint = colors.accent,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(12.dp)
@@ -1090,7 +935,7 @@ private fun FontGridBox(
             ) {
                 Text(
                     text = previewGlyph,
-                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                    color = if (isSelected) colors.accent else colors.textPrimary,
                     fontSize = 18.sp,
                     lineHeight = 20.sp,
                     fontFamily = FontFamily(typeface),
@@ -1101,7 +946,7 @@ private fun FontGridBox(
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = displayName,
-                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                    color = if (isSelected) colors.accent else colors.textSecondary,
                     fontSize = 10.sp,
                     lineHeight = 12.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
@@ -1198,6 +1043,8 @@ fun TextAnimationSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.CONTROL_BAR,
         onDismiss = onCancel,
@@ -1206,59 +1053,18 @@ fun TextAnimationSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp, start = 10.dp, end = 10.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Header Row (Close ✕ | Animation Title | Done ✓)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-            ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "Animation",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-
-                IconButton(
-                    onClick = {
-                        onDone(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
-                    },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
             // Compact 3 Mode Tabs (IN | OUT | LOOP)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val tabs = listOf(
                     "IN" to (animInType > 0),
@@ -1270,13 +1076,13 @@ fun TextAnimationSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(32.dp)
+                            .height(EditorBottomSheetTokens.TabHeight)
                             .clickable { activeTab = idx },
                         shape = FlowCutShapes.Control,
-                        color = if (isTabSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                        color = if (isTabSelected) colors.bgAccent else colors.surface2,
                         border = BorderStroke(
                             width = if (isTabSelected) 1.5.dp else 0.75.dp,
-                            color = if (isTabSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                            color = if (isTabSelected) colors.accent else colors.border
                         )
                     ) {
                         Row(
@@ -1289,14 +1095,14 @@ fun TextAnimationSheet(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(PINK_RED_ACCENT)
+                                        .background(colors.accent)
                                 )
                                 Spacer(modifier = Modifier.width(5.dp))
                             }
                             Text(
                                 text = tabTitle,
-                                color = if (isTabSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
-                                fontSize = 11.sp,
+                                color = if (isTabSelected) colors.accent else colors.textSecondary,
+                                fontSize = 11.5.sp,
                                 fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1,
                                 softWrap = false
@@ -1306,8 +1112,6 @@ fun TextAnimationSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
             // 4-Column Vertical Grid of Animation Boxes (Zero Horizontal Scrolling)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
@@ -1315,8 +1119,8 @@ fun TextAnimationSheet(
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 1.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(
                     items = currentPresets,
@@ -1338,52 +1142,36 @@ fun TextAnimationSheet(
                 }
             }
 
-            // Compact Inline Duration Slider for active IN or OUT animations
+            // Chroma-reference Duration Slider for active IN or OUT animations
             if (showDurationSlider) {
                 val currentDurUs = if (activeTab == 0) animInDurationUs else animOutDurationUs
                 val currentDurSec = currentDurUs / 1_000_000.0f
+                val durLabel = String.format(Locale.US, "%.1fs", currentDurSec)
 
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(34.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "Duration",
-                        color = Color.White.copy(alpha = 0.78f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.width(52.dp)
-                    )
-                    FlowCutSlider(
-                        value = currentDurSec,
-                        onValueChange = { newSec ->
-                            val newUs = (newSec * 1_000_000L).toLong()
-                            if (activeTab == 0) {
-                                animInDurationUs = newUs
-                            } else {
-                                animOutDurationUs = newUs
-                            }
-                            notifyChange()
-                        },
-                        valueRange = 0.1f..2.0f,
-                        valueLabel = String.format(Locale.US, "%.1fs", currentDurSec),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = String.format(Locale.US, "%.1fs", currentDurSec),
-                        color = PINK_RED_ACCENT,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.width(34.dp)
-                    )
-                }
+                EditorSheetSliderRow(
+                    label = "Duration",
+                    value = currentDurSec,
+                    valueRange = 0.1f..2.0f,
+                    valueText = durLabel,
+                    onValueChange = { newSec ->
+                        val newUs = (newSec * 1_000_000L).toLong()
+                        if (activeTab == 0) {
+                            animInDurationUs = newUs
+                        } else {
+                            animOutDurationUs = newUs
+                        }
+                        notifyChange()
+                    }
+                )
             }
+
+            EditorSheetBottomBar(
+                title = "Animation",
+                onLeadingClick = onCancel,
+                onConfirm = {
+                    onDone(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
+                }
+            )
         }
     }
 }
@@ -1394,16 +1182,17 @@ private fun AnimationGridBox(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
+    val colors = FlowCutTheme.colors
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clickable(onClick = onClick),
         shape = FlowCutShapes.Control,
-        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+        color = if (isSelected) colors.bgAccent else colors.surface2,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+            color = if (isSelected) colors.accent else colors.border
         )
     ) {
         Box(
@@ -1415,7 +1204,7 @@ private fun AnimationGridBox(
                 Icon(
                     imageVector = Icons.Default.Check,
                     contentDescription = "Selected",
-                    tint = PINK_RED_ACCENT,
+                    tint = colors.accent,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(13.dp)
@@ -1431,17 +1220,17 @@ private fun AnimationGridBox(
                     Icon(
                         imageVector = Icons.Default.Block,
                         contentDescription = "None",
-                        tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.65f),
+                        tint = if (isSelected) colors.accent else colors.textSecondary,
                         modifier = Modifier.size(24.dp)
                     )
                 } else {
                     Surface(
                         shape = RoundedCornerShape(5.dp),
-                        color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.12f)
+                        color = if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface1
                     ) {
                         Text(
                             text = "ABC",
-                            color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                            color = if (isSelected) colors.accent else colors.textPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -1451,7 +1240,7 @@ private fun AnimationGridBox(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = preset.name,
-                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.82f),
+                    color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
                     fontSize = 10.sp,
                     lineHeight = 12.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
@@ -1507,166 +1296,118 @@ fun TextAdjustSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
-        size = EditorSheetSize.CONTROL_BAR,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(top = 6.dp, bottom = 10.dp, start = 12.dp, end = 12.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Compact Header Row (Close ✕ | Adjust Title | Done ✓)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
+            // Alignment Options Row (Left | Center | Right)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                Text(
-                    text = "Adjust",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.Center)
+                val aligns = listOf(
+                    Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
+                    Triple(1, "Center", Icons.Default.FormatAlignCenter),
+                    Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
                 )
-
-                IconButton(
-                    onClick = {
-                        onDone(textAlign, letterSpacing, lineSpacing, textAlpha, isBold, isItalic, isUnderline, isUppercase)
-                    },
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Top Section: Text Alignment (Left, Center, Right) + 3 Sliders (Line, Character, Opacity)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                // Alignment Options Row (Left | Center | Right)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val aligns = listOf(
-                        Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
-                        Triple(1, "Center", Icons.Default.FormatAlignCenter),
-                        Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
-                    )
-                    aligns.forEach { (alignVal, alignLabel, icon) ->
-                        val isSelected = textAlign == alignVal
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clickable {
-                                    textAlign = alignVal
-                                    notifyChange()
-                                },
-                            shape = FlowCutShapes.Control,
-                            color = if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
-                            border = BorderStroke(
-                                width = if (isSelected) 1.5.dp else 0.75.dp,
-                                color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                            )
+                aligns.forEach { (alignVal, alignLabel, icon) ->
+                    val isSelected = textAlign == alignVal
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(EditorBottomSheetTokens.TabHeight)
+                            .clickable {
+                                textAlign = alignVal
+                                notifyChange()
+                            },
+                        shape = FlowCutShapes.Control,
+                        color = if (isSelected) colors.bgAccent else colors.surface2,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 0.75.dp,
+                            color = if (isSelected) colors.accent else colors.border
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = alignLabel,
-                                    tint = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = alignLabel,
-                                    color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.78f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = alignLabel,
+                                tint = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.8f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = alignLabel,
+                                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.8f),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
-
-                // 1. Line Slider
-                AdjustInlineSliderRow(
-                    label = "Line",
-                    value = lineSpacing,
-                    valueRange = 0.55f..2.80f,
-                    valueText = String.format(Locale.US, "%.1fx", lineSpacing),
-                    onValueChange = {
-                        lineSpacing = it
-                        notifyChange()
-                    }
-                )
-
-                // 2. Character Slider
-                AdjustInlineSliderRow(
-                    label = "Character",
-                    value = letterSpacing,
-                    valueRange = -0.08f..1.40f,
-                    valueText = "${(letterSpacing * 100).roundToInt()}%",
-                    onValueChange = {
-                        letterSpacing = it
-                        notifyChange()
-                    }
-                )
-
-                // 3. Opacity Slider
-                AdjustInlineSliderRow(
-                    label = "Opacity",
-                    value = textAlpha,
-                    valueRange = 0.0f..1.0f,
-                    valueText = "${(textAlpha * 100).roundToInt()}%",
-                    onValueChange = {
-                        textAlpha = it
-                        notifyChange()
-                    }
-                )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            // 1. Line Slider
+            EditorSheetSliderRow(
+                label = "Line",
+                value = lineSpacing,
+                valueRange = 0.55f..2.80f,
+                valueText = String.format(Locale.US, "%.1fx", lineSpacing),
+                onValueChange = {
+                    lineSpacing = it
+                    notifyChange()
+                }
+            )
 
-            // Bottom Section: 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
+            // 2. Character Slider
+            EditorSheetSliderRow(
+                label = "Character",
+                value = letterSpacing,
+                valueRange = -0.08f..1.40f,
+                valueText = "${(letterSpacing * 100).roundToInt()}%",
+                onValueChange = {
+                    letterSpacing = it
+                    notifyChange()
+                }
+            )
+
+            // 3. Opacity Slider
+            EditorSheetSliderRow(
+                label = "Opacity",
+                value = textAlpha,
+                valueRange = 0.0f..1.0f,
+                valueText = "${(textAlpha * 100).roundToInt()}%",
+                onValueChange = {
+                    textAlpha = it
+                    notifyChange()
+                }
+            )
+
+            // 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val toggles = listOf(
                     Triple("B", "Bold", isBold),
@@ -1678,7 +1419,7 @@ fun TextAdjustSheet(
                     Surface(
                         modifier = Modifier
                             .weight(1f)
-                            .height(50.dp)
+                            .height(48.dp)
                             .clickable {
                                 when (idx) {
                                     0 -> isBold = !isBold
@@ -1689,10 +1430,10 @@ fun TextAdjustSheet(
                                 notifyChange()
                             },
                         shape = FlowCutShapes.Control,
-                        color = if (active) PINK_RED_ACCENT.copy(alpha = 0.16f) else DARK_CARD_BG,
+                        color = if (active) colors.bgAccent else colors.surface2,
                         border = BorderStroke(
                             width = if (active) 1.5.dp else 0.75.dp,
-                            color = if (active) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                            color = if (active) colors.accent else colors.border
                         )
                     ) {
                         Column(
@@ -1702,7 +1443,7 @@ fun TextAdjustSheet(
                         ) {
                             Text(
                                 text = symbol,
-                                color = if (active) PINK_RED_ACCENT else Color.White,
+                                color = if (active) colors.accent else colors.textPrimary,
                                 fontSize = if (idx == 3) 14.sp else 15.sp,
                                 lineHeight = 17.sp,
                                 fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
@@ -1712,8 +1453,8 @@ fun TextAdjustSheet(
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = caption,
-                                color = if (active) PINK_RED_ACCENT else Color.White.copy(alpha = 0.65f),
-                                fontSize = 9.sp,
+                                color = if (active) colors.accent else colors.textSecondary,
+                                fontSize = 9.5.sp,
                                 lineHeight = 11.sp,
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
@@ -1724,51 +1465,15 @@ fun TextAdjustSheet(
                     }
                 }
             }
-        }
-    }
-}
 
-@Composable
-private fun AdjustInlineSliderRow(
-    label: String,
-    value: Float,
-    valueRange: ClosedFloatingPointRange<Float>,
-    valueText: String,
-    onValueChange: (Float) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = label,
-            color = Color.White.copy(alpha = 0.82f),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.width(62.dp)
-        )
-        FlowCutSlider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = valueRange,
-            valueLabel = valueText,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = valueText,
-            color = PINK_RED_ACCENT,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.width(40.dp)
-        )
+            EditorSheetBottomBar(
+                title = "Adjust",
+                onLeadingClick = onCancel,
+                onConfirm = {
+                    onDone(textAlign, letterSpacing, lineSpacing, textAlpha, isBold, isItalic, isUnderline, isUppercase)
+                }
+            )
+        }
     }
 }
 
@@ -1904,70 +1609,21 @@ fun FilterSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Top Actions Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Filters",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activePresetName",
-                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
             // 4-Column Grid of Uniform Square Filter Boxes
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1985,6 +1641,13 @@ fun FilterSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Filters",
+                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }
@@ -2065,70 +1728,21 @@ fun EffectSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Compact Top Actions Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Effects",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activePresetName",
-                        color = if (selectedPresetId > 0) PINK_RED_ACCENT else Color(0xFF8E8E93),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = handleDone,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
             // 4-Column Grid of Uniform Square Effect Boxes
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2146,6 +1760,13 @@ fun EffectSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Effects",
+                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
+                onLeadingClick = handleClose,
+                onConfirm = handleDone
+            )
         }
     }
 }
@@ -2175,168 +1796,121 @@ fun PipMaskSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header Row: Cancel (✕), "Mask", Invert chip, Done (✓)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCancel, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = Color.White)
-                }
-                Text(
-                    text = "Mask",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
+            // Feather Slider Row (shown adaptively when a shape is active)
+            if (selectedMaskType > 0) {
+                val featherPct = (feather / 0.5f * 100f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "Feather",
+                    value = feather / 0.5f,
+                    onValueChange = { norm ->
+                        feather = norm * 0.5f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = "$featherPct%"
                 )
-                // Invert toggle chip
-                Box(
-                    modifier = Modifier
-                        .clip(FlowCutShapes.Control)
-                        .background(if (invert) PINK_RED_ACCENT else DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, if (invert) PINK_RED_ACCENT else DARK_SURFACE_BORDER), FlowCutShapes.Control)
-                        .clickable {
+            }
+
+            // 7 Shape Cards Row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val maskShapes = listOf(
+                    Triple(0, "None", Icons.Default.Block),
+                    Triple(1, "Circle", Icons.Default.Circle),
+                    Triple(2, "Rect", Icons.Default.CropSquare),
+                    Triple(3, "Heart", Icons.Default.Favorite),
+                    Triple(4, "Star", Icons.Default.Star),
+                    Triple(5, "Linear", Icons.Default.Splitscreen),
+                    Triple(6, "Mirror", Icons.Default.ViewAgenda)
+                )
+                for ((typeId, label, icon) in maskShapes) {
+                    val isSelected = selectedMaskType == typeId
+                    Column(
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 76.dp)
+                            .clip(FlowCutShapes.Control)
+                            .border(
+                                BorderStroke(
+                                    if (isSelected) 1.5.dp else 0.75.dp,
+                                    if (isSelected) colors.accent else colors.border
+                                ),
+                                FlowCutShapes.Control
+                            )
+                            .background(if (isSelected) colors.bgAccent else colors.surface2)
+                            .clickable {
+                                selectedMaskType = typeId
+                                notifyChange()
+                            }
+                            .padding(6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else colors.surface1),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = label,
+                                tint = if (isSelected) colors.accent else colors.textPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Text(
+                            text = label,
+                            color = if (isSelected) colors.accent else colors.textPrimary,
+                            fontSize = 10.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            EditorSheetBottomBar(
+                title = "Mask",
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(selectedMaskType, feather, invert) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Invert",
+                        selected = invert,
+                        onClick = {
                             invert = !invert
                             notifyChange()
                         }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Invert",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
                     )
                 }
-                IconButton(
-                    onClick = { onDone(selectedMaskType, feather, invert) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.Check, contentDescription = "Done", tint = PINK_RED_ACCENT)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.Center
-            ) {
-
-                    // Feather Slider Row
-                    if (selectedMaskType > 0) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Feather",
-                                color = Color.White.copy(alpha = 0.8f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.width(60.dp)
-                            )
-                            FlowCutSlider(
-                                value = feather / 0.5f,
-                                onValueChange = { norm ->
-                                    feather = norm * 0.5f
-                                    notifyChange()
-                                },
-                                valueRange = 0f..1f,
-                                valueLabel = "${(feather / 0.5f * 100f).roundToInt()}",
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${(feather / 0.5f * 100f).roundToInt()}%",
-                                color = PINK_RED_ACCENT,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.width(42.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                    }
-
-                    // 7 Shape Cards Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        val maskShapes = listOf(
-                            Triple(0, "None", Icons.Default.Block),
-                            Triple(1, "Circle", Icons.Default.Circle),
-                            Triple(2, "Rect", Icons.Default.CropSquare),
-                            Triple(3, "Heart", Icons.Default.Favorite),
-                            Triple(4, "Star", Icons.Default.Star),
-                            Triple(5, "Linear", Icons.Default.Splitscreen),
-                            Triple(6, "Mirror", Icons.Default.ViewAgenda)
-                        )
-                        for ((typeId, label, icon) in maskShapes) {
-                            val isSelected = selectedMaskType == typeId
-                            Column(
-                                modifier = Modifier
-                                    .size(width = 64.dp, height = 76.dp)
-                                    .clip(FlowCutShapes.Control)
-                                    .border(
-                                        BorderStroke(
-                                            if (isSelected) 2.dp else 0.5.dp,
-                                            if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                                        ),
-                                        FlowCutShapes.Control
-                                    )
-                                    .background(DARK_CARD_BG)
-                                    .clickable {
-                                        selectedMaskType = typeId
-                                        notifyChange()
-                                    }
-                                    .padding(6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(42.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.2f) else Color(0xFF202022)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = label,
-                                        tint = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                                Text(
-                                    text = label,
-                                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-            }
+            )
         }
     }
 }
@@ -2425,163 +1999,107 @@ fun PipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header Row: Cancel (✕), "Crop", Reset chip, Done (✓)
+            // Preset Buttons Row
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCancel, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = Color.White)
-                }
-                Text(
-                    text = "Crop",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(FlowCutShapes.Control)
-                        .background(DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), FlowCutShapes.Control)
-                        .clickable { applyPreset(null) }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Reset",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                IconButton(
-                    onClick = { onDone(cropLeft, cropTop, cropRight, cropBottom) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.Check, contentDescription = "Done", tint = PINK_RED_ACCENT)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-
-                    // Preset Buttons Row
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val presets = listOf(
-                            "Free" to null,
-                            "1:1" to 1.0f,
-                            "9:16" to (9f / 16f),
-                            "16:9" to (16f / 9f),
-                            "4:5" to (4f / 5f),
-                            "3:4" to (3f / 4f)
-                        )
-                        for ((label, aspectVal) in presets) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(FlowCutShapes.Control)
-                                    .background(DARK_CARD_BG)
-                                    .border(BorderStroke(1.dp, DARK_SURFACE_BORDER), FlowCutShapes.Control)
-                                    .clickable { applyPreset(aspectVal) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // 4 Sliders (Left, Top, Right, Bottom)
-                    // Left Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Left", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        FlowCutSlider(
-                            value = cropLeft,
-                            onValueChange = { v ->
-                                cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueLabel = "${(cropLeft * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("${(cropLeft * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
-                    }
-
-                    // Top Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Top", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        FlowCutSlider(
-                            value = cropTop,
-                            onValueChange = { v ->
-                                cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueLabel = "${(cropTop * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("${(cropTop * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
-                    }
-
-                    // Right Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Right", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        FlowCutSlider(
-                            value = 1.0f - cropRight,
-                            onValueChange = { trim ->
-                                cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueLabel = "${((1.0f - cropRight) * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("${((1.0f - cropRight) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
-                    }
-
-                    // Bottom Trim
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Bottom", color = Color.White.copy(alpha = 0.8f), fontSize = 11.sp, modifier = Modifier.width(48.dp))
-                        FlowCutSlider(
-                            value = 1.0f - cropBottom,
-                            onValueChange = { trim ->
-                                cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueLabel = "${((1.0f - cropBottom) * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text("${((1.0f - cropBottom) * 100f).roundToInt()}%", color = PINK_RED_ACCENT, fontSize = 11.sp, modifier = Modifier.width(36.dp))
-                    }
+                val presets = listOf(
+                    "Free" to null,
+                    "1:1" to 1.0f,
+                    "9:16" to (9f / 16f),
+                    "16:9" to (16f / 9f),
+                    "4:5" to (4f / 5f),
+                    "3:4" to (3f / 4f)
+                )
+                for ((label, aspectVal) in presets) {
+                    EditorSheetToggleChip(
+                        label = label,
+                        selected = false,
+                        onClick = { applyPreset(aspectVal) }
+                    )
+                }
             }
+
+            // 4 Edge Trim Sliders (Left, Top, Right, Bottom)
+            EditorSheetSliderRow(
+                label = "Left",
+                value = cropLeft,
+                onValueChange = { v ->
+                    cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
+                    notifyChange()
+                },
+                valueRange = 0f..0.92f,
+                valueText = "${(cropLeft * 100f).roundToInt()}%",
+                labelWidth = 58.dp
+            )
+
+            EditorSheetSliderRow(
+                label = "Top",
+                value = cropTop,
+                onValueChange = { v ->
+                    cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
+                    notifyChange()
+                },
+                valueRange = 0f..0.92f,
+                valueText = "${(cropTop * 100f).roundToInt()}%",
+                labelWidth = 58.dp
+            )
+
+            EditorSheetSliderRow(
+                label = "Right",
+                value = 1.0f - cropRight,
+                onValueChange = { trim ->
+                    cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
+                    notifyChange()
+                },
+                valueRange = 0f..0.92f,
+                valueText = "${((1.0f - cropRight) * 100f).roundToInt()}%",
+                labelWidth = 58.dp
+            )
+
+            EditorSheetSliderRow(
+                label = "Bottom",
+                value = 1.0f - cropBottom,
+                onValueChange = { trim ->
+                    cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
+                    notifyChange()
+                },
+                valueRange = 0f..0.92f,
+                valueText = "${((1.0f - cropBottom) * 100f).roundToInt()}%",
+                labelWidth = 58.dp
+            )
+
+            EditorSheetBottomBar(
+                title = "Crop",
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(cropLeft, cropTop, cropRight, cropBottom) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        icon = Icons.Default.Refresh,
+                        onClick = { applyPreset(null) }
+                    )
+                }
+            )
         }
     }
 }
@@ -2617,135 +2135,71 @@ fun PipCutoutSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         applyImePadding = true,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header Row: Cancel (✕), "Cutout / Chroma", Switch chip, Done (✓)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCancel, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = Color.White)
-                }
-                Text(
-                    text = "Cutout / Chroma",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(FlowCutShapes.Control)
-                        .background(if (chromaEnabled) PINK_RED_ACCENT else DARK_CARD_BG)
-                        .border(BorderStroke(1.dp, if (chromaEnabled) PINK_RED_ACCENT else DARK_SURFACE_BORDER), FlowCutShapes.Control)
-                        .clickable {
+            // Unified RGB Color Control + Top Color Palette
+            FlowCutRgbColorControl(
+                colorArgb = selectedColorArgb,
+                onColorChange = { nextArgb ->
+                    selectedColorArgb = nextArgb
+                    if (!chromaEnabled) chromaEnabled = true
+                    notifyChange()
+                },
+                verticalSpacing = 8.dp
+            )
+
+            // Intensity Slider (Threshold: 0.0f..0.8f)
+            EditorSheetSliderRow(
+                label = "Intensity",
+                value = threshold / 0.8f,
+                onValueChange = { norm ->
+                    threshold = norm * 0.8f
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = "${(threshold / 0.8f * 100f).roundToInt()}%"
+            )
+
+            // Edge Feather Slider (Blend: 0.01f..0.4f)
+            EditorSheetSliderRow(
+                label = "Feather",
+                value = (blend - 0.01f) / 0.39f,
+                onValueChange = { norm ->
+                    blend = 0.01f + norm * 0.39f
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}%"
+            )
+
+            EditorSheetBottomBar(
+                title = "Cutout",
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(chromaEnabled, selectedColorArgb, threshold, blend) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = if (chromaEnabled) "Active" else "Off",
+                        selected = chromaEnabled,
+                        onClick = {
                             chromaEnabled = !chromaEnabled
                             notifyChange()
                         }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (chromaEnabled) "Active" else "Disabled",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
                     )
                 }
-                IconButton(
-                    onClick = { onDone(chromaEnabled, selectedColorArgb, threshold, blend) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(Icons.Default.Check, contentDescription = "Done", tint = PINK_RED_ACCENT)
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-            ) {
-
-                    // Unified RGB Color Control + Top Color Palette (matches Text Color Design)
-                    FlowCutRgbColorControl(
-                        colorArgb = selectedColorArgb,
-                        onColorChange = { nextArgb ->
-                            selectedColorArgb = nextArgb
-                            if (!chromaEnabled) chromaEnabled = true
-                            notifyChange()
-                        },
-                        verticalSpacing = 8.dp
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Intensity Slider (Threshold: 0.0f..0.8f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Intensity",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp)
-                        )
-                        FlowCutSlider(
-                            value = threshold / 0.8f,
-                            onValueChange = { norm ->
-                                threshold = norm * 0.8f
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "${(threshold / 0.8f * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(threshold / 0.8f * 100f).roundToInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // Edge Feather Slider (Blend: 0.01f..0.4f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Feather",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(68.dp)
-                        )
-                        FlowCutSlider(
-                            value = (blend - 0.01f) / 0.39f,
-                            onValueChange = { norm ->
-                                blend = 0.01f + norm * 0.39f
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(42.dp)
-                        )
-                    }
-            }
+            )
         }
     }
 }
@@ -2794,247 +2248,123 @@ fun OverlayAdjustSheet(
     EditorBottomSheet(
         size = sheetSize,
         onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header Row: Cancel (✕), "Adjust Overlay", Reset Pill, Done (✓)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onCancel, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = Color.White)
+            // 1. Opacity Slider (0.0f..1.0f)
+            EditorSheetSliderRow(
+                label = "Opacity",
+                value = opacity,
+                onValueChange = {
+                    opacity = it
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = "${(opacity * 100f).roundToInt()}%",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
+            val bDisplay = (brightness * 100f).roundToInt()
+            EditorSheetSliderRow(
+                label = "Brightness",
+                value = brightness + 0.5f,
+                onValueChange = { norm ->
+                    brightness = norm - 0.5f
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
+            val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
+            EditorSheetSliderRow(
+                label = "Contrast",
+                value = (contrast - 0.5f) / 1.3f,
+                onValueChange = { norm ->
+                    contrast = 0.5f + norm * 1.3f
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
+            val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
+            EditorSheetSliderRow(
+                label = "Saturation",
+                value = saturation / 2.0f,
+                onValueChange = { norm ->
+                    saturation = norm * 2.0f
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
+            val clDisplay = (clarity * 50f).roundToInt()
+            EditorSheetSliderRow(
+                label = "Clarity",
+                value = (clarity + 1.0f) * 0.5f,
+                onValueChange = { norm ->
+                    clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 6. UHD Slider (0.0f..1.0f, display 0..100)
+            val uhdDisplay = (uhd * 100f).roundToInt()
+            EditorSheetSliderRow(
+                label = "UHD",
+                value = uhd,
+                onValueChange = { norm ->
+                    uhd = norm.coerceIn(0.0f, 1.0f)
+                    notifyChange()
+                },
+                valueRange = 0f..1f,
+                valueText = "$uhdDisplay%",
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            EditorSheetBottomBar(
+                title = "Adjust",
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(opacity, brightness, contrast, saturation, clarity, uhd) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "Reset",
+                        selected = false,
+                        icon = Icons.Default.Refresh,
+                        onClick = { resetAll() }
+                    )
                 }
-
-                Text(
-                    text = "Adjust Overlay",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .clip(FlowCutShapes.Control)
-                            .background(DARK_CARD_BG)
-                            .clickable { resetAll() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = "Reset",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(
-                        onClick = { onDone(opacity, brightness, contrast, saturation, clarity, uhd) },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = "Done", tint = PINK_RED_ACCENT)
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-            ) {
-
-                    // 1. Opacity Slider (0.0f..1.0f)
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Opacity",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = opacity,
-                            onValueChange = {
-                                opacity = it
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "${(opacity * 100f).roundToInt()}",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(opacity * 100f).roundToInt()}%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
-                    val bDisplay = (brightness * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Brightness",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = (brightness + 0.5f),
-                            onValueChange = { norm ->
-                                brightness = norm - 0.5f
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = if (bDisplay > 0) "+$bDisplay" else "$bDisplay",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
-                    val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Contrast",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = (contrast - 0.5f) / 1.3f,
-                            onValueChange = { norm ->
-                                contrast = 0.5f + norm * 1.3f
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = if (cDisplay > 0) "+$cDisplay" else "$cDisplay",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
-                    val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Saturation",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = saturation / 2.0f,
-                            onValueChange = { norm ->
-                                saturation = norm * 2.0f
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = if (sDisplay > 0) "+$sDisplay" else "$sDisplay",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
-                    val clDisplay = (clarity * 50f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Clarity",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = (clarity + 1.0f) * 0.5f,
-                            onValueChange = { norm ->
-                                clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    // 6. UHD Slider (0.0f..1.0f, display 0..100)
-                    val uhdDisplay = (uhd * 100f).roundToInt()
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "UHD",
-                            color = Color.White.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.width(76.dp)
-                        )
-                        FlowCutSlider(
-                            value = uhd,
-                            onValueChange = { norm ->
-                                uhd = norm.coerceIn(0.0f, 1.0f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..1f,
-                            valueLabel = "$uhdDisplay",
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "$uhdDisplay%",
-                            color = PINK_RED_ACCENT,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.width(44.dp)
-                        )
-                    }
-            }
+            )
         }
     }
 }
@@ -3280,6 +2610,8 @@ fun AutoCaptionsSheet(
         onDismiss()
     }
 
+    val colors = FlowCutTheme.colors
+
     Dialog(
         onDismissRequest = handleDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -3293,30 +2625,14 @@ fun AutoCaptionsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(
+                        start = EditorBottomSheetTokens.HorizontalPadding,
+                        end = EditorBottomSheetTokens.HorizontalPadding,
+                        top = EditorBottomSheetTokens.TopPadding,
+                        bottom = EditorBottomSheetTokens.BottomPadding
+                    ),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                // Header Row: Close (✕), Title "Captions & SRT"
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = handleDismiss, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
-                    }
-
-                    Text(
-                        text = "Captions & SRT",
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Spacer(modifier = Modifier.size(36.dp))
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3333,7 +2649,7 @@ fun AutoCaptionsSheet(
                             manualIsSrt -> "SRT/VTT timestamps detected ($detectedCount timed cues will be placed accurately):"
                             else -> "Import an .srt/.vtt file or paste your script (word-weighted timing across video):"
                         },
-                        color = if (isSrtMode) PINK_RED_ACCENT else Color.White.copy(alpha = 0.72f),
+                        color = if (isSrtMode) colors.accent else colors.textSecondary,
                         fontSize = 12.sp
                     )
 
@@ -3343,21 +2659,21 @@ fun AutoCaptionsSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(FlowCutShapes.Control)
-                                .background(Color(0xFF3A1A22))
-                                .border(1.dp, PINK_RED_ACCENT.copy(alpha = 0.65f), FlowCutShapes.Control)
+                                .background(colors.danger.copy(alpha = 0.14f))
+                                .border(1.dp, colors.danger.copy(alpha = 0.65f), FlowCutShapes.Control)
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Warning,
                                 contentDescription = "Error",
-                                tint = PINK_RED_ACCENT,
+                                tint = colors.danger,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = importErrorMessage.orEmpty(),
-                                color = Color.White,
+                                color = colors.textPrimary,
                                 fontSize = 12.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -3375,20 +2691,20 @@ fun AutoCaptionsSheet(
                                     .fillMaxWidth()
                                     .height(152.dp)
                                     .clip(FlowCutShapes.Control)
-                                    .background(DARK_CARD_BG)
-                                    .border(1.dp, DARK_SURFACE_BORDER, FlowCutShapes.Control),
+                                    .background(colors.surface2)
+                                    .border(1.dp, colors.border, FlowCutShapes.Control),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     CircularProgressIndicator(
-                                        color = PINK_RED_ACCENT,
+                                        color = colors.accent,
                                         strokeWidth = 2.5.dp,
                                         modifier = Modifier.size(28.dp)
                                     )
                                     Spacer(modifier = Modifier.height(10.dp))
                                     Text(
                                         text = "Loading subtitle file...",
-                                        color = Color.White.copy(alpha = 0.8f),
+                                        color = colors.textPrimary.copy(alpha = 0.85f),
                                         fontSize = 12.5.sp
                                     )
                                 }
@@ -3401,8 +2717,8 @@ fun AutoCaptionsSheet(
                                     .fillMaxWidth()
                                     .heightIn(min = 152.dp)
                                     .clip(FlowCutShapes.Control)
-                                    .background(DARK_CARD_BG)
-                                    .border(1.dp, PINK_RED_ACCENT.copy(alpha = 0.45f), FlowCutShapes.Control)
+                                    .background(colors.surface2)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.5f), FlowCutShapes.Control)
                                     .padding(12.dp)
                             ) {
                                 Row(
@@ -3412,14 +2728,14 @@ fun AutoCaptionsSheet(
                                     Icon(
                                         imageVector = Icons.Default.Subtitles,
                                         contentDescription = "SRT File",
-                                        tint = PINK_RED_ACCENT,
+                                        tint = colors.accent,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = activeImported.fileName,
-                                            color = Color.White,
+                                            color = colors.textPrimary,
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
@@ -3438,7 +2754,7 @@ fun AutoCaptionsSheet(
                                         }
                                         Text(
                                             text = detailParts.joinToString(" • "),
-                                            color = Color.White.copy(alpha = 0.65f),
+                                            color = colors.textSecondary,
                                             fontSize = 11.5.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -3453,7 +2769,7 @@ fun AutoCaptionsSheet(
                                     ) {
                                         Text(
                                             text = "Clear",
-                                            color = PINK_RED_ACCENT,
+                                            color = colors.accent,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
                                         )
@@ -3471,14 +2787,14 @@ fun AutoCaptionsSheet(
                                     ) {
                                         Text(
                                             text = formatCuePreviewTimestamp(cue.startUs),
-                                            color = PINK_RED_ACCENT.copy(alpha = 0.9f),
+                                            color = colors.accent,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
                                             text = cue.text.replace('\n', ' '),
-                                            color = Color.White.copy(alpha = 0.85f),
+                                            color = colors.textPrimary.copy(alpha = 0.85f),
                                             fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -3507,20 +2823,20 @@ fun AutoCaptionsSheet(
                                 placeholder = {
                                     Text(
                                         text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
-                                        color = Color.White.copy(alpha = 0.35f),
+                                        color = colors.textMuted,
                                         fontSize = 12.5.sp
                                     )
                                 },
                                 textStyle = TextStyle(
-                                    color = Color.White,
+                                    color = colors.textPrimary,
                                     fontSize = 13.5.sp
                                 ),
                                 colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = DARK_CARD_BG,
-                                    unfocusedContainerColor = DARK_CARD_BG,
-                                    focusedIndicatorColor = PINK_RED_ACCENT,
-                                    unfocusedIndicatorColor = DARK_SURFACE_BORDER,
-                                    cursorColor = PINK_RED_ACCENT
+                                    focusedContainerColor = colors.surface2,
+                                    unfocusedContainerColor = colors.surface2,
+                                    focusedIndicatorColor = colors.accent,
+                                    unfocusedIndicatorColor = colors.border,
+                                    cursorColor = colors.accent
                                 ),
                                 shape = FlowCutShapes.Control
                             )
@@ -3549,21 +2865,21 @@ fun AutoCaptionsSheet(
                                 .weight(1f)
                                 .height(42.dp),
                             shape = FlowCutShapes.Control,
-                            border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.6f)),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = PINK_RED_ACCENT.copy(alpha = 0.12f)
+                                containerColor = colors.bgAccent
                             )
                         ) {
                             Icon(
                                 imageVector = Icons.Default.UploadFile,
                                 contentDescription = "Import SRT",
-                                tint = PINK_RED_ACCENT,
+                                tint = colors.accent,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = if (activeImported != null) "Change .SRT" else "Import .SRT",
-                                color = PINK_RED_ACCENT,
+                                color = colors.accent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
@@ -3595,22 +2911,22 @@ fun AutoCaptionsSheet(
                             shape = FlowCutShapes.Control,
                             border = BorderStroke(
                                 1.dp,
-                                if (canAutoSplit) Color.White.copy(alpha = 0.35f) else DARK_SURFACE_BORDER
+                                if (canAutoSplit) colors.borderStrong else colors.border
                             ),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = DARK_CARD_BG
+                                containerColor = colors.surface2
                             )
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Subtitles,
                                 contentDescription = "Split Script",
-                                tint = if (canAutoSplit) Color.White else Color.White.copy(alpha = 0.35f),
+                                tint = if (canAutoSplit) colors.textPrimary else colors.textMuted,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Auto-Split Lines",
-                                color = if (canAutoSplit) Color.White else Color.White.copy(alpha = 0.35f),
+                                color = if (canAutoSplit) colors.textPrimary else colors.textMuted,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
@@ -3620,14 +2936,12 @@ fun AutoCaptionsSheet(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    FlowCutGradientButton(
-                        onClick = {
-                            if (!canGenerate) return@FlowCutGradientButton
+                    val applyCaptionsAction: () -> Unit = {
+                        if (canGenerate) {
                             if (activeImported != null && onImportTimedCues != null) {
                                 onImportTimedCues(activeImported.cues, true)
                                 handleDismiss()
                             } else if (activeImported != null && onGenerateFromText != null) {
-                                // Fallback when caller only wires legacy callback
                                 onGenerateCaptions(activeImported.cues.map { it.text })
                                 handleDismiss()
                             } else {
@@ -3668,11 +2982,15 @@ fun AutoCaptionsSheet(
                                     }
                                 }
                             }
-                        },
+                        }
+                    }
+
+                    FlowCutGradientButton(
+                        onClick = applyCaptionsAction,
                         enabled = canGenerate,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp),
+                            .height(46.dp),
                         shape = FlowCutShapes.Control
                     ) {
                         Text(
@@ -3683,12 +3001,20 @@ fun AutoCaptionsSheet(
                                 isSrtMode -> "Import $detectedCount Timed Cues"
                                 else -> "Add $detectedCount Captions"
                             },
-                            color = if (canGenerate) Color.White else Color.White.copy(alpha = 0.4f),
+                            color = if (canGenerate) Color.White else Color.White.copy(alpha = 0.45f),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
+
+                EditorSheetBottomBar(
+                    title = "Captions & SRT",
+                    badgeText = if (detectedCount > 0) "$detectedCount" else null,
+                    onLeadingClick = handleDismiss,
+                    onConfirm = handleDismiss,
+                    confirmContentDescription = "Close"
+                )
             }
         }
     }
@@ -3731,74 +3057,20 @@ fun MosaicSheet(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 6.dp, bottom = 8.dp)
+                .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                IconButton(
-                    onClick = {
-                        onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
-                        onDismiss()
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Mosaic",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "• $activeStyleName",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        onCommit(style, preservedIntensity, preservedFeather)
-                        onDismiss()
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            }
-
             LazyVerticalGrid(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -3816,6 +3088,19 @@ fun MosaicSheet(
                     )
                 }
             }
+
+            EditorSheetBottomBar(
+                title = "Mosaic",
+                badgeText = activeStyleName,
+                onLeadingClick = {
+                    onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
+                    onDismiss()
+                },
+                onConfirm = {
+                    onCommit(style, preservedIntensity, preservedFeather)
+                    onDismiss()
+                }
+            )
         }
     }
 }
@@ -3840,82 +3125,43 @@ fun AspectRatioSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
         onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 12.dp)
+                .fillMaxWidth()
+                .padding(
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header: [✕]  ASPECT RATIO  [✓]
+            // Presets row: 13 cards (Original through 21:9)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(
-                    onClick = onCancel,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Cancel",
-                        tint = Color.White
-                    )
-                }
-
-                Text(
-                    text = "ASPECT RATIO",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-
-                IconButton(
-                    onClick = { onDone(selectedRatio) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT
-                    )
-                }
-            }
-
-            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(DARK_SURFACE_BORDER))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                verticalArrangement = Arrangement.Center
-            ) {
-                // Presets row: 13 cards (Original through 21:9)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
                 ratios.forEach { r ->
                     val isSelected = selectedRatio == r
                     Column(
                         modifier = Modifier
                             .width(76.dp)
                             .height(86.dp)
-                            .background(DARK_CARD_BG, FlowCutShapes.Control)
+                            .clip(FlowCutShapes.Control)
+                            .background(if (isSelected) colors.bgAccent else colors.surface2)
                             .border(
-                                width = if (isSelected) 2.dp else 1.dp,
-                                color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) colors.accent else colors.border,
                                 shape = FlowCutShapes.Control
                             )
                             .clickable {
@@ -3946,10 +3192,10 @@ fun AspectRatioSheet(
                                     .size(mW, mH)
                                     .border(
                                         width = 1.5.dp,
-                                        color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.7f),
+                                        color = if (isSelected) colors.accent else colors.textSecondary,
                                         shape = RoundedCornerShape(2.dp)
                                     )
-                                    .background(if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.2f) else Color.Transparent)
+                                    .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
                             )
                         }
 
@@ -3958,7 +3204,7 @@ fun AspectRatioSheet(
                         ) {
                             Text(
                                 text = r.label,
-                                color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                                color = if (isSelected) colors.accent else colors.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -3979,15 +3225,22 @@ fun AspectRatioSheet(
                                     AspectRatioMode.RATIO_1_2 -> "Tall"
                                     AspectRatioMode.RATIO_21_9 -> "Ultrawide"
                                 },
-                                color = Color.White.copy(alpha = 0.6f),
+                                color = colors.textSecondary,
                                 fontSize = 9.sp,
                                 maxLines = 1
                             )
                         }
                     }
                 }
-                }
             }
+
+            EditorSheetBottomBar(
+                title = "Aspect Ratio",
+                badgeText = selectedRatio.label,
+                onLeadingClick = onCancel,
+                onConfirm = { onDone(selectedRatio) },
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.HorizontalPadding)
+            )
         }
     }
 }
@@ -4040,342 +3293,266 @@ fun CanvasRatioSheet(
 
     BackHandler { onCancel?.invoke() ?: onDismiss() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = { onCancel?.invoke() ?: onDismiss() },
-        applyImePadding = true
+        applyImePadding = true,
+        wrapContentHeight = true,
+        scrollContent = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Header: [✕]  ASPECT RATIO & CANVAS  [✓]
+            // Section 1: Aspect Ratio Presets
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(
-                    onClick = { onCancel?.invoke() ?: onDismiss() },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = Color.White
-                    )
-                }
-
-                Text(
-                    text = "CANVAS & ASPECT RATIO",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-
-                IconButton(
-                    onClick = { onDone?.invoke(selectedRatio, selectedBg) ?: onDismiss() },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT
-                    )
-                }
-            }
-
-            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(DARK_SURFACE_BORDER))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                // Section 1: Aspect Ratio Presets
-                Text(
-                    text = "Aspect Ratio",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ratios.forEach { r ->
-                        val isSelected = selectedRatio == r
-                        Column(
-                            modifier = Modifier
-                                .width(76.dp)
-                                .height(86.dp)
-                                .background(DARK_CARD_BG, FlowCutShapes.Control)
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = FlowCutShapes.Control
-                                )
-                                .clickable {
-                                    selectedRatio = r
-                                    onRatioChanged(r)
-                                }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Box(
-                                modifier = Modifier.size(24.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                val frameAspect = if (r.aspect > 0f) r.aspect else 9f / 16f
-                                val maxDim = 20.dp
-                                val (mW, mH) = if (frameAspect >= 1f) {
-                                    maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
-                                } else {
-                                    (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .size(mW, mH)
-                                        .border(
-                                            width = 1.5.dp,
-                                            color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.7f),
-                                            shape = RoundedCornerShape(2.dp)
-                                        )
-                                        .background(if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.2f) else Color.Transparent)
-                                )
-                            }
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = r.label,
-                                    color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = when (r) {
-                                        AspectRatioMode.ORIGINAL -> "Source"
-                                        AspectRatioMode.RATIO_9_16 -> "Reels/Shorts"
-                                        AspectRatioMode.RATIO_16_9 -> "YouTube"
-                                        AspectRatioMode.RATIO_1_1 -> "Square"
-                                        AspectRatioMode.RATIO_4_5 -> "Portrait"
-                                        AspectRatioMode.RATIO_4_3 -> "Classic"
-                                        AspectRatioMode.RATIO_3_4 -> "Photo"
-                                        AspectRatioMode.RATIO_5_4 -> "Monitor"
-                                        AspectRatioMode.RATIO_3_2 -> "Standard"
-                                        AspectRatioMode.RATIO_2_3 -> "Vertical"
-                                        AspectRatioMode.RATIO_2_1 -> "Cinema"
-                                        AspectRatioMode.RATIO_1_2 -> "Tall"
-                                        AspectRatioMode.RATIO_21_9 -> "Ultrawide"
-                                    },
-                                    color = Color.White.copy(alpha = 0.6f),
-                                    fontSize = 9.sp,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(20.dp))
-
-                // Section 2: Canvas Background Fill (Letterbox / Pillarbox)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Canvas Background",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    // 3 Tabs: Blur, Color, Gradient
-                    Row(
+                ratios.forEach { r ->
+                    val isSelected = selectedRatio == r
+                    Column(
                         modifier = Modifier
-                            .background(DARK_CARD_BG, FlowCutShapes.Control)
-                            .padding(2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            .width(74.dp)
+                            .height(82.dp)
+                            .clip(FlowCutShapes.Control)
+                            .background(if (isSelected) colors.bgAccent else colors.surface2)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) colors.accent else colors.border,
+                                shape = FlowCutShapes.Control
+                            )
+                            .clickable {
+                                selectedRatio = r
+                                onRatioChanged(r)
+                            }
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        listOf("Blur", "Color", "Gradient").forEach { tab ->
-                            val isTabSelected = bgTab == tab
+                        Box(
+                            modifier = Modifier.size(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val frameAspect = if (r.aspect > 0f) r.aspect else 9f / 16f
+                            val maxDim = 20.dp
+                            val (mW, mH) = if (frameAspect >= 1f) {
+                                maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
+                            } else {
+                                (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
+                            }
                             Box(
                                 modifier = Modifier
-                                    .clip(FlowCutShapes.Control)
-                                    .background(
-                                        if (isTabSelected) PINK_RED_ACCENT else Color.Transparent,
-                                        FlowCutShapes.Control
+                                    .size(mW, mH)
+                                    .border(
+                                        width = 1.5.dp,
+                                        color = if (isSelected) colors.accent else colors.textSecondary,
+                                        shape = RoundedCornerShape(2.dp)
                                     )
-                                    .clickable { bgTab = tab }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = tab,
-                                    color = if (isTabSelected) Color.White else Color.White.copy(alpha = 0.6f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
-                                )
-                            }
+                                    .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = r.label,
+                                color = if (isSelected) colors.accent else colors.textPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = when (r) {
+                                    AspectRatioMode.ORIGINAL -> "Source"
+                                    AspectRatioMode.RATIO_9_16 -> "Reels/Shorts"
+                                    AspectRatioMode.RATIO_16_9 -> "YouTube"
+                                    AspectRatioMode.RATIO_1_1 -> "Square"
+                                    AspectRatioMode.RATIO_4_5 -> "Portrait"
+                                    AspectRatioMode.RATIO_4_3 -> "Classic"
+                                    AspectRatioMode.RATIO_3_4 -> "Photo"
+                                    AspectRatioMode.RATIO_5_4 -> "Monitor"
+                                    AspectRatioMode.RATIO_3_2 -> "Standard"
+                                    AspectRatioMode.RATIO_2_3 -> "Vertical"
+                                    AspectRatioMode.RATIO_2_1 -> "Cinema"
+                                    AspectRatioMode.RATIO_1_2 -> "Tall"
+                                    AspectRatioMode.RATIO_21_9 -> "Ultrawide"
+                                },
+                                color = colors.textSecondary,
+                                fontSize = 9.sp,
+                                maxLines = 1
+                            )
                         }
                     }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                when (bgTab) {
-                    "Blur" -> {
-                        // 4 Blur Levels: 25%, 50%, 75%, 100%
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            val blurLevels = listOf(0.25f, 0.50f, 0.75f, 1.0f)
-                            blurLevels.forEachIndexed { idx, lvl ->
-                                val isSelected = selectedBg.gradientIndex < 0 && selectedBg.type == BackgroundType.BLUR && kotlin.math.abs(selectedBg.blurLevel - lvl) < 0.05f
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(54.dp)
-                                        .background(DARK_CARD_BG, FlowCutShapes.Control)
-                                        .border(
-                                            width = if (isSelected) 2.dp else 1.dp,
-                                            color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                            shape = FlowCutShapes.Control
-                                        )
-                                        .clickable {
-                                            val newBg = ClipBackground(type = BackgroundType.BLUR, blurLevel = lvl, gradientIndex = -1)
-                                            selectedBg = newBg
-                                            onBackgroundChanged(newBg)
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(
-                                            text = "Level ${idx + 1}",
-                                            color = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "${(lvl * 100).toInt()}%",
-                                            color = Color.White.copy(alpha = 0.5f),
-                                            fontSize = 10.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "Color" -> {
-                        // Unified RGB Color Control + Top Color Palette (matches Text Color Design)
-                        FlowCutRgbColorControl(
-                            colorArgb = selectedBg.colorArgb,
-                            onColorChange = { nextArgb ->
-                                val newBg = ClipBackground(
-                                    type = BackgroundType.COLOR,
-                                    colorArgb = nextArgb,
-                                    gradientIndex = -1
-                                )
-                                selectedBg = newBg
-                                onBackgroundChanged(newBg)
-                            },
-                            verticalSpacing = 10.dp
-                        )
-                    }
-                    "Gradient" -> {
-                        // 6 Vertical Gradients
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            gradientPresets.forEachIndexed { gIdx, (topCol, botCol) ->
-                                val isSelected = selectedBg.gradientIndex == gIdx
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.clickable {
-                                        val newBg = ClipBackground(type = BackgroundType.COLOR, gradientIndex = gIdx)
-                                        selectedBg = newBg
-                                        onBackgroundChanged(newBg)
-                                    }
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(width = 46.dp, height = 54.dp)
-                                            .background(
-                                                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                                                    listOf(topCol, botCol)
-                                                ),
-                                                shape = FlowCutShapes.Control
-                                            )
-                                            .border(
-                                                width = if (isSelected) 2.5.dp else 1.dp,
-                                                color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                                shape = FlowCutShapes.Control
-                                            )
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "G${gIdx + 1}",
-                                        color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.7f),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // Apply to All Button
-                OutlinedButton(
-                    onClick = {
-                        onApplyBackgroundToAll(selectedBg)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp),
-                    shape = FlowCutShapes.Control,
-                    border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.7f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = PINK_RED_ACCENT.copy(alpha = 0.12f)
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Apply to All",
-                        tint = PINK_RED_ACCENT,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Apply Canvas Background to All Clips",
-                        color = PINK_RED_ACCENT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
                 }
             }
+
+            // Section 2: Canvas Background Fill Tabs (Blur / Color / Gradient)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Background",
+                    color = colors.textPrimary,
+                    fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                Row(
+                    modifier = Modifier
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.surface2)
+                        .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                        .padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("Blur", "Color", "Gradient").forEach { tab ->
+                        val isTabSelected = bgTab == tab
+                        Box(
+                            modifier = Modifier
+                                .clip(FlowCutShapes.Control)
+                                .background(if (isTabSelected) colors.accent else Color.Transparent)
+                                .clickable { bgTab = tab }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = tab,
+                                color = if (isTabSelected) Color.White else colors.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            when (bgTab) {
+                "Blur" -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val blurLevels = listOf(0.25f, 0.50f, 0.75f, 1.0f)
+                        blurLevels.forEachIndexed { idx, lvl ->
+                            val isSelected = selectedBg.gradientIndex < 0 && selectedBg.type == BackgroundType.BLUR && kotlin.math.abs(selectedBg.blurLevel - lvl) < 0.05f
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .clip(FlowCutShapes.Control)
+                                    .background(if (isSelected) colors.bgAccent else colors.surface2)
+                                    .border(
+                                        width = if (isSelected) 1.5.dp else 0.75.dp,
+                                        color = if (isSelected) colors.accent else colors.border,
+                                        shape = FlowCutShapes.Control
+                                    )
+                                    .clickable {
+                                        val newBg = ClipBackground(type = BackgroundType.BLUR, blurLevel = lvl, gradientIndex = -1)
+                                        selectedBg = newBg
+                                        onBackgroundChanged(newBg)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = "Level ${idx + 1}",
+                                        color = if (isSelected) colors.accent else colors.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "${(lvl * 100).toInt()}%",
+                                        color = colors.textSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                "Color" -> {
+                    FlowCutRgbColorControl(
+                        colorArgb = selectedBg.colorArgb,
+                        onColorChange = { nextArgb ->
+                            val newBg = ClipBackground(
+                                type = BackgroundType.COLOR,
+                                colorArgb = nextArgb,
+                                gradientIndex = -1
+                            )
+                            selectedBg = newBg
+                            onBackgroundChanged(newBg)
+                        },
+                        verticalSpacing = 8.dp
+                    )
+                }
+                "Gradient" -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        gradientPresets.forEachIndexed { gIdx, (topCol, botCol) ->
+                            val isSelected = selectedBg.gradientIndex == gIdx
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    val newBg = ClipBackground(type = BackgroundType.COLOR, gradientIndex = gIdx)
+                                    selectedBg = newBg
+                                    onBackgroundChanged(newBg)
+                                }
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 46.dp, height = 52.dp)
+                                        .background(
+                                            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                listOf(topCol, botCol)
+                                            ),
+                                            shape = FlowCutShapes.Control
+                                        )
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) colors.accent else colors.border,
+                                            shape = FlowCutShapes.Control
+                                        )
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "G${gIdx + 1}",
+                                    color = if (isSelected) colors.accent else colors.textSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            EditorSheetBottomBar(
+                title = "Canvas",
+                onLeadingClick = { onCancel?.invoke() ?: onDismiss() },
+                onConfirm = { onDone?.invoke(selectedRatio, selectedBg) ?: onDismiss() },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "All",
+                        selected = false,
+                        onClick = { onApplyBackgroundToAll(selectedBg) }
+                    )
+                }
+            )
         }
     }
 }
@@ -4423,183 +3600,121 @@ fun TransitionSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
-        onDismiss = onCancel
+        onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header: [✕]  TRANSITION  [✓]
+            // Duration Slider Row (Chroma-reference styling)
+            EditorSheetSliderRow(
+                label = "Duration",
+                value = durSec,
+                onValueChange = { newSec ->
+                    val newMs = (newSec * 1000f).toLong().coerceIn(100L, maxDurationMs)
+                    if (newMs != currentDurationMs) {
+                        currentDurationMs = newMs
+                        if (selectedMode > 0) {
+                            onDurationLiveChanged?.invoke(selectedMode, newMs)
+                        }
+                    }
+                },
+                onValueChangeFinished = {
+                    if (selectedMode > 0) {
+                        onTransitionChanged(selectedMode, currentDurationMs)
+                    }
+                },
+                valueRange = 0.1f..maxSec,
+                enabled = selectedMode > 0,
+                valueText = String.format(java.util.Locale.US, "%.1fs", durSec)
+            )
+
+            // 9 Transition Cards Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(
-                    onClick = { onCancel() },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = Color.White
-                    )
-                }
-
-                Text(
-                    text = "TRANSITION",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-
-                IconButton(
-                    onClick = { onDone(selectedMode, currentDurationMs) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT
-                    )
-                }
-            }
-
-            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(DARK_SURFACE_BORDER))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.Center
-            ) {
-                // Top Row: Duration Slider & Apply to All
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Duration: ${String.format(java.util.Locale.US, "%.1fs", durSec)} / ${String.format(java.util.Locale.US, "%.1fs", maxSec)} max",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
-                    OutlinedButton(
-                        onClick = { onApplyToAll(selectedMode, currentDurationMs) },
-                        shape = FlowCutShapes.Control,
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.8f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = PINK_RED_ACCENT.copy(alpha = 0.12f)
-                        ),
-                        modifier = Modifier.height(30.dp)
+                transitionItems.forEach { (mode, name, icon) ->
+                    val isSelected = selectedMode == mode
+                    Column(
+                        modifier = Modifier
+                            .width(72.dp)
+                            .height(78.dp)
+                            .clip(FlowCutShapes.Control)
+                            .background(if (isSelected) colors.bgAccent else colors.surface2)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) colors.accent else colors.border,
+                                shape = FlowCutShapes.Control
+                            )
+                            .clickable {
+                                val prevMode = selectedMode
+                                selectedMode = mode
+                                if (mode > 0 && prevMode == 0) {
+                                    currentDurationMs = defaultDurMs
+                                }
+                                onTransitionChanged(mode, currentDurationMs)
+                            }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .background(
+                                    if (isSelected) colors.accent.copy(alpha = 0.18f) else Color.Transparent,
+                                    CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = name,
+                                tint = if (isSelected) colors.accent else colors.textPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
                         Text(
-                            text = "Apply to All",
-                            color = PINK_RED_ACCENT,
+                            text = name,
+                            color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                FlowCutSlider(
-                    value = durSec,
-                    onValueChange = { newSec ->
-                        val newMs = (newSec * 1000f).toLong().coerceIn(100L, maxDurationMs)
-                        if (newMs != currentDurationMs) {
-                            currentDurationMs = newMs
-                            if (selectedMode > 0) {
-                                onDurationLiveChanged?.invoke(selectedMode, newMs)
-                            }
-                        }
-                    },
-                    onValueChangeFinished = {
-                        if (selectedMode > 0) {
-                            onTransitionChanged(selectedMode, currentDurationMs)
-                        }
-                    },
-                    valueRange = 0.1f..maxSec,
-                    enabled = selectedMode > 0,
-                    valueLabel = String.format(java.util.Locale.US, "%.1fs", durSec),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // 9 Transition Cards Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    transitionItems.forEach { (mode, name, icon) ->
-                        val isSelected = selectedMode == mode
-                        Column(
-                            modifier = Modifier
-                                .width(74.dp)
-                                .height(82.dp)
-                                .background(DARK_CARD_BG, FlowCutShapes.Control)
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = FlowCutShapes.Control
-                                )
-                                .clickable {
-                                    val prevMode = selectedMode
-                                    selectedMode = mode
-                                    if (mode > 0 && prevMode == 0) {
-                                        currentDurationMs = defaultDurMs
-                                    }
-                                    onTransitionChanged(mode, currentDurationMs)
-                                }
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .background(
-                                        if (isSelected) PINK_RED_ACCENT.copy(alpha = 0.18f) else Color.Transparent,
-                                        CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = name,
-                                    tint = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            Text(
-                                text = name,
-                                color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.85f),
-                                fontSize = 11.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
             }
+
+            EditorSheetBottomBar(
+                title = "Transition",
+                onLeadingClick = { onCancel() },
+                onConfirm = { onDone(selectedMode, currentDurationMs) },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "All",
+                        selected = false,
+                        onClick = { onApplyToAll(selectedMode, currentDurationMs) }
+                    )
+                }
+            )
         }
     }
 }
@@ -4656,162 +3771,97 @@ fun ClipAdjustSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
-        onDismiss = onCancel
+        size = EditorSheetSize.SMALL,
+        onDismiss = onCancel,
+        wrapContentHeight = true,
+        scrollContent = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = 10.dp)
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = EditorBottomSheetTokens.TopPadding,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Header: [✕]  PRO COLOR ADJUST  [✓]
+            // Parameter Slider Row (Chroma-reference styling)
+            EditorSheetSliderRow(
+                label = paramName,
+                value = currentPercent,
+                onValueChange = { newVal ->
+                    val updated = when (selectedParamIndex) {
+                        0 -> adjust.copy(brightness = (newVal / 50f) * 0.5f)
+                        1 -> adjust.copy(contrast = (newVal / 50f) * 0.5f)
+                        2 -> adjust.copy(saturation = (newVal / 50f) * 0.5f)
+                        3 -> adjust.copy(warmth = (newVal / 50f) * 0.5f)
+                        4 -> adjust.copy(vignette = (newVal / 100f).coerceIn(0f, 1f))
+                        else -> adjust
+                    }
+                    adjust = updated
+                    onAdjustChanged(updated)
+                },
+                valueRange = paramRange,
+                valueText = displayValue,
+                labelWidth = 78.dp,
+                valueWidth = 46.dp
+            )
+
+            // 5 Selectable Parameter Chips Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(
-                    onClick = { onCancel() },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = Color.White
-                    )
-                }
-
-                Text(
-                    text = "ADJUST",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-
-                IconButton(
-                    onClick = { onDone(adjust) },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Done",
-                        tint = PINK_RED_ACCENT
-                    )
+                params.forEach { (idx, name, icon) ->
+                    val isSelected = selectedParamIndex == idx
+                    Column(
+                        modifier = Modifier
+                            .width(70.dp)
+                            .height(66.dp)
+                            .clip(FlowCutShapes.Control)
+                            .background(if (isSelected) colors.bgAccent else colors.surface2)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) colors.accent else colors.border,
+                                shape = FlowCutShapes.Control
+                            )
+                            .clickable { selectedParamIndex = idx }
+                            .padding(vertical = 6.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = name,
+                            tint = if (isSelected) colors.accent else colors.textPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = name,
+                            color = if (isSelected) colors.accent else colors.textSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
-            Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(DARK_SURFACE_BORDER))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                // Parameter Name and Live Value
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = paramName,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Text(
-                        text = displayValue,
-                        color = PINK_RED_ACCENT,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // Custom Blue Gradient Slider
-                FlowCutSlider(
-                    value = currentPercent,
-                    onValueChange = { newVal ->
-                        val updated = when (selectedParamIndex) {
-                            0 -> adjust.copy(brightness = (newVal / 50f) * 0.5f)
-                            1 -> adjust.copy(contrast = (newVal / 50f) * 0.5f)
-                            2 -> adjust.copy(saturation = (newVal / 50f) * 0.5f)
-                            3 -> adjust.copy(warmth = (newVal / 50f) * 0.5f)
-                            4 -> adjust.copy(vignette = (newVal / 100f).coerceIn(0f, 1f))
-                            else -> adjust
-                        }
-                        adjust = updated
-                        onAdjustChanged(updated)
-                    },
-                    valueRange = paramRange,
-                    valueLabel = displayValue,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // 5 Selectable Parameter Chips Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    params.forEach { (idx, name, icon) ->
-                        val isSelected = selectedParamIndex == idx
-                        Column(
-                            modifier = Modifier
-                                .width(70.dp)
-                                .height(68.dp)
-                                .background(DARK_CARD_BG, FlowCutShapes.Control)
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER,
-                                    shape = FlowCutShapes.Control
-                                )
-                                .clickable {
-                                    selectedParamIndex = idx
-                                }
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = name,
-                                tint = if (isSelected) PINK_RED_ACCENT else Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = name,
-                                color = if (isSelected) PINK_RED_ACCENT else Color.White.copy(alpha = 0.75f),
-                                fontSize = 10.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // Bottom Buttons: Reset & Apply to All
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
+            EditorSheetBottomBar(
+                title = "Adjust",
+                onLeadingClick = { onCancel() },
+                onConfirm = { onDone(adjust) },
+                leadingExtra = {
+                    IconButton(
                         onClick = {
                             val resetAdjust = when (selectedParamIndex) {
                                 0 -> adjust.copy(brightness = 0f)
@@ -4824,55 +3874,24 @@ fun ClipAdjustSheet(
                             adjust = resetAdjust
                             onAdjustChanged(resetAdjust)
                         },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp),
-                        shape = FlowCutShapes.Control,
-                        border = BorderStroke(1.dp, DARK_SURFACE_BORDER),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = DARK_CARD_BG
-                        )
+                        modifier = Modifier.size(EditorBottomSheetTokens.ActionIconButtonSize)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Reset",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Reset",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-
-                    FlowCutGradientButton(
-                        onClick = {
-                            onApplyToAll(adjust)
-                        },
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .height(40.dp),
-                        shape = FlowCutShapes.Control
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Check,
-                            contentDescription = "Apply to All",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Apply to All Clips",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                },
+                trailingExtra = {
+                    EditorSheetToggleChip(
+                        label = "All",
+                        selected = false,
+                        onClick = { onApplyToAll(adjust) }
+                    )
                 }
-            }
+            )
         }
     }
 }

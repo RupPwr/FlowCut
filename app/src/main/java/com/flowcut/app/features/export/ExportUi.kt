@@ -34,6 +34,7 @@ import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.shared.TimeFormatters
 import com.flowcut.app.ui.EditorBottomSheet
+import com.flowcut.app.ui.EditorBottomSheetTokens
 import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutGradientButton
 import com.flowcut.app.ui.FlowCutGradientProgressBar
@@ -55,13 +56,17 @@ fun ExportSheetUi(
 
     EditorBottomSheet(
         size = EditorSheetSize.SMALL,
-        onDismiss = { if (!isExporting) onDismiss() }
+        onDismiss = { if (!isExporting) onDismiss() },
+        wrapContentHeight = true,
+        scrollContent = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 14.dp),
+                .fillMaxWidth()
+                .padding(
+                    horizontal = EditorBottomSheetTokens.HorizontalPadding,
+                    vertical = EditorBottomSheetTokens.TopPadding
+                ),
             verticalArrangement = Arrangement.Center
         ) {
             when (state) {

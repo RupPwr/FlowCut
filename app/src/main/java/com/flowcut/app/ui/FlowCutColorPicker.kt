@@ -214,6 +214,7 @@ fun FlowCutRgbColorControl(
     modifier: Modifier = Modifier,
     verticalSpacing: Dp = 12.dp
 ) {
+    val colors = FlowCutTheme.colors
     val focusManager = LocalFocusManager.current
     var isPaletteDialogOpen by remember { mutableStateOf(false) }
 
@@ -234,10 +235,10 @@ fun FlowCutRgbColorControl(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(38.dp),
+                .height(36.dp),
             shape = FlowCutShapes.Control,
-            color = DARK_CARD_BG,
-            border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
+            color = colors.surface2,
+            border = BorderStroke(0.75.dp, colors.border)
         ) {
             Row(
                 modifier = Modifier
@@ -257,7 +258,7 @@ fun FlowCutRgbColorControl(
                         .fillMaxSize()
                         .clip(RoundedCornerShape(5.dp))
                         .background(Color(opaqueColor))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
+                        .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
                         .clickable {
                             focusManager.clearFocus()
                             isPaletteDialogOpen = true
@@ -274,7 +275,7 @@ fun FlowCutRgbColorControl(
                 }
                 Text(
                     text = FlowCutColorMath.formatRgbLabel(opaqueColor),
-                    color = Color.White.copy(alpha = 0.78f),
+                    color = colors.textSecondary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -282,7 +283,7 @@ fun FlowCutRgbColorControl(
                 )
                 Text(
                     text = FlowCutColorMath.formatHexLabel(opaqueColor),
-                    color = PINK_RED_ACCENT,
+                    color = colors.accent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -343,6 +344,7 @@ private fun FlowCutRgbChannelSliderRow(
     trackEndColor: Color,
     onValueChange: (Int) -> Unit
 ) {
+    val colors = FlowCutTheme.colors
     val focusManager = LocalFocusManager.current
     var textValue by remember { mutableStateOf(value.toString()) }
     var isFocused by remember { mutableStateOf(false) }
@@ -358,23 +360,23 @@ private fun FlowCutRgbChannelSliderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(38.dp),
+            .height(32.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Channel Badge (R / G / B)
         Box(
             modifier = Modifier
-                .size(26.dp)
+                .size(24.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .background(badgeColor.copy(alpha = 0.18f))
-                .border(0.75.dp, badgeColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp)),
+                .background(badgeColor.copy(alpha = 0.16f))
+                .border(0.75.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(6.dp)),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = channelLabel,
                 color = badgeColor,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold
             )
         }
@@ -387,10 +389,10 @@ private fun FlowCutRgbChannelSliderRow(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .padding(horizontal = FlowCutSliderTokens.ThumbRadius)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
                     .background(Brush.horizontalGradient(listOf(trackStartColor, trackEndColor)))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
             )
             FlowCutSlider(
                 value = value.toFloat(),
@@ -409,13 +411,13 @@ private fun FlowCutRgbChannelSliderRow(
         // Editable 0..255 Numeric Value Box
         Surface(
             modifier = Modifier
-                .width(46.dp)
-                .height(30.dp),
-            shape = RoundedCornerShape(6.dp),
-            color = DARK_CARD_BG,
+                .width(44.dp)
+                .height(28.dp),
+            shape = FlowCutShapes.Control,
+            color = colors.surface2,
             border = BorderStroke(
-                width = if (isFocused) 1.5.dp else 0.75.dp,
-                color = if (isFocused) PINK_RED_ACCENT else DARK_SURFACE_BORDER
+                width = if (isFocused) 1.25.dp else 0.75.dp,
+                color = if (isFocused) colors.accent else colors.border
             )
         ) {
             Box(
@@ -439,12 +441,12 @@ private fun FlowCutRgbChannelSliderRow(
                     },
                     singleLine = true,
                     textStyle = TextStyle(
-                        color = Color.White,
+                        color = colors.textPrimary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center
                     ),
-                    cursorBrush = SolidColor(PINK_RED_ACCENT),
+                    cursorBrush = SolidColor(colors.accent),
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Done
@@ -489,7 +491,7 @@ fun FlowCutTopColorPaletteDialog(
 }
 
 /**
- * Bottom-anchored Color Palette Bottom Sheet matching FlowCut's dark studio theme and
+ * Bottom-anchored Color Palette Bottom Sheet matching FlowCut's Chroma-reference adaptive
  * [EditorBottomSheet] styling. Slides smoothly upward from the bottom edge on open and slides
  * downward on close without shifting the underlying Editor Preview or Timeline layout.
  */
@@ -618,71 +620,22 @@ fun FlowCutColorPaletteBottomSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(
+                                start = EditorBottomSheetTokens.HorizontalPadding,
+                                end = EditorBottomSheetTokens.HorizontalPadding,
+                                top = EditorBottomSheetTokens.TopPadding,
+                                bottom = EditorBottomSheetTokens.BottomPadding
+                            ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Header: Cancel (✕) | Color Palette | Done
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(36.dp)
-                        ) {
-                            IconButton(
-                                onClick = { closeSheet(commit = false) },
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .size(34.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Cancel",
-                                    tint = colors.textPrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            Text(
-                                text = "Color Palette",
-                                color = colors.textPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.align(Alignment.Center)
-                            )
-
-                            FlowCutGradientButton(
-                                onClick = { closeSheet(commit = true) },
-                                shape = FlowCutShapes.Control,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .height(30.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = "Done",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Done",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-
-                        // Live Selected Color Preview Card (Matches Text Bottom Sheet Color Design)
+                        // Live Selected Color Preview Card
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(38.dp),
+                                .height(36.dp),
                             shape = FlowCutShapes.Control,
-                            color = DARK_CARD_BG,
-                            border = BorderStroke(0.75.dp, DARK_SURFACE_BORDER)
+                            color = colors.surface2,
+                            border = BorderStroke(0.75.dp, colors.border)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -697,11 +650,11 @@ fun FlowCutColorPaletteBottomSheet(
                                         .fillMaxSize()
                                         .clip(RoundedCornerShape(5.dp))
                                         .background(Color(draftColorArgb))
-                                        .border(0.75.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
+                                        .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
                                 )
                                 Text(
                                     text = FlowCutColorMath.formatRgbLabel(draftColorArgb),
-                                    color = Color.White.copy(alpha = 0.82f),
+                                    color = colors.textSecondary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
@@ -709,7 +662,7 @@ fun FlowCutColorPaletteBottomSheet(
                                 )
                                 Text(
                                     text = FlowCutColorMath.formatHexLabel(draftColorArgb),
-                                    color = PINK_RED_ACCENT,
+                                    color = colors.accent,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -729,7 +682,7 @@ fun FlowCutColorPaletteBottomSheet(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(152.dp)
+                                .height(148.dp)
                         )
 
                         // Interactive Full-Spectrum Hue Slider Bar
@@ -747,7 +700,7 @@ fun FlowCutColorPaletteBottomSheet(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(24.dp)
+                                .height(22.dp)
                         )
 
                         // Quick-Pick Studio Swatches (2 balanced rows of 8)
@@ -771,9 +724,9 @@ fun FlowCutColorPaletteBottomSheet(
                                                 .border(
                                                     width = if (isSelected) 2.dp else 0.75.dp,
                                                     color = if (isSelected) {
-                                                        PINK_RED_ACCENT
+                                                        colors.accent
                                                     } else {
-                                                        Color.White.copy(alpha = 0.25f)
+                                                        colors.border
                                                     },
                                                     shape = FlowCutShapes.Control
                                                 )
@@ -802,6 +755,13 @@ fun FlowCutColorPaletteBottomSheet(
                                 }
                             }
                         }
+
+                        // Chroma-reference Bottom Action Bar (Cancel ✕ | Color Palette | Done ✓)
+                        EditorSheetBottomBar(
+                            title = "Color Palette",
+                            onLeadingClick = { closeSheet(commit = false) },
+                            onConfirm = { closeSheet(commit = true) }
+                        )
                     }
                 }
             }
