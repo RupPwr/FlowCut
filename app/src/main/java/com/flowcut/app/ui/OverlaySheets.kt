@@ -2990,6 +2990,7 @@ fun MosaicSheet(
     PresetGridBottomSheet(
         title = "Mosaic",
         columns = MosaicSheetUiSpec.GRID_COLUMNS,
+        wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
         onDismiss = handleCancel,
         onAddClick = handleConfirm,
         onDeleteClick = handleCancel,

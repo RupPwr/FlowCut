@@ -211,7 +211,7 @@ object MosaicSheetUiSpec {
     const val NO_MOSAIC_STYLE_ID = -1
     const val SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND = false
     val SHEET_SIZE = EditorSheetSize.LARGE
-    const val WRAP_CONTENT_HEIGHT = true
+    const val WRAP_CONTENT_HEIGHT = false
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
     val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
     val SHEET_TOP_PADDING = FilterSheetUiSpec.SHEET_TOP_PADDING
@@ -502,6 +502,7 @@ internal fun PresetGridBottomSheet(
     onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier,
     columns: Int = FilterSheetUiSpec.GRID_COLUMNS,
+    wrapContentHeight: Boolean = true,
     addEnabled: Boolean = true,
     deleteEnabled: Boolean = true,
     gridContent: LazyGridScope.() -> Unit
@@ -509,12 +510,13 @@ internal fun PresetGridBottomSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
-        wrapContentHeight = true,
+        wrapContentHeight = wrapContentHeight,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(if (wrapContentHeight) Modifier else Modifier.fillMaxSize())
                 .padding(
                     start = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -527,7 +529,7 @@ internal fun PresetGridBottomSheet(
                 columns = GridCells.Fixed(columns),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
+                    .weight(1f, fill = !wrapContentHeight),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
@@ -1504,6 +1506,7 @@ internal fun MosaicPinLayerSheet(
     PresetGridBottomSheet(
         title = "Mosaic",
         columns = MosaicSheetUiSpec.GRID_COLUMNS,
+        wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
         onDismiss = handleClose,
         onAddClick = handleAdd,
         onDeleteClick = handleDelete,

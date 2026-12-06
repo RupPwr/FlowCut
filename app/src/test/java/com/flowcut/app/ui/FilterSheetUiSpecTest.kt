@@ -54,7 +54,13 @@ class FilterSheetUiSpecTest {
         assertEquals(5, MosaicSheetUiSpec.GRID_COLUMNS)
         assertEquals(-1, MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID)
         assertEquals(EditorSheetSize.LARGE, MosaicSheetUiSpec.SHEET_SIZE)
-        assertTrue(MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertTrue(
+            EditorBottomSheetMath.isFixedHeight(
+                MosaicSheetUiSpec.SHEET_SIZE,
+                MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT
+            )
+        )
         assertFalse(MosaicSheetUiSpec.SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND)
         assertEquals(EditorBottomSheetTokens.GridSpacing, MosaicSheetUiSpec.GRID_SPACING)
         assertEquals(EditorBottomSheetTokens.CompactHorizontalPadding, MosaicSheetUiSpec.SHEET_HORIZONTAL_PADDING)
