@@ -2992,8 +2992,8 @@ fun MosaicSheet(
         columns = MosaicSheetUiSpec.GRID_COLUMNS,
         wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
         onDismiss = handleCancel,
-        onAddClick = handleConfirm,
-        onDeleteClick = handleCancel,
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleConfirm
     ) {
         items(

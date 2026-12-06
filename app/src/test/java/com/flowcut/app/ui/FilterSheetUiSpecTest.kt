@@ -62,6 +62,8 @@ class FilterSheetUiSpecTest {
             )
         )
         assertFalse(MosaicSheetUiSpec.SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND)
+        assertFalse(MosaicSheetUiSpec.SHOW_ADD_BUTTON)
+        assertFalse(MosaicSheetUiSpec.SHOW_DELETE_BUTTON)
         assertEquals(EditorBottomSheetTokens.GridSpacing, MosaicSheetUiSpec.GRID_SPACING)
         assertEquals(EditorBottomSheetTokens.CompactHorizontalPadding, MosaicSheetUiSpec.SHEET_HORIZONTAL_PADDING)
 

@@ -210,6 +210,8 @@ object MosaicSheetUiSpec {
     const val GRID_COLUMNS = 5
     const val NO_MOSAIC_STYLE_ID = -1
     const val SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND = false
+    const val SHOW_ADD_BUTTON = false
+    const val SHOW_DELETE_BUTTON = false
     val SHEET_SIZE = EditorSheetSize.LARGE
     const val WRAP_CONTENT_HEIGHT = false
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
@@ -420,10 +422,10 @@ private fun ToolSheetIconAction(
 internal fun ToolGridSheetActionBar(
     title: String,
     onCloseClick: () -> Unit,
-    onAddClick: () -> Unit,
-    onDeleteClick: () -> Unit,
     onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null,
     addEnabled: Boolean = true,
     deleteEnabled: Boolean = true
 ) {
@@ -444,13 +446,15 @@ internal fun ToolGridSheetActionBar(
                 tint = colors.textPrimary,
                 onClick = onCloseClick
             )
-            ToolSheetIconAction(
-                icon = Icons.Default.Add,
-                contentDescription = "Add $title",
-                tint = colors.accent,
-                enabled = addEnabled,
-                onClick = onAddClick
-            )
+            if (onAddClick != null) {
+                ToolSheetIconAction(
+                    icon = Icons.Default.Add,
+                    contentDescription = "Add $title",
+                    tint = colors.accent,
+                    enabled = addEnabled,
+                    onClick = onAddClick
+                )
+            }
         }
 
         Text(
@@ -470,13 +474,15 @@ internal fun ToolGridSheetActionBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.ACTION_ICON_GAP)
         ) {
-            ToolSheetIconAction(
-                icon = Icons.Default.Delete,
-                contentDescription = "Delete $title",
-                tint = colors.danger,
-                enabled = deleteEnabled,
-                onClick = onDeleteClick
-            )
+            if (onDeleteClick != null) {
+                ToolSheetIconAction(
+                    icon = Icons.Default.Delete,
+                    contentDescription = "Delete $title",
+                    tint = colors.danger,
+                    enabled = deleteEnabled,
+                    onClick = onDeleteClick
+                )
+            }
             ToolSheetIconAction(
                 icon = Icons.Default.Check,
                 contentDescription = "Apply",
@@ -489,18 +495,16 @@ internal fun ToolGridSheetActionBar(
 }
 
 /**
- * Shared 4-column square-grid Main Bottom Sheet scaffold for Filter, Effect, and Mosaic tools.
- * Opens adaptively up to the Control Bar ceiling so smaller grids (like Mosaic) leave zero empty space
- * while larger grids scroll smoothly right beneath the Control Bar.
+ * Shared square-grid Main Bottom Sheet scaffold for Filter, Effect, and Mosaic tools.
  */
 @Composable
 internal fun PresetGridBottomSheet(
     title: String,
     onDismiss: () -> Unit,
-    onAddClick: () -> Unit,
-    onDeleteClick: () -> Unit,
     onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddClick: (() -> Unit)? = null,
+    onDeleteClick: (() -> Unit)? = null,
     columns: Int = FilterSheetUiSpec.GRID_COLUMNS,
     wrapContentHeight: Boolean = true,
     addEnabled: Boolean = true,
@@ -1357,7 +1361,6 @@ internal fun MosaicPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
-    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedStyle by remember {
         mutableIntStateOf(MosaicSheetUiSpec.sanitizeStyleId(initialStyle, fallback = 0))
     }
@@ -1385,7 +1388,6 @@ internal fun MosaicPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -1432,64 +1434,6 @@ internal fun MosaicPinLayerSheet(
         onDismiss()
     }
 
-    val handleAdd = {
-        val vm = resolvedViewModel
-        if (vm != null && !isCommitted) {
-            val currentId = activeId
-            if (currentId != null) {
-                if (vm.uiState.value.selectedOverlayId != currentId) {
-                    vm.selectOverlay(currentId)
-                }
-                vm.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
-            }
-            vm.beginOverlayEditSession()
-            val styleForNew = if (MosaicSheetUiSpec.isNoMosaic(selectedStyle)) 0 else selectedStyle
-            val created = vm.addMosaicLayer(
-                style = styleForNew,
-                intensity = preservedIntensity,
-                feather = preservedFeather,
-                startUs = playheadUs,
-                durationUs = 3_000_000L,
-                recordUndo = false
-            )
-            if (created != null) {
-                activeId = created.id
-                selectedStyle = created.mosaicStyle
-                isCurrentItemNew = true
-            } else {
-                vm.cancelOverlayEditSession()
-                isCurrentItemNew = false
-                vm.beginOverlayEditSession()
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-    }
-
-    val handleDelete = {
-        if (!isCommitted) {
-            val vm = resolvedViewModel
-            val id = activeId
-            isCommitted = true
-            if (vm != null) {
-                if (isCurrentItemNew) {
-                    vm.cancelOverlayEditSession()
-                } else if (id != null) {
-                    vm.cancelOverlayEditSession()
-                    if (vm.uiState.value.selectedOverlayId != id) {
-                        vm.selectOverlay(id)
-                    }
-                    vm.deleteSelectedOverlay()
-                } else {
-                    vm.cancelOverlayEditSession()
-                }
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-        onDismiss()
-    }
-
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -1508,9 +1452,8 @@ internal fun MosaicPinLayerSheet(
         columns = MosaicSheetUiSpec.GRID_COLUMNS,
         wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
         onDismiss = handleClose,
-        onAddClick = handleAdd,
-        onDeleteClick = handleDelete,
-        deleteEnabled = activeId != null,
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
     ) {
