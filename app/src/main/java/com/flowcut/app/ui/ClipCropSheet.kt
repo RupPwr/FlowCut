@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,9 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -68,6 +66,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.geometry.Size
@@ -708,11 +707,31 @@ object ClipCropMath {
 }
 
 /**
+ * Pure UI specification for Crop Bottom Sheets ([ClipCropSheet], [PipCropSheet]).
+ * Mirrors [RatioSheetUiSpec] so Crop and Ratio Bottom Sheets share an identical 5-column square
+ * grid, padding, spacing, wrap-content height, and clean selective-highlight styling, while
+ * including a dedicated Custom Crop option for manual free-form crop adjustment.
+ */
+object CropSheetUiSpec {
+    const val GRID_COLUMNS = RatioSheetUiSpec.GRID_COLUMNS
+    const val INCLUDES_CUSTOM_CROP_OPTION = true
+    const val WRAP_CONTENT_HEIGHT = RatioSheetUiSpec.WRAP_CONTENT_HEIGHT
+    const val SHOW_UNSELECTED_ITEM_BACKGROUND = RatioSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND
+    const val SHOW_ANGLE_NUDGE_BACKGROUND = false
+    val GRID_SPACING = RatioSheetUiSpec.GRID_SPACING
+    val SHEET_HORIZONTAL_PADDING = RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING
+    val SHEET_TOP_PADDING = RatioSheetUiSpec.SHEET_TOP_PADDING
+    val SHEET_BOTTOM_PADDING = RatioSheetUiSpec.SHEET_BOTTOM_PADDING
+    val SECTION_SPACING = RatioSheetUiSpec.SECTION_SPACING
+}
+
+/**
  * Dedicated Main Clip Crop & Rotation BottomSheet.
  *
  * - Opens for a specific selected clip and adjusts ONLY that clip's crop area & rotation
  *   without altering the original video's source dimensions or project canvas aspect ratio.
- * - Provides all 13 supported [AspectRatioMode] crop formats with proportional frame icons.
+ * - Matches [AspectRatioSheet] design: arranges Original, Custom Crop (manual free box on preview),
+ *   and all supported [AspectRatioMode] crop formats in a clean 5-column square grid.
  * - Includes an immediate-response, silky-smooth horizontal [RotationRuler] (-180°..+180°).
  * - Supports Cancel (full live rollback) and Done (atomic commit).
  */
@@ -806,45 +825,50 @@ fun ClipCropSheet(
         }
     }
 
-    val ratioListState = rememberLazyListState()
-    LaunchedEffect(clipIndex) {
-        if (!isCustomCrop && selectedRatio != AspectRatioMode.ORIGINAL) {
-            val idx = otherRatios.indexOf(selectedRatio)
-            if (idx >= 0) {
-                // +2 accounts for Original (0) and Custom (1)
-                ratioListState.scrollToItem((idx + 1).coerceAtLeast(0))
-            }
+    // Unified 5-column grid entries: Original, Custom Crop (null), and all remaining ratio presets
+    val gridItems = remember(otherRatios) {
+        buildList<AspectRatioMode?> {
+            add(AspectRatioMode.ORIGINAL)
+            add(null) // Dedicated Custom Crop option (interactive directly on Preview Screen)
+            addAll(otherRatios)
         }
     }
+    val gridRows = remember(gridItems) { gridItems.chunked(CropSheetUiSpec.GRID_COLUMNS) }
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
-        allowBackgroundInteraction = isCustomCrop,
+        wrapContentHeight = CropSheetUiSpec.WRAP_CONTENT_HEIGHT,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
+                    start = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    end = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    top = CropSheetUiSpec.SHEET_TOP_PADDING,
+                    bottom = CropSheetUiSpec.SHEET_BOTTOM_PADDING
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.SECTION_SPACING)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+                verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.SECTION_SPACING)
             ) {
-                // Section 1: Per-Clip Crop Options (Original + On-Preview Custom + All Preset Ratios)
-                Column(modifier = Modifier.fillMaxWidth()) {
+                // Section 1: Crop Format Readout + 5-Column Square Grid (matching Ratio Bottom Sheet)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.GRID_SPACING)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                            .padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -887,85 +911,64 @@ fun ClipCropSheet(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    LazyRow(
-                        state = ratioListState,
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = EditorBottomSheetTokens.HorizontalPadding),
-                        horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-                    ) {
-                        // 1. Original
-                        item(key = AspectRatioMode.ORIGINAL.name) {
-                            val isSelected = !isCustomCrop && selectedRatio == AspectRatioMode.ORIGINAL
-                            CropAspectRatioCard(
-                                mode = AspectRatioMode.ORIGINAL,
-                                isSelected = isSelected,
-                                onClick = {
-                                    if (isCustomCrop || selectedRatio != AspectRatioMode.ORIGINAL) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        isCustomCrop = false
-                                        selectedRatio = AspectRatioMode.ORIGINAL
-                                        latestOnLiveChange(
-                                            AspectRatioMode.ORIGINAL,
-                                            rotationAngleState.floatValue,
-                                            false,
-                                            ClipCropMath.CustomCropRect.FULL
-                                        )
-                                    }
+                    gridRows.forEach { rowEntries ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(CropSheetUiSpec.GRID_SPACING)
+                        ) {
+                            rowEntries.forEach { entry ->
+                                if (entry == null) {
+                                    CustomCropSquareTile(
+                                        isSelected = isCustomCrop,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            if (!isCustomCrop) {
+                                                val seedRect = if (selectedRatio != AspectRatioMode.ORIGINAL) {
+                                                    ClipCropMath.initialCustomCropRectForMode(
+                                                        clipDisplayWidth,
+                                                        clipDisplayHeight,
+                                                        selectedRatio
+                                                    )
+                                                } else {
+                                                    customCropRect
+                                                }
+                                                isCustomCrop = true
+                                                customCropRect = seedRect
+                                                latestOnLiveChange(
+                                                    AspectRatioMode.ORIGINAL,
+                                                    rotationAngleState.floatValue,
+                                                    true,
+                                                    seedRect
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                } else {
+                                    val isSelected = !isCustomCrop && selectedRatio == entry
+                                    AspectRatioSquareTile(
+                                        mode = entry,
+                                        isSelected = isSelected,
+                                        onClick = {
+                                            if (isCustomCrop || selectedRatio != entry) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                isCustomCrop = false
+                                                selectedRatio = entry
+                                                latestOnLiveChange(
+                                                    entry,
+                                                    rotationAngleState.floatValue,
+                                                    false,
+                                                    ClipCropMath.CustomCropRect.FULL
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
-                            )
-                        }
-
-                        // 2. Dedicated Custom Crop (interactive directly on Preview Screen)
-                        item(key = "CUSTOM_CROP_BOX") {
-                            CustomCropOptionCard(
-                                isSelected = isCustomCrop,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (!isCustomCrop) {
-                                        val seedRect = if (selectedRatio != AspectRatioMode.ORIGINAL) {
-                                            ClipCropMath.initialCustomCropRectForMode(
-                                                clipDisplayWidth,
-                                                clipDisplayHeight,
-                                                selectedRatio
-                                            )
-                                        } else {
-                                            customCropRect
-                                        }
-                                        isCustomCrop = true
-                                        customCropRect = seedRect
-                                        latestOnLiveChange(
-                                            AspectRatioMode.ORIGINAL,
-                                            rotationAngleState.floatValue,
-                                            true,
-                                            seedRect
-                                        )
-                                    }
-                                }
-                            )
-                        }
-
-                        // 3. All remaining aspect ratio presets
-                        items(otherRatios, key = { it.name }) { mode ->
-                            val isSelected = !isCustomCrop && selectedRatio == mode
-                            CropAspectRatioCard(
-                                mode = mode,
-                                isSelected = isSelected,
-                                onClick = {
-                                    if (isCustomCrop || selectedRatio != mode) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        isCustomCrop = false
-                                        selectedRatio = mode
-                                        latestOnLiveChange(
-                                            mode,
-                                            rotationAngleState.floatValue,
-                                            false,
-                                            ClipCropMath.CustomCropRect.FULL
-                                        )
-                                    }
-                                }
-                            )
+                            }
+                            repeat(CropSheetUiSpec.GRID_COLUMNS - rowEntries.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -980,7 +983,7 @@ fun ClipCropSheet(
                 // Section 2: Precision Rotation Ruler (always available alongside on-preview Custom Crop)
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     RotationControlRow(
                         angleState = rotationAngleState,
@@ -1009,97 +1012,103 @@ fun ClipCropSheet(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(58.dp)
-                            .padding(horizontal = 12.dp)
+                            .height(54.dp)
+                            .padding(horizontal = 2.dp)
                     )
                 }
             }
 
             EditorSheetBottomBar(
                 title = "Crop",
+                badgeText = if (isCustomCrop) "Custom" else selectedRatio.label,
                 onLeadingClick = handleCancel,
-                onConfirm = handleDone,
-                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+                onConfirm = handleDone
             )
         }
     }
 }
 
+/**
+ * Shared 1:1 square tile for Custom Crop matching [AspectRatioSquareTile] geometry and
+ * selective-highlighting (no background box when unselected, crisp accent box when selected).
+ */
 @Composable
-private fun CustomCropOptionCard(
+internal fun CustomCropSquareTile(
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val colors = FlowCutTheme.colors
-    val cardShape = FlowCutShapes.Control
-    val iconColor = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.80f)
+    val iconColor = if (isSelected) colors.accent else colors.textSecondary
 
-    Column(
-        modifier = Modifier
-            .width(74.dp)
-            .height(80.dp)
-            .clip(cardShape)
-            .background(if (isSelected) colors.bgAccent else colors.surface2)
-            .border(
-                width = if (isSelected) 1.75.dp else 1.dp,
-                color = if (isSelected) colors.accent else colors.border,
-                shape = cardShape
-            )
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 7.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick,
+        modifier = modifier
     ) {
-        Box(
-            modifier = Modifier.size(24.dp),
-            contentAlignment = Alignment.Center
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            Canvas(modifier = Modifier.size(20.dp)) {
-                val stroke = 2.dp.toPx()
-                val arm = 6.dp.toPx()
-                val pad = 1.5.dp.toPx()
-                val l = pad
-                val t = pad
-                val r = size.width - pad
-                val b = size.height - pad
+            Box(
+                modifier = Modifier.size(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(16.dp)) {
+                    val stroke = 1.6.dp.toPx()
+                    val arm = 5.dp.toPx()
+                    val pad = 1.dp.toPx()
+                    val l = pad
+                    val t = pad
+                    val r = size.width - pad
+                    val b = size.height - pad
 
-                if (isSelected) {
-                    drawRect(
-                        color = iconColor.copy(alpha = 0.22f),
-                        topLeft = Offset(l, t),
-                        size = Size(r - l, b - t)
-                    )
+                    if (isSelected) {
+                        drawRect(
+                            color = iconColor.copy(alpha = 0.2f),
+                            topLeft = Offset(l, t),
+                            size = Size(r - l, b - t)
+                        )
+                    }
+
+                    // 4 corner crop brackets
+                    drawLine(iconColor, Offset(l, t), Offset(l + arm, t), stroke, cap = StrokeCap.Round)
+                    drawLine(iconColor, Offset(l, t), Offset(l, t + arm), stroke, cap = StrokeCap.Round)
+
+                    drawLine(iconColor, Offset(r - arm, t), Offset(r, t), stroke, cap = StrokeCap.Round)
+                    drawLine(iconColor, Offset(r, t), Offset(r, t + arm), stroke, cap = StrokeCap.Round)
+
+                    drawLine(iconColor, Offset(l, b - arm), Offset(l, b), stroke, cap = StrokeCap.Round)
+                    drawLine(iconColor, Offset(l, b), Offset(l + arm, b), stroke, cap = StrokeCap.Round)
+
+                    drawLine(iconColor, Offset(r - arm, b), Offset(r, b), stroke, cap = StrokeCap.Round)
+                    drawLine(iconColor, Offset(r, b - arm), Offset(r, b), stroke, cap = StrokeCap.Round)
                 }
-
-                // 4 corner crop brackets
-                drawLine(iconColor, Offset(l, t), Offset(l + arm, t), stroke, cap = StrokeCap.Round)
-                drawLine(iconColor, Offset(l, t), Offset(l, t + arm), stroke, cap = StrokeCap.Round)
-
-                drawLine(iconColor, Offset(r - arm, t), Offset(r, t), stroke, cap = StrokeCap.Round)
-                drawLine(iconColor, Offset(r, t), Offset(r, t + arm), stroke, cap = StrokeCap.Round)
-
-                drawLine(iconColor, Offset(l, b - arm), Offset(l, b), stroke, cap = StrokeCap.Round)
-                drawLine(iconColor, Offset(l, b), Offset(l + arm, b), stroke, cap = StrokeCap.Round)
-
-                drawLine(iconColor, Offset(r - arm, b), Offset(r, b), stroke, cap = StrokeCap.Round)
-                drawLine(iconColor, Offset(r, b - arm), Offset(r, b), stroke, cap = StrokeCap.Round)
             }
-        }
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = "Custom",
                 color = if (isSelected) colors.accent else colors.textPrimary,
-                fontSize = 12.sp,
+                fontSize = 10.5.sp,
+                lineHeight = 12.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
             )
-            Spacer(modifier = Modifier.height(1.dp))
             Text(
-                text = "Free Box",
-                color = if (isSelected) colors.textPrimary.copy(alpha = 0.85f) else colors.textMuted,
-                fontSize = 9.sp,
-                maxLines = 1
+                text = "Free",
+                color = if (isSelected) colors.textPrimary.copy(alpha = 0.85f) else colors.textSecondary,
+                fontSize = 8.sp,
+                lineHeight = 9.5.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
             )
         }
     }
@@ -1434,7 +1443,7 @@ private fun RotationControlRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1487,73 +1496,6 @@ private fun RotationControlRow(
 }
 
 @Composable
-private fun CropAspectRatioCard(
-    mode: AspectRatioMode,
-    isSelected: Boolean,
-    onClick: () -> Unit
-) {
-    val colors = FlowCutTheme.colors
-    val cardShape = FlowCutShapes.Control
-
-    Column(
-        modifier = Modifier
-            .width(74.dp)
-            .height(80.dp)
-            .clip(cardShape)
-            .background(if (isSelected) colors.bgAccent else colors.surface2)
-            .border(
-                width = if (isSelected) 1.75.dp else 1.dp,
-                color = if (isSelected) colors.accent else colors.border,
-                shape = cardShape
-            )
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 7.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Box(
-            modifier = Modifier.size(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val frameAspect = ClipCropMath.frameAspectForIcon(mode)
-            val maxDim = 20.dp
-            val (mW, mH) = if (frameAspect >= 1f) {
-                maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
-            } else {
-                (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
-            }
-            Box(
-                modifier = Modifier
-                    .size(mW, mH)
-                    .border(
-                        width = 1.5.dp,
-                        color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(2.dp)
-                    )
-                    .background(if (isSelected) colors.accent.copy(alpha = 0.22f) else Color.Transparent)
-            )
-        }
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = mode.label,
-                color = if (isSelected) colors.accent else colors.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-            Spacer(modifier = Modifier.height(1.dp))
-            Text(
-                text = ClipCropMath.subtitleForAspectRatio(mode),
-                color = if (isSelected) colors.textPrimary.copy(alpha = 0.85f) else colors.textMuted,
-                fontSize = 9.sp,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
 private fun AngleNudgeButton(
     label: String,
     enabled: Boolean,
@@ -1566,8 +1508,6 @@ private fun AngleNudgeButton(
             .height(28.dp)
             .widthIn(min = 38.dp)
             .clip(shape)
-            .background(colors.surface2)
-            .border(0.75.dp, colors.border, shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp),
         contentAlignment = Alignment.Center

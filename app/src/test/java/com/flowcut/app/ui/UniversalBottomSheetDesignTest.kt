@@ -156,4 +156,115 @@ class UniversalBottomSheetDesignTest {
         assertEquals(264f, withIme, 0.5f)
         assertTrue(withIme < 640f - 28f - 340f)
     }
+
+    @Test
+    fun selectiveHighlightingAndTextAdjustSheetSpecKeepInactiveControlsClean() {
+        // App-wide bottom sheet selective highlighting policy
+        assertFalse(EditorBottomSheetTokens.DrawUnselectedControlBox)
+        assertFalse(EditorBottomSheetTokens.DrawUnselectedTileBox)
+        assertFalse(EditorBottomSheetMath.shouldShowControlBackground(isSelected = false))
+        assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = true))
+        assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = false, hasExplicitSurface = true))
+
+        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, no wasted vertical void, preserved dimensions
+        assertTrue(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_ALIGNMENT_BOX)
+        assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_FORMAT_BOX)
+        assertEquals(46.dp, TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
+        assertEquals(8.dp, TextAdjustSheetUiSpec.HORIZONTAL_GAP)
+    }
+
+    @Test
+    fun textToolbarFontIconsAndColorSheetUiSpecsAreConsistent() {
+        // 1. Font section uses 5-column square grid consistent with Filter/Effect/Mosaic/Animation sheets
+        assertEquals(5, TextFontSheetUiSpec.GRID_COLUMNS)
+        assertTrue(TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertEquals(FilterSheetUiSpec.GRID_SPACING, TextFontSheetUiSpec.GRID_SPACING)
+        assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, TextFontSheetUiSpec.SHEET_TOP_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, TextFontSheetUiSpec.SHEET_BOTTOM_PADDING)
+        assertEquals(FilterSheetUiSpec.SECTION_SPACING, TextFontSheetUiSpec.SECTION_SPACING)
+
+        // 2. Text Toolbar Add Text, Edit, and Delete icons share uniform white styling
+        assertTrue(ToolbarOrderingSpec.TEXT_TOOLBAR_UNIFORM_WHITE_ICONS)
+        assertTrue(ToolbarOrderingSpec.TEXT_OPTIONS.containsAll(listOf("Add Text", "Edit", "Delete")))
+
+        // 3. Color Bottom Sheet eliminates unnecessary background boxes while preserving dimensions
+        assertFalse(FlowCutColorControlUiSpec.SHOW_PREVIEW_OUTER_CARD)
+        assertFalse(FlowCutColorControlUiSpec.SHOW_CHANNEL_LABEL_BOX)
+        assertFalse(FlowCutColorControlUiSpec.SHOW_UNFOCUSED_VALUE_BOX)
+        assertEquals(32.dp, FlowCutColorControlUiSpec.PREVIEW_ROW_HEIGHT)
+        assertEquals(32.dp, FlowCutColorControlUiSpec.CHANNEL_ROW_HEIGHT)
+        assertEquals(24.dp, FlowCutColorControlUiSpec.CHANNEL_LABEL_WIDTH)
+        assertEquals(44.dp, FlowCutColorControlUiSpec.VALUE_FIELD_WIDTH)
+        assertEquals(28.dp, FlowCutColorControlUiSpec.VALUE_FIELD_HEIGHT)
+    }
+
+    @Test
+    fun stickerPickerAdaptiveKeyboardLayoutAndConsistentSubTools() {
+        // 1. Adaptive keyboard emoji layout (NOT restricted to fixed columns) with zero unnecessary boxes
+        assertTrue(StickerPickerUiSpec.USE_ADAPTIVE_KEYBOARD_LAYOUT)
+        assertFalse(StickerPickerUiSpec.SHOW_UNSELECTED_STICKER_BACKGROUND)
+        assertFalse(StickerPickerUiSpec.SHOW_CUSTOM_ACTION_BACKGROUND)
+
+        val cols320 = StickerPickerUiSpec.computeAdaptiveColumns(320f)
+        val cols360 = StickerPickerUiSpec.computeAdaptiveColumns(360f)
+        val cols412 = StickerPickerUiSpec.computeAdaptiveColumns(412f)
+        val cols600 = StickerPickerUiSpec.computeAdaptiveColumns(600f)
+        assertTrue("320dp phone should naturally fit >= 6 keyboard emoji columns", cols320 >= 6)
+        assertTrue("360dp phone should naturally fit >= 7 keyboard emoji columns", cols360 >= 7)
+        assertTrue("412dp phone should naturally fit >= 8 keyboard emoji columns", cols412 >= 8)
+        assertTrue("Wider screens should scale columns naturally", cols600 > cols412)
+
+        // 2. Sticker Toolbar Add and Delete icons use uniform white styling
+        assertTrue(ToolbarOrderingSpec.STICKER_TOOLBAR_UNIFORM_WHITE_ICONS)
+        assertTrue(ToolbarOrderingSpec.STICKER_OPTIONS.containsAll(listOf("Add", "Animation", "Adjust", "Delete")))
+
+        // 3. Sticker Adjust sub-tool aligns identically with Text Adjust (wrap-content height & control spacing)
+        assertEquals(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT, OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertEquals(EditorBottomSheetTokens.ControlSpacing, OverlayAdjustSheetUiSpec.CONTROL_SPACING)
+    }
+
+    @Test
+    fun pipRatioCropMaskAndAdjustSheetContractsAreConsistent() {
+        // 1. PIP Toolbar Add and Delete icons match uniform white toolbar icon styling
+        assertTrue(ToolbarOrderingSpec.PIP_TOOLBAR_UNIFORM_WHITE_ICONS)
+        assertTrue(
+            ToolbarOrderingSpec.PIP_OPTIONS.containsAll(
+                listOf("Add", "Delete", "Crop", "Animation", "Adjust", "Mask")
+            )
+        )
+
+        // 2. Ratio Bottom Sheet uses 5-column square grid with clean backgrounds and zero dead space
+        assertEquals(5, RatioSheetUiSpec.GRID_COLUMNS)
+        assertTrue(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(RatioSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
+        assertEquals(FilterSheetUiSpec.GRID_SPACING, RatioSheetUiSpec.GRID_SPACING)
+        assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, RatioSheetUiSpec.SHEET_TOP_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, RatioSheetUiSpec.SHEET_BOTTOM_PADDING)
+        assertEquals(FilterSheetUiSpec.SECTION_SPACING, RatioSheetUiSpec.SECTION_SPACING)
+
+        // 3. Crop Bottom Sheet matches Ratio Bottom Sheet layout & design and includes Custom Crop
+        assertEquals(RatioSheetUiSpec.GRID_COLUMNS, CropSheetUiSpec.GRID_COLUMNS)
+        assertTrue(CropSheetUiSpec.INCLUDES_CUSTOM_CROP_OPTION)
+        assertEquals(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT, CropSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(CropSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
+        assertFalse(CropSheetUiSpec.SHOW_ANGLE_NUDGE_BACKGROUND)
+        assertEquals(RatioSheetUiSpec.GRID_SPACING, CropSheetUiSpec.GRID_SPACING)
+        assertEquals(RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING, CropSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+        assertEquals(RatioSheetUiSpec.SECTION_SPACING, CropSheetUiSpec.SECTION_SPACING)
+
+        // 4. Mask, Animation, and Adjust Bottom Sheets share consistent clean layout & zero wasted space
+        assertEquals(5, MaskSheetUiSpec.GRID_COLUMNS)
+        assertTrue(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(MaskSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
+        assertEquals(FilterSheetUiSpec.GRID_SPACING, MaskSheetUiSpec.GRID_SPACING)
+        assertEquals(FilterSheetUiSpec.SECTION_SPACING, MaskSheetUiSpec.SECTION_SPACING)
+
+        assertEquals(5, LayerAnimationSheetUiSpec.GRID_COLUMNS)
+        assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
+        assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
+        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+    }
 }

@@ -117,10 +117,8 @@ internal fun CoverSelectionSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(FlowCutShapes.Control)
-                    .background(colors.surface2, FlowCutShapes.Control)
-                    .border(0.75.dp, colors.border, FlowCutShapes.Control)
                     .clickable { onSelectCurrentFrame() }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -150,10 +148,8 @@ internal fun CoverSelectionSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(FlowCutShapes.Control)
-                    .background(colors.surface2, FlowCutShapes.Control)
-                    .border(0.75.dp, colors.border, FlowCutShapes.Control)
                     .clickable { onChooseGallery() }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -296,13 +292,25 @@ internal fun AudioSoundsSheet(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 beats.forEach { beat ->
+                    val isPlaying = previewingId == beat.id
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(FlowCutShapes.Control)
-                            .background(colors.surface2)
-                            .border(0.75.dp, colors.border, FlowCutShapes.Control)
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .then(
+                                if (isPlaying) {
+                                    Modifier
+                                        .background(colors.bgAccent)
+                                        .border(
+                                            EditorBottomSheetTokens.SelectionBorderWidth,
+                                            colors.accent,
+                                            FlowCutShapes.Control
+                                        )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -311,7 +319,6 @@ internal fun AudioSoundsSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            val isPlaying = previewingId == beat.id
                             IconButton(
                                 modifier = Modifier.size(34.dp),
                                 onClick = {

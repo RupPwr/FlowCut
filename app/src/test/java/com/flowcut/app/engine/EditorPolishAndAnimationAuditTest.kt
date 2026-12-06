@@ -13,7 +13,9 @@ import com.flowcut.app.storage.decodeFullDraft
 import com.flowcut.app.storage.projectJson
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
+import com.flowcut.app.ui.FilterSheetUiSpec
 import com.flowcut.app.ui.LayerAnimationSessionState
+import com.flowcut.app.ui.LayerAnimationSheetUiSpec
 import com.flowcut.app.ui.LayerAnimationTargetType
 import com.flowcut.app.ui.ToolbarOrderingSpec
 import com.flowcut.app.ui.animationPresetsForTarget
@@ -553,5 +555,27 @@ class EditorPolishAndAnimationAuditTest {
         assertEquals(0, session.inType)
         assertEquals(0, session.outType)
         assertEquals(0, session.loopType)
+    }
+
+    @Test
+    fun animationSheetUiSpecEnforcesFiveColumnCleanConsistentLayout() {
+        assertEquals(5, LayerAnimationSheetUiSpec.GRID_COLUMNS)
+        assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
+        assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
+
+        // Spacing & padding match the unified Filter/Effect/Mosaic 5-column bottom sheet contract
+        assertEquals(FilterSheetUiSpec.GRID_SPACING, LayerAnimationSheetUiSpec.GRID_SPACING)
+        assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, LayerAnimationSheetUiSpec.SHEET_TOP_PADDING)
+        assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING)
+        assertEquals(FilterSheetUiSpec.SECTION_SPACING, LayerAnimationSheetUiSpec.SECTION_SPACING)
+
+        // Verify compact row counts under 5-column layout (zero wasted trailing rows)
+        fun rowCount(count: Int): Int = (count + LayerAnimationSheetUiSpec.GRID_COLUMNS - 1) / LayerAnimationSheetUiSpec.GRID_COLUMNS
+        assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_IN.size))
+        assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_OUT.size))
+        assertEquals(2, rowCount(LayerAnimationPresets.VISUAL_LOOP.size))
+        assertEquals(1, rowCount(LayerAnimationPresets.FILTER_IN.size))
+        assertEquals(1, rowCount(LayerAnimationPresets.AUDIO_IN.size))
     }
 }

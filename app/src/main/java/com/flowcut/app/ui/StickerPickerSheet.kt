@@ -4,12 +4,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,8 +24,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
@@ -43,14 +41,10 @@ import androidx.compose.material.icons.rounded.EmojiSymbols
 import androidx.compose.material.icons.rounded.EmojiTransportation
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,6 +72,42 @@ import kotlinx.coroutines.withContext
 
 private val customStickerThumbCache = LruCache<String, ImageBitmap>(24)
 
+/**
+ * Pure UI specification for [StickerPickerSheet].
+ * Uses a natural adaptive Android keyboard emoji layout (never restricted to fixed columns)
+ * with zero unnecessary background boxes behind unselected stickers or action items.
+ */
+object StickerPickerUiSpec {
+    const val USE_ADAPTIVE_KEYBOARD_LAYOUT = true
+    const val SHOW_UNSELECTED_STICKER_BACKGROUND = false
+    const val SHOW_CUSTOM_ACTION_BACKGROUND = false
+
+    val EMOJI_CELL_MIN_SIZE = 46.dp
+    val CUSTOM_CELL_MIN_SIZE = 62.dp
+    val EMOJI_HORIZONTAL_SPACING = 2.dp
+    val EMOJI_VERTICAL_SPACING = 4.dp
+    val CUSTOM_GRID_SPACING = 6.dp
+    val CATEGORY_TAB_SPACING = 4.dp
+    val SHEET_HORIZONTAL_PADDING = 10.dp
+    val SHEET_TOP_PADDING = 8.dp
+    val SHEET_BOTTOM_PADDING = 4.dp
+    val SECTION_SPACING = 6.dp
+
+    /**
+     * Computes how many adaptive sticker columns fit naturally in [availableWidthDp]
+     * without locking to a fixed column count.
+     */
+    fun computeAdaptiveColumns(
+        availableWidthDp: Float,
+        minCellSizeDp: Float = EMOJI_CELL_MIN_SIZE.value,
+        spacingDp: Float = EMOJI_HORIZONTAL_SPACING.value
+    ): Int {
+        val usable = availableWidthDp - (SHEET_HORIZONTAL_PADDING.value * 2f)
+        if (usable <= 0f || minCellSizeDp <= 0f) return 1
+        return ((usable + spacingDp) / (minCellSizeDp + spacingDp)).toInt().coerceAtLeast(1)
+    }
+}
+
 internal fun stickerCategoryIcon(category: StickerCategory): androidx.compose.ui.graphics.vector.ImageVector {
     return when (category) {
         StickerCategory.CUSTOM -> Icons.Rounded.Star
@@ -95,13 +125,10 @@ internal fun stickerCategoryIcon(category: StickerCategory): androidx.compose.ui
 }
 
 /**
- * Full Control-Bar-extended Sticker Tool BottomSheet starting right below the Video Preview.
- *
- * Features:
- * 1. Icon-based top category strip across Custom, Recent, and all 9 standard Unicode categories.
- * 2. Single-tap instant temporary live preview in the video Preview viewport.
- * 3. Permanent Timeline/Project commit ONLY on tapping Done; full rollback on Cancel/Dismiss.
- * 4. Custom Stickers tab supporting user-added keyboard emojis and gallery-imported PNG/JPG/WebP stickers.
+ * Clean Sticker Picker Bottom Sheet arranged like a native Android Keyboard Emoji picker:
+ * 1. Compact icon-only category strip across Custom, Recent, and all 9 standard Unicode categories.
+ * 2. Natural adaptive width-filling emoji layout with zero unnecessary background boxes.
+ * 3. Single-tap instant live preview; permanent commit ONLY on tapping Done, rollback on Cancel.
  */
 @Composable
 fun StickerPickerSheet(
@@ -204,25 +231,26 @@ fun StickerPickerSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
+        allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
+                    start = StickerPickerUiSpec.SHEET_HORIZONTAL_PADDING,
+                    end = StickerPickerUiSpec.SHEET_HORIZONTAL_PADDING,
+                    top = StickerPickerUiSpec.SHEET_TOP_PADDING,
+                    bottom = StickerPickerUiSpec.SHEET_BOTTOM_PADDING
                 ),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.SECTION_SPACING)
         ) {
             // 1. Scrollable Icon-Only Category Strip (Custom | Recent | 9 Standard Emoji Categories)
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(EditorBottomSheetTokens.TabHeight + 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .height(EditorBottomSheetTokens.TabHeight),
+                horizontalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.CATEGORY_TAB_SPACING),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items(visibleCategories, key = { it.name }) { category ->
@@ -232,54 +260,22 @@ fun StickerPickerSheet(
                         onClick = { activeCategory = category },
                         icon = stickerCategoryIcon(category),
                         contentDescription = category.label,
-                        modifier = Modifier.width(40.dp)
+                        modifier = Modifier.width(38.dp)
                     )
                 }
             }
 
-            // 2. Main Content Grid filling 100% of remaining Control-Bar height
+            // 2. Adaptive Sticker Content Area filling available space cleanly with zero wasted gaps
             if (activeCategory == StickerCategory.CUSTOM) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(26.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = if (totalCustomCount > 0) {
-                            if (isManageMode) "Tap ✕ on any custom sticker to remove"
-                            else "Tap a sticker to preview, then tap ✓ to apply"
-                        } else {
-                            "Import PNG/JPG stickers or add keyboard emojis"
-                        },
-                        color = colors.textSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    if (totalCustomCount > 0) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        EditorSheetToggleChip(
-                            label = if (isManageMode) "Done" else "Manage",
-                            selected = isManageMode,
-                            icon = if (isManageMode) Icons.Default.Check else Icons.Default.DeleteOutline,
-                            onClick = { isManageMode = !isManageMode }
-                        )
-                    }
-                }
-
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                    columns = GridCells.Adaptive(minSize = StickerPickerUiSpec.CUSTOM_CELL_MIN_SIZE),
                     state = customGridState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(bottom = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                    verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                    contentPadding = PaddingValues(0.dp),
+                    horizontalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.CUSTOM_GRID_SPACING),
+                    verticalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.CUSTOM_GRID_SPACING)
                 ) {
                     item(key = "action_import_gallery") {
                         CustomStickerActionTile(
@@ -368,15 +364,16 @@ fun StickerPickerSheet(
                     StickerCatalogLogic.resolveEmojisForCategory(activeCategory, recentEmojiStickers)
                 }
 
+                // Natural Adaptive Keyboard Emoji Layout — fills available width naturally without fixed columns
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                    columns = GridCells.Adaptive(minSize = StickerPickerUiSpec.EMOJI_CELL_MIN_SIZE),
                     state = emojiGridState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    contentPadding = PaddingValues(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                    verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                    contentPadding = PaddingValues(0.dp),
+                    horizontalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.EMOJI_HORIZONTAL_SPACING),
+                    verticalArrangement = Arrangement.spacedBy(StickerPickerUiSpec.EMOJI_VERTICAL_SPACING)
                 ) {
                     items(
                         items = emojis,
@@ -384,24 +381,42 @@ fun StickerPickerSheet(
                     ) { glyph ->
                         val itemSelection = SelectedSticker.Emoji(glyph)
                         val isItemSelected = selectedSticker == itemSelection
-                        EditorSheetSquareTile(
-                            isSelected = isItemSelected,
-                            onClick = { selectAndPreview(itemSelection) }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(FlowCutShapes.Control)
+                                .then(
+                                    if (isItemSelected) {
+                                        Modifier
+                                            .background(colors.bgAccent)
+                                            .border(
+                                                BorderStroke(
+                                                    width = EditorBottomSheetTokens.SelectionBorderWidth,
+                                                    color = colors.accent
+                                                ),
+                                                shape = FlowCutShapes.Control
+                                            )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { selectAndPreview(itemSelection) },
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = glyph,
-                                fontSize = if (isItemSelected) 32.sp else 30.sp,
+                                fontSize = if (isItemSelected) 29.sp else 27.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.align(Alignment.Center)
+                                softWrap = false
                             )
                         }
                     }
                 }
             }
 
-            // 3. Chroma-reference bottom action bar (Cancel ✕ | Stickers | Done ✓)
+            // 3. Clean Bottom Action Bar (Cancel ✕ | Stickers | Optional Manage + Done ✓)
             val activeSelection = selectedSticker
             EditorSheetBottomBar(
                 title = if (isReplaceMode) "Replace Sticker" else "Stickers",
@@ -412,6 +427,18 @@ fun StickerPickerSheet(
                     } else {
                         onDismiss()
                     }
+                },
+                trailingExtra = if (activeCategory == StickerCategory.CUSTOM && totalCustomCount > 0) {
+                    {
+                        EditorSheetToggleChip(
+                            label = if (isManageMode) "Done" else "Manage",
+                            selected = isManageMode,
+                            icon = if (isManageMode) Icons.Default.Check else Icons.Default.DeleteOutline,
+                            onClick = { isManageMode = !isManageMode }
+                        )
+                    }
+                } else {
+                    null
                 }
             )
         }
@@ -442,33 +469,30 @@ private fun CustomStickerActionTile(
     onClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    Surface(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .clickable(onClick = onClick),
-        shape = FlowCutShapes.Control,
-        color = colors.bgAccent,
-        border = BorderStroke(EditorBottomSheetTokens.UnselectedBorderWidth, colors.accent.copy(alpha = 0.6f))
+            .clip(FlowCutShapes.Control)
+            .clickable(onClick = onClick)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = colors.accent,
+                tint = colors.textPrimary,
                 modifier = Modifier.size(22.dp)
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = label,
                 color = colors.textPrimary,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 softWrap = false,
@@ -477,7 +501,7 @@ private fun CustomStickerActionTile(
             Text(
                 text = subLabel,
                 color = colors.textSecondary,
-                fontSize = 9.sp,
+                fontSize = 8.5.sp,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
@@ -508,15 +532,32 @@ private fun CustomImageStickerTile(
         }
     }
 
-    EditorSheetSquareTile(
-        isSelected = isSelected,
-        showCheckBadge = !isManageMode,
-        onClick = onClick
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(FlowCutShapes.Control)
+            .then(
+                if (isSelected) {
+                    Modifier
+                        .background(colors.bgAccent)
+                        .border(
+                            BorderStroke(
+                                width = EditorBottomSheetTokens.SelectionBorderWidth,
+                                color = colors.accent
+                            ),
+                            shape = FlowCutShapes.Control
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(onClick = onClick)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(6.dp),
+                .padding(5.dp),
             contentAlignment = Alignment.Center
         ) {
             val bmp = thumbnail
@@ -532,7 +573,7 @@ private fun CustomImageStickerTile(
                     imageVector = Icons.Default.AddPhotoAlternate,
                     contentDescription = null,
                     tint = colors.textMuted,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -541,7 +582,7 @@ private fun CustomImageStickerTile(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(4.dp)
+                    .padding(3.dp)
                     .size(18.dp)
                     .clip(FlowCutShapes.Control)
                     .background(colors.danger)
@@ -568,14 +609,31 @@ private fun CustomEmojiStickerTile(
     onDeleteClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    EditorSheetSquareTile(
-        isSelected = isSelected,
-        showCheckBadge = !isManageMode,
-        onClick = onClick
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(FlowCutShapes.Control)
+            .then(
+                if (isSelected) {
+                    Modifier
+                        .background(colors.bgAccent)
+                        .border(
+                            BorderStroke(
+                                width = EditorBottomSheetTokens.SelectionBorderWidth,
+                                color = colors.accent
+                            ),
+                            shape = FlowCutShapes.Control
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(onClick = onClick)
     ) {
         Text(
             text = glyph,
-            fontSize = if (glyph.length > 4) 22.sp else 32.sp,
+            fontSize = if (glyph.length > 4) 20.sp else 28.sp,
             textAlign = TextAlign.Center,
             maxLines = 1,
             softWrap = false,
@@ -587,7 +645,7 @@ private fun CustomEmojiStickerTile(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(4.dp)
+                    .padding(3.dp)
                     .size(18.dp)
                     .clip(FlowCutShapes.Control)
                     .background(colors.danger)

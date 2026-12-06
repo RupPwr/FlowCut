@@ -1,6 +1,7 @@
 package com.flowcut.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,30 +11,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,9 +35,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +60,98 @@ enum class LayerAnimationTargetType {
     VISUAL_OVERLAY,
     FILTER_EFFECT,
     AUDIO
+}
+
+/**
+ * Pure layout constants for the unified Animation Bottom Sheet.
+ * Mirrors the 5-column square-grid density and clean surface discipline of Filter/Effect/Mosaic sheets.
+ */
+object LayerAnimationSheetUiSpec {
+    const val GRID_COLUMNS = 5
+    val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
+    val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
+    val SHEET_TOP_PADDING = FilterSheetUiSpec.SHEET_TOP_PADDING
+    val SHEET_BOTTOM_PADDING = FilterSheetUiSpec.SHEET_BOTTOM_PADDING
+    val SECTION_SPACING = FilterSheetUiSpec.SECTION_SPACING
+    val TAB_SPACING = 6.dp
+    const val SHOW_UNSELECTED_ITEM_BACKGROUND = false
+    const val SHOW_BOTTOM_PLAY_PAUSE_BUTTON = false
+}
+
+/**
+ * Clean 1:1 square animation preset item for 5-column grids.
+ * Keeps unselected items completely free of unnecessary background boxes or nested cards;
+ * renders a crisp selection highlight box ONLY when [isSelected] is true.
+ */
+@Composable
+internal fun AnimationPresetSquareItem(
+    name: String,
+    emblemText: String,
+    isNone: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = FlowCutTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(FlowCutShapes.Control)
+            .then(
+                if (isSelected) {
+                    Modifier
+                        .background(colors.bgAccent)
+                        .border(
+                            BorderStroke(EditorBottomSheetTokens.SelectionBorderWidth, colors.accent),
+                            shape = FlowCutShapes.Control
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            if (isNone) {
+                Icon(
+                    imageVector = Icons.Default.Block,
+                    contentDescription = name,
+                    tint = if (isSelected) colors.accent else colors.textSecondary,
+                    modifier = Modifier.size(22.dp)
+                )
+            } else {
+                Text(
+                    text = emblemText,
+                    color = if (isSelected) colors.accent else colors.textPrimary,
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = name,
+                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
+                fontSize = 9.5.sp,
+                lineHeight = 11.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 }
 
 /**
@@ -518,13 +598,6 @@ fun LayerAnimationSheetHost(
                 startAnimationPreview(tab)
             }
         },
-        onTogglePlayPreview = {
-            if (isPlaying) {
-                pauseIfPlaying()
-            } else {
-                startAnimationPreview(state.activeTab)
-            }
-        },
         onReset = {
             pauseIfPlaying()
             state.resetAll()
@@ -554,12 +627,12 @@ fun LayerAnimationSheet(
     outDurationUs: Long,
     loopType: Int,
     loopDurationUs: Long,
-    isPlaying: Boolean,
+    isPlaying: Boolean = false,
     onTabSelected: (Int) -> Unit,
     onPresetSelected: (tab: Int, presetId: Int) -> Unit,
     onDurationChanged: (tab: Int, durationUs: Long) -> Unit,
     onDurationChangeFinished: (tab: Int) -> Unit,
-    onTogglePlayPreview: () -> Unit,
+    onTogglePlayPreview: () -> Unit = {},
     onReset: () -> Unit,
     onDone: () -> Unit,
     onCancel: () -> Unit,
@@ -603,24 +676,25 @@ fun LayerAnimationSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
+                    start = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    end = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    top = LayerAnimationSheetUiSpec.SHEET_TOP_PADDING,
+                    bottom = LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.SECTION_SPACING)
         ) {
-            // 3 Tabs: In | Out | Loop (uniform EditorSheetCategoryTab)
+            // 3 Tabs: IN | OUT | LOOP
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.TAB_SPACING)
             ) {
                 val tabs = listOf(
                     Triple(0, "IN", inType > 0),
@@ -638,68 +712,28 @@ fun LayerAnimationSheet(
                 }
             }
 
-            // Preset grid (uniform 4-column square boxes)
+            // 5-Column Square Grid with clean transparent unselected items (selected-only background box)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                columns = GridCells.Fixed(LayerAnimationSheetUiSpec.GRID_COLUMNS),
+                contentPadding = PaddingValues(0.dp),
+                horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
+                verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
             ) {
                 items(presets, key = { "${targetType.name}_${activeTab}_${it.id}" }) { preset ->
-                    val isSelected = selectedPresetId == preset.id
-                    EditorSheetSquareTile(
-                        isSelected = isSelected,
+                    AnimationPresetSquareItem(
+                        name = preset.name,
+                        emblemText = tabBadgeText,
+                        isNone = preset.id == 0,
+                        isSelected = selectedPresetId == preset.id,
                         onClick = { onPresetSelected(activeTab, preset.id) }
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            if (preset.id == 0) {
-                                Icon(
-                                    imageVector = Icons.Default.Block,
-                                    contentDescription = "None",
-                                    tint = if (isSelected) colors.accent else colors.textSecondary,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            } else {
-                                Surface(
-                                    shape = FlowCutShapes.Control,
-                                    color = if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface1
-                                ) {
-                                    Text(
-                                        text = tabBadgeText,
-                                        color = if (isSelected) colors.accent else colors.textPrimary,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = preset.name,
-                                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.88f),
-                                fontSize = 10.sp,
-                                lineHeight = 12.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    )
                 }
             }
 
-            // Duration / Cycle Speed Slider (unified Chroma-reference FlowCutSlider)
+            // Duration / Cycle Speed Slider
             EditorSheetSliderRow(
                 label = sliderLabel,
                 value = currentDurSec,
@@ -718,10 +752,9 @@ fun LayerAnimationSheet(
                 accentValueText = true
             )
 
-            // Chroma-reference Bottom Action Bar (Close ✕ + Reset | Animation [Layer] | Play/Pause + Check ✓)
+            // Clean Bottom Action Bar (Close ✕ + Reset | Animation | Check ✓) — Play/Pause removed
             EditorSheetBottomBar(
                 title = "Animation",
-                badgeText = targetLabel,
                 onLeadingClick = onCancel,
                 leadingContentDescription = "Cancel Animation",
                 onConfirm = onDone,
@@ -729,26 +762,13 @@ fun LayerAnimationSheet(
                 leadingExtra = {
                     IconButton(
                         onClick = onReset,
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(EditorBottomSheetTokens.ActionIconButtonSize)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Reset Animation",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(19.dp)
-                        )
-                    }
-                },
-                trailingExtra = {
-                    IconButton(
-                        onClick = onTogglePlayPreview,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause Preview" else "Play Preview",
-                            tint = colors.accent,
-                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }

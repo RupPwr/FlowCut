@@ -124,6 +124,10 @@ object EditorBottomSheetTokens {
     val UnselectedBorderWidth = 0.75.dp
     val SelectionBadgeSize = 15.dp
 
+    // Selective-highlighting policy: show background boxes only for selected/active controls
+    const val DrawUnselectedControlBox = false
+    const val DrawUnselectedTileBox = false
+
     const val DefaultLargeHeightDp = 304f
     const val MinLargeHeightDp = 120f
     const val MaxLargeHeightDp = 620f
@@ -359,6 +363,15 @@ object EditorBottomSheetMath {
         val usable = sheetWidthDp - (horizontalPaddingDp.coerceAtLeast(0f) * 2f) - gapDp.coerceAtLeast(0f)
         return (usable * 0.5f).coerceAtLeast(0f)
     }
+
+    /**
+     * Selective-highlighting rule shared across all bottom-sheet controls and grid tiles:
+     * draw a container box ONLY when a control is selected/active or requires an explicit swatch surface.
+     */
+    fun shouldShowControlBackground(
+        isSelected: Boolean,
+        hasExplicitSurface: Boolean = false
+    ): Boolean = isSelected || hasExplicitSurface
 }
 
 @Immutable
@@ -875,9 +888,8 @@ fun EditorSheetToggleChip(
     val bgColor = when {
         selected && isDanger -> colors.danger.copy(alpha = 0.16f)
         selected -> colors.bgAccent
-        else -> colors.surface2
+        else -> Color.Transparent
     }
-    val borderColor = if (selected) activeAccent else colors.border
     val contentColor = when {
         !enabled -> colors.textMuted
         selected -> activeAccent
@@ -889,10 +901,17 @@ fun EditorSheetToggleChip(
         modifier = modifier
             .height(EditorBottomSheetTokens.ChipHeight)
             .clip(FlowCutShapes.Control)
-            .background(bgColor)
-            .border(
-                BorderStroke(if (selected) 1.2.dp else 0.75.dp, borderColor),
-                FlowCutShapes.Control
+            .then(
+                if (EditorBottomSheetMath.shouldShowControlBackground(isSelected = selected)) {
+                    Modifier
+                        .background(bgColor)
+                        .border(
+                            BorderStroke(1.2.dp, activeAccent),
+                            FlowCutShapes.Control
+                        )
+                } else {
+                    Modifier
+                }
             )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp),
@@ -920,9 +939,9 @@ fun EditorSheetToggleChip(
 }
 
 /**
- * Uniform category / mode menu tab shared across ALL bottom sheets (Text Color, Animation,
- * Stickers, Background, Audio Effects, etc.) so Selected Menu Box, border, icon, and label
- * styling are 100% consistent everywhere.
+ * Uniform category / mode menu tab shared across ALL bottom sheets (Text Adjust, Text Color,
+ * Animation, Stickers, Background, Audio Effects, etc.). Renders cleanly without an outer box
+ * when unselected, and highlights ONLY the selected tab with the uniform accent box.
  */
 @Composable
 fun EditorSheetCategoryTab(
@@ -937,21 +956,28 @@ fun EditorSheetCategoryTab(
 ) {
     val colors = FlowCutTheme.colors
     val dotTint = if (activeDotColor != Color.Unspecified) activeDotColor else colors.accent
-    Surface(
+    val showBox = EditorBottomSheetMath.shouldShowControlBackground(isSelected = selected)
+    Box(
         modifier = modifier
             .height(EditorBottomSheetTokens.TabHeight)
-            .clickable(onClick = onClick),
-        shape = FlowCutShapes.Control,
-        color = if (selected) colors.bgAccent else colors.surface2,
-        border = BorderStroke(
-            width = if (selected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
-            color = if (selected) colors.accent else colors.border
-        )
+            .clip(FlowCutShapes.Control)
+            .then(
+                if (showBox) {
+                    Modifier
+                        .background(colors.bgAccent)
+                        .border(
+                            BorderStroke(EditorBottomSheetTokens.SelectionBorderWidth, colors.accent),
+                            shape = FlowCutShapes.Control
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = if (label != null) 8.dp else 4.dp),
+        contentAlignment = Alignment.Center
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = if (label != null) 8.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -993,10 +1019,10 @@ fun EditorSheetCategoryTab(
 }
 
 /**
- * Uniform 1:1 Square Grid Box shared across ALL 4-column scrolling tools (Filters, Effects,
- * Mosaic, Fonts, Animations, Stickers, Transitions, Aspect Ratios, Mask, Audio Effects).
- * Strictly square with consistent 6.dp corners, uniform accent selection border/highlight,
- * and compact top-right check indicator (zero circular boxes or oversized cards).
+ * Uniform 1:1 Square Grid Box shared across scrolling tools (Fonts, Stickers, Transitions,
+ * Aspect Ratios, Mask, Audio Effects). Keeps unselected tiles clean without unnecessary background
+ * boxes or borders unless an explicit [containerColor] preview surface is supplied; highlights
+ * selected items cleanly with the uniform accent box and compact top-right check indicator.
  */
 @Composable
 fun EditorSheetSquareTile(
@@ -1008,23 +1034,40 @@ fun EditorSheetSquareTile(
     content: @Composable BoxScope.() -> Unit
 ) {
     val colors = FlowCutTheme.colors
+    val hasExplicitSurface = containerColor != Color.Unspecified
+    val showSurface = EditorBottomSheetMath.shouldShowControlBackground(
+        isSelected = isSelected,
+        hasExplicitSurface = hasExplicitSurface
+    )
     val resolvedBg = when {
-        containerColor != Color.Unspecified -> containerColor
+        hasExplicitSurface -> containerColor
         isSelected -> colors.bgAccent
-        else -> colors.surface2
+        else -> Color.Transparent
     }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clip(FlowCutShapes.Control)
-            .background(resolvedBg)
-            .border(
-                BorderStroke(
-                    width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
-                    color = if (isSelected) colors.accent else colors.border
-                ),
-                shape = FlowCutShapes.Control
+            .then(
+                if (showSurface) {
+                    Modifier.background(resolvedBg)
+                } else {
+                    Modifier
+                }
+            )
+            .then(
+                if (isSelected) {
+                    Modifier.border(
+                        BorderStroke(
+                            width = EditorBottomSheetTokens.SelectionBorderWidth,
+                            color = colors.accent
+                        ),
+                        shape = FlowCutShapes.Control
+                    )
+                } else {
+                    Modifier
+                }
             )
             .clickable(onClick = onClick)
     ) {

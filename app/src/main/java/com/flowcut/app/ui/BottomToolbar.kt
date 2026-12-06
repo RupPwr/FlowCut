@@ -120,6 +120,8 @@ object ToolbarOrderingSpec {
         "Chroma Key"
     )
 
+    const val TEXT_TOOLBAR_UNIFORM_WHITE_ICONS = true
+
     val TEXT_OPTIONS: List<String> = listOf(
         "Add Text",
         "Split",
@@ -132,6 +134,8 @@ object ToolbarOrderingSpec {
         "Copy"
     )
 
+    const val STICKER_TOOLBAR_UNIFORM_WHITE_ICONS = true
+
     val STICKER_OPTIONS: List<String> = listOf(
         "Add",
         "Split",
@@ -141,6 +145,8 @@ object ToolbarOrderingSpec {
         "Replace",
         "Copy"
     )
+
+    const val PIP_TOOLBAR_UNIFORM_WHITE_ICONS = true
 
     val PIP_OPTIONS: List<String> = listOf(
         "Add",
@@ -786,7 +792,7 @@ private fun StickerToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.SentimentSatisfiedAlt,
                 label = "Add",
-                tint = colors.accent,
+                tint = colors.textPrimary,
                 labelColor = colors.textPrimary,
                 onClick = onAddStickerClick
             )
@@ -817,7 +823,7 @@ private fun StickerToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Delete,
                 label = "Delete",
-                tint = colors.danger,
+                tint = colors.textPrimary,
                 onClick = { onDeleteClipClick?.invoke() }
             )
             // 6. Replace
@@ -896,7 +902,7 @@ private fun TextToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Add,
                 label = "Add Text",
-                tint = colors.accent,
+                tint = colors.textPrimary,
                 labelColor = colors.textPrimary,
                 minWidth = 54.dp,
                 onClick = onAddTextClick
@@ -912,7 +918,7 @@ private fun TextToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Edit,
                 label = "Edit",
-                tint = colors.accent,
+                tint = colors.textPrimary,
                 onClick = onEditTextOverlayClick
             )
             // 4. Font
@@ -926,7 +932,7 @@ private fun TextToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Delete,
                 label = "Delete",
-                tint = colors.danger,
+                tint = colors.textPrimary,
                 onClick = { onDeleteClipClick?.invoke() }
             )
             // 6. Color
@@ -1290,7 +1296,7 @@ private fun PipToolbarContent(
                     ToolbarActionButton(
                         icon = Icons.Default.AddPhotoAlternate,
                         label = "Add",
-                        tint = colors.accent,
+                        tint = colors.textPrimary,
                         onClick = onAddOverlayClick
                     )
                     // 2. Split
@@ -1321,7 +1327,7 @@ private fun PipToolbarContent(
                     ToolbarActionButton(
                         icon = Icons.Default.Delete,
                         label = "Delete",
-                        tint = colors.danger,
+                        tint = colors.textPrimary,
                         enabled = itemToolsEnabled,
                         onClick = { onDeleteClipClick?.invoke() }
                     )

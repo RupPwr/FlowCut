@@ -202,17 +202,34 @@ private val HueRainbowColors = listOf(
 )
 
 /**
+ * Pure layout specification for [FlowCutRgbColorControl] and [FlowCutColorPaletteBottomSheet],
+ * keeping color controls free of unnecessary outer cards and unfocused boxes.
+ */
+object FlowCutColorControlUiSpec {
+    const val SHOW_PREVIEW_OUTER_CARD = false
+    const val SHOW_CHANNEL_LABEL_BOX = false
+    const val SHOW_UNFOCUSED_VALUE_BOX = false
+    val PREVIEW_ROW_HEIGHT = 32.dp
+    val CHANNEL_ROW_HEIGHT = 32.dp
+    val CHANNEL_LABEL_WIDTH = 24.dp
+    val VALUE_FIELD_WIDTH = 44.dp
+    val VALUE_FIELD_HEIGHT = 28.dp
+}
+
+/**
  * Unified FlowCut RGB Color Control matching the Text Bottom Sheet Color Design:
- * - Live Mixed Color Preview Card with a clickable applied-color swatch before RGB values & Hex code.
+ * - Clean Live Mixed Color Preview Row (clickable applied-color swatch + RGB values & Hex code,
+ *   zero redundant outer card box).
  * - Clicking the applied-color swatch opens [FlowCutColorPaletteBottomSheet] from bottom to top.
- * - 3 dynamic gradient RGB sliders (R / G / B, 0..255) with editable numeric input fields.
+ * - 3 dynamic gradient RGB sliders (R / G / B, 0..255) with clean inline numeric input fields
+ *   that highlight with a box only while actively focused.
  */
 @Composable
 fun FlowCutRgbColorControl(
     colorArgb: Int,
     onColorChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    verticalSpacing: Dp = 12.dp
+    verticalSpacing: Dp = EditorBottomSheetTokens.ControlSpacing
 ) {
     val colors = FlowCutTheme.colors
     val focusManager = LocalFocusManager.current
@@ -231,65 +248,56 @@ fun FlowCutRgbColorControl(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(verticalSpacing)
     ) {
-        // Live Mixed Color Preview Card — clicking the color swatch opens the Color Palette Bottom Sheet
-        Surface(
+        // Clean Live Mixed Color Preview Row — clicking the swatch opens the Color Palette Bottom Sheet
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp),
-            shape = FlowCutShapes.Control,
-            color = colors.surface2,
-            border = BorderStroke(0.75.dp, colors.border)
+                .height(FlowCutColorControlUiSpec.PREVIEW_ROW_HEIGHT),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
+            val iconTint = if (FlowCutColorMath.isLightColor(opaqueColor)) {
+                Color(0xCC141416)
+            } else {
+                Color(0xE6FFFFFF)
+            }
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .weight(1f)
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(Color(opaqueColor))
+                    .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
+                    .clickable {
+                        focusManager.clearFocus()
+                        isPaletteDialogOpen = true
+                    }
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.CenterEnd
             ) {
-                val iconTint = if (FlowCutColorMath.isLightColor(opaqueColor)) {
-                    Color(0xCC141416)
-                } else {
-                    Color(0xE6FFFFFF)
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(Color(opaqueColor))
-                        .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
-                        .clickable {
-                            focusManager.clearFocus()
-                            isPaletteDialogOpen = true
-                        }
-                        .padding(horizontal = 6.dp),
-                    contentAlignment = Alignment.CenterEnd
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ColorLens,
-                        contentDescription = "Open Color Palette",
-                        tint = iconTint,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-                Text(
-                    text = FlowCutColorMath.formatRgbLabel(opaqueColor),
-                    color = colors.textSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false
-                )
-                Text(
-                    text = FlowCutColorMath.formatHexLabel(opaqueColor),
-                    color = colors.accent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    softWrap = false
+                Icon(
+                    imageVector = Icons.Default.ColorLens,
+                    contentDescription = "Open Color Palette",
+                    tint = iconTint,
+                    modifier = Modifier.size(15.dp)
                 )
             }
+            Text(
+                text = FlowCutColorMath.formatRgbLabel(opaqueColor),
+                color = colors.textSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+            Text(
+                text = FlowCutColorMath.formatHexLabel(opaqueColor),
+                color = colors.accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
+            )
         }
 
         // 3 RGB Sliders (Red, Green, Blue — Range 0..255 with Direct Numeric Input)
@@ -360,17 +368,13 @@ private fun FlowCutRgbChannelSliderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(32.dp),
+            .height(FlowCutColorControlUiSpec.CHANNEL_ROW_HEIGHT),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Channel Badge (R / G / B)
+        // Clean Channel Label (R / G / B) without unnecessary background box
         Box(
-            modifier = Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(badgeColor.copy(alpha = 0.16f))
-                .border(0.75.dp, badgeColor.copy(alpha = 0.6f), RoundedCornerShape(6.dp)),
+            modifier = Modifier.width(FlowCutColorControlUiSpec.CHANNEL_LABEL_WIDTH),
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -408,65 +412,67 @@ private fun FlowCutRgbChannelSliderRow(
             )
         }
 
-        // Editable 0..255 Numeric Value Box
-        Surface(
+        // Editable 0..255 Numeric Value — clean inline readout; highlights with box only when actively focused
+        Box(
             modifier = Modifier
-                .width(44.dp)
-                .height(28.dp),
-            shape = FlowCutShapes.Control,
-            color = colors.surface2,
-            border = BorderStroke(
-                width = if (isFocused) 1.25.dp else 0.75.dp,
-                color = if (isFocused) colors.accent else colors.border
-            )
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                BasicTextField(
-                    value = textValue,
-                    onValueChange = { input ->
-                        val digits = input.filter { it.isDigit() }.take(3)
-                        if (digits.isEmpty()) {
-                            textValue = ""
-                            onValueChange(0)
-                        } else {
-                            val clamped = (digits.toIntOrNull() ?: 0).coerceIn(0, 255)
-                            textValue = clamped.toString()
-                            onValueChange(clamped)
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = colors.textPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center
-                    ),
-                    cursorBrush = SolidColor(colors.accent),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Number,
-                        imeAction = ImeAction.Done
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            if (textValue.isEmpty()) textValue = value.toString()
-                            focusManager.clearFocus()
-                        }
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { state ->
-                            isFocused = state.isFocused
-                            if (!state.isFocused) {
-                                textValue = value.toString()
-                            }
-                        }
+                .width(FlowCutColorControlUiSpec.VALUE_FIELD_WIDTH)
+                .height(FlowCutColorControlUiSpec.VALUE_FIELD_HEIGHT)
+                .clip(FlowCutShapes.Control)
+                .then(
+                    if (isFocused) {
+                        Modifier
+                            .background(colors.bgAccent)
+                            .border(
+                                BorderStroke(1.25.dp, colors.accent),
+                                shape = FlowCutShapes.Control
+                            )
+                    } else {
+                        Modifier
+                    }
                 )
-            }
+                .padding(horizontal = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            BasicTextField(
+                value = textValue,
+                onValueChange = { input ->
+                    val digits = input.filter { it.isDigit() }.take(3)
+                    if (digits.isEmpty()) {
+                        textValue = ""
+                        onValueChange(0)
+                    } else {
+                        val clamped = (digits.toIntOrNull() ?: 0).coerceIn(0, 255)
+                        textValue = clamped.toString()
+                        onValueChange(clamped)
+                    }
+                },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = if (isFocused) colors.accent else colors.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                ),
+                cursorBrush = SolidColor(colors.accent),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (textValue.isEmpty()) textValue = value.toString()
+                        focusManager.clearFocus()
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { state ->
+                        isFocused = state.isFocused
+                        if (!state.isFocused) {
+                            textValue = value.toString()
+                        }
+                    }
+            )
         }
     }
 }
@@ -626,49 +632,40 @@ fun FlowCutColorPaletteBottomSheet(
                                 top = EditorBottomSheetTokens.TopPadding,
                                 bottom = EditorBottomSheetTokens.BottomPadding
                             ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
                     ) {
-                        // Live Selected Color Preview Card
-                        Surface(
+                        // Clean Live Selected Color Preview Row (no unnecessary outer card box)
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(36.dp),
-                            shape = FlowCutShapes.Control,
-                            color = colors.surface2,
-                            border = BorderStroke(0.75.dp, colors.border)
+                                .height(FlowCutColorControlUiSpec.PREVIEW_ROW_HEIGHT),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(Color(draftColorArgb))
-                                        .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
-                                )
-                                Text(
-                                    text = FlowCutColorMath.formatRgbLabel(draftColorArgb),
-                                    color = colors.textSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                                Text(
-                                    text = FlowCutColorMath.formatHexLabel(draftColorArgb),
-                                    color = colors.accent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color(draftColorArgb))
+                                    .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
+                            )
+                            Text(
+                                text = FlowCutColorMath.formatRgbLabel(draftColorArgb),
+                                color = colors.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = FlowCutColorMath.formatHexLabel(draftColorArgb),
+                                color = colors.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
 
                         // Interactive 2D Saturation-Value Spectrum Field
