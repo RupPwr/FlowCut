@@ -187,6 +187,7 @@ object FilterSheetUiSpec {
 
     fun resolveMosaicStyleName(styleId: Int): String {
         return when (styleId) {
+            MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID -> "No Mosaic"
             0 -> "Pixelate"
             1 -> "Blur"
             2 -> "Dot Matrix"
@@ -200,6 +201,32 @@ object FilterSheetUiSpec {
     }
 }
 
+/**
+ * Pure UI specification for the Mosaic Main Bottom Sheet.
+ * Arranges "No Mosaic" + all 8 mosaic effects in a uniform 5-column 1:1 square grid
+ * inside the Main Bottom Sheet ceiling (flush below the Control Bar) with zero wasted space.
+ */
+object MosaicSheetUiSpec {
+    const val GRID_COLUMNS = 5
+    const val NO_MOSAIC_STYLE_ID = -1
+    const val SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND = false
+    val SHEET_SIZE = EditorSheetSize.LARGE
+    const val WRAP_CONTENT_HEIGHT = true
+    val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
+    val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
+    val SHEET_TOP_PADDING = FilterSheetUiSpec.SHEET_TOP_PADDING
+    val SHEET_BOTTOM_PADDING = FilterSheetUiSpec.SHEET_BOTTOM_PADDING
+    val SECTION_SPACING = FilterSheetUiSpec.SECTION_SPACING
+
+    fun isNoMosaic(styleId: Int): Boolean = styleId == NO_MOSAIC_STYLE_ID
+
+    fun sanitizeStyleId(styleId: Int, fallback: Int = 0): Int = when {
+        styleId == NO_MOSAIC_STYLE_ID -> NO_MOSAIC_STYLE_ID
+        styleId in 0..7 -> styleId
+        else -> fallback
+    }
+}
+
 data class MosaicPresetInfo(
     val id: Int,
     val name: String,
@@ -209,6 +236,12 @@ data class MosaicPresetInfo(
 )
 
 val MOSAIC_PRESETS = listOf(
+    MosaicPresetInfo(
+        id = MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID,
+        name = "No Mosaic",
+        icon = Icons.Default.Block,
+        gradient = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+    ),
     MosaicPresetInfo(
         id = 0,
         name = "Pixelate",
@@ -468,6 +501,7 @@ internal fun PresetGridBottomSheet(
     onDeleteClick: () -> Unit,
     onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier,
+    columns: Int = FilterSheetUiSpec.GRID_COLUMNS,
     addEnabled: Boolean = true,
     deleteEnabled: Boolean = true,
     gridContent: LazyGridScope.() -> Unit
@@ -490,7 +524,7 @@ internal fun PresetGridBottomSheet(
             verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.SECTION_SPACING)
         ) {
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(columns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f, fill = false),
@@ -1250,6 +1284,8 @@ internal fun EffectIntensityAdjustSheet(
 
 /**
  * Uniform 1:1 square Mosaic card used across the 5-column Mosaic grid.
+ * Renders "No Mosaic" cleanly without an unnecessary background box when unselected
+ * while preserving identical square dimensions, spacing, and accent selection border.
  */
 @Composable
 internal fun MosaicSquareGridCard(
@@ -1258,15 +1294,50 @@ internal fun MosaicSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    ToolPresetSquareTile(
-        name = preset.name,
-        gradient = preset.gradient,
-        isSelected = isSelected,
-        onClick = onClick,
-        modifier = modifier,
-        icon = preset.icon,
-        iconTint = preset.iconTint
-    )
+    if (MosaicSheetUiSpec.isNoMosaic(preset.id)) {
+        val colors = FlowCutTheme.colors
+        EditorSheetSquareTile(
+            isSelected = isSelected,
+            onClick = onClick,
+            modifier = modifier
+        ) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 3.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = preset.icon,
+                    contentDescription = preset.name,
+                    tint = if (isSelected) colors.accent else colors.textSecondary,
+                    modifier = Modifier.size(FilterSheetUiSpec.TILE_ICON_SIZE)
+                )
+                Text(
+                    text = preset.name,
+                    color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.88f),
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    } else {
+        ToolPresetSquareTile(
+            name = preset.name,
+            gradient = preset.gradient,
+            isSelected = isSelected,
+            onClick = onClick,
+            modifier = modifier,
+            icon = preset.icon,
+            iconTint = preset.iconTint
+        )
+    }
 }
 
 @Composable
@@ -1285,7 +1356,9 @@ internal fun MosaicPinLayerSheet(
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
     var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
-    var selectedStyle by remember { mutableIntStateOf(if (initialStyle in 0..7) initialStyle else 0) }
+    var selectedStyle by remember {
+        mutableIntStateOf(MosaicSheetUiSpec.sanitizeStyleId(initialStyle, fallback = 0))
+    }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         FilterSheetUiSpec.sanitizeMosaicIntensity(initialIntensity)
     }
@@ -1368,8 +1441,9 @@ internal fun MosaicPinLayerSheet(
                 vm.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
             }
             vm.beginOverlayEditSession()
+            val styleForNew = if (MosaicSheetUiSpec.isNoMosaic(selectedStyle)) 0 else selectedStyle
             val created = vm.addMosaicLayer(
-                style = selectedStyle,
+                style = styleForNew,
                 intensity = preservedIntensity,
                 feather = preservedFeather,
                 startUs = playheadUs,
@@ -1429,6 +1503,7 @@ internal fun MosaicPinLayerSheet(
 
     PresetGridBottomSheet(
         title = "Mosaic",
+        columns = MosaicSheetUiSpec.GRID_COLUMNS,
         onDismiss = handleClose,
         onAddClick = handleAdd,
         onDeleteClick = handleDelete,
@@ -1469,7 +1544,7 @@ internal fun MosaicIntensityAdjustSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val safeStyleId = if (styleId in 0..7) styleId else 0
+    val safeStyleId = MosaicSheetUiSpec.sanitizeStyleId(styleId, fallback = 0)
     val styleName = FilterSheetUiSpec.resolveMosaicStyleName(safeStyleId)
 
     var currentIntensity by remember(targetOverlayId) {

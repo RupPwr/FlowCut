@@ -2,6 +2,7 @@ package com.flowcut.app.ui
 
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,18 +38,52 @@ class FilterSheetUiSpecTest {
         assertTrue(FilterSheetUiSpec.computeSquareTileSizeDp(320f) >= 65f)
         assertEquals(0f, FilterSheetUiSpec.computeSquareTileSizeDp(0f), 0.001f)
 
-        // Exact row counts in 4-column layout: Filter (12 -> 3), Effect (9 -> 3), Mosaic (8 -> 2)
+        // Exact row counts in 4-column layout: Filter (12 -> 3), Effect (9 -> 3)
         assertEquals(3, FilterSheetUiSpec.computeGridRowCount(FILTER_PRESETS.size))
         assertEquals(3, FilterSheetUiSpec.computeGridRowCount(EFFECT_PRESETS.size))
-        assertEquals(2, FilterSheetUiSpec.computeGridRowCount(MOSAIC_PRESETS.size))
         assertEquals(0, FilterSheetUiSpec.computeGridRowCount(0))
 
         val effectHeight = FilterSheetUiSpec.computeGridContentHeightDp(EFFECT_PRESETS.size, 360f)
-        val mosaicHeight = FilterSheetUiSpec.computeGridContentHeightDp(MOSAIC_PRESETS.size, 360f)
         val filterHeight = FilterSheetUiSpec.computeGridContentHeightDp(FILTER_PRESETS.size, 360f)
         assertEquals(filterHeight, effectHeight, 0.001f)
-        assertEquals((2 * 77.0f) + 8f, mosaicHeight, 0.01f)
         assertEquals((3 * 77.0f) + 16f, filterHeight, 0.01f)
+    }
+
+    @Test
+    fun mosaicMainBottomSheetUsesFiveColumnSquareGridWithNoMosaicFirst() {
+        assertEquals(5, MosaicSheetUiSpec.GRID_COLUMNS)
+        assertEquals(-1, MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID)
+        assertEquals(EditorSheetSize.LARGE, MosaicSheetUiSpec.SHEET_SIZE)
+        assertTrue(MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(MosaicSheetUiSpec.SHOW_UNSELECTED_NO_MOSAIC_BACKGROUND)
+        assertEquals(EditorBottomSheetTokens.GridSpacing, MosaicSheetUiSpec.GRID_SPACING)
+        assertEquals(EditorBottomSheetTokens.CompactHorizontalPadding, MosaicSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+
+        // First tile is dedicated "No Mosaic" square box, followed by all 8 mosaic styles (9 total)
+        assertEquals(9, MOSAIC_PRESETS.size)
+        assertEquals(MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID, MOSAIC_PRESETS.first().id)
+        assertEquals("No Mosaic", MOSAIC_PRESETS.first().name)
+        assertEquals(listOf(-1, 0, 1, 2, 3, 4, 5, 6, 7), MOSAIC_PRESETS.map { it.id })
+
+        // 360dp phone: (360 - 28 - 32) / 5 = 60.0dp per square box; 9 items -> 2 rows
+        val tileSize = FilterSheetUiSpec.computeSquareTileSizeDp(360f, columns = MosaicSheetUiSpec.GRID_COLUMNS)
+        assertEquals(60.0f, tileSize, 0.01f)
+        assertEquals(2, FilterSheetUiSpec.computeGridRowCount(MOSAIC_PRESETS.size, columns = MosaicSheetUiSpec.GRID_COLUMNS))
+        val mosaicHeight = FilterSheetUiSpec.computeGridContentHeightDp(
+            MOSAIC_PRESETS.size,
+            360f,
+            columns = MosaicSheetUiSpec.GRID_COLUMNS
+        )
+        assertEquals((2 * 60.0f) + 8f, mosaicHeight, 0.01f)
+
+        // Helper sanitation and No Mosaic checks
+        assertTrue(MosaicSheetUiSpec.isNoMosaic(MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID))
+        assertFalse(MosaicSheetUiSpec.isNoMosaic(0))
+        assertEquals(-1, MosaicSheetUiSpec.sanitizeStyleId(-1))
+        assertEquals(0, MosaicSheetUiSpec.sanitizeStyleId(0))
+        assertEquals(7, MosaicSheetUiSpec.sanitizeStyleId(7))
+        assertEquals(0, MosaicSheetUiSpec.sanitizeStyleId(99))
+        assertEquals(0, MosaicSheetUiSpec.sanitizeStyleId(-5))
     }
 
     @Test
@@ -145,8 +180,9 @@ class FilterSheetUiSpecTest {
     }
 
     @Test
-    fun resolveMosaicStyleNameMatchesAllEightStylesAndFallbacksCleanly() {
-        assertEquals(8, MOSAIC_PRESETS.size)
+    fun resolveMosaicStyleNameMatchesNoMosaicAndAllEightStylesAndFallbacksCleanly() {
+        assertEquals(9, MOSAIC_PRESETS.size)
+        assertEquals("No Mosaic", FilterSheetUiSpec.resolveMosaicStyleName(MosaicSheetUiSpec.NO_MOSAIC_STYLE_ID))
         assertEquals("Pixelate", FilterSheetUiSpec.resolveMosaicStyleName(0))
         assertEquals("Blur", FilterSheetUiSpec.resolveMosaicStyleName(1))
         assertEquals("Dot Matrix", FilterSheetUiSpec.resolveMosaicStyleName(2))
@@ -156,7 +192,7 @@ class FilterSheetUiSpecTest {
         assertEquals("Scanlines", FilterSheetUiSpec.resolveMosaicStyleName(6))
         assertEquals("Whiteout", FilterSheetUiSpec.resolveMosaicStyleName(7))
         assertEquals("Pixelate", FilterSheetUiSpec.resolveMosaicStyleName(99))
-        assertEquals("Pixelate", FilterSheetUiSpec.resolveMosaicStyleName(-1))
+        assertEquals("Pixelate", FilterSheetUiSpec.resolveMosaicStyleName(-99))
         for (preset in MOSAIC_PRESETS) {
             assertEquals(preset.name, FilterSheetUiSpec.resolveMosaicStyleName(preset.id))
         }

@@ -1184,7 +1184,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             zIndex = (_layerItems.maxOfOrNull { it.zIndex } ?: 0) + 1,
             startUs = clampedStart,
             endUs = endUs,
-            mosaicStyle = style.coerceIn(0, 7),
+            mosaicStyle = style.coerceIn(-1, 7),
             mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
             mosaicFeather = feather.coerceIn(0.0f, 0.3f)
         )
@@ -1202,7 +1202,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (item.type != LayerType.MOSAIC) return null
         captureOverlayUndoIfNeeded()
         val updated = item.copy(
-            mosaicStyle = style.coerceIn(0, 7),
+            mosaicStyle = style.coerceIn(-1, 7),
             mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
             mosaicFeather = feather.coerceIn(0.0f, 0.3f)
         )
@@ -1219,7 +1219,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (item.type != LayerType.MOSAIC) return
         pushOverlayUndoFromPendingOrNow()
         _layerItems[idx] = item.copy(
-            mosaicStyle = style.coerceIn(0, 7),
+            mosaicStyle = style.coerceIn(-1, 7),
             mosaicIntensity = intensity.coerceIn(0.1f, 1.0f),
             mosaicFeather = feather.coerceIn(0.0f, 0.3f)
         )

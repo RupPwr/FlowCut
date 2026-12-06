@@ -1270,18 +1270,20 @@ class ExportEngine(private val context: Context) {
                             if (effTransform.opacity <= 0.001f) continue
 
                             if (item.type == LayerType.MOSAIC) {
-                                rnd.drawMosaicRegion(
-                                    videoTexId = if (mosaicUseClipB) rnd.textureIdB() else rnd.textureIdA(),
-                                    videoMat = mosaicVideoMat,
-                                    crop = if (mosaicUseClipB) cropB else cropA,
-                                    transform = effTransform,
-                                    mosaicStyle = item.mosaicStyle,
-                                    mosaicIntensity = item.mosaicIntensity,
-                                    mosaicFeather = item.mosaicFeather,
-                                    opacity = effTransform.opacity,
-                                    displayWidth = width,
-                                    displayHeight = height
-                                )
+                                if (item.mosaicStyle >= 0) {
+                                    rnd.drawMosaicRegion(
+                                        videoTexId = if (mosaicUseClipB) rnd.textureIdB() else rnd.textureIdA(),
+                                        videoMat = mosaicVideoMat,
+                                        crop = if (mosaicUseClipB) cropB else cropA,
+                                        transform = effTransform,
+                                        mosaicStyle = item.mosaicStyle,
+                                        mosaicIntensity = item.mosaicIntensity,
+                                        mosaicFeather = item.mosaicFeather,
+                                        opacity = effTransform.opacity,
+                                        displayWidth = width,
+                                        displayHeight = height
+                                    )
+                                }
                                 continue
                             }
 

@@ -45,6 +45,7 @@ class MosaicLayerRenderer(
     override fun draw(layer: LayerItem, ctx: PassCtx, selected: Boolean) {
         val item = layer as? OverlayItem ?: return
         if (item.type != LayerType.MOSAIC) return
+        if (item.mosaicStyle < 0) return
 
         val effTransform = animEvaluator.evaluate(item, ctx.tUs)
         if (effTransform.opacity <= 0.001f) return

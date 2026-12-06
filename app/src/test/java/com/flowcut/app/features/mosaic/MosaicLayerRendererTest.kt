@@ -232,6 +232,25 @@ class MosaicLayerRendererTest {
     }
 
     @Test
+    fun testNoMosaicStyleSkipsDrawingAndRestoresOriginalVideo() {
+        val noMosaicItem = OverlayItem(
+            id = "no_mosaic_item",
+            type = LayerType.MOSAIC,
+            laneIndex = 0,
+            zIndex = 0,
+            startUs = 0L,
+            endUs = 3_000_000L,
+            mosaicStyle = -1,
+            mosaicIntensity = 0.75f,
+            mosaicFeather = 0.10f
+        )
+
+        renderer.draw(noMosaicItem, createDummyCtx(videoTexId = 555), selected = true)
+
+        assertEquals(0, mockMosaicDrawer.drawCallCount)
+    }
+
+    @Test
     fun testKindRoutingInOverlayStagePass() {
         val host = MockHost()
         val mockLegacy = MockLegacyLayerRenderer()

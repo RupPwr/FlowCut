@@ -2114,6 +2114,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         displayWidth: Int,
         displayHeight: Int
     ) {
+        if (mosaicStyle < 0) return
         val effectiveOpacity = (if (kotlin.math.abs(opacity - transform.opacity) < 0.0001f) opacity else transform.opacity * opacity).coerceIn(0f, 1f)
         if (effectiveOpacity <= 0.001f) return
         if (videoTexId <= 0) return

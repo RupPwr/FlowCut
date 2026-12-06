@@ -2966,7 +2966,9 @@ fun MosaicSheet(
     onDismiss: () -> Unit
 ) {
     var style by androidx.compose.runtime.remember {
-        androidx.compose.runtime.mutableIntStateOf(if (initialStyle in 0..7) initialStyle else 0)
+        androidx.compose.runtime.mutableIntStateOf(
+            MosaicSheetUiSpec.sanitizeStyleId(initialStyle, fallback = 0)
+        )
     }
     val preservedIntensity = FilterSheetUiSpec.sanitizeMosaicIntensity(initialIntensity)
     val preservedFeather = FilterSheetUiSpec.sanitizeMosaicFeather(initialFeather)
@@ -2987,6 +2989,7 @@ fun MosaicSheet(
 
     PresetGridBottomSheet(
         title = "Mosaic",
+        columns = MosaicSheetUiSpec.GRID_COLUMNS,
         onDismiss = handleCancel,
         onAddClick = handleConfirm,
         onDeleteClick = handleCancel,
