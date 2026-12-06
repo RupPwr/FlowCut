@@ -589,7 +589,6 @@ internal fun FilterPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
-    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedPresetId by remember { mutableIntStateOf(if (initialPresetId in 0..11) initialPresetId else 1) }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         if (initialIntensity in 0.01f..1.0f) initialIntensity else FilterSheetUiSpec.DEFAULT_INTENSITY
@@ -611,7 +610,6 @@ internal fun FilterPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -658,64 +656,6 @@ internal fun FilterPinLayerSheet(
         onDismiss()
     }
 
-    val handleAdd = {
-        val vm = resolvedViewModel
-        if (vm != null && !isCommitted) {
-            val currentId = activeId
-            if (currentId != null) {
-                if (vm.uiState.value.selectedOverlayId != currentId) {
-                    vm.selectOverlay(currentId)
-                }
-                vm.commitSelectedFilterLayer(selectedPresetId, preservedIntensity)
-            }
-            val nextStartUs = currentId?.let { vm.getOverlayItem(it)?.endUs } ?: playheadUs
-            val presetForNew = if (selectedPresetId > 0) selectedPresetId else 1
-            vm.beginOverlayEditSession()
-            val created = vm.addFilterLayer(
-                presetId = presetForNew,
-                intensity = preservedIntensity,
-                startUs = nextStartUs,
-                durationUs = 3_000_000L,
-                recordUndo = false
-            )
-            if (created != null) {
-                activeId = created.id
-                selectedPresetId = created.filterPresetId
-                isCurrentItemNew = true
-            } else {
-                vm.cancelOverlayEditSession()
-                isCurrentItemNew = false
-                vm.beginOverlayEditSession()
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-    }
-
-    val handleDelete = {
-        if (!isCommitted) {
-            val vm = resolvedViewModel
-            val id = activeId
-            isCommitted = true
-            if (vm != null) {
-                if (isCurrentItemNew) {
-                    vm.cancelOverlayEditSession()
-                } else if (id != null) {
-                    vm.cancelOverlayEditSession()
-                    if (vm.uiState.value.selectedOverlayId != id) {
-                        vm.selectOverlay(id)
-                    }
-                    vm.deleteSelectedOverlay()
-                } else {
-                    vm.cancelOverlayEditSession()
-                }
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-        onDismiss()
-    }
-
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -732,9 +672,8 @@ internal fun FilterPinLayerSheet(
     PresetGridBottomSheet(
         title = "Filter",
         onDismiss = handleClose,
-        onAddClick = handleAdd,
-        onDeleteClick = handleDelete,
-        deleteEnabled = activeId != null,
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
     ) {
@@ -952,7 +891,6 @@ internal fun EffectPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
-    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedPresetId by remember { mutableIntStateOf(if (initialPresetId in 0..8) initialPresetId else 1) }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         if (initialIntensity in 0.01f..1.0f) initialIntensity else FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY
@@ -974,7 +912,6 @@ internal fun EffectPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -1021,64 +958,6 @@ internal fun EffectPinLayerSheet(
         onDismiss()
     }
 
-    val handleAdd = {
-        val vm = resolvedViewModel
-        if (vm != null && !isCommitted) {
-            val currentId = activeId
-            if (currentId != null) {
-                if (vm.uiState.value.selectedOverlayId != currentId) {
-                    vm.selectOverlay(currentId)
-                }
-                vm.commitSelectedEffectLayer(selectedPresetId, preservedIntensity)
-            }
-            val nextStartUs = currentId?.let { vm.getOverlayItem(it)?.endUs } ?: playheadUs
-            val presetForNew = if (selectedPresetId > 0) selectedPresetId else 1
-            vm.beginOverlayEditSession()
-            val created = vm.addEffectLayer(
-                presetId = presetForNew,
-                intensity = preservedIntensity,
-                startUs = nextStartUs,
-                durationUs = 3_000_000L,
-                recordUndo = false
-            )
-            if (created != null) {
-                activeId = created.id
-                selectedPresetId = created.effectPresetId
-                isCurrentItemNew = true
-            } else {
-                vm.cancelOverlayEditSession()
-                isCurrentItemNew = false
-                vm.beginOverlayEditSession()
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-    }
-
-    val handleDelete = {
-        if (!isCommitted) {
-            val vm = resolvedViewModel
-            val id = activeId
-            isCommitted = true
-            if (vm != null) {
-                if (isCurrentItemNew) {
-                    vm.cancelOverlayEditSession()
-                } else if (id != null) {
-                    vm.cancelOverlayEditSession()
-                    if (vm.uiState.value.selectedOverlayId != id) {
-                        vm.selectOverlay(id)
-                    }
-                    vm.deleteSelectedOverlay()
-                } else {
-                    vm.cancelOverlayEditSession()
-                }
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
-        }
-        onDismiss()
-    }
-
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -1095,9 +974,8 @@ internal fun EffectPinLayerSheet(
     PresetGridBottomSheet(
         title = "Effect",
         onDismiss = handleClose,
-        onAddClick = handleAdd,
-        onDeleteClick = handleDelete,
-        deleteEnabled = activeId != null,
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
     ) {

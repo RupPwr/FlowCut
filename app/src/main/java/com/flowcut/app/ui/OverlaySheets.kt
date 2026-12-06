@@ -1475,15 +1475,8 @@ fun FilterSheet(
     PresetGridBottomSheet(
         title = "Filter",
         onDismiss = handleClose,
-        onAddClick = handleDone,
-        onDeleteClick = {
-            selectedPresetId = 0
-            applyLive(0, currentIntensity)
-            isCommitted = true
-            PreviewRenderer.clearLiveFilterOverride()
-            onCommitSingleFilter(targetClipIndex, 0, currentIntensity)
-            onDismiss()
-        },
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
     ) {
@@ -1572,15 +1565,8 @@ fun EffectSheet(
     PresetGridBottomSheet(
         title = "Effect",
         onDismiss = handleClose,
-        onAddClick = handleDone,
-        onDeleteClick = {
-            selectedPresetId = 0
-            applyLive(0, currentIntensity)
-            isCommitted = true
-            PreviewRenderer.clearLiveFilterOverride(clip.id)
-            onCommitSingleEffect(targetClipIndex, 0, currentIntensity)
-            onDismiss()
-        },
+        onAddClick = null,
+        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
     ) {
