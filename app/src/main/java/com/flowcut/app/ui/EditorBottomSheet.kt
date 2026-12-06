@@ -9,12 +9,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -115,11 +117,17 @@ object EditorBottomSheetTokens {
     val CompactLabelFontSize = 12.sp
     val ValueFontSize = 13.sp
 
+    // Strict uniform 4-column square grid & selection highlight tokens across all scrolling tools
+    const val GridColumns = 4
+    val GridSpacing = 8.dp
+    val SelectionBorderWidth = 1.5.dp
+    val UnselectedBorderWidth = 0.75.dp
+    val SelectionBadgeSize = 15.dp
+
     const val DefaultLargeHeightDp = 304f
-    const val MinLargeHeightDp = 240f
+    const val MinLargeHeightDp = 120f
     const val MaxLargeHeightDp = 620f
     const val CompactMaxRatioOfLarge = 0.5f
-    const val MinCompactMaxHeightDp = 120f
 }
 
 /**
@@ -225,22 +233,21 @@ object EditorBottomSheetMath {
 
     /**
      * Computes the strict maximum height (in dp) for a [EditorSheetSize.COMPACT] sheet:
-     * exact `(Main Toolbar + Timeline Area) / 2`, always strictly shorter than [EditorSheetSize.LARGE].
+     * exact `(Main Toolbar + Timeline Area) / 2` with zero artificial inflation (e.g., 270dp -> 135dp).
+     * Always strictly less than [EditorSheetSize.LARGE].
      */
     fun computeCompactMaxHeightDp(measuredLargeHeightDp: Float): Float {
         val safeLarge = measuredLargeHeightDp.coerceIn(
             EditorBottomSheetTokens.MinLargeHeightDp,
             EditorBottomSheetTokens.MaxLargeHeightDp
         )
-        return (safeLarge * EditorBottomSheetTokens.CompactMaxRatioOfLarge)
-            .coerceAtLeast(EditorBottomSheetTokens.MinCompactMaxHeightDp)
-            .coerceAtMost(safeLarge - 1f)
+        return safeLarge * EditorBottomSheetTokens.CompactMaxRatioOfLarge
     }
 
     /**
-     * Resolves the canonical height ceiling (in dp, above navigation bar insets) for the requested tier:
-     * - [EditorSheetSize.LARGE] = exact full `(Main Toolbar + Timeline Area)` right below Control Bar.
-     * - [EditorSheetSize.COMPACT] = exact `(Main Toolbar + Timeline Area) / 2` (always strictly < LARGE).
+     * Resolves the canonical height (in dp, above navigation bar insets) for the requested tier:
+     * - [EditorSheetSize.LARGE] = FIXED exact `(Main Toolbar + Timeline Area)` right below Control Bar.
+     * - [EditorSheetSize.COMPACT] = STRICT MAXIMUM `(Main Toolbar + Timeline Area) / 2`.
      */
     fun resolveSheetHeightDp(
         size: EditorSheetSize,
@@ -314,7 +321,7 @@ object EditorBottomSheetMath {
     ): Float {
         val tierCapDp = when (size) {
             EditorSheetSize.COMPACT -> resolvedTierHeightDp.coerceIn(
-                EditorBottomSheetTokens.MinCompactMaxHeightDp,
+                EditorBottomSheetTokens.MinLargeHeightDp * EditorBottomSheetTokens.CompactMaxRatioOfLarge,
                 EditorBottomSheetTokens.MaxLargeHeightDp * EditorBottomSheetTokens.CompactMaxRatioOfLarge
             )
             EditorSheetSize.LARGE -> resolvedTierHeightDp.coerceIn(
@@ -334,7 +341,8 @@ object EditorBottomSheetMath {
             return tierCapDp
         }
 
-        return minOf(tierCapDp, availableViewportDp.coerceAtLeast(EditorBottomSheetTokens.MinCompactMaxHeightDp))
+        val minSafe = EditorBottomSheetTokens.MinLargeHeightDp * EditorBottomSheetTokens.CompactMaxRatioOfLarge
+        return minOf(tierCapDp, availableViewportDp.coerceAtLeast(minSafe))
     }
 
     /**
@@ -532,8 +540,11 @@ fun EditorBottomSheet(
         WindowInsets.navigationBars
     }
 
-    val isAdaptiveWrap = (size == EditorSheetSize.COMPACT) || wrapContentHeight
-    val enableScroll = (scrollContent || size == EditorSheetSize.COMPACT) && !fitContent
+    // Strict 2-tier enforcement:
+    // - COMPACT: NEVER fixed or minimum height — strictly hugs content up to (Main Toolbar + Timeline) / 2.
+    // - LARGE: ALWAYS fixed height flush directly below the Control Bar (clamped safely only under open IME).
+    val isCompact = size == EditorSheetSize.COMPACT
+    val enableScroll = isCompact || (scrollContent && !fitContent)
 
     Box(
         modifier = modifier
@@ -582,10 +593,10 @@ fun EditorBottomSheet(
                     .fillMaxWidth()
                     .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
-                        when {
-                            isAdaptiveWrap -> Modifier.heightIn(max = adaptiveMaxHeightDp)
-                            fitContent -> Modifier.heightIn(min = resolvedHeightDp, max = adaptiveMaxHeightDp)
-                            else -> Modifier.height(adaptiveMaxHeightDp)
+                        if (isCompact) {
+                            Modifier.heightIn(max = adaptiveMaxHeightDp)
+                        } else {
+                            Modifier.height(adaptiveMaxHeightDp)
                         }
                     )
                     .then(if (enableScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier),
@@ -905,5 +916,136 @@ fun EditorSheetToggleChip(
             maxLines = 1,
             softWrap = false
         )
+    }
+}
+
+/**
+ * Uniform category / mode menu tab shared across ALL bottom sheets (Text Color, Animation,
+ * Stickers, Background, Audio Effects, etc.) so Selected Menu Box, border, icon, and label
+ * styling are 100% consistent everywhere.
+ */
+@Composable
+fun EditorSheetCategoryTab(
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    icon: ImageVector? = null,
+    contentDescription: String? = label,
+    showActiveDot: Boolean = false,
+    activeDotColor: Color = Color.Unspecified
+) {
+    val colors = FlowCutTheme.colors
+    val dotTint = if (activeDotColor != Color.Unspecified) activeDotColor else colors.accent
+    Surface(
+        modifier = modifier
+            .height(EditorBottomSheetTokens.TabHeight)
+            .clickable(onClick = onClick),
+        shape = FlowCutShapes.Control,
+        color = if (selected) colors.bgAccent else colors.surface2,
+        border = BorderStroke(
+            width = if (selected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+            color = if (selected) colors.accent else colors.border
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (label != null) 8.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (showActiveDot) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(FlowCutShapes.Control)
+                        .background(dotTint)
+                )
+                if (icon != null || label != null) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                }
+            }
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = if (selected) colors.accent else colors.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                if (label != null) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                }
+            }
+            if (label != null) {
+                Text(
+                    text = label,
+                    color = if (selected) colors.accent else colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Uniform 1:1 Square Grid Box shared across ALL 4-column scrolling tools (Filters, Effects,
+ * Mosaic, Fonts, Animations, Stickers, Transitions, Aspect Ratios, Mask, Audio Effects).
+ * Strictly square with consistent 6.dp corners, uniform accent selection border/highlight,
+ * and compact top-right check indicator (zero circular boxes or oversized cards).
+ */
+@Composable
+fun EditorSheetSquareTile(
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = Color.Unspecified,
+    showCheckBadge: Boolean = true,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    val resolvedBg = when {
+        containerColor != Color.Unspecified -> containerColor
+        isSelected -> colors.bgAccent
+        else -> colors.surface2
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(FlowCutShapes.Control)
+            .background(resolvedBg)
+            .border(
+                BorderStroke(
+                    width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+                    color = if (isSelected) colors.accent else colors.border
+                ),
+                shape = FlowCutShapes.Control
+            )
+            .clickable(onClick = onClick)
+    ) {
+        content()
+        if (isSelected && showCheckBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(EditorBottomSheetTokens.SelectionBadgeSize)
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.accent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = colors.onAccent,
+                    modifier = Modifier.size(10.dp)
+                )
+            }
+        }
     }
 }

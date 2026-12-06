@@ -220,51 +220,28 @@ internal fun FilterSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = FlowCutShapes.Control
-    Box(
+    val colors = FlowCutTheme.colors
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick,
         modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(preset.gradient)
-            .border(
-                BorderStroke(
-                    width = if (isSelected) 2.dp else 0.75.dp,
-                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                ),
-                shape = shape
-            )
-            .clickable(onClick = onClick)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(preset.gradient)
+        )
+
         if (preset.id == 0) {
             Icon(
                 imageVector = Icons.Default.Block,
                 contentDescription = "None",
-                tint = Color(0xFFA1A1AA),
+                tint = colors.textSecondary,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(bottom = 12.dp)
                     .size(22.dp)
             )
-        }
-
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(PINK_RED_ACCENT),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = Color.White,
-                    modifier = Modifier.size(11.dp)
-                )
-            }
         }
 
         Box(
@@ -281,7 +258,7 @@ internal fun FilterSquareGridCard(
         ) {
             Text(
                 text = preset.name,
-                color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                color = if (isSelected) colors.accent else Color.White,
                 fontSize = 10.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 1,
@@ -407,13 +384,13 @@ internal fun FilterPinLayerSheet(
         ) {
             // 4-Column Grid of Uniform Square Filter Boxes (Intensity slider lives in Filter Adjust sheet)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = FILTER_PRESETS,
@@ -613,22 +590,18 @@ internal fun EffectSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = FlowCutShapes.Control
-    Box(
+    val colors = FlowCutTheme.colors
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick,
         modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(preset.gradient)
-            .border(
-                BorderStroke(
-                    width = if (isSelected) 2.dp else 0.75.dp,
-                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                ),
-                shape = shape
-            )
-            .clickable(onClick = onClick)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(preset.gradient)
+        )
+
         Icon(
             imageVector = preset.icon,
             contentDescription = preset.name,
@@ -638,25 +611,6 @@ internal fun EffectSquareGridCard(
                 .padding(bottom = 14.dp)
                 .size(26.dp)
         )
-
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(PINK_RED_ACCENT),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = Color.White,
-                    modifier = Modifier.size(11.dp)
-                )
-            }
-        }
 
         Box(
             modifier = Modifier
@@ -672,7 +626,7 @@ internal fun EffectSquareGridCard(
         ) {
             Text(
                 text = preset.name,
-                color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                color = if (isSelected) colors.accent else Color.White,
                 fontSize = 10.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 1,
@@ -798,13 +752,13 @@ internal fun EffectPinLayerSheet(
         ) {
             // 4-Column Grid of Uniform Square Effect Boxes (Intensity slider lives in Effect Adjust sheet)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = EFFECT_PRESETS,
@@ -1012,22 +966,18 @@ internal fun MosaicSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = FlowCutShapes.Control
-    Box(
+    val colors = FlowCutTheme.colors
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick,
         modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(preset.gradient)
-            .border(
-                BorderStroke(
-                    width = if (isSelected) 2.dp else 0.75.dp,
-                    color = if (isSelected) PINK_RED_ACCENT else DARK_SURFACE_BORDER
-                ),
-                shape = shape
-            )
-            .clickable(onClick = onClick)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(preset.gradient)
+        )
+
         Icon(
             imageVector = preset.icon,
             contentDescription = preset.name,
@@ -1037,25 +987,6 @@ internal fun MosaicSquareGridCard(
                 .padding(bottom = 14.dp)
                 .size(26.dp)
         )
-
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(PINK_RED_ACCENT),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = Color.White,
-                    modifier = Modifier.size(11.dp)
-                )
-            }
-        }
 
         Box(
             modifier = Modifier
@@ -1071,7 +1002,7 @@ internal fun MosaicSquareGridCard(
         ) {
             Text(
                 text = preset.name,
-                color = if (isSelected) PINK_RED_ACCENT else Color.White,
+                color = if (isSelected) colors.accent else Color.White,
                 fontSize = 10.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 1,
@@ -1202,13 +1133,13 @@ internal fun MosaicPinLayerSheet(
         ) {
             // 4-Column Grid of Uniform Square Mosaic Boxes (Intensity slider lives in Mosaic Adjust sheet)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = MOSAIC_PRESETS,

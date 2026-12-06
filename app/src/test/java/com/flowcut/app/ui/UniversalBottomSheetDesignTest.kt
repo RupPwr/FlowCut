@@ -29,6 +29,14 @@ class UniversalBottomSheetDesignTest {
         assertEquals(2.8.dp, FlowCutSliderTokens.TrackHeight)
         assertEquals(7.dp, FlowCutSliderTokens.ThumbRadius)
         assertEquals(12.dp, FlowCutSliderTokens.PressedHaloRadius)
+
+        // Universal 4-column square grid & selection highlight tokens
+        assertEquals(4, EditorBottomSheetTokens.GridColumns)
+        assertEquals(8.dp, EditorBottomSheetTokens.GridSpacing)
+        assertEquals(1.5.dp, EditorBottomSheetTokens.SelectionBorderWidth)
+        assertEquals(0.75.dp, EditorBottomSheetTokens.UnselectedBorderWidth)
+        assertEquals(15.dp, EditorBottomSheetTokens.SelectionBadgeSize)
+        assertEquals(0.5f, EditorBottomSheetTokens.CompactMaxRatioOfLarge, 0.0001f)
     }
 
     @Test
@@ -90,6 +98,28 @@ class UniversalBottomSheetDesignTest {
         assertTrue("COMPACT max height must always be strictly less than LARGE", compactCap < largeCap)
         assertEquals(largeCap * 0.5f, compactCap, 0.01f)
 
+        // Specification example (Timeline + Main Toolbar = 270dp -> Large fixed = 270dp, Compact max = 135dp)
+        val exampleLargeCap = EditorBottomSheetMath.computeAdaptiveMaxHeightDp(
+            size = EditorSheetSize.LARGE,
+            resolvedTierHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.LARGE, 270f),
+            containerHeightPx = 800f * density,
+            statusBarTopPx = statusBarPx,
+            navBarBottomPx = navBarPx,
+            imeBottomPx = 0f,
+            density = density
+        )
+        val exampleCompactCap = EditorBottomSheetMath.computeAdaptiveMaxHeightDp(
+            size = EditorSheetSize.COMPACT,
+            resolvedTierHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.COMPACT, 270f),
+            containerHeightPx = 800f * density,
+            statusBarTopPx = statusBarPx,
+            navBarBottomPx = navBarPx,
+            imeBottomPx = 0f,
+            density = density
+        )
+        assertEquals(270f, exampleLargeCap, 0.01f)
+        assertEquals(135f, exampleCompactCap, 0.01f)
+
         // Split-screen / tiny viewport (320dp tall): bounded safely below viewport without crashing
         val splitLarge = EditorBottomSheetMath.computeAdaptiveMaxHeightDp(
             size = EditorSheetSize.LARGE,
@@ -101,7 +131,9 @@ class UniversalBottomSheetDesignTest {
             density = density
         )
         assertTrue(splitLarge <= 320f - 28f - 24f)
-        assertTrue(splitLarge >= EditorBottomSheetTokens.MinCompactMaxHeightDp)
+        assertTrue(
+            splitLarge >= EditorBottomSheetTokens.MinLargeHeightDp * EditorBottomSheetTokens.CompactMaxRatioOfLarge
+        )
     }
 
     @Test

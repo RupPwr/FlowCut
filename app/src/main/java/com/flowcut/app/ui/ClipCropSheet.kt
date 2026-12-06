@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -818,193 +820,199 @@ fun ClipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = handleCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         allowBackgroundInteraction = isCustomCrop,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Section 1: Per-Clip Crop Options (Original + On-Preview Custom + All Preset Ratios)
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Crop Format",
-                        color = colors.textSecondary,
-                        fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
-                        fontWeight = FontWeight.Medium
-                    )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            ) {
+                // Section 1: Per-Clip Crop Options (Original + On-Preview Custom + All Preset Ratios)
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isCustomCrop) {
-                                "Custom · ${ClipCropMath.formatCustomCropReadout(customCropRect)}"
-                            } else {
-                                "${selectedRatio.label} · ${ClipCropMath.subtitleForAspectRatio(selectedRatio)}"
-                            },
-                            color = if (isCustomCrop) colors.accent else colors.textMuted,
-                            fontSize = 11.5.sp,
+                            text = "Crop Format",
+                            color = colors.textSecondary,
+                            fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
                             fontWeight = FontWeight.Medium
                         )
-                        if (isCustomCrop && ClipCropMath.isCustomCropModified(customCropRect)) {
-                            EditorSheetToggleChip(
-                                label = "Reset",
-                                selected = false,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (isCustomCrop) {
+                                    "Custom · ${ClipCropMath.formatCustomCropReadout(customCropRect)}"
+                                } else {
+                                    "${selectedRatio.label} · ${ClipCropMath.subtitleForAspectRatio(selectedRatio)}"
+                                },
+                                color = if (isCustomCrop) colors.accent else colors.textMuted,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (isCustomCrop && ClipCropMath.isCustomCropModified(customCropRect)) {
+                                EditorSheetToggleChip(
+                                    label = "Reset",
+                                    selected = false,
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        customCropRect = ClipCropMath.CustomCropRect.FULL
+                                        latestOnLiveChange(
+                                            AspectRatioMode.ORIGINAL,
+                                            rotationAngleState.floatValue,
+                                            true,
+                                            ClipCropMath.CustomCropRect.FULL
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyRow(
+                        state = ratioListState,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                        horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                    ) {
+                        // 1. Original
+                        item(key = AspectRatioMode.ORIGINAL.name) {
+                            val isSelected = !isCustomCrop && selectedRatio == AspectRatioMode.ORIGINAL
+                            CropAspectRatioCard(
+                                mode = AspectRatioMode.ORIGINAL,
+                                isSelected = isSelected,
+                                onClick = {
+                                    if (isCustomCrop || selectedRatio != AspectRatioMode.ORIGINAL) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        isCustomCrop = false
+                                        selectedRatio = AspectRatioMode.ORIGINAL
+                                        latestOnLiveChange(
+                                            AspectRatioMode.ORIGINAL,
+                                            rotationAngleState.floatValue,
+                                            false,
+                                            ClipCropMath.CustomCropRect.FULL
+                                        )
+                                    }
+                                }
+                            )
+                        }
+
+                        // 2. Dedicated Custom Crop (interactive directly on Preview Screen)
+                        item(key = "CUSTOM_CROP_BOX") {
+                            CustomCropOptionCard(
+                                isSelected = isCustomCrop,
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    customCropRect = ClipCropMath.CustomCropRect.FULL
-                                    latestOnLiveChange(
-                                        AspectRatioMode.ORIGINAL,
-                                        rotationAngleState.floatValue,
-                                        true,
-                                        ClipCropMath.CustomCropRect.FULL
-                                    )
+                                    if (!isCustomCrop) {
+                                        val seedRect = if (selectedRatio != AspectRatioMode.ORIGINAL) {
+                                            ClipCropMath.initialCustomCropRectForMode(
+                                                clipDisplayWidth,
+                                                clipDisplayHeight,
+                                                selectedRatio
+                                            )
+                                        } else {
+                                            customCropRect
+                                        }
+                                        isCustomCrop = true
+                                        customCropRect = seedRect
+                                        latestOnLiveChange(
+                                            AspectRatioMode.ORIGINAL,
+                                            rotationAngleState.floatValue,
+                                            true,
+                                            seedRect
+                                        )
+                                    }
+                                }
+                            )
+                        }
+
+                        // 3. All remaining aspect ratio presets
+                        items(otherRatios, key = { it.name }) { mode ->
+                            val isSelected = !isCustomCrop && selectedRatio == mode
+                            CropAspectRatioCard(
+                                mode = mode,
+                                isSelected = isSelected,
+                                onClick = {
+                                    if (isCustomCrop || selectedRatio != mode) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        isCustomCrop = false
+                                        selectedRatio = mode
+                                        latestOnLiveChange(
+                                            mode,
+                                            rotationAngleState.floatValue,
+                                            false,
+                                            ClipCropMath.CustomCropRect.FULL
+                                        )
+                                    }
                                 }
                             )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                LazyRow(
-                    state = ratioListState,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = EditorBottomSheetTokens.HorizontalPadding),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // 1. Original
-                    item(key = AspectRatioMode.ORIGINAL.name) {
-                        val isSelected = !isCustomCrop && selectedRatio == AspectRatioMode.ORIGINAL
-                        CropAspectRatioCard(
-                            mode = AspectRatioMode.ORIGINAL,
-                            isSelected = isSelected,
-                            onClick = {
-                                if (isCustomCrop || selectedRatio != AspectRatioMode.ORIGINAL) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    isCustomCrop = false
-                                    selectedRatio = AspectRatioMode.ORIGINAL
-                                    latestOnLiveChange(
-                                        AspectRatioMode.ORIGINAL,
-                                        rotationAngleState.floatValue,
-                                        false,
-                                        ClipCropMath.CustomCropRect.FULL
-                                    )
-                                }
-                            }
-                        )
-                    }
-
-                    // 2. Dedicated Custom Crop (interactive directly on Preview Screen)
-                    item(key = "CUSTOM_CROP_BOX") {
-                        CustomCropOptionCard(
-                            isSelected = isCustomCrop,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (!isCustomCrop) {
-                                    val seedRect = if (selectedRatio != AspectRatioMode.ORIGINAL) {
-                                        ClipCropMath.initialCustomCropRectForMode(
-                                            clipDisplayWidth,
-                                            clipDisplayHeight,
-                                            selectedRatio
-                                        )
-                                    } else {
-                                        customCropRect
-                                    }
-                                    isCustomCrop = true
-                                    customCropRect = seedRect
-                                    latestOnLiveChange(
-                                        AspectRatioMode.ORIGINAL,
-                                        rotationAngleState.floatValue,
-                                        true,
-                                        seedRect
-                                    )
-                                }
-                            }
-                        )
-                    }
-
-                    // 3. All remaining aspect ratio presets
-                    items(otherRatios, key = { it.name }) { mode ->
-                        val isSelected = !isCustomCrop && selectedRatio == mode
-                        CropAspectRatioCard(
-                            mode = mode,
-                            isSelected = isSelected,
-                            onClick = {
-                                if (isCustomCrop || selectedRatio != mode) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    isCustomCrop = false
-                                    selectedRatio = mode
-                                    latestOnLiveChange(
-                                        mode,
-                                        rotationAngleState.floatValue,
-                                        false,
-                                        ClipCropMath.CustomCropRect.FULL
-                                    )
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(colors.border)
-            )
-
-            // Section 2: Precision Rotation Ruler (always available alongside on-preview Custom Crop)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                RotationControlRow(
-                    angleState = rotationAngleState,
-                    onNudge = { deltaDeg ->
-                        val next = ClipCropMath.nudgeAngle(rotationAngleState.floatValue, deltaDeg)
-                        rotationAngleState.floatValue = next
-                        latestOnLiveChange(
-                            latestSelectedRatio,
-                            next,
-                            latestIsCustomCrop,
-                            latestCustomCropRect
-                        )
-                    }
-                )
-
-                RotationRuler(
-                    angleState = rotationAngleState,
-                    surfaceColor = colors.surface1,
-                    onAngleChange = { nextAngle ->
-                        latestOnLiveChange(
-                            latestSelectedRatio,
-                            nextAngle,
-                            latestIsCustomCrop,
-                            latestCustomCropRect
-                        )
-                    },
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp)
-                        .padding(horizontal = 12.dp)
+                        .height(0.5.dp)
+                        .background(colors.border)
                 )
+
+                // Section 2: Precision Rotation Ruler (always available alongside on-preview Custom Crop)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    RotationControlRow(
+                        angleState = rotationAngleState,
+                        onNudge = { deltaDeg ->
+                            val next = ClipCropMath.nudgeAngle(rotationAngleState.floatValue, deltaDeg)
+                            rotationAngleState.floatValue = next
+                            latestOnLiveChange(
+                                latestSelectedRatio,
+                                next,
+                                latestIsCustomCrop,
+                                latestCustomCropRect
+                            )
+                        }
+                    )
+
+                    RotationRuler(
+                        angleState = rotationAngleState,
+                        surfaceColor = colors.surface1,
+                        onAngleChange = { nextAngle ->
+                            latestOnLiveChange(
+                                latestSelectedRatio,
+                                nextAngle,
+                                latestIsCustomCrop,
+                                latestCustomCropRect
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(58.dp)
+                            .padding(horizontal = 12.dp)
+                    )
+                }
             }
 
             EditorSheetBottomBar(

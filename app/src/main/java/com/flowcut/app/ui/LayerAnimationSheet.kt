@@ -7,8 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,6 +23,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
@@ -30,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -590,106 +594,107 @@ fun LayerAnimationSheet(
 
     BackHandler { onCancel() }
 
+    val tabBadgeText = when (activeTab) {
+        0 -> "IN"
+        1 -> "OUT"
+        else -> "LOOP"
+    }
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = EditorBottomSheetTokens.HorizontalPadding,
-                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // 3 Tabs: In | Out | Loop
+            // 3 Tabs: In | Out | Loop (uniform EditorSheetCategoryTab)
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(FlowCutShapes.Control)
-                    .background(colors.surface2)
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val tabs = listOf(
-                    Triple(0, "In", inType > 0),
-                    Triple(1, "Out", outType > 0),
-                    Triple(2, "Loop", loopType > 0)
+                    Triple(0, "IN", inType > 0),
+                    Triple(1, "OUT", outType > 0),
+                    Triple(2, "LOOP", loopType > 0)
                 )
                 tabs.forEach { (idx, label, hasValue) ->
-                    val selected = activeTab == idx
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(EditorBottomSheetTokens.TabHeight - 4.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(if (selected) colors.accent else Color.Transparent)
-                            .clickable { onTabSelected(idx) },
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (selected) colors.onAccent else colors.textSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                        )
-                        if (hasValue) {
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (selected) colors.onAccent else colors.accent)
-                            )
-                        }
-                    }
+                    EditorSheetCategoryTab(
+                        selected = activeTab == idx,
+                        label = label,
+                        showActiveDot = hasValue,
+                        onClick = { onTabSelected(idx) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 
-            // Preset grid (4 columns)
+            // Preset grid (uniform 4-column square boxes)
             LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 92.dp, max = 144.dp)
+                    .weight(1f)
             ) {
                 items(presets, key = { "${targetType.name}_${activeTab}_${it.id}" }) { preset ->
                     val isSelected = selectedPresetId == preset.id
-                    Box(
-                        modifier = Modifier
-                            .height(42.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(
-                                if (isSelected) colors.bgAccent else colors.surface2
-                            )
-                            .border(
-                                width = if (isSelected) 1.25.dp else 0.75.dp,
-                                color = if (isSelected) colors.accent else colors.border,
-                                shape = FlowCutShapes.Control
-                            )
-                            .clickable { onPresetSelected(activeTab, preset.id) }
-                            .padding(horizontal = 4.dp),
-                        contentAlignment = Alignment.Center
+                    EditorSheetSquareTile(
+                        isSelected = isSelected,
+                        onClick = { onPresetSelected(activeTab, preset.id) }
                     ) {
-                        Text(
-                            text = preset.name,
-                            color = if (isSelected) colors.accent else colors.textPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            lineHeight = 13.sp
-                        )
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            if (preset.id == 0) {
+                                Icon(
+                                    imageVector = Icons.Default.Block,
+                                    contentDescription = "None",
+                                    tint = if (isSelected) colors.accent else colors.textSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            } else {
+                                Surface(
+                                    shape = FlowCutShapes.Control,
+                                    color = if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface1
+                                ) {
+                                    Text(
+                                        text = tabBadgeText,
+                                        color = if (isSelected) colors.accent else colors.textPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = preset.name,
+                                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.88f),
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

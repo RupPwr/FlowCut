@@ -221,36 +221,19 @@ fun StickerPickerSheet(
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(36.dp),
+                    .height(EditorBottomSheetTokens.TabHeight + 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 items(visibleCategories, key = { it.name }) { category ->
                     val isSelectedTab = activeCategory == category
-                    Surface(
-                        modifier = Modifier
-                            .width(40.dp)
-                            .height(34.dp)
-                            .clickable { activeCategory = category },
-                        shape = FlowCutShapes.Control,
-                        color = if (isSelectedTab) colors.bgAccent else colors.surface2,
-                        border = BorderStroke(
-                            width = if (isSelectedTab) 1.5.dp else 0.75.dp,
-                            color = if (isSelectedTab) colors.accent else colors.border
-                        )
-                    ) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = stickerCategoryIcon(category),
-                                contentDescription = category.label,
-                                tint = if (isSelectedTab) colors.accent else colors.textSecondary,
-                                modifier = Modifier.size(if (isSelectedTab) 20.dp else 18.dp)
-                            )
-                        }
-                    }
+                    EditorSheetCategoryTab(
+                        selected = isSelectedTab,
+                        onClick = { activeCategory = category },
+                        icon = stickerCategoryIcon(category),
+                        contentDescription = category.label,
+                        modifier = Modifier.width(40.dp)
+                    )
                 }
             }
 
@@ -289,14 +272,14 @@ fun StickerPickerSheet(
                 }
 
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(4),
+                    columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                     state = customGridState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                     contentPadding = PaddingValues(bottom = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                    verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
                 ) {
                     item(key = "action_import_gallery") {
                         CustomStickerActionTile(
@@ -386,14 +369,14 @@ fun StickerPickerSheet(
                 }
 
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(7),
+                    columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                     state = emojiGridState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                     contentPadding = PaddingValues(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                    verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
                 ) {
                     items(
                         items = emojis,
@@ -401,34 +384,18 @@ fun StickerPickerSheet(
                     ) { glyph ->
                         val itemSelection = SelectedSticker.Emoji(glyph)
                         val isItemSelected = selectedSticker == itemSelection
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(1f)
-                                .clip(CircleShape)
-                                .clickable {
-                                    selectAndPreview(itemSelection)
-                                },
-                            contentAlignment = Alignment.Center
+                        EditorSheetSquareTile(
+                            isSelected = isItemSelected,
+                            onClick = { selectAndPreview(itemSelection) }
                         ) {
                             Text(
                                 text = glyph,
-                                fontSize = if (isItemSelected) 30.sp else 27.sp,
+                                fontSize = if (isItemSelected) 32.sp else 30.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                modifier = Modifier.align(Alignment.Center)
                             )
-                            if (isItemSelected) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(bottom = 2.dp)
-                                        .width(16.dp)
-                                        .height(2.5.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accent)
-                                )
-                            }
                         }
                     }
                 }
@@ -474,14 +441,15 @@ private fun CustomStickerActionTile(
     subLabel: String,
     onClick: () -> Unit
 ) {
+    val colors = FlowCutTheme.colors
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clickable(onClick = onClick),
         shape = FlowCutShapes.Control,
-        color = PINK_RED_ACCENT.copy(alpha = 0.12f),
-        border = BorderStroke(1.dp, PINK_RED_ACCENT.copy(alpha = 0.55f))
+        color = colors.bgAccent,
+        border = BorderStroke(EditorBottomSheetTokens.UnselectedBorderWidth, colors.accent.copy(alpha = 0.6f))
     ) {
         Column(
             modifier = Modifier
@@ -493,13 +461,13 @@ private fun CustomStickerActionTile(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = PINK_RED_ACCENT,
+                tint = colors.accent,
                 modifier = Modifier.size(22.dp)
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = label,
-                color = Color.White,
+                color = colors.textPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -508,7 +476,7 @@ private fun CustomStickerActionTile(
             )
             Text(
                 text = subLabel,
-                color = Color.White.copy(alpha = 0.62f),
+                color = colors.textSecondary,
                 fontSize = 9.sp,
                 maxLines = 1,
                 softWrap = false,
@@ -526,6 +494,7 @@ private fun CustomImageStickerTile(
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val colors = FlowCutTheme.colors
     var thumbnail by remember(filePath) { mutableStateOf(customStickerThumbCache.get(filePath)) }
     LaunchedEffect(filePath) {
         if (thumbnail == null) {
@@ -539,60 +508,49 @@ private fun CustomImageStickerTile(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clickable(onClick = onClick)
-            .padding(4.dp),
-        contentAlignment = Alignment.Center
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        showCheckBadge = !isManageMode,
+        onClick = onClick
     ) {
-        val bmp = thumbnail
-        if (bmp != null) {
-            Image(
-                bitmap = bmp,
-                contentDescription = "Custom Sticker",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Default.AddPhotoAlternate,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.35f),
-                modifier = Modifier.size(24.dp)
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val bmp = thumbnail
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "Custom Sticker",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.AddPhotoAlternate,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
 
         if (isManageMode) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFE53935))
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.danger)
                     .clickable(onClick = onDeleteClick),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Remove Custom Sticker",
-                    tint = Color.White,
-                    modifier = Modifier.size(12.dp)
-                )
-            }
-        } else if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(18.dp)
-                    .clip(CircleShape)
-                    .background(PINK_RED_ACCENT),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
                     tint = Color.White,
                     modifier = Modifier.size(11.dp)
                 )
@@ -609,14 +567,11 @@ private fun CustomEmojiStickerTile(
     onClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-            .padding(4.dp),
-        contentAlignment = Alignment.Center
+    val colors = FlowCutTheme.colors
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        showCheckBadge = !isManageMode,
+        onClick = onClick
     ) {
         Text(
             text = glyph,
@@ -624,38 +579,24 @@ private fun CustomEmojiStickerTile(
             textAlign = TextAlign.Center,
             maxLines = 1,
             softWrap = false,
-            overflow = TextOverflow.Clip
+            overflow = TextOverflow.Clip,
+            modifier = Modifier.align(Alignment.Center)
         )
 
         if (isManageMode) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFE53935))
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.danger)
                     .clickable(onClick = onDeleteClick),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Remove Custom Emoji",
-                    tint = Color.White,
-                    modifier = Modifier.size(12.dp)
-                )
-            }
-        } else if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(18.dp)
-                    .clip(CircleShape)
-                    .background(PINK_RED_ACCENT),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
                     tint = Color.White,
                     modifier = Modifier.size(11.dp)
                 )

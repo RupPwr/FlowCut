@@ -606,13 +606,11 @@ fun TextColorSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         applyImePadding = true,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -621,106 +619,82 @@ fun TextColorSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                val borderVisible = com.flowcut.app.engine.TextBorderMath.isBorderVisible(borderAlpha, borderThickness)
-                val tabs = listOf(
-                    Triple("TEXT", textColor, textAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
-                    Triple("LABEL", labelColor, labelAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
-                    Triple("BORDER", borderColor, borderVisible),
-                    Triple("SHADOW", shadowColor, shadowAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
-                )
-                tabs.forEachIndexed { index, (title, tabColor, isEffectActive) ->
-                    val isTabSelected = activeTab == index
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(EditorBottomSheetTokens.TabHeight)
-                            .clickable {
+                // 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val borderVisible = com.flowcut.app.engine.TextBorderMath.isBorderVisible(borderAlpha, borderThickness)
+                    val tabs = listOf(
+                        Triple("TEXT", textColor, textAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                        Triple("LABEL", labelColor, labelAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                        Triple("BORDER", borderColor, borderVisible),
+                        Triple("SHADOW", shadowColor, shadowAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
+                    )
+                    tabs.forEachIndexed { index, (title, tabColor, isEffectActive) ->
+                        EditorSheetCategoryTab(
+                            selected = activeTab == index,
+                            label = title,
+                            showActiveDot = isEffectActive,
+                            activeDotColor = Color(tabColor or 0xFF000000.toInt()),
+                            onClick = {
                                 focusManager.clearFocus()
                                 activeTab = index
                             },
-                        shape = FlowCutShapes.Control,
-                        color = if (isTabSelected) colors.bgAccent else colors.surface2,
-                        border = BorderStroke(
-                            width = if (isTabSelected) 1.25.dp else 0.75.dp,
-                            color = if (isTabSelected) colors.accent else colors.border
+                            modifier = Modifier.weight(1f)
                         )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            if (isEffectActive) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(tabColor or 0xFF000000.toInt()))
-                                        .border(0.5.dp, colors.textPrimary.copy(alpha = 0.55f), CircleShape)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                            }
-                            Text(
-                                text = title,
-                                color = if (isTabSelected) colors.accent else colors.textSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
                     }
                 }
-            }
 
-            // Unified RGB Color Mixer with clickable Color Preview opening Color Palette
-            FlowCutRgbColorControl(
-                colorArgb = currentSelectedColor,
-                onColorChange = { pickedArgb -> pickColor(pickedArgb) },
-                verticalSpacing = 10.dp
-            )
+                // Unified RGB Color Mixer with clickable Color Preview opening Color Palette
+                FlowCutRgbColorControl(
+                    colorArgb = currentSelectedColor,
+                    onColorChange = { pickedArgb -> pickColor(pickedArgb) },
+                    verticalSpacing = 10.dp
+                )
 
-            // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
-            // single full-width Chroma-style slider row for Text / Label / Shadow tabs.
-            if (activeTab == 2) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SideBySideSliderGap),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    EditorSheetCompactSliderColumn(
-                        label = "Thickness",
-                        value = borderThickness,
-                        onValueChange = { changeBorderThickness(it) },
-                        valueRange = 0.0f..1.0f,
-                        valueText = "${(borderThickness * 100).roundToInt()}%",
-                        modifier = Modifier.weight(1f)
-                    )
-                    EditorSheetCompactSliderColumn(
+                // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
+                // single full-width Chroma-style slider row for Text / Label / Shadow tabs.
+                if (activeTab == 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SideBySideSliderGap),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        EditorSheetCompactSliderColumn(
+                            label = "Thickness",
+                            value = borderThickness,
+                            onValueChange = { changeBorderThickness(it) },
+                            valueRange = 0.0f..1.0f,
+                            valueText = "${(borderThickness * 100).roundToInt()}%",
+                            modifier = Modifier.weight(1f)
+                        )
+                        EditorSheetCompactSliderColumn(
+                            label = "Opacity",
+                            value = borderAlpha,
+                            onValueChange = { changeAlpha(it) },
+                            valueRange = 0.0f..1.0f,
+                            valueText = "${(borderAlpha * 100).roundToInt()}%",
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    EditorSheetSliderRow(
                         label = "Opacity",
-                        value = borderAlpha,
+                        value = currentSelectedAlpha,
                         onValueChange = { changeAlpha(it) },
                         valueRange = 0.0f..1.0f,
-                        valueText = "${(borderAlpha * 100).roundToInt()}%",
-                        modifier = Modifier.weight(1f)
+                        valueText = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                        accentValueText = true
                     )
                 }
-            } else {
-                EditorSheetSliderRow(
-                    label = "Opacity",
-                    value = currentSelectedAlpha,
-                    onValueChange = { changeAlpha(it) },
-                    valueRange = 0.0f..1.0f,
-                    valueText = "${(currentSelectedAlpha * 100).roundToInt()}%",
-                    accentValueText = true
-                )
             }
 
             // Chroma-reference Bottom Action Bar (Close ✕ | Color | Done ✓)
@@ -826,15 +800,15 @@ fun TextFontSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // 4-Column Vertical Grid filling the full available bottom sheet height
+            // 4-Column Vertical Grid of uniform square font boxes
             LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = validCustomFonts,
@@ -900,62 +874,39 @@ private fun FontGridBox(
     onClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(62.dp)
-            .clickable(onClick = onClick),
-        shape = FlowCutShapes.Control,
-        color = if (isSelected) colors.bgAccent else colors.surface2,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) colors.accent else colors.border
-        )
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .align(Alignment.Center)
+                .padding(horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = colors.accent,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(12.dp)
-                )
-            }
-
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text(
-                    text = previewGlyph,
-                    color = if (isSelected) colors.accent else colors.textPrimary,
-                    fontSize = 18.sp,
-                    lineHeight = 20.sp,
-                    fontFamily = FontFamily(typeface),
-                    maxLines = 1,
-                    softWrap = false,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = displayName,
-                    color = if (isSelected) colors.accent else colors.textSecondary,
-                    fontSize = 10.sp,
-                    lineHeight = 12.sp,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
-            }
+            Text(
+                text = previewGlyph,
+                color = if (isSelected) colors.accent else colors.textPrimary,
+                fontSize = 20.sp,
+                lineHeight = 22.sp,
+                fontFamily = FontFamily(typeface),
+                maxLines = 1,
+                softWrap = false,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = displayName,
+                color = if (isSelected) colors.accent else colors.textSecondary,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
@@ -1072,55 +1023,25 @@ fun TextAnimationSheet(
                     "LOOP" to (animLoopType > 0)
                 )
                 tabs.forEachIndexed { idx, (tabTitle, hasActiveAnim) ->
-                    val isTabSelected = activeTab == idx
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(EditorBottomSheetTokens.TabHeight)
-                            .clickable { activeTab = idx },
-                        shape = FlowCutShapes.Control,
-                        color = if (isTabSelected) colors.bgAccent else colors.surface2,
-                        border = BorderStroke(
-                            width = if (isTabSelected) 1.5.dp else 0.75.dp,
-                            color = if (isTabSelected) colors.accent else colors.border
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            if (hasActiveAnim) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accent)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                            }
-                            Text(
-                                text = tabTitle,
-                                color = if (isTabSelected) colors.accent else colors.textSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
+                    EditorSheetCategoryTab(
+                        selected = activeTab == idx,
+                        label = tabTitle,
+                        showActiveDot = hasActiveAnim,
+                        onClick = { activeTab = idx },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
 
-            // 4-Column Vertical Grid of Animation Boxes (Zero Horizontal Scrolling)
+            // 4-Column Vertical Grid of Uniform Square Animation Boxes
             LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(vertical = 1.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = currentPresets,
@@ -1183,73 +1104,50 @@ private fun AnimationGridBox(
     onClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clickable(onClick = onClick),
-        shape = FlowCutShapes.Control,
-        color = if (isSelected) colors.bgAccent else colors.surface2,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 0.75.dp,
-            color = if (isSelected) colors.accent else colors.border
-        )
+    EditorSheetSquareTile(
+        isSelected = isSelected,
+        onClick = onClick
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(6.dp)
+                .align(Alignment.Center)
+                .padding(horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            if (isSelected) {
+            if (preset.id == 0) {
                 Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Selected",
-                    tint = colors.accent,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(13.dp)
+                    imageVector = Icons.Default.Block,
+                    contentDescription = "None",
+                    tint = if (isSelected) colors.accent else colors.textSecondary,
+                    modifier = Modifier.size(22.dp)
                 )
-            }
-
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                if (preset.id == 0) {
-                    Icon(
-                        imageVector = Icons.Default.Block,
-                        contentDescription = "None",
-                        tint = if (isSelected) colors.accent else colors.textSecondary,
-                        modifier = Modifier.size(24.dp)
+            } else {
+                Surface(
+                    shape = FlowCutShapes.Control,
+                    color = if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface1
+                ) {
+                    Text(
+                        text = "ABC",
+                        color = if (isSelected) colors.accent else colors.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(5.dp),
-                        color = if (isSelected) colors.accent.copy(alpha = 0.22f) else colors.surface1
-                    ) {
-                        Text(
-                            text = "ABC",
-                            color = if (isSelected) colors.accent else colors.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = preset.name,
-                    color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
-                    fontSize = 10.sp,
-                    lineHeight = 12.sp,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
-                )
             }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = preset.name,
+                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
@@ -1301,13 +1199,11 @@ fun TextAdjustSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -1316,151 +1212,131 @@ fun TextAdjustSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Alignment Options Row (Left | Center | Right)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
             ) {
-                val aligns = listOf(
-                    Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
-                    Triple(1, "Center", Icons.Default.FormatAlignCenter),
-                    Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
-                )
-                aligns.forEach { (alignVal, alignLabel, icon) ->
-                    val isSelected = textAlign == alignVal
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(EditorBottomSheetTokens.TabHeight)
-                            .clickable {
+                // Alignment Options Row (Left | Center | Right)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val aligns = listOf(
+                        Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
+                        Triple(1, "Center", Icons.Default.FormatAlignCenter),
+                        Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
+                    )
+                    aligns.forEach { (alignVal, alignLabel, icon) ->
+                        EditorSheetCategoryTab(
+                            selected = textAlign == alignVal,
+                            label = alignLabel,
+                            icon = icon,
+                            onClick = {
                                 textAlign = alignVal
                                 notifyChange()
                             },
-                        shape = FlowCutShapes.Control,
-                        color = if (isSelected) colors.bgAccent else colors.surface2,
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 0.75.dp,
-                            color = if (isSelected) colors.accent else colors.border
+                            modifier = Modifier.weight(1f)
                         )
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = alignLabel,
-                                tint = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.8f),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = alignLabel,
-                                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.8f),
-                                fontSize = 11.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
                     }
                 }
-            }
 
-            // 1. Line Slider
-            EditorSheetSliderRow(
-                label = "Line",
-                value = lineSpacing,
-                valueRange = 0.55f..2.80f,
-                valueText = String.format(Locale.US, "%.1fx", lineSpacing),
-                onValueChange = {
-                    lineSpacing = it
-                    notifyChange()
-                }
-            )
-
-            // 2. Character Slider
-            EditorSheetSliderRow(
-                label = "Character",
-                value = letterSpacing,
-                valueRange = -0.08f..1.40f,
-                valueText = "${(letterSpacing * 100).roundToInt()}%",
-                onValueChange = {
-                    letterSpacing = it
-                    notifyChange()
-                }
-            )
-
-            // 3. Opacity Slider
-            EditorSheetSliderRow(
-                label = "Opacity",
-                value = textAlpha,
-                valueRange = 0.0f..1.0f,
-                valueText = "${(textAlpha * 100).roundToInt()}%",
-                onValueChange = {
-                    textAlpha = it
-                    notifyChange()
-                }
-            )
-
-            // 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val toggles = listOf(
-                    Triple("B", "Bold", isBold),
-                    Triple("I", "Italic", isItalic),
-                    Triple("U", "Underline", isUnderline),
-                    Triple("AA", "Uppercase", isUppercase)
+                // 1. Line Slider
+                EditorSheetSliderRow(
+                    label = "Line",
+                    value = lineSpacing,
+                    valueRange = 0.55f..2.80f,
+                    valueText = String.format(Locale.US, "%.1fx", lineSpacing),
+                    onValueChange = {
+                        lineSpacing = it
+                        notifyChange()
+                    }
                 )
-                toggles.forEachIndexed { idx, (symbol, caption, active) ->
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clickable {
-                                when (idx) {
-                                    0 -> isBold = !isBold
-                                    1 -> isItalic = !isItalic
-                                    2 -> isUnderline = !isUnderline
-                                    3 -> isUppercase = !isUppercase
-                                }
-                                notifyChange()
-                            },
-                        shape = FlowCutShapes.Control,
-                        color = if (active) colors.bgAccent else colors.surface2,
-                        border = BorderStroke(
-                            width = if (active) 1.5.dp else 0.75.dp,
-                            color = if (active) colors.accent else colors.border
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
+
+                // 2. Character Slider
+                EditorSheetSliderRow(
+                    label = "Character",
+                    value = letterSpacing,
+                    valueRange = -0.08f..1.40f,
+                    valueText = "${(letterSpacing * 100).roundToInt()}%",
+                    onValueChange = {
+                        letterSpacing = it
+                        notifyChange()
+                    }
+                )
+
+                // 3. Opacity Slider
+                EditorSheetSliderRow(
+                    label = "Opacity",
+                    value = textAlpha,
+                    valueRange = 0.0f..1.0f,
+                    valueText = "${(textAlpha * 100).roundToInt()}%",
+                    onValueChange = {
+                        textAlpha = it
+                        notifyChange()
+                    }
+                )
+
+                // 4 Formatting Buttons — Bold (B), Italic (I), Underline (U), Uppercase (AA)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val toggles = listOf(
+                        Triple("B", "Bold", isBold),
+                        Triple("I", "Italic", isItalic),
+                        Triple("U", "Underline", isUnderline),
+                        Triple("AA", "Uppercase", isUppercase)
+                    )
+                    toggles.forEachIndexed { idx, (symbol, caption, active) ->
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .clickable {
+                                    when (idx) {
+                                        0 -> isBold = !isBold
+                                        1 -> isItalic = !isItalic
+                                        2 -> isUnderline = !isUnderline
+                                        3 -> isUppercase = !isUppercase
+                                    }
+                                    notifyChange()
+                                },
+                            shape = FlowCutShapes.Control,
+                            color = if (active) colors.bgAccent else colors.surface2,
+                            border = BorderStroke(
+                                width = if (active) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+                                color = if (active) colors.accent else colors.border
+                            )
                         ) {
-                            Text(
-                                text = symbol,
-                                color = if (active) colors.accent else colors.textPrimary,
-                                fontSize = if (idx == 3) 14.sp else 15.sp,
-                                lineHeight = 17.sp,
-                                fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
-                                fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
-                                textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = caption,
-                                color = if (active) colors.accent else colors.textSecondary,
-                                fontSize = 9.5.sp,
-                                lineHeight = 11.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = symbol,
+                                    color = if (active) colors.accent else colors.textPrimary,
+                                    fontSize = if (idx == 3) 14.sp else 15.sp,
+                                    lineHeight = 17.sp,
+                                    fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
+                                    textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = caption,
+                                    color = if (active) colors.accent else colors.textSecondary,
+                                    fontSize = 9.5.sp,
+                                    lineHeight = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -1619,13 +1495,13 @@ fun FilterSheet(
         ) {
             // 4-Column Grid of Uniform Square Filter Boxes
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = FILTER_PRESETS,
@@ -1738,13 +1614,13 @@ fun EffectSheet(
         ) {
             // 4-Column Grid of Uniform Square Effect Boxes
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = EFFECT_PRESETS,
@@ -1798,24 +1674,83 @@ fun PipMaskSheet(
 
     val colors = FlowCutTheme.colors
 
+    val maskShapes = remember {
+        listOf(
+            Triple(0, "None", Icons.Default.Block),
+            Triple(1, "Circle", Icons.Default.Circle),
+            Triple(2, "Rect", Icons.Default.CropSquare),
+            Triple(3, "Heart", Icons.Default.Favorite),
+            Triple(4, "Star", Icons.Default.Star),
+            Triple(5, "Linear", Icons.Default.Splitscreen),
+            Triple(6, "Mirror", Icons.Default.ViewAgenda)
+        )
+    }
+
     EditorBottomSheet(
-        size = EditorSheetSize.COMPACT,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = EditorBottomSheetTokens.HorizontalPadding,
-                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
+            // 4-Column Square Grid of Mask Shapes
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+            ) {
+                items(maskShapes, key = { it.first }) { (typeId, label, icon) ->
+                    val isSelected = selectedMaskType == typeId
+                    EditorSheetSquareTile(
+                        isSelected = isSelected,
+                        onClick = {
+                            selectedMaskType = typeId
+                            notifyChange()
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = label,
+                                tint = if (isSelected) colors.accent else colors.textPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = label,
+                                color = if (isSelected) colors.accent else colors.textPrimary,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            }
+
             // Feather Slider Row (shown adaptively when a shape is active)
             if (selectedMaskType > 0) {
                 val featherPct = (feather / 0.5f * 100f).roundToInt()
@@ -1829,71 +1764,6 @@ fun PipMaskSheet(
                     valueRange = 0f..1f,
                     valueText = "$featherPct%"
                 )
-            }
-
-            // 7 Shape Cards Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                val maskShapes = listOf(
-                    Triple(0, "None", Icons.Default.Block),
-                    Triple(1, "Circle", Icons.Default.Circle),
-                    Triple(2, "Rect", Icons.Default.CropSquare),
-                    Triple(3, "Heart", Icons.Default.Favorite),
-                    Triple(4, "Star", Icons.Default.Star),
-                    Triple(5, "Linear", Icons.Default.Splitscreen),
-                    Triple(6, "Mirror", Icons.Default.ViewAgenda)
-                )
-                for ((typeId, label, icon) in maskShapes) {
-                    val isSelected = selectedMaskType == typeId
-                    Column(
-                        modifier = Modifier
-                            .size(width = 64.dp, height = 76.dp)
-                            .clip(FlowCutShapes.Control)
-                            .border(
-                                BorderStroke(
-                                    if (isSelected) 1.5.dp else 0.75.dp,
-                                    if (isSelected) colors.accent else colors.border
-                                ),
-                                FlowCutShapes.Control
-                            )
-                            .background(if (isSelected) colors.bgAccent else colors.surface2)
-                            .clickable {
-                                selectedMaskType = typeId
-                                notifyChange()
-                            }
-                            .padding(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(42.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else colors.surface1),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = label,
-                                tint = if (isSelected) colors.accent else colors.textPrimary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        Text(
-                            text = label,
-                            color = if (isSelected) colors.accent else colors.textPrimary,
-                            fontSize = 10.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
             }
 
             EditorSheetBottomBar(
@@ -1999,13 +1869,11 @@ fun PipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2014,78 +1882,86 @@ fun PipCropSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Preset Buttons Row
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                val presets = listOf(
-                    "Free" to null,
-                    "1:1" to 1.0f,
-                    "9:16" to (9f / 16f),
-                    "16:9" to (16f / 9f),
-                    "4:5" to (4f / 5f),
-                    "3:4" to (3f / 4f)
-                )
-                for ((label, aspectVal) in presets) {
-                    EditorSheetToggleChip(
-                        label = label,
-                        selected = false,
-                        onClick = { applyPreset(aspectVal) }
+                // Preset Buttons Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val presets = listOf(
+                        "Free" to null,
+                        "1:1" to 1.0f,
+                        "9:16" to (9f / 16f),
+                        "16:9" to (16f / 9f),
+                        "4:5" to (4f / 5f),
+                        "3:4" to (3f / 4f)
                     )
+                    for ((label, aspectVal) in presets) {
+                        EditorSheetToggleChip(
+                            label = label,
+                            selected = false,
+                            onClick = { applyPreset(aspectVal) }
+                        )
+                    }
                 }
+
+                // 4 Edge Trim Sliders (Left, Top, Right, Bottom)
+                EditorSheetSliderRow(
+                    label = "Left",
+                    value = cropLeft,
+                    onValueChange = { v ->
+                        cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
+                        notifyChange()
+                    },
+                    valueRange = 0f..0.92f,
+                    valueText = "${(cropLeft * 100f).roundToInt()}%",
+                    labelWidth = 58.dp
+                )
+
+                EditorSheetSliderRow(
+                    label = "Top",
+                    value = cropTop,
+                    onValueChange = { v ->
+                        cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
+                        notifyChange()
+                    },
+                    valueRange = 0f..0.92f,
+                    valueText = "${(cropTop * 100f).roundToInt()}%",
+                    labelWidth = 58.dp
+                )
+
+                EditorSheetSliderRow(
+                    label = "Right",
+                    value = 1.0f - cropRight,
+                    onValueChange = { trim ->
+                        cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
+                        notifyChange()
+                    },
+                    valueRange = 0f..0.92f,
+                    valueText = "${((1.0f - cropRight) * 100f).roundToInt()}%",
+                    labelWidth = 58.dp
+                )
+
+                EditorSheetSliderRow(
+                    label = "Bottom",
+                    value = 1.0f - cropBottom,
+                    onValueChange = { trim ->
+                        cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
+                        notifyChange()
+                    },
+                    valueRange = 0f..0.92f,
+                    valueText = "${((1.0f - cropBottom) * 100f).roundToInt()}%",
+                    labelWidth = 58.dp
+                )
             }
-
-            // 4 Edge Trim Sliders (Left, Top, Right, Bottom)
-            EditorSheetSliderRow(
-                label = "Left",
-                value = cropLeft,
-                onValueChange = { v ->
-                    cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
-                    notifyChange()
-                },
-                valueRange = 0f..0.92f,
-                valueText = "${(cropLeft * 100f).roundToInt()}%",
-                labelWidth = 58.dp
-            )
-
-            EditorSheetSliderRow(
-                label = "Top",
-                value = cropTop,
-                onValueChange = { v ->
-                    cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
-                    notifyChange()
-                },
-                valueRange = 0f..0.92f,
-                valueText = "${(cropTop * 100f).roundToInt()}%",
-                labelWidth = 58.dp
-            )
-
-            EditorSheetSliderRow(
-                label = "Right",
-                value = 1.0f - cropRight,
-                onValueChange = { trim ->
-                    cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
-                    notifyChange()
-                },
-                valueRange = 0f..0.92f,
-                valueText = "${((1.0f - cropRight) * 100f).roundToInt()}%",
-                labelWidth = 58.dp
-            )
-
-            EditorSheetSliderRow(
-                label = "Bottom",
-                value = 1.0f - cropBottom,
-                onValueChange = { trim ->
-                    cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
-                    notifyChange()
-                },
-                valueRange = 0f..0.92f,
-                valueText = "${((1.0f - cropBottom) * 100f).roundToInt()}%",
-                labelWidth = 58.dp
-            )
 
             EditorSheetBottomBar(
                 title = "Crop",
@@ -2135,13 +2011,11 @@ fun PipCutoutSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
         applyImePadding = true,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2150,40 +2024,48 @@ fun PipCutoutSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            // Unified RGB Color Control + Top Color Palette
-            FlowCutRgbColorControl(
-                colorArgb = selectedColorArgb,
-                onColorChange = { nextArgb ->
-                    selectedColorArgb = nextArgb
-                    if (!chromaEnabled) chromaEnabled = true
-                    notifyChange()
-                },
-                verticalSpacing = 8.dp
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+            ) {
+                // Unified RGB Color Control + Top Color Palette
+                FlowCutRgbColorControl(
+                    colorArgb = selectedColorArgb,
+                    onColorChange = { nextArgb ->
+                        selectedColorArgb = nextArgb
+                        if (!chromaEnabled) chromaEnabled = true
+                        notifyChange()
+                    },
+                    verticalSpacing = 8.dp
+                )
 
-            // Intensity Slider (Threshold: 0.0f..0.8f)
-            EditorSheetSliderRow(
-                label = "Intensity",
-                value = threshold / 0.8f,
-                onValueChange = { norm ->
-                    threshold = norm * 0.8f
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = "${(threshold / 0.8f * 100f).roundToInt()}%"
-            )
+                // Intensity Slider (Threshold: 0.0f..0.8f)
+                EditorSheetSliderRow(
+                    label = "Intensity",
+                    value = threshold / 0.8f,
+                    onValueChange = { norm ->
+                        threshold = norm * 0.8f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = "${(threshold / 0.8f * 100f).roundToInt()}%"
+                )
 
-            // Edge Feather Slider (Blend: 0.01f..0.4f)
-            EditorSheetSliderRow(
-                label = "Feather",
-                value = (blend - 0.01f) / 0.39f,
-                onValueChange = { norm ->
-                    blend = 0.01f + norm * 0.39f
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}%"
-            )
+                // Edge Feather Slider (Blend: 0.01f..0.4f)
+                EditorSheetSliderRow(
+                    label = "Feather",
+                    value = (blend - 0.01f) / 0.39f,
+                    onValueChange = { norm ->
+                        blend = 0.01f + norm * 0.39f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = "${((blend - 0.01f) / 0.39f * 100f).roundToInt()}%"
+                )
+            }
 
             EditorSheetBottomBar(
                 title = "Cutout",
@@ -2245,16 +2127,15 @@ fun OverlayAdjustSheet(
 
     BackHandler { onCancel() }
 
+    val isLargeAdjust = sheetSize == EditorSheetSize.LARGE
     EditorBottomSheet(
         size = sheetSize,
         onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .then(if (isLargeAdjust) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2263,94 +2144,106 @@ fun OverlayAdjustSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // 1. Opacity Slider (0.0f..1.0f)
-            EditorSheetSliderRow(
-                label = "Opacity",
-                value = opacity,
-                onValueChange = {
-                    opacity = it
-                    notifyChange()
+            Column(
+                modifier = if (isLargeAdjust) {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
                 },
-                valueRange = 0f..1f,
-                valueText = "${(opacity * 100f).roundToInt()}%",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            ) {
+                // 1. Opacity Slider (0.0f..1.0f)
+                EditorSheetSliderRow(
+                    label = "Opacity",
+                    value = opacity,
+                    onValueChange = {
+                        opacity = it
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = "${(opacity * 100f).roundToInt()}%",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
 
-            // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
-            val bDisplay = (brightness * 100f).roundToInt()
-            EditorSheetSliderRow(
-                label = "Brightness",
-                value = brightness + 0.5f,
-                onValueChange = { norm ->
-                    brightness = norm - 0.5f
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
+                val bDisplay = (brightness * 100f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "Brightness",
+                    value = brightness + 0.5f,
+                    onValueChange = { norm ->
+                        brightness = norm - 0.5f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
 
-            // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
-            val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
-            EditorSheetSliderRow(
-                label = "Contrast",
-                value = (contrast - 0.5f) / 1.3f,
-                onValueChange = { norm ->
-                    contrast = 0.5f + norm * 1.3f
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
+                val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "Contrast",
+                    value = (contrast - 0.5f) / 1.3f,
+                    onValueChange = { norm ->
+                        contrast = 0.5f + norm * 1.3f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
 
-            // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
-            val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
-            EditorSheetSliderRow(
-                label = "Saturation",
-                value = saturation / 2.0f,
-                onValueChange = { norm ->
-                    saturation = norm * 2.0f
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
+                val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "Saturation",
+                    value = saturation / 2.0f,
+                    onValueChange = { norm ->
+                        saturation = norm * 2.0f
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
 
-            // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
-            val clDisplay = (clarity * 50f).roundToInt()
-            EditorSheetSliderRow(
-                label = "Clarity",
-                value = (clarity + 1.0f) * 0.5f,
-                onValueChange = { norm ->
-                    clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
+                val clDisplay = (clarity * 50f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "Clarity",
+                    value = (clarity + 1.0f) * 0.5f,
+                    onValueChange = { norm ->
+                        clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
 
-            // 6. UHD Slider (0.0f..1.0f, display 0..100)
-            val uhdDisplay = (uhd * 100f).roundToInt()
-            EditorSheetSliderRow(
-                label = "UHD",
-                value = uhd,
-                onValueChange = { norm ->
-                    uhd = norm.coerceIn(0.0f, 1.0f)
-                    notifyChange()
-                },
-                valueRange = 0f..1f,
-                valueText = "$uhdDisplay%",
-                labelWidth = 78.dp,
-                valueWidth = 46.dp
-            )
+                // 6. UHD Slider (0.0f..1.0f, display 0..100)
+                val uhdDisplay = (uhd * 100f).roundToInt()
+                EditorSheetSliderRow(
+                    label = "UHD",
+                    value = uhd,
+                    onValueChange = { norm ->
+                        uhd = norm.coerceIn(0.0f, 1.0f)
+                        notifyChange()
+                    },
+                    valueRange = 0f..1f,
+                    valueText = "$uhdDisplay%",
+                    labelWidth = 78.dp,
+                    valueWidth = 46.dp
+                )
+            }
 
             EditorSheetBottomBar(
                 title = "Adjust",
@@ -3066,13 +2959,13 @@ fun MosaicSheet(
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
             LazyVerticalGrid(
-                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
                 items(
                     items = MOSAIC_PRESETS,
@@ -3128,91 +3021,86 @@ fun AspectRatioSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.COMPACT,
+        size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Presets row: 13 cards (Original through 21:9)
-            Row(
+            // 4-Column Square Grid of all 13 Aspect Ratios
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
             ) {
-                ratios.forEach { r ->
+                items(ratios, key = { it.name }) { r ->
                     val isSelected = selectedRatio == r
-                    Column(
-                        modifier = Modifier
-                            .width(76.dp)
-                            .height(86.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(if (isSelected) colors.bgAccent else colors.surface2)
-                            .border(
-                                width = if (isSelected) 1.5.dp else 0.75.dp,
-                                color = if (isSelected) colors.accent else colors.border,
-                                shape = FlowCutShapes.Control
-                            )
-                            .clickable {
-                                selectedRatio = r
-                                onRatioChanged(r)
-                            }
-                            .padding(vertical = 6.dp, horizontal = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        // Visual proportional frame icon
-                        Box(
-                            modifier = Modifier.size(24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val frameAspect = when (r) {
-                                AspectRatioMode.ORIGINAL -> 9f / 16f
-                                else -> if (r.aspect > 0f) r.aspect else (r.ratioWidth.toFloat() / r.ratioHeight.toFloat())
-                            }
-                            val maxDim = 20.dp
-                            val (mW, mH) = if (frameAspect >= 1f) {
-                                maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
-                            } else {
-                                (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(mW, mH)
-                                    .border(
-                                        width = 1.5.dp,
-                                        color = if (isSelected) colors.accent else colors.textSecondary,
-                                        shape = RoundedCornerShape(2.dp)
-                                    )
-                                    .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
-                            )
+                    EditorSheetSquareTile(
+                        isSelected = isSelected,
+                        onClick = {
+                            selectedRatio = r
+                            onRatioChanged(r)
                         }
-
+                    ) {
                         Column(
-                            horizontalAlignment = Alignment.CenterHorizontally
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
+                            Box(
+                                modifier = Modifier.size(22.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val frameAspect = when (r) {
+                                    AspectRatioMode.ORIGINAL -> 9f / 16f
+                                    else -> if (r.aspect > 0f) r.aspect else (r.ratioWidth.toFloat() / r.ratioHeight.toFloat())
+                                }
+                                val maxDim = 18.dp
+                                val (mW, mH) = if (frameAspect >= 1f) {
+                                    maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
+                                } else {
+                                    (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(mW, mH)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (isSelected) colors.accent else colors.textSecondary,
+                                            shape = RoundedCornerShape(2.dp)
+                                        )
+                                        .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(5.dp))
                             Text(
                                 text = r.label,
                                 color = if (isSelected) colors.accent else colors.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 11.5.sp,
+                                lineHeight = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
-                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = when (r) {
                                     AspectRatioMode.ORIGINAL -> "Source"
-                                    AspectRatioMode.RATIO_9_16 -> "Reels/Shorts"
+                                    AspectRatioMode.RATIO_9_16 -> "Reels"
                                     AspectRatioMode.RATIO_16_9 -> "YouTube"
                                     AspectRatioMode.RATIO_1_1 -> "Square"
                                     AspectRatioMode.RATIO_4_5 -> "Portrait"
@@ -3226,8 +3114,10 @@ fun AspectRatioSheet(
                                     AspectRatioMode.RATIO_21_9 -> "Ultrawide"
                                 },
                                 color = colors.textSecondary,
-                                fontSize = 9.sp,
-                                maxLines = 1
+                                fontSize = 8.5.sp,
+                                lineHeight = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -3238,8 +3128,7 @@ fun AspectRatioSheet(
                 title = "Aspect Ratio",
                 badgeText = selectedRatio.label,
                 onLeadingClick = onCancel,
-                onConfirm = { onDone(selectedRatio) },
-                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.HorizontalPadding)
+                onConfirm = { onDone(selectedRatio) }
             )
         }
     }
@@ -3298,13 +3187,11 @@ fun CanvasRatioSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = { onCancel?.invoke() ?: onDismiss() },
-        applyImePadding = true,
-        wrapContentHeight = true,
-        scrollContent = true
+        applyImePadding = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -3313,228 +3200,208 @@ fun CanvasRatioSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Section 1: Aspect Ratio Presets
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                ratios.forEach { r ->
-                    val isSelected = selectedRatio == r
-                    Column(
-                        modifier = Modifier
-                            .width(74.dp)
-                            .height(82.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(if (isSelected) colors.bgAccent else colors.surface2)
-                            .border(
-                                width = if (isSelected) 1.5.dp else 0.75.dp,
-                                color = if (isSelected) colors.accent else colors.border,
-                                shape = FlowCutShapes.Control
-                            )
-                            .clickable {
-                                selectedRatio = r
-                                onRatioChanged(r)
-                            }
-                            .padding(vertical = 6.dp, horizontal = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Box(
-                            modifier = Modifier.size(24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            val frameAspect = if (r.aspect > 0f) r.aspect else 9f / 16f
-                            val maxDim = 20.dp
-                            val (mW, mH) = if (frameAspect >= 1f) {
-                                maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
-                            } else {
-                                (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(mW, mH)
-                                    .border(
-                                        width = 1.5.dp,
-                                        color = if (isSelected) colors.accent else colors.textSecondary,
-                                        shape = RoundedCornerShape(2.dp)
-                                    )
-                                    .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
-                            )
-                        }
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = r.label,
-                                color = if (isSelected) colors.accent else colors.textPrimary,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = when (r) {
-                                    AspectRatioMode.ORIGINAL -> "Source"
-                                    AspectRatioMode.RATIO_9_16 -> "Reels/Shorts"
-                                    AspectRatioMode.RATIO_16_9 -> "YouTube"
-                                    AspectRatioMode.RATIO_1_1 -> "Square"
-                                    AspectRatioMode.RATIO_4_5 -> "Portrait"
-                                    AspectRatioMode.RATIO_4_3 -> "Classic"
-                                    AspectRatioMode.RATIO_3_4 -> "Photo"
-                                    AspectRatioMode.RATIO_5_4 -> "Monitor"
-                                    AspectRatioMode.RATIO_3_2 -> "Standard"
-                                    AspectRatioMode.RATIO_2_3 -> "Vertical"
-                                    AspectRatioMode.RATIO_2_1 -> "Cinema"
-                                    AspectRatioMode.RATIO_1_2 -> "Tall"
-                                    AspectRatioMode.RATIO_21_9 -> "Ultrawide"
-                                },
-                                color = colors.textSecondary,
-                                fontSize = 9.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Section 2: Canvas Background Fill Tabs (Blur / Color / Gradient)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Background",
-                    color = colors.textPrimary,
-                    fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
-                    fontWeight = FontWeight.SemiBold
-                )
-
+                // Section 1: Aspect Ratio Presets (uniform square boxes)
                 Row(
                     modifier = Modifier
-                        .clip(FlowCutShapes.Control)
-                        .background(colors.surface2)
-                        .border(0.75.dp, colors.border, FlowCutShapes.Control)
-                        .padding(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
                 ) {
-                    listOf("Blur", "Color", "Gradient").forEach { tab ->
-                        val isTabSelected = bgTab == tab
-                        Box(
+                    ratios.forEach { r ->
+                        val isSelected = selectedRatio == r
+                        Column(
                             modifier = Modifier
+                                .size(74.dp)
                                 .clip(FlowCutShapes.Control)
-                                .background(if (isTabSelected) colors.accent else Color.Transparent)
-                                .clickable { bgTab = tab }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .background(if (isSelected) colors.bgAccent else colors.surface2)
+                                .border(
+                                    width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+                                    color = if (isSelected) colors.accent else colors.border,
+                                    shape = FlowCutShapes.Control
+                                )
+                                .clickable {
+                                    selectedRatio = r
+                                    onRatioChanged(r)
+                                }
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = tab,
-                                color = if (isTabSelected) Color.White else colors.textSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = if (isTabSelected) FontWeight.Bold else FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-            }
-
-            when (bgTab) {
-                "Blur" -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val blurLevels = listOf(0.25f, 0.50f, 0.75f, 1.0f)
-                        blurLevels.forEachIndexed { idx, lvl ->
-                            val isSelected = selectedBg.gradientIndex < 0 && selectedBg.type == BackgroundType.BLUR && kotlin.math.abs(selectedBg.blurLevel - lvl) < 0.05f
                             Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
-                                    .clip(FlowCutShapes.Control)
-                                    .background(if (isSelected) colors.bgAccent else colors.surface2)
-                                    .border(
-                                        width = if (isSelected) 1.5.dp else 0.75.dp,
-                                        color = if (isSelected) colors.accent else colors.border,
-                                        shape = FlowCutShapes.Control
-                                    )
-                                    .clickable {
-                                        val newBg = ClipBackground(type = BackgroundType.BLUR, blurLevel = lvl, gradientIndex = -1)
-                                        selectedBg = newBg
-                                        onBackgroundChanged(newBg)
-                                    },
+                                modifier = Modifier.size(22.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        text = "Level ${idx + 1}",
-                                        color = if (isSelected) colors.accent else colors.textPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "${(lvl * 100).toInt()}%",
-                                        color = colors.textSecondary,
-                                        fontSize = 10.sp
-                                    )
+                                val frameAspect = if (r.aspect > 0f) r.aspect else 9f / 16f
+                                val maxDim = 18.dp
+                                val (mW, mH) = if (frameAspect >= 1f) {
+                                    maxDim to (maxDim / frameAspect).coerceAtLeast(6.dp)
+                                } else {
+                                    (maxDim * frameAspect).coerceAtLeast(6.dp) to maxDim
                                 }
+                                Box(
+                                    modifier = Modifier
+                                        .size(mW, mH)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (isSelected) colors.accent else colors.textSecondary,
+                                            shape = RoundedCornerShape(2.dp)
+                                        )
+                                        .background(if (isSelected) colors.accent.copy(alpha = 0.2f) else Color.Transparent)
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = r.label,
+                                    color = if (isSelected) colors.accent else colors.textPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = when (r) {
+                                        AspectRatioMode.ORIGINAL -> "Source"
+                                        AspectRatioMode.RATIO_9_16 -> "Reels"
+                                        AspectRatioMode.RATIO_16_9 -> "YouTube"
+                                        AspectRatioMode.RATIO_1_1 -> "Square"
+                                        AspectRatioMode.RATIO_4_5 -> "Portrait"
+                                        AspectRatioMode.RATIO_4_3 -> "Classic"
+                                        AspectRatioMode.RATIO_3_4 -> "Photo"
+                                        AspectRatioMode.RATIO_5_4 -> "Monitor"
+                                        AspectRatioMode.RATIO_3_2 -> "Standard"
+                                        AspectRatioMode.RATIO_2_3 -> "Vertical"
+                                        AspectRatioMode.RATIO_2_1 -> "Cinema"
+                                        AspectRatioMode.RATIO_1_2 -> "Tall"
+                                        AspectRatioMode.RATIO_21_9 -> "Ultrawide"
+                                    },
+                                    color = colors.textSecondary,
+                                    fontSize = 8.5.sp,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
                 }
-                "Color" -> {
-                    FlowCutRgbColorControl(
-                        colorArgb = selectedBg.colorArgb,
-                        onColorChange = { nextArgb ->
-                            val newBg = ClipBackground(
-                                type = BackgroundType.COLOR,
-                                colorArgb = nextArgb,
-                                gradientIndex = -1
-                            )
-                            selectedBg = newBg
-                            onBackgroundChanged(newBg)
-                        },
-                        verticalSpacing = 8.dp
-                    )
+
+                // Section 2: Canvas Background Fill Tabs (Blur / Color / Gradient)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Blur", "Color", "Gradient").forEach { tab ->
+                        EditorSheetCategoryTab(
+                            selected = bgTab == tab,
+                            label = tab,
+                            onClick = { bgTab = tab },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
-                "Gradient" -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        gradientPresets.forEachIndexed { gIdx, (topCol, botCol) ->
-                            val isSelected = selectedBg.gradientIndex == gIdx
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable {
-                                    val newBg = ClipBackground(type = BackgroundType.COLOR, gradientIndex = gIdx)
-                                    selectedBg = newBg
-                                    onBackgroundChanged(newBg)
-                                }
-                            ) {
+
+                when (bgTab) {
+                    "Blur" -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val blurLevels = listOf(0.25f, 0.50f, 0.75f, 1.0f)
+                            blurLevels.forEachIndexed { idx, lvl ->
+                                val isSelected = selectedBg.gradientIndex < 0 && selectedBg.type == BackgroundType.BLUR && kotlin.math.abs(selectedBg.blurLevel - lvl) < 0.05f
                                 Box(
                                     modifier = Modifier
-                                        .size(width = 46.dp, height = 52.dp)
-                                        .background(
-                                            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                                                listOf(topCol, botCol)
-                                            ),
-                                            shape = FlowCutShapes.Control
-                                        )
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .clip(FlowCutShapes.Control)
+                                        .background(if (isSelected) colors.bgAccent else colors.surface2)
                                         .border(
-                                            width = if (isSelected) 2.dp else 1.dp,
+                                            width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
                                             color = if (isSelected) colors.accent else colors.border,
                                             shape = FlowCutShapes.Control
                                         )
+                                        .clickable {
+                                            val newBg = ClipBackground(type = BackgroundType.BLUR, blurLevel = lvl, gradientIndex = -1)
+                                            selectedBg = newBg
+                                            onBackgroundChanged(newBg)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(
+                                            text = "Level ${idx + 1}",
+                                            color = if (isSelected) colors.accent else colors.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "${(lvl * 100).toInt()}%",
+                                            color = colors.textSecondary,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "Color" -> {
+                        FlowCutRgbColorControl(
+                            colorArgb = selectedBg.colorArgb,
+                            onColorChange = { nextArgb ->
+                                val newBg = ClipBackground(
+                                    type = BackgroundType.COLOR,
+                                    colorArgb = nextArgb,
+                                    gradientIndex = -1
                                 )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "G${gIdx + 1}",
-                                    color = if (isSelected) colors.accent else colors.textSecondary,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                selectedBg = newBg
+                                onBackgroundChanged(newBg)
+                            },
+                            verticalSpacing = 8.dp
+                        )
+                    }
+                    "Gradient" -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                        ) {
+                            gradientPresets.forEachIndexed { gIdx, (topCol, botCol) ->
+                                val isSelected = selectedBg.gradientIndex == gIdx
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.clickable {
+                                        val newBg = ClipBackground(type = BackgroundType.COLOR, gradientIndex = gIdx)
+                                        selectedBg = newBg
+                                        onBackgroundChanged(newBg)
+                                    }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .background(
+                                                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                    listOf(topCol, botCol)
+                                                ),
+                                                shape = FlowCutShapes.Control
+                                            )
+                                            .border(
+                                                width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+                                                color = if (isSelected) colors.accent else colors.border,
+                                                shape = FlowCutShapes.Control
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "G${gIdx + 1}",
+                                        color = if (isSelected) colors.accent else colors.textSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
                         }
                     }
@@ -3603,22 +3470,73 @@ fun TransitionSheet(
     val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
-        size = EditorSheetSize.COMPACT,
-        onDismiss = onCancel,
-        wrapContentHeight = true,
-        scrollContent = true
+        size = EditorSheetSize.LARGE,
+        onDismiss = onCancel
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = EditorBottomSheetTokens.HorizontalPadding,
-                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
+                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
+            // 4-Column Square Grid of Transition Presets
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+            ) {
+                items(transitionItems, key = { it.first }) { (mode, name, icon) ->
+                    val isSelected = selectedMode == mode
+                    EditorSheetSquareTile(
+                        isSelected = isSelected,
+                        onClick = {
+                            val prevMode = selectedMode
+                            selectedMode = mode
+                            if (mode > 0 && prevMode == 0) {
+                                currentDurationMs = defaultDurMs
+                            }
+                            onTransitionChanged(mode, currentDurationMs)
+                        }
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = name,
+                                tint = if (isSelected) colors.accent else colors.textPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = name,
+                                color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            }
+
             // Duration Slider Row (Chroma-reference styling)
             EditorSheetSliderRow(
                 label = "Duration",
@@ -3641,67 +3559,6 @@ fun TransitionSheet(
                 enabled = selectedMode > 0,
                 valueText = String.format(java.util.Locale.US, "%.1fs", durSec)
             )
-
-            // 9 Transition Cards Row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                transitionItems.forEach { (mode, name, icon) ->
-                    val isSelected = selectedMode == mode
-                    Column(
-                        modifier = Modifier
-                            .width(72.dp)
-                            .height(78.dp)
-                            .clip(FlowCutShapes.Control)
-                            .background(if (isSelected) colors.bgAccent else colors.surface2)
-                            .border(
-                                width = if (isSelected) 1.5.dp else 0.75.dp,
-                                color = if (isSelected) colors.accent else colors.border,
-                                shape = FlowCutShapes.Control
-                            )
-                            .clickable {
-                                val prevMode = selectedMode
-                                selectedMode = mode
-                                if (mode > 0 && prevMode == 0) {
-                                    currentDurationMs = defaultDurMs
-                                }
-                                onTransitionChanged(mode, currentDurationMs)
-                            }
-                            .padding(vertical = 8.dp, horizontal = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .background(
-                                    if (isSelected) colors.accent.copy(alpha = 0.18f) else Color.Transparent,
-                                    CircleShape
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = name,
-                                tint = if (isSelected) colors.accent else colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        Text(
-                            text = name,
-                            color = if (isSelected) colors.accent else colors.textPrimary.copy(alpha = 0.85f),
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
 
             EditorSheetBottomBar(
                 title = "Transition",

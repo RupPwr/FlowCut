@@ -192,18 +192,17 @@ fun BackgroundSheet(
         }
     }
 
+    val isColorTab = selectedTab == BackgroundTab.COLOR
     EditorBottomSheet(
-        size = if (selectedTab == BackgroundTab.COLOR) EditorSheetSize.LARGE else EditorSheetSize.COMPACT,
+        size = if (isColorTab) EditorSheetSize.LARGE else EditorSheetSize.COMPACT,
         onDismiss = handleClose,
-        applyImePadding = selectedTab == BackgroundTab.COLOR,
-        wrapContentHeight = true,
-        scrollContent = true,
+        applyImePadding = isColorTab,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .then(if (isColorTab) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -212,27 +211,28 @@ fun BackgroundSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
         ) {
-            // Mode Tabs: Blur | Color | None
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Column(
+                modifier = if (isColorTab) {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                } else {
+                    Modifier.fillMaxWidth()
+                },
+                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                BackgroundTab.values().forEach { tab ->
-                    val isSelected = selectedTab == tab
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(EditorBottomSheetTokens.TabHeight)
-                            .clip(FlowCutShapes.Control)
-                            .background(if (isSelected) colors.bgAccent else colors.surface2)
-                            .border(
-                                BorderStroke(
-                                    if (isSelected) 1.25.dp else 0.75.dp,
-                                    if (isSelected) colors.accent else colors.border
-                                ),
-                                FlowCutShapes.Control
-                            )
-                            .clickable {
+                // Mode Tabs: Blur | Color | None
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BackgroundTab.values().forEach { tab ->
+                        val isSelected = selectedTab == tab
+                        EditorSheetCategoryTab(
+                            selected = isSelected,
+                            label = tab.title,
+                            onClick = {
                                 selectedTab = tab
                                 hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                                 when (tab) {
@@ -261,88 +261,82 @@ fun BackgroundSheet(
                                     }
                                 }
                             },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = tab.title,
-                            color = if (isSelected) colors.accent else colors.textSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
-            }
 
-            // Tab Content (height adapts automatically per tab)
-            when (selectedTab) {
-                BackgroundTab.BLUR -> {
-                    val percentInt = if (currentBackground.type == BackgroundType.NONE) {
-                        0
-                    } else {
-                        (currentBackground.blurLevel * 100f).roundToInt().coerceIn(0, 100)
-                    }
-                    val sliderVal = if (currentBackground.type == BackgroundType.NONE) {
-                        0f
-                    } else {
-                        currentBackground.blurLevel.coerceIn(0f, 1f)
+                // Tab Content (height adapts automatically per tab)
+                when (selectedTab) {
+                    BackgroundTab.BLUR -> {
+                        val percentInt = if (currentBackground.type == BackgroundType.NONE) {
+                            0
+                        } else {
+                            (currentBackground.blurLevel * 100f).roundToInt().coerceIn(0, 100)
+                        }
+                        val sliderVal = if (currentBackground.type == BackgroundType.NONE) {
+                            0f
+                        } else {
+                            currentBackground.blurLevel.coerceIn(0f, 1f)
+                        }
+
+                        EditorSheetSliderRow(
+                            label = "Blur",
+                            value = sliderVal,
+                            onValueChange = { newVal ->
+                                val newBg = if (newVal <= 0.005f) {
+                                    currentBackground.copy(type = BackgroundType.NONE, blurLevel = 0f)
+                                } else {
+                                    currentBackground.copy(
+                                        type = BackgroundType.BLUR,
+                                        blurLevel = newVal.coerceIn(0.01f, 1.0f)
+                                    )
+                                }
+                                currentBackground = newBg
+                                applyLive(newBg, isApplyToAll)
+                            },
+                            valueRange = 0.0f..1.0f,
+                            valueText = "$percentInt%",
+                            accentValueText = true
+                        )
                     }
 
-                    EditorSheetSliderRow(
-                        label = "Blur",
-                        value = sliderVal,
-                        onValueChange = { newVal ->
-                            val newBg = if (newVal <= 0.005f) {
-                                currentBackground.copy(type = BackgroundType.NONE, blurLevel = 0f)
-                            } else {
-                                currentBackground.copy(
-                                    type = BackgroundType.BLUR,
-                                    blurLevel = newVal.coerceIn(0.01f, 1.0f)
+                    BackgroundTab.COLOR -> {
+                        FlowCutRgbColorControl(
+                            colorArgb = currentBackground.colorArgb,
+                            onColorChange = { nextArgb ->
+                                val newBg = currentBackground.copy(
+                                    type = BackgroundType.COLOR,
+                                    colorArgb = nextArgb
                                 )
-                            }
-                            currentBackground = newBg
-                            applyLive(newBg, isApplyToAll)
-                        },
-                        valueRange = 0.0f..1.0f,
-                        valueText = "$percentInt%",
-                        accentValueText = true
-                    )
-                }
+                                currentBackground = newBg
+                                applyLive(newBg, isApplyToAll)
+                            },
+                            verticalSpacing = 10.dp
+                        )
+                    }
 
-                BackgroundTab.COLOR -> {
-                    FlowCutRgbColorControl(
-                        colorArgb = currentBackground.colorArgb,
-                        onColorChange = { nextArgb ->
-                            val newBg = currentBackground.copy(
-                                type = BackgroundType.COLOR,
-                                colorArgb = nextArgb
+                    BackgroundTab.NONE -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.NotInterested,
+                                contentDescription = "None",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(18.dp)
                             )
-                            currentBackground = newBg
-                            applyLive(newBg, isApplyToAll)
-                        },
-                        verticalSpacing = 10.dp
-                    )
-                }
-
-                BackgroundTab.NONE -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.NotInterested,
-                            contentDescription = "None",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Canvas padding remains pure black.",
-                            color = colors.textSecondary,
-                            fontSize = 13.sp
-                        )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Canvas padding remains pure black.",
+                                color = colors.textSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
                     }
                 }
             }

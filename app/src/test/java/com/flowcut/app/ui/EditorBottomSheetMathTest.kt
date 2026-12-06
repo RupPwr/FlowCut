@@ -62,6 +62,14 @@ class EditorBottomSheetMathTest {
 
     @Test
     fun resolveSheetHeightDp_compactIsExactHalfOfLargeAndAlwaysStrictlyShorter() {
+        // Specification example: Timeline + Main Toolbar = 270dp -> Compact max = 135dp
+        val largeExample = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.LARGE, 270f)
+        val compactExample = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.COMPACT, 270f)
+        assertEquals(270f, largeExample, 0.01f)
+        assertEquals(135f, compactExample, 0.01f)
+        assertEquals(135f, EditorBottomSheetMath.computeCompactMaxHeightDp(270f), 0.01f)
+        assertTrue(compactExample < largeExample)
+
         // Standard display: Timeline + Main Toolbar = 304dp -> Compact max = 152dp
         val largeStandard = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.LARGE, 304f)
         val compactStandard = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.COMPACT, 304f)
@@ -82,6 +90,13 @@ class EditorBottomSheetMathTest {
         assertEquals(240f, largeCompact, 0.01f)
         assertEquals(120f, compactMin, 0.01f)
         assertTrue(compactMin < largeCompact)
+
+        // Small display: Timeline + Main Toolbar = 200dp -> Compact max = 100dp (no artificial floor)
+        val largeSmall = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.LARGE, 200f)
+        val compactSmall = EditorBottomSheetMath.resolveSheetHeightDp(EditorSheetSize.COMPACT, 200f)
+        assertEquals(200f, largeSmall, 0.01f)
+        assertEquals(100f, compactSmall, 0.01f)
+        assertTrue(compactSmall < largeSmall)
     }
 
     @Test
