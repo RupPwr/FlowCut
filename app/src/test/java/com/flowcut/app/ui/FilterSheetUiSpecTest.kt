@@ -1,13 +1,53 @@
 package com.flowcut.app.ui
 
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FilterSheetUiSpecTest {
 
     @Test
-    fun gridColumnsIsFixedAtFour() {
-        assertEquals(4, FilterSheetUiSpec.GRID_COLUMNS)
+    fun gridColumnsIsFixedAtFiveWithUnifiedTokens() {
+        assertEquals(5, FilterSheetUiSpec.GRID_COLUMNS)
+        assertEquals(6.dp, FilterSheetUiSpec.GRID_SPACING)
+        assertEquals(10.dp, FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING)
+        assertEquals(8.dp, FilterSheetUiSpec.SHEET_TOP_PADDING)
+        assertEquals(4.dp, FilterSheetUiSpec.SHEET_BOTTOM_PADDING)
+        assertEquals(6.dp, FilterSheetUiSpec.SECTION_SPACING)
+        assertEquals(FlowCutCorners.Control, FilterSheetUiSpec.TILE_CORNER_RADIUS)
+        assertEquals(20.dp, FilterSheetUiSpec.TILE_ICON_SIZE)
+        assertEquals(14.dp, FilterSheetUiSpec.TILE_SELECTION_BADGE_SIZE)
+        assertEquals(9.dp, FilterSheetUiSpec.TILE_SELECTION_CHECK_SIZE)
+        assertEquals(32.dp, FilterSheetUiSpec.ACTION_ICON_BUTTON_SIZE)
+        assertEquals(18.dp, FilterSheetUiSpec.ACTION_ICON_SIZE)
+        assertEquals(4.dp, FilterSheetUiSpec.ACTION_ICON_GAP)
+        assertEquals(FlowCutCorners.Control, FilterSheetUiSpec.ACTION_ICON_CORNER_RADIUS)
+    }
+
+    @Test
+    fun fiveColumnGridMathProducesBalancedSquareTilesAndZeroWastedRows() {
+        // 360dp phone: (360 - 20 - 24) / 5 = 63.2dp per square box
+        assertEquals(63.2f, FilterSheetUiSpec.computeSquareTileSizeDp(360f), 0.01f)
+        // 412dp phone: (412 - 20 - 24) / 5 = 73.6dp per square box
+        assertEquals(73.6f, FilterSheetUiSpec.computeSquareTileSizeDp(412f), 0.01f)
+        // Narrow 320dp phone still keeps readable >= 55dp square boxes
+        assertTrue(FilterSheetUiSpec.computeSquareTileSizeDp(320f) >= 55f)
+        assertEquals(0f, FilterSheetUiSpec.computeSquareTileSizeDp(0f), 0.001f)
+
+        // Exact row counts in 5-column layout: Filter (12 -> 3), Effect (9 -> 2), Mosaic (8 -> 2)
+        assertEquals(3, FilterSheetUiSpec.computeGridRowCount(FILTER_PRESETS.size))
+        assertEquals(2, FilterSheetUiSpec.computeGridRowCount(EFFECT_PRESETS.size))
+        assertEquals(2, FilterSheetUiSpec.computeGridRowCount(MOSAIC_PRESETS.size))
+        assertEquals(0, FilterSheetUiSpec.computeGridRowCount(0))
+
+        // Effect (9) and Mosaic (8) both wrap tightly to identical 2-row height on the same screen
+        val effectHeight = FilterSheetUiSpec.computeGridContentHeightDp(EFFECT_PRESETS.size, 360f)
+        val mosaicHeight = FilterSheetUiSpec.computeGridContentHeightDp(MOSAIC_PRESETS.size, 360f)
+        val filterHeight = FilterSheetUiSpec.computeGridContentHeightDp(FILTER_PRESETS.size, 360f)
+        assertEquals(effectHeight, mosaicHeight, 0.001f)
+        assertEquals((2 * 63.2f) + 6f, mosaicHeight, 0.01f)
+        assertEquals((3 * 63.2f) + 12f, filterHeight, 0.01f)
     }
 
     @Test

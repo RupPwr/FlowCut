@@ -593,7 +593,7 @@ fun EditorBottomSheet(
                     .fillMaxWidth()
                     .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
-                        if (isCompact) {
+                        if (isCompact || wrapContentHeight) {
                             Modifier.heightIn(max = adaptiveMaxHeightDp)
                         } else {
                             Modifier.height(adaptiveMaxHeightDp)

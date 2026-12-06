@@ -1475,54 +1475,32 @@ fun FilterSheet(
         }
     }
 
-    val activePresetName = FilterSheetUiSpec.resolveFilterPresetName(selectedPresetId)
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+    PresetGridBottomSheet(
+        title = "Filter",
         onDismiss = handleClose,
+        onAddClick = handleDone,
+        onDeleteClick = {
+            selectedPresetId = 0
+            applyLive(0, currentIntensity)
+            isCommitted = true
+            PreviewRenderer.clearLiveFilterOverride()
+            onCommitSingleFilter(targetClipIndex, 0, currentIntensity)
+            onDismiss()
+        },
+        onConfirmClick = handleDone,
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            // 4-Column Grid of Uniform Square Filter Boxes
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = FILTER_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    FilterSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == selectedPresetId,
-                        onClick = {
-                            selectedPresetId = preset.id
-                            applyLive(preset.id, currentIntensity)
-                        }
-                    )
+        items(
+            items = FILTER_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            FilterSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                onClick = {
+                    selectedPresetId = preset.id
+                    applyLive(preset.id, currentIntensity)
                 }
-            }
-
-            EditorSheetBottomBar(
-                title = "Filters",
-                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
-                onLeadingClick = handleClose,
-                onConfirm = handleDone
             )
         }
     }
@@ -1594,54 +1572,32 @@ fun EffectSheet(
         }
     }
 
-    val activePresetName = FilterSheetUiSpec.resolveEffectPresetName(selectedPresetId)
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+    PresetGridBottomSheet(
+        title = "Effect",
         onDismiss = handleClose,
+        onAddClick = handleDone,
+        onDeleteClick = {
+            selectedPresetId = 0
+            applyLive(0, currentIntensity)
+            isCommitted = true
+            PreviewRenderer.clearLiveFilterOverride(clip.id)
+            onCommitSingleEffect(targetClipIndex, 0, currentIntensity)
+            onDismiss()
+        },
+        onConfirmClick = handleDone,
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            // 4-Column Grid of Uniform Square Effect Boxes
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = EFFECT_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    EffectSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == selectedPresetId,
-                        onClick = {
-                            selectedPresetId = preset.id
-                            applyLive(preset.id, currentIntensity)
-                        }
-                    )
+        items(
+            items = EFFECT_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            EffectSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                onClick = {
+                    selectedPresetId = preset.id
+                    applyLive(preset.id, currentIntensity)
                 }
-            }
-
-            EditorSheetBottomBar(
-                title = "Effects",
-                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
-                onLeadingClick = handleClose,
-                onConfirm = handleDone
             )
         }
     }
@@ -2938,60 +2894,32 @@ fun MosaicSheet(
         onDismiss()
     }
 
-    val activeStyleName = FilterSheetUiSpec.resolveMosaicStyleName(style)
+    val handleCancel = {
+        onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
+        onDismiss()
+    }
+    val handleConfirm = {
+        onCommit(style, preservedIntensity, preservedFeather)
+        onDismiss()
+    }
 
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
-        onDismiss = {
-            onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
-            onDismiss()
-        }
+    PresetGridBottomSheet(
+        title = "Mosaic",
+        onDismiss = handleCancel,
+        onAddClick = handleConfirm,
+        onDeleteClick = handleCancel,
+        onConfirmClick = handleConfirm
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = MOSAIC_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    MosaicSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == style,
-                        onClick = {
-                            style = preset.id
-                            onLiveUpdate(preset.id, preservedIntensity, preservedFeather)
-                        }
-                    )
-                }
-            }
-
-            EditorSheetBottomBar(
-                title = "Mosaic",
-                badgeText = activeStyleName,
-                onLeadingClick = {
-                    onLiveUpdate(initialStyle, preservedIntensity, preservedFeather)
-                    onDismiss()
-                },
-                onConfirm = {
-                    onCommit(style, preservedIntensity, preservedFeather)
-                    onDismiss()
+        items(
+            items = MOSAIC_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            MosaicSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == style,
+                onClick = {
+                    style = preset.id
+                    onLiveUpdate(preset.id, preservedIntensity, preservedFeather)
                 }
             )
         }

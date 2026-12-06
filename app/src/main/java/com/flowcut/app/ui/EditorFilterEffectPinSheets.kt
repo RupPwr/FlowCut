@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -25,6 +26,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BlurOn
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Dehaze
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Grain
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Shield
@@ -66,10 +69,25 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Pure layout constants and deterministic helpers for the Filter picker & Filter adjustment sheets.
+ * Pure layout constants and deterministic helpers for the unified Filter, Effect, and Mosaic sheets.
  */
 object FilterSheetUiSpec {
-    const val GRID_COLUMNS = 4
+    const val GRID_COLUMNS = 5
+    val GRID_SPACING = 6.dp
+    val SHEET_HORIZONTAL_PADDING = 10.dp
+    val SHEET_TOP_PADDING = 8.dp
+    val SHEET_BOTTOM_PADDING = 4.dp
+    val SECTION_SPACING = 6.dp
+    val TILE_CORNER_RADIUS = FlowCutCorners.Control
+    val TILE_ICON_SIZE = 20.dp
+    val TILE_ICON_BOTTOM_OFFSET = 12.dp
+    val TILE_SELECTION_BADGE_SIZE = 14.dp
+    val TILE_SELECTION_CHECK_SIZE = 9.dp
+    val ACTION_ICON_BUTTON_SIZE = 32.dp
+    val ACTION_ICON_SIZE = 18.dp
+    val ACTION_ICON_GAP = 4.dp
+    val ACTION_ICON_CORNER_RADIUS = FlowCutCorners.Control
+
     const val DEFAULT_INTENSITY = 0.80f
     const val DEFAULT_EFFECT_INTENSITY = 0.70f
     const val DEFAULT_MOSAIC_INTENSITY = 0.50f
@@ -77,6 +95,37 @@ object FilterSheetUiSpec {
     const val DEFAULT_MOSAIC_FEATHER = 0.05f
     const val MAX_MOSAIC_FEATHER = 0.30f
     val INTENSITY_QUICK_STEPS: List<Float> = listOf(0.25f, 0.50f, 0.75f, 1.00f)
+
+    fun computeSquareTileSizeDp(
+        sheetWidthDp: Float,
+        columns: Int = GRID_COLUMNS,
+        horizontalPaddingDp: Float = SHEET_HORIZONTAL_PADDING.value,
+        gridSpacingDp: Float = GRID_SPACING.value
+    ): Float {
+        if (sheetWidthDp <= 0f || columns <= 0) return 0f
+        val totalPadding = horizontalPaddingDp.coerceAtLeast(0f) * 2f
+        val totalSpacing = gridSpacingDp.coerceAtLeast(0f) * (columns - 1)
+        return ((sheetWidthDp - totalPadding - totalSpacing) / columns.toFloat()).coerceAtLeast(0f)
+    }
+
+    fun computeGridRowCount(itemCount: Int, columns: Int = GRID_COLUMNS): Int {
+        if (itemCount <= 0 || columns <= 0) return 0
+        return (itemCount + columns - 1) / columns
+    }
+
+    fun computeGridContentHeightDp(
+        itemCount: Int,
+        sheetWidthDp: Float,
+        columns: Int = GRID_COLUMNS,
+        horizontalPaddingDp: Float = SHEET_HORIZONTAL_PADDING.value,
+        gridSpacingDp: Float = GRID_SPACING.value
+    ): Float {
+        val rows = computeGridRowCount(itemCount, columns)
+        if (rows <= 0) return 0f
+        val tileSize = computeSquareTileSizeDp(sheetWidthDp, columns, horizontalPaddingDp, gridSpacingDp)
+        if (tileSize <= 0f) return 0f
+        return (rows * tileSize) + ((rows - 1) * gridSpacingDp.coerceAtLeast(0f))
+    }
 
     fun sanitizeFilterIntensity(value: Float, defaultValue: Float = DEFAULT_INTENSITY): Float {
         if (!value.isFinite()) return defaultValue
@@ -211,36 +260,45 @@ val MOSAIC_PRESETS = listOf(
 )
 
 /**
- * Uniform 1:1 square Filter card used across the 4-column Filter grid.
+ * Shared 1:1 square tile used across Filter, Effect, and Mosaic 5-column grids.
+ * Draws the preset gradient directly as the tile surface (no redundant nested background boxes)
+ * with consistent border, top-right check badge, icon alignment, and bottom label scrim.
  */
 @Composable
-internal fun FilterSquareGridCard(
-    preset: FilterPresetInfo,
+internal fun ToolPresetSquareTile(
+    name: String,
+    gradient: Brush,
     isSelected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    iconTint: Color = Color.White
 ) {
     val colors = FlowCutTheme.colors
-    EditorSheetSquareTile(
-        isSelected = isSelected,
-        onClick = onClick,
+    Box(
         modifier = modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(FlowCutShapes.Control)
+            .background(gradient)
+            .border(
+                BorderStroke(
+                    width = if (isSelected) EditorBottomSheetTokens.SelectionBorderWidth else EditorBottomSheetTokens.UnselectedBorderWidth,
+                    color = if (isSelected) colors.accent else colors.border
+                ),
+                shape = FlowCutShapes.Control
+            )
+            .clickable(onClick = onClick)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(preset.gradient)
-        )
-
-        if (preset.id == 0) {
+        if (icon != null) {
             Icon(
-                imageVector = Icons.Default.Block,
-                contentDescription = "None",
-                tint = colors.textSecondary,
+                imageVector = icon,
+                contentDescription = name,
+                tint = iconTint,
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(bottom = 12.dp)
-                    .size(22.dp)
+                    .padding(bottom = FilterSheetUiSpec.TILE_ICON_BOTTOM_OFFSET)
+                    .size(FilterSheetUiSpec.TILE_ICON_SIZE)
             )
         }
 
@@ -250,16 +308,17 @@ internal fun FilterSquareGridCard(
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color(0xCC0D0E12))
+                        colors = listOf(Color.Transparent, Color(0xBF0B0C10))
                     )
                 )
-                .padding(horizontal = 4.dp, vertical = 5.dp),
+                .padding(horizontal = 3.dp, vertical = 3.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = preset.name,
+                text = name,
                 color = if (isSelected) colors.accent else Color.White,
-                fontSize = 10.sp,
+                fontSize = 9.5.sp,
+                lineHeight = 11.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 1,
                 softWrap = false,
@@ -267,7 +326,209 @@ internal fun FilterSquareGridCard(
                 textAlign = TextAlign.Center
             )
         }
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(3.dp)
+                    .size(FilterSheetUiSpec.TILE_SELECTION_BADGE_SIZE)
+                    .clip(FlowCutShapes.Micro)
+                    .background(colors.accent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = colors.onAccent,
+                    modifier = Modifier.size(FilterSheetUiSpec.TILE_SELECTION_CHECK_SIZE)
+                )
+            }
+        }
     }
+}
+
+/**
+ * Clean borderless icon action used identically across Filter, Effect, and Mosaic sheets
+ * for Close, Add, Delete, and Confirm controls without unnecessary background boxes.
+ */
+@Composable
+private fun ToolSheetIconAction(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+    enabled: Boolean = true
+) {
+    Box(
+        modifier = Modifier
+            .size(FilterSheetUiSpec.ACTION_ICON_BUTTON_SIZE)
+            .clip(FlowCutShapes.Control)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) tint else tint.copy(alpha = 0.35f),
+            modifier = Modifier.size(FilterSheetUiSpec.ACTION_ICON_SIZE)
+        )
+    }
+}
+
+/**
+ * Uniform action bar shared by Filter, Effect, and Mosaic bottom sheets:
+ * `[Close ✕] [Add +]` — `[Tool Title]` — `[Delete 🗑] [Apply ✓]`
+ * Guarantees identical Add and Delete icon design, shape, size, color, and placement across all 3 tools.
+ */
+@Composable
+internal fun ToolGridSheetActionBar(
+    title: String,
+    onCloseClick: () -> Unit,
+    onAddClick: () -> Unit,
+    onDeleteClick: () -> Unit,
+    onConfirmClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    addEnabled: Boolean = true,
+    deleteEnabled: Boolean = true
+) {
+    val colors = FlowCutTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(EditorBottomSheetTokens.ActionBarHeight)
+    ) {
+        Row(
+            modifier = Modifier.align(Alignment.CenterStart),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.ACTION_ICON_GAP)
+        ) {
+            ToolSheetIconAction(
+                icon = Icons.Default.Close,
+                contentDescription = "Cancel",
+                tint = colors.textPrimary,
+                onClick = onCloseClick
+            )
+            ToolSheetIconAction(
+                icon = Icons.Default.Add,
+                contentDescription = "Add $title",
+                tint = colors.accent,
+                enabled = addEnabled,
+                onClick = onAddClick
+            )
+        }
+
+        Text(
+            text = title,
+            color = colors.textPrimary.copy(alpha = 0.9f),
+            fontSize = EditorBottomSheetTokens.TitleFontSize,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(horizontal = 8.dp)
+        )
+
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.ACTION_ICON_GAP)
+        ) {
+            ToolSheetIconAction(
+                icon = Icons.Default.Delete,
+                contentDescription = "Delete $title",
+                tint = colors.danger,
+                enabled = deleteEnabled,
+                onClick = onDeleteClick
+            )
+            ToolSheetIconAction(
+                icon = Icons.Default.Check,
+                contentDescription = "Apply",
+                tint = colors.accent,
+                onClick = onConfirmClick
+            )
+        }
+    }
+}
+
+/**
+ * Shared 5-column square-grid bottom sheet scaffold for Filter, Effect, and Mosaic tools.
+ * Hugs its grid rows cleanly up to the Control Bar ceiling so zero unnecessary empty space appears.
+ */
+@Composable
+internal fun PresetGridBottomSheet(
+    title: String,
+    onDismiss: () -> Unit,
+    onAddClick: () -> Unit,
+    onDeleteClick: () -> Unit,
+    onConfirmClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    addEnabled: Boolean = true,
+    deleteEnabled: Boolean = true,
+    gridContent: LazyGridScope.() -> Unit
+) {
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        wrapContentHeight = true,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    end = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    top = FilterSheetUiSpec.SHEET_TOP_PADDING,
+                    bottom = FilterSheetUiSpec.SHEET_BOTTOM_PADDING
+                ),
+            verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.SECTION_SPACING)
+        ) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
+                contentPadding = PaddingValues(0.dp),
+                horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
+                verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
+                content = gridContent
+            )
+
+            ToolGridSheetActionBar(
+                title = title,
+                onCloseClick = onDismiss,
+                onAddClick = onAddClick,
+                addEnabled = addEnabled,
+                onDeleteClick = onDeleteClick,
+                deleteEnabled = deleteEnabled,
+                onConfirmClick = onConfirmClick
+            )
+        }
+    }
+}
+
+/**
+ * Uniform 1:1 square Filter card used across the 5-column Filter grid.
+ */
+@Composable
+internal fun FilterSquareGridCard(
+    preset: FilterPresetInfo,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = FlowCutTheme.colors
+    ToolPresetSquareTile(
+        name = preset.name,
+        gradient = preset.gradient,
+        isSelected = isSelected,
+        onClick = onClick,
+        modifier = modifier,
+        icon = if (preset.id == 0) Icons.Default.Block else null,
+        iconTint = colors.textSecondary
+    )
 }
 
 @Composable
@@ -284,6 +545,7 @@ internal fun FilterPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
+    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedPresetId by remember { mutableIntStateOf(if (initialPresetId in 0..11) initialPresetId else 1) }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         if (initialIntensity in 0.01f..1.0f) initialIntensity else FilterSheetUiSpec.DEFAULT_INTENSITY
@@ -305,6 +567,7 @@ internal fun FilterPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
+                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -351,6 +614,64 @@ internal fun FilterPinLayerSheet(
         onDismiss()
     }
 
+    val handleAdd = {
+        val vm = resolvedViewModel
+        if (vm != null && !isCommitted) {
+            val currentId = activeId
+            if (currentId != null) {
+                if (vm.uiState.value.selectedOverlayId != currentId) {
+                    vm.selectOverlay(currentId)
+                }
+                vm.commitSelectedFilterLayer(selectedPresetId, preservedIntensity)
+            }
+            val nextStartUs = currentId?.let { vm.getOverlayItem(it)?.endUs } ?: playheadUs
+            val presetForNew = if (selectedPresetId > 0) selectedPresetId else 1
+            vm.beginOverlayEditSession()
+            val created = vm.addFilterLayer(
+                presetId = presetForNew,
+                intensity = preservedIntensity,
+                startUs = nextStartUs,
+                durationUs = 3_000_000L,
+                recordUndo = false
+            )
+            if (created != null) {
+                activeId = created.id
+                selectedPresetId = created.filterPresetId
+                isCurrentItemNew = true
+            } else {
+                vm.cancelOverlayEditSession()
+                isCurrentItemNew = false
+                vm.beginOverlayEditSession()
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+    }
+
+    val handleDelete = {
+        if (!isCommitted) {
+            val vm = resolvedViewModel
+            val id = activeId
+            isCommitted = true
+            if (vm != null) {
+                if (isCurrentItemNew) {
+                    vm.cancelOverlayEditSession()
+                } else if (id != null) {
+                    vm.cancelOverlayEditSession()
+                    if (vm.uiState.value.selectedOverlayId != id) {
+                        vm.selectOverlay(id)
+                    }
+                    vm.deleteSelectedOverlay()
+                } else {
+                    vm.cancelOverlayEditSession()
+                }
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+        onDismiss()
+    }
+
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -364,54 +685,26 @@ internal fun FilterPinLayerSheet(
         }
     }
 
-    val activePresetName = FilterSheetUiSpec.resolveFilterPresetName(selectedPresetId)
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+    PresetGridBottomSheet(
+        title = "Filter",
         onDismiss = handleClose,
+        onAddClick = handleAdd,
+        onDeleteClick = handleDelete,
+        deleteEnabled = activeId != null,
+        onConfirmClick = handleDone,
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            // 4-Column Grid of Uniform Square Filter Boxes (Intensity slider lives in Filter Adjust sheet)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = FILTER_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    FilterSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == selectedPresetId,
-                        onClick = {
-                            selectedPresetId = preset.id
-                            applyLive(preset.id)
-                        }
-                    )
+        items(
+            items = FILTER_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            FilterSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                onClick = {
+                    selectedPresetId = preset.id
+                    applyLive(preset.id)
                 }
-            }
-
-            EditorSheetBottomBar(
-                title = "Filters",
-                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
-                onLeadingClick = handleClose,
-                onConfirm = handleDone
             )
         }
     }
@@ -581,7 +874,7 @@ internal fun FilterIntensityAdjustSheet(
 }
 
 /**
- * Uniform 1:1 square Effect card used across the 4-column Effect grid.
+ * Uniform 1:1 square Effect card used across the 5-column Effect grid.
  */
 @Composable
 internal fun EffectSquareGridCard(
@@ -590,52 +883,15 @@ internal fun EffectSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = FlowCutTheme.colors
-    EditorSheetSquareTile(
+    ToolPresetSquareTile(
+        name = preset.name,
+        gradient = preset.gradient,
         isSelected = isSelected,
         onClick = onClick,
-        modifier = modifier
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(preset.gradient)
-        )
-
-        Icon(
-            imageVector = preset.icon,
-            contentDescription = preset.name,
-            tint = preset.iconTint,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(bottom = 14.dp)
-                .size(26.dp)
-        )
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color(0xCC0D0E12))
-                    )
-                )
-                .padding(horizontal = 4.dp, vertical = 5.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = preset.name,
-                color = if (isSelected) colors.accent else Color.White,
-                fontSize = 10.sp,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
+        modifier = modifier,
+        icon = preset.icon,
+        iconTint = preset.iconTint
+    )
 }
 
 @Composable
@@ -652,6 +908,7 @@ internal fun EffectPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
+    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedPresetId by remember { mutableIntStateOf(if (initialPresetId in 0..8) initialPresetId else 1) }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         if (initialIntensity in 0.01f..1.0f) initialIntensity else FilterSheetUiSpec.DEFAULT_EFFECT_INTENSITY
@@ -673,6 +930,7 @@ internal fun EffectPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
+                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -719,6 +977,64 @@ internal fun EffectPinLayerSheet(
         onDismiss()
     }
 
+    val handleAdd = {
+        val vm = resolvedViewModel
+        if (vm != null && !isCommitted) {
+            val currentId = activeId
+            if (currentId != null) {
+                if (vm.uiState.value.selectedOverlayId != currentId) {
+                    vm.selectOverlay(currentId)
+                }
+                vm.commitSelectedEffectLayer(selectedPresetId, preservedIntensity)
+            }
+            val nextStartUs = currentId?.let { vm.getOverlayItem(it)?.endUs } ?: playheadUs
+            val presetForNew = if (selectedPresetId > 0) selectedPresetId else 1
+            vm.beginOverlayEditSession()
+            val created = vm.addEffectLayer(
+                presetId = presetForNew,
+                intensity = preservedIntensity,
+                startUs = nextStartUs,
+                durationUs = 3_000_000L,
+                recordUndo = false
+            )
+            if (created != null) {
+                activeId = created.id
+                selectedPresetId = created.effectPresetId
+                isCurrentItemNew = true
+            } else {
+                vm.cancelOverlayEditSession()
+                isCurrentItemNew = false
+                vm.beginOverlayEditSession()
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+    }
+
+    val handleDelete = {
+        if (!isCommitted) {
+            val vm = resolvedViewModel
+            val id = activeId
+            isCommitted = true
+            if (vm != null) {
+                if (isCurrentItemNew) {
+                    vm.cancelOverlayEditSession()
+                } else if (id != null) {
+                    vm.cancelOverlayEditSession()
+                    if (vm.uiState.value.selectedOverlayId != id) {
+                        vm.selectOverlay(id)
+                    }
+                    vm.deleteSelectedOverlay()
+                } else {
+                    vm.cancelOverlayEditSession()
+                }
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+        onDismiss()
+    }
+
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -732,54 +1048,26 @@ internal fun EffectPinLayerSheet(
         }
     }
 
-    val activePresetName = FilterSheetUiSpec.resolveEffectPresetName(selectedPresetId)
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+    PresetGridBottomSheet(
+        title = "Effect",
         onDismiss = handleClose,
+        onAddClick = handleAdd,
+        onDeleteClick = handleDelete,
+        deleteEnabled = activeId != null,
+        onConfirmClick = handleDone,
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            // 4-Column Grid of Uniform Square Effect Boxes (Intensity slider lives in Effect Adjust sheet)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = EFFECT_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    EffectSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == selectedPresetId,
-                        onClick = {
-                            selectedPresetId = preset.id
-                            applyLive(preset.id)
-                        }
-                    )
+        items(
+            items = EFFECT_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            EffectSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                onClick = {
+                    selectedPresetId = preset.id
+                    applyLive(preset.id)
                 }
-            }
-
-            EditorSheetBottomBar(
-                title = "Effects",
-                badgeText = activePresetName.takeIf { selectedPresetId > 0 },
-                onLeadingClick = handleClose,
-                onConfirm = handleDone
             )
         }
     }
@@ -957,7 +1245,7 @@ internal fun EffectIntensityAdjustSheet(
 }
 
 /**
- * Uniform 1:1 square Mosaic card used across the 4-column Mosaic grid.
+ * Uniform 1:1 square Mosaic card used across the 5-column Mosaic grid.
  */
 @Composable
 internal fun MosaicSquareGridCard(
@@ -966,52 +1254,15 @@ internal fun MosaicSquareGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = FlowCutTheme.colors
-    EditorSheetSquareTile(
+    ToolPresetSquareTile(
+        name = preset.name,
+        gradient = preset.gradient,
         isSelected = isSelected,
         onClick = onClick,
-        modifier = modifier
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(preset.gradient)
-        )
-
-        Icon(
-            imageVector = preset.icon,
-            contentDescription = preset.name,
-            tint = preset.iconTint,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(bottom = 14.dp)
-                .size(26.dp)
-        )
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color(0xCC0D0E12))
-                    )
-                )
-                .padding(horizontal = 4.dp, vertical = 5.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = preset.name,
-                color = if (isSelected) colors.accent else Color.White,
-                fontSize = 10.sp,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
+        modifier = modifier,
+        icon = preset.icon,
+        iconTint = preset.iconTint
+    )
 }
 
 @Composable
@@ -1029,6 +1280,7 @@ internal fun MosaicPinLayerSheet(
     modifier: Modifier = Modifier
 ) {
     var activeId by remember { mutableStateOf(targetOverlayId) }
+    var isCurrentItemNew by remember { mutableStateOf(isNewItem) }
     var selectedStyle by remember { mutableIntStateOf(if (initialStyle in 0..7) initialStyle else 0) }
     val preservedIntensity = remember(targetOverlayId, initialIntensity) {
         FilterSheetUiSpec.sanitizeMosaicIntensity(initialIntensity)
@@ -1054,6 +1306,7 @@ internal fun MosaicPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
+                isCurrentItemNew = true
                 previewRenderer.requestRender()
                 onWakeFrameDriver()
             }
@@ -1100,6 +1353,63 @@ internal fun MosaicPinLayerSheet(
         onDismiss()
     }
 
+    val handleAdd = {
+        val vm = resolvedViewModel
+        if (vm != null && !isCommitted) {
+            val currentId = activeId
+            if (currentId != null) {
+                if (vm.uiState.value.selectedOverlayId != currentId) {
+                    vm.selectOverlay(currentId)
+                }
+                vm.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
+            }
+            vm.beginOverlayEditSession()
+            val created = vm.addMosaicLayer(
+                style = selectedStyle,
+                intensity = preservedIntensity,
+                feather = preservedFeather,
+                startUs = playheadUs,
+                durationUs = 3_000_000L,
+                recordUndo = false
+            )
+            if (created != null) {
+                activeId = created.id
+                selectedStyle = created.mosaicStyle
+                isCurrentItemNew = true
+            } else {
+                vm.cancelOverlayEditSession()
+                isCurrentItemNew = false
+                vm.beginOverlayEditSession()
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+    }
+
+    val handleDelete = {
+        if (!isCommitted) {
+            val vm = resolvedViewModel
+            val id = activeId
+            isCommitted = true
+            if (vm != null) {
+                if (isCurrentItemNew) {
+                    vm.cancelOverlayEditSession()
+                } else if (id != null) {
+                    vm.cancelOverlayEditSession()
+                    if (vm.uiState.value.selectedOverlayId != id) {
+                        vm.selectOverlay(id)
+                    }
+                    vm.deleteSelectedOverlay()
+                } else {
+                    vm.cancelOverlayEditSession()
+                }
+            }
+            previewRenderer.requestRender()
+            onWakeFrameDriver()
+        }
+        onDismiss()
+    }
+
     BackHandler { handleClose() }
 
     DisposableEffect(Unit) {
@@ -1113,54 +1423,26 @@ internal fun MosaicPinLayerSheet(
         }
     }
 
-    val activeStyleName = FilterSheetUiSpec.resolveMosaicStyleName(selectedStyle)
-
-    EditorBottomSheet(
-        size = EditorSheetSize.LARGE,
+    PresetGridBottomSheet(
+        title = "Mosaic",
         onDismiss = handleClose,
+        onAddClick = handleAdd,
+        onDeleteClick = handleDelete,
+        deleteEnabled = activeId != null,
+        onConfirmClick = handleDone,
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
-        ) {
-            // 4-Column Grid of Uniform Square Mosaic Boxes (Intensity slider lives in Mosaic Adjust sheet)
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
-            ) {
-                items(
-                    items = MOSAIC_PRESETS,
-                    key = { it.id }
-                ) { preset ->
-                    MosaicSquareGridCard(
-                        preset = preset,
-                        isSelected = preset.id == selectedStyle,
-                        onClick = {
-                            selectedStyle = preset.id
-                            applyLive(preset.id)
-                        }
-                    )
+        items(
+            items = MOSAIC_PRESETS,
+            key = { it.id }
+        ) { preset ->
+            MosaicSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedStyle,
+                onClick = {
+                    selectedStyle = preset.id
+                    applyLive(preset.id)
                 }
-            }
-
-            EditorSheetBottomBar(
-                title = "Mosaic",
-                badgeText = activeStyleName,
-                onLeadingClick = handleClose,
-                onConfirm = handleDone
             )
         }
     }

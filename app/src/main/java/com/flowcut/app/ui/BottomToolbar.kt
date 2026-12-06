@@ -975,7 +975,7 @@ private fun FilterEffectToolbarContent(
     onDeleteOverlayClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val accentColor = if (isFilter) Color(0xFF06B6D4) else Color(0xFFA855F7)
+    val accentColor = colors.accent
 
     Row(
         modifier = Modifier
