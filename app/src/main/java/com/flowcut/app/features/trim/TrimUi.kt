@@ -181,7 +181,8 @@ fun TrimSheetUi(
     var tempOutUs by remember(clipIndex) { mutableLongStateOf(initialBounds.second) }
     var didCommit by remember(clipIndex) { mutableStateOf(false) }
     var isPreviewPlaying by remember(clipIndex) { mutableStateOf(false) }
-    val previewPlayheadTrackUsState = remember(clipIndex) { mutableLongStateOf(-1L) }
+    val previewPlayheadTrackUsState = remember(clipIndex) { mutableLongStateOf(initialBounds.first) }
+    val isScrubbingClipRef = remember(clipIndex) { BooleanArray(1) }
     var lastAppliedInUs by remember(clipIndex) { mutableLongStateOf(Long.MIN_VALUE) }
     var lastAppliedOutUs by remember(clipIndex) { mutableLongStateOf(Long.MIN_VALUE) }
 
@@ -317,8 +318,11 @@ fun TrimSheetUi(
             // Establish vsync baseline after initial render request so startup seek latency never causes a time jump
             var lastFrameNanos = withFrameNanos { it }
 
-            while (isPreviewPlaying) {
+            while (isPreviewPlaying && !isScrubbingClipRef[0]) {
                 val frameNanos = withFrameNanos { it }
+                if (!isPreviewPlaying || isScrubbingClipRef[0]) {
+                    break
+                }
                 val step = TrimLogic.stepTrimPreviewPlayback(
                     prevElapsedUs = elapsedUs,
                     frameDeltaNs = frameNanos - lastFrameNanos,
@@ -332,7 +336,7 @@ fun TrimSheetUi(
 
                 if (step.reachedEnd) {
                     reachedEndNaturally = true
-                    previewPlayheadTrackUsState.longValue = -1L
+                    previewPlayheadTrackUsState.longValue = step.trackUs
                     previewRenderer.trimPreviewMode = PlayMode.PAUSED
                     previewRenderer.trimPreviewTimeUs = step.timelineUs
                     previewRenderer.requestAccurateSeek()
@@ -345,18 +349,21 @@ fun TrimSheetUi(
                 previewRenderer.requestRender()
             }
         } finally {
-            BackgroundWorkGate.setInteractiveActive(false)
-            if (previewRenderer.trimPreviewMode == PlayMode.PLAYING) {
-                previewRenderer.trimPreviewMode = PlayMode.PAUSED
-            }
-            if (!reachedEndNaturally && previewRenderer.trimPreviewTimeUs >= 0L) {
-                previewRenderer.requestAccurateSeek()
+            if (!isScrubbingClipRef[0]) {
+                BackgroundWorkGate.setInteractiveActive(false)
+                if (previewRenderer.trimPreviewMode == PlayMode.PLAYING) {
+                    previewRenderer.trimPreviewMode = PlayMode.PAUSED
+                }
+                if (!reachedEndNaturally && previewRenderer.trimPreviewTimeUs >= 0L) {
+                    previewRenderer.requestAccurateSeek()
+                }
             }
         }
     }
 
     DisposableEffect(clipIndex) {
         onDispose {
+            isScrubbingClipRef[0] = false
             isPreviewPlaying = false
             previewPlayheadTrackUsState.longValue = -1L
             BackgroundWorkGate.setInteractiveActive(false)
@@ -370,6 +377,7 @@ fun TrimSheetUi(
     }
 
     val handleClose = {
+        isScrubbingClipRef[0] = false
         isPreviewPlaying = false
         previewPlayheadTrackUsState.longValue = -1L
         BackgroundWorkGate.setInteractiveActive(false)
@@ -382,6 +390,7 @@ fun TrimSheetUi(
     }
 
     val handleDone = {
+        isScrubbingClipRef[0] = false
         isPreviewPlaying = false
         previewPlayheadTrackUsState.longValue = -1L
         BackgroundWorkGate.setInteractiveActive(false)
@@ -442,6 +451,26 @@ fun TrimSheetUi(
     val displayInUs = TrimLogic.timelineDurationUsForRange(0L, tempInUs, speedNum, speedDen)
     val displayOutUs = TrimLogic.timelineDurationUsForRange(0L, tempOutUs, speedNum, speedDen)
 
+    val resolveScrubTimelineUsForTrack: (Long) -> Long = { trackUs ->
+        val segStartUs: Long
+        val segEndUs: Long
+        if (isGlobal) {
+            segStartUs = tempInUs
+            segEndUs = tempOutUs
+        } else {
+            val activeSnapshot = snapshotHolder.current
+            segStartUs = msToUs(activeSnapshot.main.startMs.getOrElse(clipIndex) { 0L })
+            segEndUs = msToUs(activeSnapshot.main.endMs.getOrElse(clipIndex) { 0L })
+        }
+        TrimLogic.resolveScrubTimelineUs(
+            trackUs = trackUs,
+            trackStartUs = tempInUs,
+            trackEndUs = tempOutUs,
+            segmentStartUs = segStartUs,
+            segmentEndUs = segEndUs
+        )
+    }
+
     val trackMarginDp = 24.dp
     EditorBottomSheet(
         size = EditorSheetSize.COMPACT,
@@ -472,13 +501,41 @@ fun TrimSheetUi(
                     if (isPreviewPlaying) {
                         isPreviewPlaying = false
                     }
-                    previewPlayheadTrackUsState.longValue = -1L
+                    previewPlayheadTrackUsState.longValue = if (isLeft) newIn else newOut
                     tempInUs = newIn
                     tempOutUs = newOut
                     updateSnapshotAndPreview(newIn, newOut, isLeft)
                 },
                 onDragEnd = {
                     previewRenderer.trimPreviewMode = PlayMode.PAUSED
+                    previewRenderer.requestAccurateSeek()
+                },
+                onScrubStart = { trackUs ->
+                    isScrubbingClipRef[0] = true
+                    if (isPreviewPlaying) {
+                        isPreviewPlaying = false
+                    }
+                    BackgroundWorkGate.setInteractiveActive(true)
+                    if (!isGlobal && (tempInUs != initialBounds.first || tempOutUs != initialBounds.second)) {
+                        applyTrimToPreviewSnapshot(tempInUs, tempOutUs)
+                    }
+                    previewPlayheadTrackUsState.longValue = trackUs
+                    previewRenderer.trimPreviewMode = PlayMode.SCRUBBING
+                    previewRenderer.trimPreviewTimeUs = resolveScrubTimelineUsForTrack(trackUs)
+                    previewRenderer.requestRender()
+                },
+                onScrubChange = { trackUs ->
+                    previewPlayheadTrackUsState.longValue = trackUs
+                    previewRenderer.trimPreviewMode = PlayMode.SCRUBBING
+                    previewRenderer.trimPreviewTimeUs = resolveScrubTimelineUsForTrack(trackUs)
+                    previewRenderer.requestRender()
+                },
+                onScrubEnd = { finalTrackUs ->
+                    isScrubbingClipRef[0] = false
+                    BackgroundWorkGate.setInteractiveActive(false)
+                    previewPlayheadTrackUsState.longValue = finalTrackUs
+                    previewRenderer.trimPreviewMode = PlayMode.PAUSED
+                    previewRenderer.trimPreviewTimeUs = resolveScrubTimelineUsForTrack(finalTrackUs)
                     previewRenderer.requestAccurateSeek()
                 },
                 filmstripSlots = filmstripSlots,
@@ -507,7 +564,9 @@ fun TrimSheetUi(
 
                 IconButton(
                     onClick = {
-                        isPreviewPlaying = !isPreviewPlaying
+                        if (!isScrubbingClipRef[0]) {
+                            isPreviewPlaying = !isPreviewPlaying
+                        }
                     },
                     modifier = Modifier
                         .size(36.dp)

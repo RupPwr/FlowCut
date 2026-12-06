@@ -57,6 +57,9 @@ fun TrimTrackCanvas(
     maxSpanUs: Long = maxSourceUs,
     lockLeftHandle: Boolean = false,
     onDragEnd: () -> Unit = {},
+    onScrubStart: (trackUs: Long) -> Unit = {},
+    onScrubChange: (trackUs: Long) -> Unit = {},
+    onScrubEnd: (trackUs: Long) -> Unit = {},
     filmstripSlots: List<FilmstripSlot> = emptyList(),
     thumbnailVersion: Int = 0,
     resolveThumbnail: (path: String, timeUs: Long) -> ImageBitmap? = { _, _ -> null },
@@ -73,6 +76,10 @@ fun TrimTrackCanvas(
     val currentLockLeftHandle by rememberUpdatedState(lockLeftHandle)
     val currentOnTrimChange by rememberUpdatedState(onTrimChange)
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnScrubStart by rememberUpdatedState(onScrubStart)
+    val currentOnScrubChange by rememberUpdatedState(onScrubChange)
+    val currentOnScrubEnd by rememberUpdatedState(onScrubEnd)
+    val currentTrackMarginDp by rememberUpdatedState(trackMarginDp)
 
     // -1 = left handle active, 1 = right handle active, 0 = idle
     var activeHandle by remember { mutableIntStateOf(0) }
@@ -86,6 +93,7 @@ fun TrimTrackCanvas(
     val chevronHalfHPx = remember(density) { 5.5f * density }
     val cornerRadiusPx = remember(density) { 6f * density }
     val handleHitRadiusPx = remember(density) { 36f * density }
+    val handleInnerHitMarginPx = remember(density) { 6f * density }
 
     val trackOutlinePath = remember { Path() }
     val leftHandlePath = remember { Path() }
@@ -102,30 +110,74 @@ fun TrimTrackCanvas(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val safeMaxUs = maxOf(1L, currentMaxSourceUs)
-                    val trackMarginPx = trackMarginDp.toPx()
+                    val trackMarginPx = currentTrackMarginDp.toPx()
                     val trackW = maxOf(1f, size.width - 2f * trackMarginPx)
 
                     val startInUs = currentTempInUs
                     val startOutUs = currentTempOutUs
                     val sLeftX = trackMarginPx + ((startInUs.toDouble() / safeMaxUs) * trackW).toFloat()
                     val sRightX = trackMarginPx + ((startOutUs.toDouble() / safeMaxUs) * trackW).toFloat()
-
-                    val leftCenterX = sLeftX - handleWidthPx / 2f
-                    val rightCenterX = sRightX + handleWidthPx / 2f
                     val downX = down.position.x
-                    val leftDist = abs(downX - leftCenterX)
-                    val rightDist = abs(downX - rightCenterX)
 
-                    val canGrabLeft = !currentLockLeftHandle && (leftDist <= handleHitRadiusPx || downX <= sLeftX)
-                    val canGrabRight = rightDist <= handleHitRadiusPx || downX >= sRightX
+                    val touchTarget = TrimLogic.resolveTrackTouchTarget(
+                        touchX = downX,
+                        selectionLeftX = sLeftX,
+                        selectionRightX = sRightX,
+                        handleWidthPx = handleWidthPx,
+                        handleOuterHitRadiusPx = handleHitRadiusPx,
+                        handleInnerHitMarginPx = handleInnerHitMarginPx,
+                        lockLeftHandle = currentLockLeftHandle
+                    )
 
-                    val isLeftHandle: Boolean = when {
-                        canGrabLeft && canGrabRight -> leftDist <= rightDist
-                        canGrabLeft -> true
-                        canGrabRight -> false
-                        else -> return@awaitEachGesture
+                    if (touchTarget == TrimTrackTouchTarget.NONE) {
+                        return@awaitEachGesture
                     }
 
+                    if (touchTarget == TrimTrackTouchTarget.CLIP_SCRUB) {
+                        down.consume()
+                        var lastScrubUs = TrimLogic.resolveScrubTrackUs(
+                            touchX = downX,
+                            trackLeftPx = trackMarginPx,
+                            trackWidthPx = trackW,
+                            maxSourceUs = safeMaxUs,
+                            minTrackUs = startInUs,
+                            maxTrackUs = startOutUs
+                        )
+                        currentOnScrubStart(lastScrubUs)
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    // Preserve lastScrubUs from final pressed position to prevent lift-off jump
+                                    change.consume()
+                                    break
+                                }
+
+                                val scrubMaxUs = maxOf(1L, currentMaxSourceUs)
+                                val scrubInUs = currentTempInUs
+                                val scrubOutUs = currentTempOutUs
+                                val newScrubUs = TrimLogic.resolveScrubTrackUs(
+                                    touchX = change.position.x,
+                                    trackLeftPx = trackMarginPx,
+                                    trackWidthPx = trackW,
+                                    maxSourceUs = scrubMaxUs,
+                                    minTrackUs = scrubInUs,
+                                    maxTrackUs = scrubOutUs
+                                )
+                                if (newScrubUs != lastScrubUs) {
+                                    lastScrubUs = newScrubUs
+                                    currentOnScrubChange(newScrubUs)
+                                }
+                                change.consume()
+                            }
+                        } finally {
+                            currentOnScrubEnd(lastScrubUs)
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    val isLeftHandle = touchTarget == TrimTrackTouchTarget.LEFT_HANDLE
                     val startTouchX = downX
                     val touchSlopPx = viewConfiguration.touchSlop
                     var didExceedSlop = false
@@ -308,26 +360,6 @@ fun TrimTrackCanvas(
                     size = Size(trackRight - sRightX, trackH)
                 )
             }
-
-            val activePlayheadUs = previewPlayheadUsProvider()
-            if (activePlayheadUs != null) {
-                val playX = (trackLeft + ((activePlayheadUs.toDouble() / safeMaxUs) * trackW).toFloat())
-                    .coerceIn(sLeftX, maxOf(sLeftX, sRightX))
-                drawLine(
-                    color = Color(0x99000000),
-                    start = Offset(playX, trackTop + 2f * density),
-                    end = Offset(playX, trackBottom - 2f * density),
-                    strokeWidth = 4f * density,
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = Color.White,
-                    start = Offset(playX, trackTop + 2f * density),
-                    end = Offset(playX, trackBottom - 2f * density),
-                    strokeWidth = 2f * density,
-                    cap = StrokeCap.Round
-                )
-            }
         }
 
         val halfStroke = whiteSelectionStroke.width / 2f
@@ -344,6 +376,28 @@ fun TrimTrackCanvas(
             cornerRadius = CornerRadius(bRadius, bRadius),
             style = whiteSelectionStroke
         )
+
+        val activePlayheadUs = previewPlayheadUsProvider()
+        if (activePlayheadUs != null) {
+            val playX = (trackLeft + ((activePlayheadUs.toDouble() / safeMaxUs) * trackW).toFloat())
+                .coerceIn(sLeftX, maxOf(sLeftX, sRightX))
+            val playTop = maxOf(2f * density, trackTop - 3f * density)
+            val playBottom = minOf(size.height - 2f * density, trackBottom + 3f * density)
+            drawLine(
+                color = Color(0x99000000),
+                start = Offset(playX, playTop),
+                end = Offset(playX, playBottom),
+                strokeWidth = 4f * density,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color.White,
+                start = Offset(playX, playTop),
+                end = Offset(playX, playBottom),
+                strokeWidth = 2f * density,
+                cap = StrokeCap.Round
+            )
+        }
 
         val clipCenterY = (trackTop + trackBottom) / 2f
         val handleTop = clipCenterY - handleHeightPx / 2f

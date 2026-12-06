@@ -563,4 +563,172 @@ class TrimLogicTest {
         assertEquals(0, plan.kept[0].speedNum)
         assertEquals(40_000L, plan.kept[0].newDurationMs)
     }
+
+    @Test
+    fun `resolveTrackTouchTarget distinguishes handles from interior clip scrub across normal narrow and locked trims`() {
+        // Standard clip selection [100f, 400f]
+        assertEquals(
+            TrimTrackTouchTarget.LEFT_HANDLE,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 88f,
+                selectionLeftX = 100f,
+                selectionRightX = 400f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = false
+            )
+        )
+        assertEquals(
+            TrimTrackTouchTarget.RIGHT_HANDLE,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 415f,
+                selectionLeftX = 100f,
+                selectionRightX = 400f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = false
+            )
+        )
+        // Interior touches anywhere inside clip layer initiate scrubbing
+        assertEquals(
+            TrimTrackTouchTarget.CLIP_SCRUB,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 250f,
+                selectionLeftX = 100f,
+                selectionRightX = 400f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = false
+            )
+        )
+        // Narrow clip [200f, 230f] still preserves an interior scrub zone
+        assertEquals(
+            TrimTrackTouchTarget.CLIP_SCRUB,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 215f,
+                selectionLeftX = 200f,
+                selectionRightX = 230f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = false
+            )
+        )
+        // Locked left handle (freeze clip) allows scrubbing near left edge and ignores touches outside left
+        assertEquals(
+            TrimTrackTouchTarget.CLIP_SCRUB,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 104f,
+                selectionLeftX = 100f,
+                selectionRightX = 400f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = true
+            )
+        )
+        assertEquals(
+            TrimTrackTouchTarget.NONE,
+            TrimLogic.resolveTrackTouchTarget(
+                touchX = 50f,
+                selectionLeftX = 100f,
+                selectionRightX = 400f,
+                handleWidthPx = 30f,
+                handleOuterHitRadiusPx = 72f,
+                handleInnerHitMarginPx = 12f,
+                lockLeftHandle = true
+            )
+        )
+    }
+
+    @Test
+    fun `resolveScrubTrackUs maps touch coordinates accurately and clamps to selected trim bounds`() {
+        // Track [50f..450f] (width 400f) representing 0..10s, trimmed to [2s..8s]
+        assertEquals(
+            5_000_000L,
+            TrimLogic.resolveScrubTrackUs(
+                touchX = 250f,
+                trackLeftPx = 50f,
+                trackWidthPx = 400f,
+                maxSourceUs = 10_000_000L,
+                minTrackUs = 2_000_000L,
+                maxTrackUs = 8_000_000L
+            )
+        )
+        // Dragging past left trim boundary clamps cleanly to minTrackUs
+        assertEquals(
+            2_000_000L,
+            TrimLogic.resolveScrubTrackUs(
+                touchX = 60f,
+                trackLeftPx = 50f,
+                trackWidthPx = 400f,
+                maxSourceUs = 10_000_000L,
+                minTrackUs = 2_000_000L,
+                maxTrackUs = 8_000_000L
+            )
+        )
+        // Dragging past right trim boundary clamps cleanly to maxTrackUs
+        assertEquals(
+            8_000_000L,
+            TrimLogic.resolveScrubTrackUs(
+                touchX = 440f,
+                trackLeftPx = 50f,
+                trackWidthPx = 400f,
+                maxSourceUs = 10_000_000L,
+                minTrackUs = 2_000_000L,
+                maxTrackUs = 8_000_000L
+            )
+        )
+        // Non-finite input safely falls back to minTrackUs
+        assertEquals(
+            2_000_000L,
+            TrimLogic.resolveScrubTrackUs(
+                touchX = Float.NaN,
+                trackLeftPx = 50f,
+                trackWidthPx = 400f,
+                maxSourceUs = 10_000_000L,
+                minTrackUs = 2_000_000L,
+                maxTrackUs = 8_000_000L
+            )
+        )
+    }
+
+    @Test
+    fun `resolveScrubTimelineUs maps track timestamps accurately across speed-scaled segments and boundaries`() {
+        // 2x speed clip: source [2s..6s] (4s span) mapped onto timeline [10s..12s] (2s span)
+        assertEquals(
+            10_000_000L,
+            TrimLogic.resolveScrubTimelineUs(
+                trackUs = 2_000_000L,
+                trackStartUs = 2_000_000L,
+                trackEndUs = 6_000_000L,
+                segmentStartUs = 10_000_000L,
+                segmentEndUs = 12_000_000L
+            )
+        )
+        assertEquals(
+            11_000_000L,
+            TrimLogic.resolveScrubTimelineUs(
+                trackUs = 4_000_000L,
+                trackStartUs = 2_000_000L,
+                trackEndUs = 6_000_000L,
+                segmentStartUs = 10_000_000L,
+                segmentEndUs = 12_000_000L
+            )
+        )
+        // At Out boundary, clamps cleanly to endFrameTimelineUs (segmentEndUs - 1ms)
+        assertEquals(
+            11_999_000L,
+            TrimLogic.resolveScrubTimelineUs(
+                trackUs = 6_000_000L,
+                trackStartUs = 2_000_000L,
+                trackEndUs = 6_000_000L,
+                segmentStartUs = 10_000_000L,
+                segmentEndUs = 12_000_000L
+            )
+        )
+    }
 }

@@ -12,6 +12,15 @@ import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.shared.SharedConstants
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
+enum class TrimTrackTouchTarget {
+    NONE,
+    LEFT_HANDLE,
+    RIGHT_HANDLE,
+    CLIP_SCRUB
+}
 
 data class GlobalTrimClipInput(
     val originalIndex: Int,
@@ -491,5 +500,116 @@ object TrimLogic {
             trackUs = trackUs,
             reachedEnd = reachedEnd
         )
+    }
+
+    /**
+     * Classifies a pointer-down x-coordinate on the Trim track into left handle, right handle,
+     * interior clip scrubbing, or none.
+     *
+     * Handles keep generous outer hit zones plus a bounded inner grace strip so users can grab
+     * handles reliably while keeping the clip interior freely scrubbable even on narrow trims.
+     */
+    fun resolveTrackTouchTarget(
+        touchX: Float,
+        selectionLeftX: Float,
+        selectionRightX: Float,
+        handleWidthPx: Float,
+        handleOuterHitRadiusPx: Float,
+        handleInnerHitMarginPx: Float,
+        lockLeftHandle: Boolean
+    ): TrimTrackTouchTarget {
+        if (!touchX.isFinite() || !selectionLeftX.isFinite() || !selectionRightX.isFinite()) {
+            return TrimTrackTouchTarget.NONE
+        }
+        val safeLeftX = minOf(selectionLeftX, selectionRightX)
+        val safeRightX = maxOf(selectionLeftX, selectionRightX)
+        val selectedWidth = safeRightX - safeLeftX
+
+        val leftCenterX = safeLeftX - handleWidthPx / 2f
+        val rightCenterX = safeRightX + handleWidthPx / 2f
+        val leftDist = abs(touchX - leftCenterX)
+        val rightDist = abs(touchX - rightCenterX)
+
+        if (touchX <= safeLeftX) {
+            if (!lockLeftHandle) return TrimTrackTouchTarget.LEFT_HANDLE
+            return if (rightDist <= handleOuterHitRadiusPx) {
+                TrimTrackTouchTarget.RIGHT_HANDLE
+            } else {
+                TrimTrackTouchTarget.NONE
+            }
+        }
+        if (touchX >= safeRightX) {
+            return TrimTrackTouchTarget.RIGHT_HANDLE
+        }
+
+        val effectiveInnerMargin = minOf(
+            handleInnerHitMarginPx.coerceAtLeast(0f),
+            selectedWidth * 0.18f
+        )
+        val inLeftInner = !lockLeftHandle && (touchX - safeLeftX) <= effectiveInnerMargin
+        val inRightInner = (safeRightX - touchX) <= effectiveInnerMargin
+
+        return when {
+            inLeftInner && inRightInner -> {
+                if (leftDist <= rightDist) TrimTrackTouchTarget.LEFT_HANDLE
+                else TrimTrackTouchTarget.RIGHT_HANDLE
+            }
+            inLeftInner -> TrimTrackTouchTarget.LEFT_HANDLE
+            inRightInner -> TrimTrackTouchTarget.RIGHT_HANDLE
+            else -> TrimTrackTouchTarget.CLIP_SCRUB
+        }
+    }
+
+    /**
+     * Converts a horizontal touch coordinate on the Trim track into an exact track timestamp
+     * in microseconds, clamped cleanly to `[minTrackUs, maxTrackUs]` within `[0L, maxSourceUs]`.
+     */
+    fun resolveScrubTrackUs(
+        touchX: Float,
+        trackLeftPx: Float,
+        trackWidthPx: Float,
+        maxSourceUs: Long,
+        minTrackUs: Long,
+        maxTrackUs: Long
+    ): Long {
+        if (maxSourceUs <= 0L) return 0L
+        val safeMinUs = minTrackUs.coerceIn(0L, maxSourceUs)
+        val safeMaxUs = maxTrackUs.coerceIn(safeMinUs, maxSourceUs)
+        if (!touchX.isFinite() || !trackLeftPx.isFinite() || !trackWidthPx.isFinite() || trackWidthPx <= 0f) {
+            return safeMinUs
+        }
+        val normalized = ((touchX - trackLeftPx).toDouble() / trackWidthPx.toDouble()).coerceIn(0.0, 1.0)
+        val rawUs = (normalized * maxSourceUs.toDouble()).roundToLong()
+        return rawUs.coerceIn(safeMinUs, safeMaxUs)
+    }
+
+    /**
+     * Maps a scrubbed track timestamp inside `[trackStartUs, trackEndUs]` to the corresponding
+     * timeline timestamp for preview rendering inside `[segmentStartUs, segmentEndUs]`.
+     */
+    fun resolveScrubTimelineUs(
+        trackUs: Long,
+        trackStartUs: Long,
+        trackEndUs: Long,
+        segmentStartUs: Long,
+        segmentEndUs: Long
+    ): Long {
+        val safeSegStartUs = segmentStartUs.coerceAtLeast(0L)
+        val safeSegEndUs = maxOf(safeSegStartUs, segmentEndUs)
+        val endFrameTimelineUs = maxOf(safeSegStartUs, safeSegEndUs - 1_000L)
+        val segmentDurationUs = safeSegEndUs - safeSegStartUs
+        if (segmentDurationUs <= 0L) return endFrameTimelineUs
+
+        val safeTrackStartUs = trackStartUs.coerceAtLeast(0L)
+        val safeTrackEndUs = maxOf(safeTrackStartUs, trackEndUs)
+        val trackSpanUs = safeTrackEndUs - safeTrackStartUs
+        if (trackSpanUs <= 0L) return safeSegStartUs
+
+        val clampedTrackUs = trackUs.coerceIn(safeTrackStartUs, safeTrackEndUs)
+        if (clampedTrackUs >= safeTrackEndUs) return endFrameTimelineUs
+
+        val fraction = (clampedTrackUs - safeTrackStartUs).toDouble() / trackSpanUs.toDouble()
+        val offsetUs = (fraction * segmentDurationUs.toDouble()).roundToLong()
+        return (safeSegStartUs + offsetUs).coerceIn(safeSegStartUs, endFrameTimelineUs)
     }
 }
