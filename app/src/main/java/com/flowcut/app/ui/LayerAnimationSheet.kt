@@ -677,12 +677,13 @@ fun LayerAnimationSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -720,7 +721,7 @@ fun LayerAnimationSheet(
                 verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
             ) {
                 items(presets, key = { "${targetType.name}_${activeTab}_${it.id}" }) { preset ->
                     AnimationPresetSquareItem(

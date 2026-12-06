@@ -158,7 +158,7 @@ class UniversalBottomSheetDesignTest {
     }
 
     @Test
-    fun selectiveHighlightingAndTextAdjustSheetSpecKeepInactiveControlsClean() {
+    fun selectiveHighlightingAndTwoTierAdaptiveBottomSheetPolicyAreLocked() {
         // App-wide bottom sheet selective highlighting policy
         assertFalse(EditorBottomSheetTokens.DrawUnselectedControlBox)
         assertFalse(EditorBottomSheetTokens.DrawUnselectedTileBox)
@@ -166,26 +166,35 @@ class UniversalBottomSheetDesignTest {
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = true))
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = false, hasExplicitSurface = true))
 
-        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, Fixed Large sheet, preserved dimensions
-        assertFalse(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, adaptive height up to Control Bar ceiling
+        assertTrue(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_ALIGNMENT_BOX)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_FORMAT_BOX)
         assertEquals(46.dp, TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
         assertEquals(8.dp, TextAdjustSheetUiSpec.HORIZONTAL_GAP)
 
-        // Strict two-tier bottom sheet sizing policy: Compact = strict max height, Large = fixed height
+        // Strict two-tier bottom sheet sizing policy:
+        // 1. COMPACT is ALWAYS adaptive and strictly capped at (Main Toolbar + Timeline) / 2
         assertTrue(EditorBottomSheetMath.isStrictMaxHeight(EditorSheetSize.COMPACT))
-        assertFalse(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.COMPACT))
-        assertTrue(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.LARGE))
+        assertFalse(EditorBottomSheetMath.isMainSheet(EditorSheetSize.COMPACT))
+        assertFalse(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.COMPACT, wrapContentHeight = false))
+        assertTrue(EditorBottomSheetMath.usesAdaptiveHeight(EditorSheetSize.COMPACT, wrapContentHeight = false))
+        assertTrue(EditorBottomSheetMath.usesAdaptiveHeight(EditorSheetSize.COMPACT, wrapContentHeight = true))
+
+        // 2. LARGE (Main Bottom Sheet) ceiling sits flush below Control Bar and adapts cleanly when content is smaller
+        assertTrue(EditorBottomSheetMath.isMainSheet(EditorSheetSize.LARGE))
         assertFalse(EditorBottomSheetMath.isStrictMaxHeight(EditorSheetSize.LARGE))
+        assertTrue(EditorBottomSheetMath.usesAdaptiveHeight(EditorSheetSize.LARGE, wrapContentHeight = true))
+        assertFalse(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.LARGE, wrapContentHeight = true))
+        assertTrue(EditorBottomSheetMath.isFixedHeight(EditorSheetSize.LARGE, wrapContentHeight = false))
     }
 
     @Test
     fun textToolbarFontIconsAndColorSheetUiSpecsAreConsistent() {
-        // 1. Font section uses universal 4-column square grid in Fixed Large Bottom Sheet
+        // 1. Font section uses universal 4-column square grid in adaptive Main Bottom Sheet
         assertEquals(4, TextFontSheetUiSpec.GRID_COLUMNS)
         assertEquals(EditorBottomSheetTokens.GridColumns, TextFontSheetUiSpec.GRID_COLUMNS)
-        assertFalse(TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertTrue(TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertEquals(EditorBottomSheetTokens.GridSpacing, TextFontSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(FilterSheetUiSpec.SHEET_TOP_PADDING, TextFontSheetUiSpec.SHEET_TOP_PADDING)
@@ -205,6 +214,28 @@ class UniversalBottomSheetDesignTest {
         assertEquals(24.dp, FlowCutColorControlUiSpec.CHANNEL_LABEL_WIDTH)
         assertEquals(44.dp, FlowCutColorControlUiSpec.VALUE_FIELD_WIDTH)
         assertEquals(28.dp, FlowCutColorControlUiSpec.VALUE_FIELD_HEIGHT)
+
+        // 4. Custom Color Picker opens inside the Main Bottom Sheet (Control Bar ceiling) with adaptive spectrum height
+        assertEquals(EditorSheetSize.LARGE, FlowCutColorControlUiSpec.CUSTOM_PICKER_SHEET_SIZE)
+        assertTrue(FlowCutColorControlUiSpec.CUSTOM_PICKER_USES_MAIN_SHEET_CEILING)
+
+        val compactPhoneSpectrum = FlowCutColorMath.computeCustomPickerSpectrumHeightDp(270f)
+        val standardPhoneSpectrum = FlowCutColorMath.computeCustomPickerSpectrumHeightDp(304f)
+        val tallTabletSpectrum = FlowCutColorMath.computeCustomPickerSpectrumHeightDp(440f)
+        assertTrue(
+            "On 270dp Main Sheet ceiling, spectrum + chrome must fit cleanly below Control Bar",
+            compactPhoneSpectrum + FlowCutColorControlUiSpec.CUSTOM_PICKER_CHROME_HEIGHT_DP <= 270.1f
+        )
+        assertTrue(
+            "On 304dp Main Sheet ceiling, spectrum gets generous space without overlapping Control Bar",
+            standardPhoneSpectrum in 120f..130f
+        )
+        assertEquals(
+            "On tall screens, spectrum caps at preferred height so zero dead space appears",
+            FlowCutColorControlUiSpec.CUSTOM_PICKER_SPECTRUM_PREFERRED_HEIGHT.value,
+            tallTabletSpectrum,
+            0.01f
+        )
     }
 
     @Test
@@ -242,10 +273,10 @@ class UniversalBottomSheetDesignTest {
             )
         )
 
-        // 2. Ratio Bottom Sheet uses universal 4-column square grid in Fixed Large Bottom Sheet
+        // 2. Ratio Bottom Sheet uses universal 4-column square grid in adaptive Main Bottom Sheet
         assertEquals(4, RatioSheetUiSpec.GRID_COLUMNS)
         assertEquals(EditorBottomSheetTokens.GridColumns, RatioSheetUiSpec.GRID_COLUMNS)
-        assertFalse(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertTrue(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(RatioSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertEquals(EditorBottomSheetTokens.GridSpacing, RatioSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING, RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING)
@@ -263,9 +294,9 @@ class UniversalBottomSheetDesignTest {
         assertEquals(RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING, CropSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(RatioSheetUiSpec.SECTION_SPACING, CropSheetUiSpec.SECTION_SPACING)
 
-        // 4. Mask, Animation, and Adjust Bottom Sheets share universal 4-column grid & Fixed Large sizing
+        // 4. Mask, Animation, and Adjust Bottom Sheets share universal 4-column grid & adaptive Main ceiling
         assertEquals(4, MaskSheetUiSpec.GRID_COLUMNS)
-        assertFalse(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertTrue(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(MaskSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertEquals(EditorBottomSheetTokens.GridSpacing, MaskSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SECTION_SPACING, MaskSheetUiSpec.SECTION_SPACING)
@@ -273,6 +304,6 @@ class UniversalBottomSheetDesignTest {
         assertEquals(4, LayerAnimationSheetUiSpec.GRID_COLUMNS)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
-        assertFalse(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
     }
 }

@@ -24,12 +24,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -63,6 +67,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -189,6 +195,23 @@ object FlowCutColorMath {
         val nextVal = if (currentValue < 0.02f) 0.9f else currentValue.coerceIn(0f, 1f)
         return floatArrayOf(clampedHue, nextSat, nextVal)
     }
+    /**
+     * Computes the optimal height (in dp) for the 2D Saturation-Value Color Area inside the
+     * Main Bottom Sheet ceiling so the Color Area + Hue Slider + Swatches + Bottom Bar ALWAYS fit
+     * cleanly below the Control Bar without overlapping it or leaving dead empty space on tall screens.
+     */
+    fun computeCustomPickerSpectrumHeightDp(
+        availableMainSheetHeightDp: Float,
+        preferredHeightDp: Float = FlowCutColorControlUiSpec.CUSTOM_PICKER_SPECTRUM_PREFERRED_HEIGHT.value,
+        minHeightDp: Float = FlowCutColorControlUiSpec.CUSTOM_PICKER_SPECTRUM_MIN_HEIGHT.value
+    ): Float {
+        if (!availableMainSheetHeightDp.isFinite() || availableMainSheetHeightDp <= 0f) {
+            return preferredHeightDp
+        }
+        val chromeHeightDp = FlowCutColorControlUiSpec.CUSTOM_PICKER_CHROME_HEIGHT_DP
+        val remaining = (availableMainSheetHeightDp - chromeHeightDp).coerceAtLeast(minHeightDp)
+        return remaining.coerceAtMost(preferredHeightDp)
+    }
 }
 
 private val HueRainbowColors = listOf(
@@ -203,12 +226,23 @@ private val HueRainbowColors = listOf(
 
 /**
  * Pure layout specification for [FlowCutRgbColorControl] and [FlowCutColorPaletteBottomSheet],
- * keeping color controls free of unnecessary outer cards and unfocused boxes.
+ * keeping color controls free of unnecessary outer cards and unfocused boxes, and anchoring the
+ * Custom Color Picker inside the Main Bottom Sheet ([EditorSheetSize.LARGE]) ceiling below the Control Bar.
  */
 object FlowCutColorControlUiSpec {
     const val SHOW_PREVIEW_OUTER_CARD = false
     const val SHOW_CHANNEL_LABEL_BOX = false
     const val SHOW_UNFOCUSED_VALUE_BOX = false
+    val CUSTOM_PICKER_SHEET_SIZE = EditorSheetSize.LARGE
+    const val CUSTOM_PICKER_USES_MAIN_SHEET_CEILING = true
+    val CUSTOM_PICKER_SPECTRUM_PREFERRED_HEIGHT = 152.dp
+    val CUSTOM_PICKER_SPECTRUM_MIN_HEIGHT = 82.dp
+    val CUSTOM_PICKER_HUE_BAR_HEIGHT = 20.dp
+    val CUSTOM_PICKER_SWATCH_HEIGHT = 22.dp
+    val CUSTOM_PICKER_SWATCH_ROW_GAP = 5.dp
+    val CUSTOM_PICKER_SECTION_GAP = 7.dp
+    // Top(10) + Bottom(6) + Preview(28) + Hue(20) + Swatches(22+5+22=49) + ActionBar(38) + 4*7(28) = 179dp
+    const val CUSTOM_PICKER_CHROME_HEIGHT_DP = 179f
     val PREVIEW_ROW_HEIGHT = 32.dp
     val CHANNEL_ROW_HEIGHT = 32.dp
     val CHANNEL_LABEL_WIDTH = 24.dp
@@ -566,10 +600,58 @@ fun FlowCutColorPaletteBottomSheet(
             }
         }
 
+        val localDensity = LocalDensity.current
+        val densityValue = localDensity.density
+        val metrics = LocalEditorSheetMetrics.current ?: EditorSheetMetricsHost.current
+        var localContainerHeightPx by remember { mutableFloatStateOf(0f) }
+        val localNavBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
+        val localStatusBarTopPx = WindowInsets.statusBars.getTop(localDensity).toFloat()
+
+        val effectiveLargeHeightDp = if (
+            localContainerHeightPx > 0f &&
+            metrics.controlBarBottomPx > 0f &&
+            densityValue > 0f
+        ) {
+            EditorBottomSheetMath.computeLargeSheetHeightDp(
+                editorRootBottomPx = localContainerHeightPx,
+                controlBarBottomPx = metrics.controlBarBottomPx,
+                navBarBottomPx = localNavBarBottomPx,
+                density = densityValue
+            )
+        } else {
+            metrics.largeSheetHeightDp
+        }
+        val resolvedMainHeightDp = EditorBottomSheetMath.resolveSheetHeightDp(
+            size = FlowCutColorControlUiSpec.CUSTOM_PICKER_SHEET_SIZE,
+            measuredLargeHeightDp = effectiveLargeHeightDp
+        )
+        val effectiveContainerPx = if (localContainerHeightPx > 0f) localContainerHeightPx else metrics.editorRootBottomPx
+        val mainSheetMaxHeightDp = EditorBottomSheetMath.computeAdaptiveMaxHeightDp(
+            size = FlowCutColorControlUiSpec.CUSTOM_PICKER_SHEET_SIZE,
+            resolvedTierHeightDp = resolvedMainHeightDp,
+            containerHeightPx = effectiveContainerPx,
+            statusBarTopPx = localStatusBarTopPx,
+            navBarBottomPx = localNavBarBottomPx,
+            imeBottomPx = 0f,
+            density = densityValue
+        ).dp
+        val spectrumHeightDp = FlowCutColorMath.computeCustomPickerSpectrumHeightDp(
+            availableMainSheetHeightDp = mainSheetMaxHeightDp.value
+        ).dp
+
         BackHandler { closeSheet(commit = false) }
 
-        Box(modifier = Modifier.fillMaxSize()) {
-            // Subtle background scrim keeping the Video Preview visible and stationary above
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    val h = coords.size.height.toFloat()
+                    if (h > 0f && localContainerHeightPx != h) {
+                        localContainerHeightPx = h
+                    }
+                }
+        ) {
+            // Subtle background scrim keeping the Video Preview & Control Bar visible and stationary above
             AnimatedVisibility(
                 visible = isSheetVisible,
                 enter = fadeIn(animationSpec = tween(durationMillis = PALETTE_ENTER_DURATION_MS)),
@@ -587,7 +669,7 @@ fun FlowCutColorPaletteBottomSheet(
                 )
             }
 
-            // Bottom-to-top animated Color Palette Bottom Sheet
+            // Bottom-to-top animated Custom Color Picker anchored inside Main Bottom Sheet ceiling
             AnimatedVisibility(
                 visible = isSheetVisible,
                 enter = slideInVertically(
@@ -626,26 +708,27 @@ fun FlowCutColorPaletteBottomSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
+                            .heightIn(max = mainSheetMaxHeightDp)
                             .padding(
                                 start = EditorBottomSheetTokens.HorizontalPadding,
                                 end = EditorBottomSheetTokens.HorizontalPadding,
                                 top = EditorBottomSheetTokens.TopPadding,
                                 bottom = EditorBottomSheetTokens.BottomPadding
                             ),
-                        verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+                        verticalArrangement = Arrangement.spacedBy(FlowCutColorControlUiSpec.CUSTOM_PICKER_SECTION_GAP)
                     ) {
                         // Clean Live Selected Color Preview Row (no unnecessary outer card box)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(FlowCutColorControlUiSpec.PREVIEW_ROW_HEIGHT),
+                                .height(28.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(26.dp)
+                                    .height(24.dp)
                                     .clip(RoundedCornerShape(5.dp))
                                     .background(Color(draftColorArgb))
                                     .border(0.75.dp, colors.borderStrong, RoundedCornerShape(5.dp))
@@ -668,7 +751,7 @@ fun FlowCutColorPaletteBottomSheet(
                             )
                         }
 
-                        // Interactive 2D Saturation-Value Spectrum Field
+                        // Interactive 2D Saturation-Value Color Area sized cleanly within Main Bottom Sheet ceiling
                         SaturationValueSpectrumPanel(
                             hue = hue,
                             saturation = saturation,
@@ -679,7 +762,8 @@ fun FlowCutColorPaletteBottomSheet(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(148.dp)
+                                .weight(1f, fill = false)
+                                .height(spectrumHeightDp)
                         )
 
                         // Interactive Full-Spectrum Hue Slider Bar
@@ -697,13 +781,13 @@ fun FlowCutColorPaletteBottomSheet(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(22.dp)
+                                .height(FlowCutColorControlUiSpec.CUSTOM_PICKER_HUE_BAR_HEIGHT)
                         )
 
                         // Quick-Pick Studio Swatches (2 balanced rows of 8)
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(FlowCutColorControlUiSpec.CUSTOM_PICKER_SWATCH_ROW_GAP)
                         ) {
                             FlowCutColorMath.PALETTE_QUICK_SWATCHES.chunked(8).forEach { rowColors ->
                                 Row(
@@ -715,7 +799,7 @@ fun FlowCutColorPaletteBottomSheet(
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .height(26.dp)
+                                                .height(FlowCutColorControlUiSpec.CUSTOM_PICKER_SWATCH_HEIGHT)
                                                 .clip(FlowCutShapes.Control)
                                                 .background(Color(swatchArgb))
                                                 .border(
@@ -744,7 +828,7 @@ fun FlowCutColorPaletteBottomSheet(
                                                     } else {
                                                         Color.White
                                                     },
-                                                    modifier = Modifier.size(14.dp)
+                                                    modifier = Modifier.size(13.dp)
                                                 )
                                             }
                                         }

@@ -456,7 +456,9 @@ internal fun ToolGridSheetActionBar(
 }
 
 /**
- * Shared 4-column square-grid Fixed Large bottom sheet scaffold for Filter, Effect, and Mosaic tools.
+ * Shared 4-column square-grid Main Bottom Sheet scaffold for Filter, Effect, and Mosaic tools.
+ * Opens adaptively up to the Control Bar ceiling so smaller grids (like Mosaic) leave zero empty space
+ * while larger grids scroll smoothly right beneath the Control Bar.
  */
 @Composable
 internal fun PresetGridBottomSheet(
@@ -473,11 +475,12 @@ internal fun PresetGridBottomSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onDismiss,
+        wrapContentHeight = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -490,7 +493,7 @@ internal fun PresetGridBottomSheet(
                 columns = GridCells.Fixed(FilterSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(FilterSheetUiSpec.GRID_SPACING),

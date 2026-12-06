@@ -72,10 +72,11 @@ import androidx.compose.ui.window.DialogWindowProvider
 
 /**
  * Strict two-tier Editor Screen bottom sheet classification:
- * - [COMPACT]: Compact Adaptive Bottom Sheet. Wraps its content tightly and caps strictly at
+ * - [COMPACT]: Compact Adaptive Bottom Sheet. Always wraps its content tightly and caps strictly at
  *   `(Main Toolbar + Timeline Area) / 2` (always strictly shorter than [LARGE]).
- * - [LARGE]: Large Bottom Sheet. Covers up to the full Timeline + Main Toolbar area with its
- *   top edge sitting flush directly below the Control Bar (never overlapping the Control Bar).
+ * - [LARGE]: Main Bottom Sheet. Upper limit sits flush directly below the Control Bar
+ *   (`Main Toolbar + Timeline Area`) and opens up to that ceiling as needed, never overlapping
+ *   the Control Bar and shrinking cleanly when content is smaller so zero empty space appears.
  */
 enum class EditorSheetSize {
     COMPACT,
@@ -249,20 +250,44 @@ object EditorBottomSheetMath {
     }
 
     /**
-     * Returns true when [size] uses a strict fixed height ([EditorSheetSize.LARGE], top edge
-     * flush directly below the Control Bar).
+     * Returns true when [size] is the Main Bottom Sheet tier ([EditorSheetSize.LARGE]) whose upper
+     * ceiling sits flush directly below the Control Bar.
      */
-    fun isFixedHeight(size: EditorSheetSize): Boolean = size == EditorSheetSize.LARGE
+    fun isMainSheet(size: EditorSheetSize): Boolean = size == EditorSheetSize.LARGE
 
     /**
-     * Returns true when [size] uses a strict maximum height limit ([EditorSheetSize.COMPACT],
-     * wrapping smaller when content is shorter and never exceeding `(Main Toolbar + Timeline) / 2`).
+     * Returns true when [size] uses a fixed height matching its tier ceiling rather than adapting
+     * smaller when content is shorter. Only [EditorSheetSize.LARGE] sheets that explicitly opt out
+     * of [wrapContentHeight] (e.g. multi-tab full-height keyboards/text editors) use fixed height.
+     */
+    fun isFixedHeight(
+        size: EditorSheetSize,
+        wrapContentHeight: Boolean = false
+    ): Boolean = size == EditorSheetSize.LARGE && !wrapContentHeight
+
+    /**
+     * Returns true when [size] uses a strict adaptive maximum height ceiling:
+     * - [EditorSheetSize.COMPACT]: ALWAYS adaptive, strictly capped at `(Main Toolbar + Timeline) / 2`.
+     * - [EditorSheetSize.LARGE]: adaptive up to the Control Bar ceiling whenever [wrapContentHeight] is true,
+     *   eliminating wasted empty space when content is shorter than the ceiling.
+     */
+    fun usesAdaptiveHeight(
+        size: EditorSheetSize,
+        wrapContentHeight: Boolean = true
+    ): Boolean = when (size) {
+        EditorSheetSize.COMPACT -> true
+        EditorSheetSize.LARGE -> wrapContentHeight
+    }
+
+    /**
+     * Returns true when [size] ALWAYS enforces a strict maximum height cap regardless of
+     * caller flags ([EditorSheetSize.COMPACT], capped at `(Main Toolbar + Timeline) / 2`).
      */
     fun isStrictMaxHeight(size: EditorSheetSize): Boolean = size == EditorSheetSize.COMPACT
 
     /**
-     * Resolves the canonical height (in dp, above navigation bar insets) for the requested tier:
-     * - [EditorSheetSize.LARGE] = FIXED exact `(Main Toolbar + Timeline Area)` right below Control Bar.
+     * Resolves the canonical ceiling height (in dp, above navigation bar insets) for the requested tier:
+     * - [EditorSheetSize.LARGE] = exact `(Main Toolbar + Timeline Area)` right below Control Bar.
      * - [EditorSheetSize.COMPACT] = STRICT MAXIMUM `(Main Toolbar + Timeline Area) / 2`.
      */
     fun resolveSheetHeightDp(
@@ -566,9 +591,14 @@ fun EditorBottomSheet(
     }
 
     // Strict 2-tier enforcement:
-    // - COMPACT: NEVER fixed or minimum height — strictly hugs content up to (Main Toolbar + Timeline) / 2.
-    // - LARGE: ALWAYS fixed height flush directly below the Control Bar (clamped safely only under open IME).
+    // - COMPACT: ALWAYS adapts tightly to content, strictly capped at (Main Toolbar + Timeline) / 2.
+    // - LARGE (Main Sheet): ceiling sits flush directly below the Control Bar; opens up to that
+    //   ceiling as needed (shrinking cleanly when wrapContentHeight = true so zero empty space appears).
     val isCompact = size == EditorSheetSize.COMPACT
+    val useAdaptiveCeiling = EditorBottomSheetMath.usesAdaptiveHeight(
+        size = size,
+        wrapContentHeight = wrapContentHeight
+    )
     val enableScroll = isCompact || (scrollContent && !fitContent)
 
     Box(
@@ -618,7 +648,7 @@ fun EditorBottomSheet(
                     .fillMaxWidth()
                     .windowInsetsPadding(bottomSystemBarInsets)
                     .then(
-                        if (EditorBottomSheetMath.isStrictMaxHeight(size)) {
+                        if (useAdaptiveCeiling) {
                             Modifier.heightIn(max = adaptiveMaxHeightDp)
                         } else {
                             Modifier.height(adaptiveMaxHeightDp)

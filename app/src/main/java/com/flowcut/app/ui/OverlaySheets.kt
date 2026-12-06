@@ -605,13 +605,14 @@ fun TextColorSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
         applyImePadding = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -623,7 +624,7 @@ fun TextColorSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
             ) {
@@ -729,7 +730,7 @@ object TextFontSheetUiSpec {
     val SHEET_TOP_PADDING = FilterSheetUiSpec.SHEET_TOP_PADDING
     val SHEET_BOTTOM_PADDING = FilterSheetUiSpec.SHEET_BOTTOM_PADDING
     val SECTION_SPACING = FilterSheetUiSpec.SECTION_SPACING
-    const val WRAP_CONTENT_HEIGHT = false
+    const val WRAP_CONTENT_HEIGHT = true
 }
 
 /**
@@ -802,12 +803,13 @@ fun TextFontSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = TextFontSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -821,7 +823,7 @@ fun TextFontSheet(
                 columns = GridCells.Fixed(TextFontSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING)
@@ -1019,11 +1021,12 @@ fun TextAnimationSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -1058,7 +1061,7 @@ fun TextAnimationSheet(
                 columns = GridCells.Fixed(LayerAnimationSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING)
@@ -1124,7 +1127,7 @@ fun TextAnimationSheet(
  * selective highlighting on active/selected states, and compact wrap-content vertical alignment.
  */
 object TextAdjustSheetUiSpec {
-    const val WRAP_CONTENT_HEIGHT = false
+    const val WRAP_CONTENT_HEIGHT = true
     const val SHOW_UNSELECTED_ALIGNMENT_BOX = false
     const val SHOW_UNSELECTED_FORMAT_BOX = false
     val FORMAT_TOGGLE_HEIGHT = 46.dp
@@ -1179,12 +1182,13 @@ fun TextAdjustSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -1196,7 +1200,7 @@ fun TextAdjustSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
             ) {
@@ -1602,7 +1606,7 @@ fun EffectSheet(
  */
 object MaskSheetUiSpec {
     const val GRID_COLUMNS = FilterSheetUiSpec.GRID_COLUMNS
-    const val WRAP_CONTENT_HEIGHT = false
+    const val WRAP_CONTENT_HEIGHT = true
     const val SHOW_UNSELECTED_ITEM_BACKGROUND = false
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
     val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
@@ -1653,12 +1657,13 @@ fun PipMaskSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = MaskSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = MaskSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = MaskSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -1672,7 +1677,7 @@ fun PipMaskSheet(
                 columns = GridCells.Fixed(MaskSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(MaskSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(MaskSheetUiSpec.GRID_SPACING)
@@ -1865,12 +1870,13 @@ fun PipCropSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = CropSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = CropSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -1882,7 +1888,7 @@ fun PipCropSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.SECTION_SPACING)
             ) {
@@ -2034,13 +2040,14 @@ fun PipCutoutSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = true,
         allowBackgroundInteraction = true,
         applyImePadding = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2052,7 +2059,7 @@ fun PipCutoutSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
             ) {
@@ -2116,13 +2123,13 @@ fun PipCutoutSheet(
  * matching [TextAdjustSheetUiSpec] for consistent sub-tool layout and zero dead space.
  */
 object OverlayAdjustSheetUiSpec {
-    const val WRAP_CONTENT_HEIGHT = false
+    const val WRAP_CONTENT_HEIGHT = true
     val CONTROL_SPACING = EditorBottomSheetTokens.ControlSpacing
 }
 
 /**
  * Overlay Adjust Sheet (Opacity, Brightness, Contrast, Saturation, Clarity, UHD)
- * matching TextAdjustSheet spacing, Fixed Large / adaptive Compact tiering, and live preview interaction.
+ * matching TextAdjustSheet spacing, adaptive Main / Compact tiering, and live preview interaction.
  */
 @Composable
 fun OverlayAdjustSheet(
@@ -2161,17 +2168,16 @@ fun OverlayAdjustSheet(
 
     BackHandler { onCancel() }
 
-    val isFixedLarge = EditorBottomSheetMath.isFixedHeight(sheetSize)
-
     EditorBottomSheet(
         size = sheetSize,
         onDismiss = onCancel,
+        wrapContentHeight = OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .then(if (isFixedLarge) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2183,7 +2189,7 @@ fun OverlayAdjustSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = isFixedLarge)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(OverlayAdjustSheetUiSpec.CONTROL_SPACING)
             ) {
@@ -3009,7 +3015,7 @@ fun MosaicSheet(
  */
 object RatioSheetUiSpec {
     const val GRID_COLUMNS = FilterSheetUiSpec.GRID_COLUMNS
-    const val WRAP_CONTENT_HEIGHT = false
+    const val WRAP_CONTENT_HEIGHT = true
     const val SHOW_UNSELECTED_ITEM_BACKGROUND = false
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
     val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
@@ -3113,12 +3119,13 @@ fun AspectRatioSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
+        wrapContentHeight = RatioSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -3132,7 +3139,7 @@ fun AspectRatioSheet(
                 columns = GridCells.Fixed(RatioSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(0.dp),
                 horizontalArrangement = Arrangement.spacedBy(RatioSheetUiSpec.GRID_SPACING),
                 verticalArrangement = Arrangement.spacedBy(RatioSheetUiSpec.GRID_SPACING)
@@ -3213,12 +3220,13 @@ fun CanvasRatioSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = { onCancel?.invoke() ?: onDismiss() },
+        wrapContentHeight = RatioSheetUiSpec.WRAP_CONTENT_HEIGHT,
         allowBackgroundInteraction = true,
         applyImePadding = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING,
                     end = RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING,
@@ -3230,7 +3238,7 @@ fun CanvasRatioSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(RatioSheetUiSpec.SECTION_SPACING)
             ) {
@@ -3453,11 +3461,12 @@ fun TransitionSheet(
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
-        onDismiss = onCancel
+        onDismiss = onCancel,
+        wrapContentHeight = true
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.CompactHorizontalPadding,
                     end = EditorBottomSheetTokens.CompactHorizontalPadding,
@@ -3471,7 +3480,7 @@ fun TransitionSheet(
                 columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)

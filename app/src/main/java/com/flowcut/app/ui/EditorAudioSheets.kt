@@ -270,12 +270,12 @@ internal fun AudioSoundsSheet(
             stopPreview()
             onDismiss()
         },
+        wrapContentHeight = true,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -287,7 +287,7 @@ internal fun AudioSoundsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -476,11 +476,12 @@ internal fun AudioEffectsSheet(
             stopPreview()
             onDismiss()
         },
+        wrapContentHeight = true,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(
                     start = EditorBottomSheetTokens.CompactHorizontalPadding,
                     end = EditorBottomSheetTokens.CompactHorizontalPadding,
@@ -493,7 +494,7 @@ internal fun AudioEffectsSheet(
                 columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .weight(1f, fill = false),
                 contentPadding = PaddingValues(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
