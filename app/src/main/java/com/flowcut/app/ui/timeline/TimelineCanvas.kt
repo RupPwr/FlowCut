@@ -83,7 +83,6 @@ import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.editor.KeyframeOps
 import com.flowcut.app.ui.FlowCutAccentEnd
-import com.flowcut.app.ui.media.PipThumbLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -561,13 +560,6 @@ fun TimelineCanvas(
     val colorYellowHandle = remember { Color(0xFFEAB308) }
     val pipSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val pipHandleWidthPx = remember(density) { 10f * density }
-    val pipTileWidthPx = pipExpandedLaneHeightPx
-    val pipTileDstSize = remember(pipExpandedLaneHeightPx) {
-        IntSize(
-            kotlin.math.ceil(pipExpandedLaneHeightPx.toDouble()).toInt().coerceAtLeast(1),
-            kotlin.math.ceil(pipExpandedLaneHeightPx.toDouble()).toInt().coerceAtLeast(1)
-        )
-    }
     val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val pipGripColor = remember { Color(0xFF141414) }
     val colorPinkAddBtn = remember { Color(0xFF297CE8) }
@@ -757,20 +749,63 @@ fun TimelineCanvas(
     val liveTrimOverlayEndUs = remember { mutableLongStateOf(0L) }
     val isOverlayTrimPanning = remember { mutableStateOf(false) }
 
-    // Asynchronous Filmstrip Thumbnail Cache for PIP Rows (Task T1.4 & Rule R10)
-    val pipThumbSpecs = remember(overlayItems) {
-        overlayItems.filter { (it.type == LayerType.IMAGE || it.type == LayerType.VIDEO) && it.mediaPath.isNotEmpty() }
-            .map {
-                PipThumbLoader.PipThumbSpec(
-                    path = it.mediaPath,
-                    sourceTimeUs = if (it.type == LayerType.VIDEO) it.sourceInUs else 0L
+    // Unified Main-Track ThumbnailService Plan for PIP Layers (max 3 for largest PIP, 1–2 for smaller PIPs,
+    // 1 for IMAGE PIPs). Deterministic & zoom-independent so thumbnails are generated once and reused across
+    // all PIP layers and shared Main Clip Layer assets via the bounded RGB_565 RAM + 4–5 MB WebP disk cache.
+    val pipThumbnailPlan = remember(overlayItems) {
+        var maxPipDurUs = 0L
+        var pipItemCount = 0
+        for (i in overlayItems.indices) {
+            val item = overlayItems[i]
+            if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
+                pipItemCount++
+                val durUs = (item.endUs - item.startUs).coerceAtLeast(0L)
+                if (durUs > maxPipDurUs) maxPipDurUs = durUs
+            }
+        }
+        if (pipItemCount == 0) {
+            emptyList<ThumbnailService.TileRequest>()
+        } else {
+            val pipItems = ArrayList<OverlayItem>(pipItemCount)
+            for (i in overlayItems.indices) {
+                val item = overlayItems[i]
+                if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
+                    pipItems.add(item)
+                }
+            }
+            // Prioritize longest PIP layers first; enqueue slot 0 of every PIP first so each bar gets
+            // an immediate crisp thumbnail before filling secondary keyframes (slots 1..2).
+            pipItems.sortByDescending { (it.endUs - it.startUs).coerceAtLeast(0L) }
+            val perItemTimestamps = ArrayList<LongArray>(pipItems.size)
+            for (i in pipItems.indices) {
+                val item = pipItems[i]
+                perItemTimestamps.add(
+                    com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
+                        pipDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L),
+                        maxPipDurationUs = maxPipDurUs,
+                        sourceInUs = item.sourceInUs,
+                        naturalDurationUs = item.naturalDurationUs,
+                        speed = item.speed,
+                        isImage = (item.type == LayerType.IMAGE)
+                    )
                 )
             }
-            .distinct()
+            val planned = ArrayList<ThumbnailService.TileRequest>(pipItems.size * 2)
+            val seenPipKeys = HashSet<String>(pipItems.size * 4)
+            for (slotIdx in 0 until com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.MAX_PIP_THUMBNAILS) {
+                for (i in pipItems.indices) {
+                    val tsArr = perItemTimestamps[i]
+                    if (slotIdx >= tsArr.size) continue
+                    val req = ThumbnailService.TileRequest.exact(pipItems[i].mediaPath, tsArr[slotIdx])
+                    if (seenPipKeys.add(req.key)) {
+                        planned.add(req)
+                    }
+                }
+            }
+            planned
+        }
     }
-    val pipThumbLoader = remember(coroutineScope) {
-        PipThumbLoader(coroutineScope, maxEntries = ThumbnailService.activeProfile.pipThumbMaxEntries)
-    }
+    val currentPipThumbnailPlan by rememberUpdatedState(pipThumbnailPlan)
 
     val context = LocalContext.current
     val scrollSpeedPxPerSecRef = remember { FloatArray(1) }
@@ -784,7 +819,7 @@ fun TimelineCanvas(
     // Invalidates ONLY the Timeline Canvas draw phase without waking PreviewRenderer's OpenGL loop.
     val thumbDrawTick = remember { mutableLongStateOf(0L) }
 
-    DisposableEffect(thumbnailService, waveformService, pipThumbLoader) {
+    DisposableEffect(thumbnailService, waveformService) {
         val prevThrottle = thumbnailService.throttleMode
         thumbnailService.throttleMode = {
             val m1 = playhead.mode
@@ -814,7 +849,6 @@ fun TimelineCanvas(
             thumbnailService.onVisualChanged = null
             thumbnailService.onGeneratingChanged = null
             waveformService.onGeneratingChanged = null
-            pipThumbLoader.clearMemory()
         }
     }
 
@@ -1064,6 +1098,23 @@ fun TimelineCanvas(
                         }
                     }
 
+                    // Protect active PIP layer media paths from Tier-1 LRU eviction and ensure any
+                    // RAM-evicted PIP tiles hydrate cleanly from the shared WebP disk cache.
+                    val pipOverlaySnapshot = currentOverlayItems
+                    for (oIdx in pipOverlaySnapshot.indices) {
+                        val ovl = pipOverlaySnapshot[oIdx]
+                        if ((ovl.type == LayerType.VIDEO || ovl.type == LayerType.IMAGE) && ovl.mediaPath.isNotEmpty()) {
+                            activeClipPaths.add(ovl.mediaPath)
+                        }
+                    }
+                    val pipPlanSnapshot = currentPipThumbnailPlan
+                    for (pIdx in pipPlanSnapshot.indices) {
+                        val pipReq = pipPlanSnapshot[pIdx]
+                        if (!thumbnailService.hasExactInMemory(pipReq.key) && seenKeys.add(pipReq.key)) {
+                            nearBand.add(PrioritizedReq(pIdx.toLong(), pipReq))
+                        }
+                    }
+
                     visibleBand.sortBy { it.sortKey }
                     nearBand.sortBy { it.sortKey }
                     backgroundBand.sortBy { it.sortKey }
@@ -1112,9 +1163,23 @@ fun TimelineCanvas(
         }
     }
 
-    LaunchedEffect(pipThumbSpecs) {
-        pipThumbLoader.ensureSpecs(pipThumbSpecs) {
-            thumbDrawTick.longValue++
+    // Immediate non-destructive scheduling whenever PIP layers are added, trimmed, split, or loaded.
+    // Reuses existing RAM & WebP disk cache entries and never regenerates on zoom/scroll.
+    LaunchedEffect(thumbnailService, pipThumbnailPlan) {
+        if (pipThumbnailPlan.isEmpty()) return@LaunchedEffect
+        withContext(Dispatchers.Default) {
+            val missing = ArrayList<ThumbnailService.TileRequest>(pipThumbnailPlan.size)
+            for (i in pipThumbnailPlan.indices) {
+                val req = pipThumbnailPlan[i]
+                if (!thumbnailService.hasExactInMemory(req.key)) {
+                    missing.add(req)
+                }
+            }
+            if (missing.isNotEmpty()) {
+                thumbnailService.requestSupplementTiles(missing) {
+                    thumbDrawTick.longValue++
+                }
+            }
         }
     }
 
@@ -3260,7 +3325,7 @@ fun TimelineCanvas(
         // ROW D: Fixed 4-Row Area Below Main Track (PIP / Audio / Collapsed)
         // =========================================================================================
         if (isPipExpanded) {
-            // Expanded 4 PIP Rows — Single-pass over overlayItems (P7) + Viewport-clamped tiles (P3)
+            // Expanded 4 PIP Rows — Single-pass over overlayItems (P7) + Aspect-preserving cached tiles (Rule R10)
             var selPipItem: OverlayItem? = null
             var selPipSX = 0f
             var selPipEX = 0f
@@ -3268,6 +3333,18 @@ fun TimelineCanvas(
             var selPipEndUs = 0L
             var selPipLaneTop = rowDTop
             val draggedId = draggedOverlayId.value
+            val pipNowRevealUptimeMs = android.os.SystemClock.uptimeMillis()
+            val pipRowHInt = maxOf(1, kotlin.math.ceil(lowerRowHeightPx.toDouble()).toInt())
+            val pipCanvasW = size.width
+
+            var maxPipDurationUs = 0L
+            for (i in overlayItems.indices) {
+                val ovl = overlayItems[i]
+                if ((ovl.type == LayerType.VIDEO || ovl.type == LayerType.IMAGE) && ovl.mediaPath.isNotEmpty()) {
+                    val durUs = (ovl.endUs - ovl.startUs).coerceAtLeast(0L)
+                    if (durUs > maxPipDurationUs) maxPipDurationUs = durUs
+                }
+            }
 
             // PASS 1: Draw all visible PIP bars across lanes 0..3 in a single pass
             for (itemIdx in overlayItems.indices) {
@@ -3282,7 +3359,7 @@ fun TimelineCanvas(
                 val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
                 val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val itemW = eX - sX
-                if (itemW <= 0f || eX < -handleWidthPx || sX > size.width + handleWidthPx) continue
+                if (itemW <= 0f || eX < -handleWidthPx || sX > pipCanvasW + handleWidthPx) continue
 
                 val isSelectedPip = (focus is TimelineFocusState.S2_PIP_ITEM && focus.itemId == item.id)
                 if (isSelectedPip) {
@@ -3318,27 +3395,148 @@ fun TimelineCanvas(
                 clipPath(path = pipLaneCardPath) {
                     drawPath(path = pipLaneCardPath, color = colorPipExpandedBg)
 
-                    val thumb = if (item.mediaPath.isNotEmpty()) {
-                        if (item.type == LayerType.VIDEO && item.sourceInUs > 0L) {
-                            pipThumbLoader.peek(item.mediaPath, item.sourceInUs)
-                        } else {
-                            pipThumbLoader.peek(item.mediaPath)
+                    if (item.mediaPath.isNotEmpty()) {
+                        // Use committed duration for cache-key lookup so live edge dragging reuses
+                        // the exact already-generated 1..3 thumbnails without triggering new decodes.
+                        val stableDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L)
+                        val isImagePip = (item.type == LayerType.IMAGE)
+                        val generatedCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                            pipDurationUs = stableDurationUs,
+                            maxPipDurationUs = maxPipDurationUs,
+                            isImage = isImagePip
+                        )
+                        val sample0Us = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePipThumbnailTimestampUs(
+                            slotIndex = 0,
+                            totalCount = generatedCount,
+                            pipDurationUs = stableDurationUs,
+                            sourceInUs = item.sourceInUs,
+                            naturalDurationUs = item.naturalDurationUs,
+                            speed = item.speed,
+                            isImage = isImagePip
+                        )
+                        val thumb0 = thumbnailService.peekExact(item.mediaPath, sample0Us)
+                        val aspectW = when {
+                            thumb0 != null && thumb0.width > 0 && thumb0.height > 0 -> thumb0.width
+                            item.intrinsicWidth > 0 && item.intrinsicHeight > 0 -> item.intrinsicWidth
+                            else -> 16
                         }
-                    } else null
-                    if (thumb != null) {
-                        val cellWidthPx = pipTileWidthPx.coerceAtLeast(1f)
-                        val firstTileIdx = if (sX < -cellWidthPx) {
-                            ((-cellWidthPx - sX) / cellWidthPx).toInt().coerceAtLeast(0)
-                        } else 0
-                        val maxTileX = minOf(eX, size.width + cellWidthPx)
-                        var tileX = sX + firstTileIdx * cellWidthPx
-                        while (tileX < maxTileX) {
-                            drawImage(
-                                image = thumb,
-                                dstOffset = IntOffset(tileX.toInt(), laneTop.toInt()),
-                                dstSize = pipTileDstSize
+                        val aspectH = when {
+                            thumb0 != null && thumb0.width > 0 && thumb0.height > 0 -> thumb0.height
+                            item.intrinsicWidth > 0 && item.intrinsicHeight > 0 -> item.intrinsicHeight
+                            else -> 9
+                        }
+                        val pipTileW = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(
+                            rowHeightPx = lowerRowHeightPx,
+                            imgWidth = aspectW,
+                            imgHeight = aspectH
+                        )
+                        val pipTileWInt = maxOf(1, kotlin.math.ceil(pipTileW.toDouble()).toInt())
+                        val pipLaneTopInt = laneTop.toInt()
+                        val totalDisplaySlots = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePipDisplaySlotCount(
+                            itemWidthPx = itemW,
+                            tileWidthPx = pipTileW
+                        )
+                        val visSlot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
+                            clipLeftX = sX,
+                            viewportLeftX = 0f,
+                            tileWidthPx = pipTileW
+                        )
+                        val visSlot1 = minOf(
+                            totalDisplaySlots - 1,
+                            com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotEnd(
+                                clipLeftX = sX,
+                                clipRightX = eX,
+                                viewportRightX = pipCanvasW,
+                                tileWidthPx = pipTileW
                             )
-                            tileX += cellWidthPx
+                        )
+                        for (slotIdx in visSlot0..visSlot1) {
+                            val tileLeftX = sX + slotIdx * pipTileW
+                            val tileRightX = tileLeftX + pipTileW
+                            if (tileLeftX >= eX || tileRightX <= 0f || tileLeftX >= pipCanvasW) continue
+
+                            val genIdx = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePipDisplaySlotGenIndex(
+                                slotIndex = slotIdx,
+                                totalDisplaySlots = totalDisplaySlots,
+                                generatedCount = generatedCount
+                            )
+                            val sampleUs = if (genIdx == 0) {
+                                sample0Us
+                            } else {
+                                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePipThumbnailTimestampUs(
+                                    slotIndex = genIdx,
+                                    totalCount = generatedCount,
+                                    pipDurationUs = stableDurationUs,
+                                    sourceInUs = item.sourceInUs,
+                                    naturalDurationUs = item.naturalDurationUs,
+                                    speed = item.speed,
+                                    isImage = isImagePip
+                                )
+                            }
+                            val thumb = if (genIdx == 0) thumb0 else thumbnailService.peekExact(item.mediaPath, sampleUs)
+                            val revealAlpha = if (thumb != null) {
+                                thumbnailService.peekRevealAlpha(item.mediaPath, sampleUs, pipNowRevealUptimeMs)
+                            } else {
+                                0f
+                            }
+
+                            if (thumb == null || revealAlpha < 1f) {
+                                val phLeft = maxOf(tileLeftX, 0f)
+                                val phRight = minOf(minOf(tileRightX, eX), pipCanvasW)
+                                val phW = phRight - phLeft
+                                if (phW > 0f) {
+                                    drawRect(
+                                        color = thumbPlaceholderBgColor,
+                                        topLeft = Offset(phLeft, laneTop),
+                                        size = Size(phW, lowerRowHeightPx)
+                                    )
+                                    drawRect(
+                                        color = thumbPlaceholderHighlightColor,
+                                        topLeft = Offset(phLeft, laneTop),
+                                        size = Size(phW, lowerRowHeightPx * 0.38f)
+                                    )
+                                    if (tileLeftX >= 0f && tileLeftX <= pipCanvasW) {
+                                        drawLine(
+                                            color = thumbPlaceholderDividerColor,
+                                            start = Offset(tileLeftX, laneTop),
+                                            end = Offset(tileLeftX, laneBottom),
+                                            strokeWidth = 1f
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (thumb != null && revealAlpha > 0.01f) {
+                                val imgW = thumb.width
+                                val imgH = thumb.height
+                                if (imgW > 0 && imgH > 0) {
+                                    // Preserve true aspect ratio with zero stretch/squeeze (center-crop only if
+                                    // an extreme panoramic/narrow ratio hit the 0.45x..2.4x safety clamp).
+                                    val srcW: Int
+                                    val srcH: Int
+                                    val srcX: Int
+                                    val srcY: Int
+                                    if (imgW.toLong() * pipRowHInt > imgH.toLong() * pipTileWInt) {
+                                        srcH = imgH
+                                        srcW = ((imgH.toLong() * pipTileWInt) / pipRowHInt).toInt().coerceIn(1, imgW)
+                                        srcX = (imgW - srcW) / 2
+                                        srcY = 0
+                                    } else {
+                                        srcW = imgW
+                                        srcH = ((imgW.toLong() * pipRowHInt) / pipTileWInt).toInt().coerceIn(1, imgH)
+                                        srcX = 0
+                                        srcY = (imgH - srcH) / 2
+                                    }
+                                    drawImage(
+                                        image = thumb,
+                                        srcOffset = IntOffset(srcX, srcY),
+                                        srcSize = IntSize(srcW, srcH),
+                                        dstOffset = IntOffset(tileLeftX.toInt(), pipLaneTopInt),
+                                        dstSize = IntSize(pipTileWInt + 1, pipRowHInt),
+                                        alpha = revealAlpha
+                                    )
+                                }
+                            }
                         }
                     }
                 }

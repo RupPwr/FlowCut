@@ -400,4 +400,134 @@ class ThumbnailCapabilityPolicyTest {
         val pSmallHeap = ThumbnailCapabilityPolicy.resolve(smallHeapHigh)
         assertTrue(pSmallHeap.maxMemBytes <= 2_048L * 1024L)
     }
+
+    @Test
+    fun pipThumbnailCountCapsLargestAtThreeAndAllocatesOneToTwoForSmallerLayers() {
+        val largestUs = 60_000_000L // 60s largest PIP
+        // Largest PIP layer gets at most 3 thumbnails (never more, even for 15-minute PIP)
+        assertEquals(
+            3,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = largestUs,
+                maxPipDurationUs = largestUs,
+                isImage = false
+            )
+        )
+        assertEquals(
+            3,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 900_000_000L,
+                maxPipDurationUs = 900_000_000L,
+                isImage = false
+            )
+        )
+        // Medium PIP (20s vs 60s max) gets 2 thumbnails
+        assertEquals(
+            2,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 20_000_000L,
+                maxPipDurationUs = largestUs,
+                isImage = false
+            )
+        )
+        // Small PIP (5s vs 60s max) gets 1 thumbnail
+        assertEquals(
+            1,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 5_000_000L,
+                maxPipDurationUs = largestUs,
+                isImage = false
+            )
+        )
+        // Short standalone PIP (8s) gets 2; very short (2.5s) gets 1; IMAGE always gets 1
+        assertEquals(
+            2,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 8_000_000L,
+                maxPipDurationUs = 8_000_000L,
+                isImage = false
+            )
+        )
+        assertEquals(
+            1,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 2_500_000L,
+                maxPipDurationUs = 2_500_000L,
+                isImage = false
+            )
+        )
+        assertEquals(
+            1,
+            ThumbnailCapabilityPolicy.computePipGeneratedThumbnailCount(
+                pipDurationUs = 60_000_000L,
+                maxPipDurationUs = 60_000_000L,
+                isImage = true
+            )
+        )
+    }
+
+    @Test
+    fun pipPlannedTimestampsAreUniqueAndReuseMainClipTenSecondCache() {
+        val sixtySecUs = 60_000_000L
+        val mainTimestamps = ThumbnailCapabilityPolicy.planClipSegmentTimestampsUs(
+            clipDurationUs = sixtySecUs,
+            clipInUs = 0L,
+            clipOutUs = sixtySecUs
+        ).toSet()
+
+        val pipTimestamps = ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
+            pipDurationUs = sixtySecUs,
+            maxPipDurationUs = sixtySecUs,
+            sourceInUs = 0L,
+            naturalDurationUs = sixtySecUs,
+            speed = 1f,
+            isImage = false
+        )
+        assertEquals(3, pipTimestamps.size)
+        assertEquals(3, pipTimestamps.toSet().size)
+        // Every planned PIP timestamp on a >=30s clip aligns cleanly with Main Clip Layer's 10s cache
+        for (ts in pipTimestamps) {
+            assertTrue("Expected PIP timestamp $ts to reuse Main Clip 10s cache", ts in mainTimestamps)
+        }
+
+        // Static image PIP always plans strictly 1 timestamp at 0L
+        val imageTs = ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
+            pipDurationUs = 15_000_000L,
+            maxPipDurationUs = 60_000_000L,
+            sourceInUs = 5_000_000L,
+            naturalDurationUs = 0L,
+            isImage = true
+        )
+        assertEquals(1, imageTs.size)
+        assertEquals(0L, imageTs[0])
+    }
+
+    @Test
+    fun pipAspectPreservingTileWidthAndSpaceAdaptiveSlotMappingPreventStretching() {
+        val rowH = 100f
+        // Portrait 9:16, Square 1:1, Landscape 16:9, Ultrawide 21:9 preserve exact proportions
+        assertEquals(56.25f, ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(rowH, 1080, 1920), 0.1f)
+        assertEquals(100f, ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(rowH, 1000, 1000), 0.1f)
+        assertEquals(177.78f, ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(rowH, 1920, 1080), 0.1f)
+        assertEquals(233.33f, ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(rowH, 2520, 1080), 0.1f)
+        // Degenerate extreme panorama safely clamps to 2.4x rather than exploding tile width
+        assertEquals(240f, ThumbnailCapabilityPolicy.computeAspectPreservingTileWidthPx(rowH, 5000, 500), 0.1f)
+
+        // Available space adapts display slots automatically while strictly reusing only 1..3 generated tiles
+        val tileW = 177.78f
+        assertEquals(1, ThumbnailCapabilityPolicy.computePipDisplaySlotCount(itemWidthPx = 120f, tileWidthPx = tileW))
+        assertEquals(2, ThumbnailCapabilityPolicy.computePipDisplaySlotCount(itemWidthPx = 320f, tileWidthPx = tileW))
+        assertEquals(6, ThumbnailCapabilityPolicy.computePipDisplaySlotCount(itemWidthPx = 1000f, tileWidthPx = tileW))
+
+        // Narrow space (1 slot) -> [0]
+        assertEquals(0, ThumbnailCapabilityPolicy.computePipDisplaySlotGenIndex(0, totalDisplaySlots = 1, generatedCount = 3))
+        // Medium space (2 slots from 3 generated) -> [0, 2]
+        assertEquals(0, ThumbnailCapabilityPolicy.computePipDisplaySlotGenIndex(0, totalDisplaySlots = 2, generatedCount = 3))
+        assertEquals(2, ThumbnailCapabilityPolicy.computePipDisplaySlotGenIndex(1, totalDisplaySlots = 2, generatedCount = 3))
+        // Zoomed-in wide space (6 slots from 3 generated) -> [0, 0, 1, 1, 2, 2] with zero extra decodes
+        val wideMapping = (0 until 6).map {
+            ThumbnailCapabilityPolicy.computePipDisplaySlotGenIndex(it, totalDisplaySlots = 6, generatedCount = 3)
+        }
+        assertEquals(listOf(0, 0, 1, 1, 2, 2), wideMapping)
+    }
 }

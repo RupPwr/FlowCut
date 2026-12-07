@@ -733,6 +733,203 @@ object ThumbnailCapabilityPolicy {
             .coerceAtLeast(0L)
         return (slotOffsetUs / SEGMENT_DURATION_US).toInt().coerceIn(0, segmentCount - 1)
     }
+
+    /** Hard cap on generated thumbnails per PIP layer (largest PIP layer gets at most 3). */
+    const val MAX_PIP_THUMBNAILS: Int = 3
+
+    /**
+     * Determines the stable number of unique thumbnails to generate & cache for a PIP layer:
+     * - Static IMAGE PIP -> always `1`.
+     * - Very short VIDEO PIP (< 4s) -> `1`.
+     * - Short-to-medium VIDEO PIP (4s..12s) -> `1` if much shorter than the largest PIP, else `2`.
+     * - Longer VIDEO PIP (>= 12s) -> `3` for the largest PIP layer (hard cap), `1–2` for smaller PIPs.
+     *
+     * Intentionally zoom-independent so thumbnails are generated ONCE and never duplicated on zoom/scroll.
+     */
+    fun computePipGeneratedThumbnailCount(
+        pipDurationUs: Long,
+        maxPipDurationUs: Long,
+        isImage: Boolean
+    ): Int {
+        if (isImage || pipDurationUs <= 0L) return 1
+        if (pipDurationUs < 4_000_000L) return 1
+        val safeMaxUs = maxOf(maxPipDurationUs, pipDurationUs)
+        if (pipDurationUs < 12_000_000L) {
+            return if (safeMaxUs > 0L && pipDurationUs < safeMaxUs / 3L) 1 else 2
+        }
+        return when {
+            pipDurationUs < safeMaxUs / 4L -> 1
+            pipDurationUs < (safeMaxUs * 2L) / 3L -> 2
+            else -> MAX_PIP_THUMBNAILS
+        }
+    }
+
+    /**
+     * Zero-allocation (Rule R10) canonical timestamp lookup for PIP thumbnail slot [slotIndex]
+     * in `0 until totalCount` (`totalCount` in `1..3`).
+     *
+     * Aligns with Main Clip Layer's canonical 10-second segments whenever the PIP spans enough
+     * 10-second segments so shared video assets reuse existing RAM & disk cache entries with
+     * zero duplicate decoding.
+     */
+    fun computePipThumbnailTimestampUs(
+        slotIndex: Int,
+        totalCount: Int,
+        pipDurationUs: Long,
+        sourceInUs: Long,
+        naturalDurationUs: Long,
+        speed: Float = 1f,
+        isImage: Boolean = false
+    ): Long {
+        if (isImage) return 0L
+        val safeInUs = sourceInUs.coerceAtLeast(0L)
+        val clampedCount = totalCount.coerceIn(1, MAX_PIP_THUMBNAILS)
+        val clampedSlot = slotIndex.coerceIn(0, clampedCount - 1)
+        if (clampedCount <= 1 || clampedSlot == 0 || pipDurationUs <= 0L) {
+            return safeInUs
+        }
+
+        val safeSpeed = if (speed.isFinite() && speed > 0.01f) speed.toDouble() else 1.0
+        val speedNum = (safeSpeed * 100.0).toInt().coerceAtLeast(1)
+        val sourceSpanUs = (pipDurationUs.toDouble() * safeSpeed).toLong().coerceAtLeast(0L)
+        val rawSourceOutUs = if (naturalDurationUs > safeInUs) {
+            minOf(safeInUs + sourceSpanUs, naturalDurationUs)
+        } else {
+            safeInUs + sourceSpanUs
+        }
+        val safeOutUs = (rawSourceOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(safeInUs)
+        val effectiveSpanUs = (safeOutUs - safeInUs).coerceAtLeast(0L)
+        if (effectiveSpanUs <= 0L) return safeInUs
+
+        val segCount = computeSegmentCount(
+            durationUs = pipDurationUs,
+            isStill = false,
+            speedNum = speedNum
+        )
+        if (segCount >= clampedCount) {
+            val segIdx = when {
+                clampedCount == 2 -> (segCount / 2).coerceIn(1, segCount - 1)
+                clampedSlot == 1 -> (segCount / 2).coerceIn(1, segCount - 2)
+                else -> (segCount - 1).coerceAtLeast(2)
+            }
+            return computeSegmentSampleUs(
+                segmentIndex = segIdx,
+                clipInUs = safeInUs,
+                clipOutUs = rawSourceOutUs,
+                speedNum = speedNum,
+                speedDen = 100,
+                isStill = false
+            )
+        }
+
+        val offsetUs = when {
+            clampedCount == 2 -> effectiveSpanUs / 2L
+            clampedSlot == 1 -> effectiveSpanUs / 2L
+            else -> (effectiveSpanUs * 85L) / 100L
+        }
+        return (safeInUs + offsetUs).coerceIn(safeInUs, safeOutUs)
+    }
+
+    /**
+     * Plans the exact deduplicated set of `1..3` canonical timestamps to generate and cache
+     * for a PIP layer.
+     */
+    fun planPipThumbnailTimestampsUs(
+        pipDurationUs: Long,
+        maxPipDurationUs: Long,
+        sourceInUs: Long,
+        naturalDurationUs: Long,
+        speed: Float = 1f,
+        isImage: Boolean = false
+    ): LongArray {
+        val count = computePipGeneratedThumbnailCount(
+            pipDurationUs = pipDurationUs,
+            maxPipDurationUs = maxPipDurationUs,
+            isImage = isImage
+        )
+        val tmp = LongArray(count)
+        var uniqueCount = 0
+        for (slotIdx in 0 until count) {
+            val ts = computePipThumbnailTimestampUs(
+                slotIndex = slotIdx,
+                totalCount = count,
+                pipDurationUs = pipDurationUs,
+                sourceInUs = sourceInUs,
+                naturalDurationUs = naturalDurationUs,
+                speed = speed,
+                isImage = isImage
+            )
+            var exists = false
+            for (j in 0 until uniqueCount) {
+                if (tmp[j] == ts) {
+                    exists = true
+                    break
+                }
+            }
+            if (!exists) {
+                tmp[uniqueCount++] = ts
+            }
+        }
+        return if (uniqueCount == count) tmp else tmp.copyOf(uniqueCount)
+    }
+
+    /**
+     * Computes the exact aspect-preserving visual width (in px) for a PIP thumbnail drawn at
+     * [rowHeightPx]. Preserves true original proportions across portrait (`9:16`), square (`1:1`),
+     * `4:3`, `16:9`, and ultrawide (`21:9`) media without squishing or stretching, while guarding
+     * against degenerate ultra-thin/panoramic ratios (`0.45x..2.4x` of row height).
+     */
+    fun computeAspectPreservingTileWidthPx(
+        rowHeightPx: Float,
+        imgWidth: Int,
+        imgHeight: Int
+    ): Float {
+        val safeH = rowHeightPx.coerceAtLeast(1f)
+        if (imgWidth <= 0 || imgHeight <= 0) return safeH
+        val aspect = imgWidth.toFloat() / imgHeight.toFloat()
+        if (!aspect.isFinite() || aspect <= 0f) return safeH
+        return (safeH * aspect).coerceIn(safeH * 0.45f, safeH * 2.4f)
+    }
+
+    /**
+     * Computes how many aspect-preserving visual tile slots fit across a PIP bar of width
+     * [itemWidthPx], automatically adapting displayed thumbnail count to available timeline space.
+     */
+    fun computePipDisplaySlotCount(
+        itemWidthPx: Float,
+        tileWidthPx: Float
+    ): Int {
+        if (itemWidthPx <= 0f || tileWidthPx <= 0f) return 1
+        return kotlin.math.ceil((itemWidthPx / tileWidthPx).toDouble())
+            .toInt()
+            .coerceAtLeast(1)
+    }
+
+    /**
+     * Maps a visible aspect-preserving PIP display slot ([slotIndex] in `0 until totalDisplaySlots`)
+     * to one of the `1..3` already-generated cached thumbnails (`0 until generatedCount`).
+     *
+     * - Narrow space (`totalDisplaySlots == 1`): shows thumbnail `0` (never squished).
+     * - Medium space (`totalDisplaySlots == 2`, `generatedCount == 3`): shows thumbnails `0` and `2`.
+     * - Wide/zoomed-in space (`totalDisplaySlots > generatedCount`): partitions the bar evenly across
+     *   the `1..3` cached thumbnails at original aspect ratio with zero extra decodes.
+     */
+    fun computePipDisplaySlotGenIndex(
+        slotIndex: Int,
+        totalDisplaySlots: Int,
+        generatedCount: Int
+    ): Int {
+        if (generatedCount <= 1 || totalDisplaySlots <= 1) return 0
+        val clampedSlot = slotIndex.coerceIn(0, totalDisplaySlots - 1)
+        if (totalDisplaySlots <= generatedCount) {
+            return ((clampedSlot.toLong() * (generatedCount - 1).toLong()) / (totalDisplaySlots - 1).toLong())
+                .toInt()
+                .coerceIn(0, generatedCount - 1)
+        }
+        return ((clampedSlot.toLong() * generatedCount.toLong()) / totalDisplaySlots.toLong())
+            .toInt()
+            .coerceIn(0, generatedCount - 1)
+    }
 }
 
 /**
