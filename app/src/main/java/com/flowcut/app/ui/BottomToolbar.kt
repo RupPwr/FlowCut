@@ -981,7 +981,6 @@ private fun FilterEffectToolbarContent(
     onDeleteOverlayClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val accentColor = colors.accent
 
     Row(
         modifier = Modifier
@@ -1025,7 +1024,7 @@ private fun FilterEffectToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Add,
                 label = "Add",
-                tint = accentColor,
+                tint = colors.textPrimary,
                 onClick = onAddClick
             )
             ToolbarActionButton(
@@ -1062,7 +1061,7 @@ private fun FilterEffectToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Delete,
                 label = "Delete",
-                tint = colors.danger,
+                tint = colors.textPrimary,
                 onClick = onDeleteOverlayClick
             )
         }
@@ -1081,7 +1080,6 @@ private fun MosaicToolbarContent(
     onDeleteOverlayClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val accentColor = colors.accent
 
     Row(
         modifier = Modifier
@@ -1125,7 +1123,7 @@ private fun MosaicToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Add,
                 label = "Add",
-                tint = accentColor,
+                tint = colors.textPrimary,
                 onClick = onAddClick
             )
             ToolbarActionButton(
@@ -1162,7 +1160,7 @@ private fun MosaicToolbarContent(
             ToolbarActionButton(
                 icon = Icons.Default.Delete,
                 label = "Delete",
-                tint = colors.danger,
+                tint = colors.textPrimary,
                 onClick = onDeleteOverlayClick
             )
         }

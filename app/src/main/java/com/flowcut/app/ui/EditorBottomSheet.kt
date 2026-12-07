@@ -834,6 +834,7 @@ fun EditorSheetBottomBar(
             horizontalArrangement = Arrangement.Center,
             modifier = Modifier
                 .align(Alignment.Center)
+                .padding(horizontal = 42.dp)
                 .then(
                     if (onHelpClick != null) {
                         Modifier
@@ -851,7 +852,8 @@ fun EditorSheetBottomBar(
                 fontSize = EditorBottomSheetTokens.TitleFontSize,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
             if (!badgeText.isNullOrBlank()) {
                 Spacer(modifier = Modifier.width(6.dp))

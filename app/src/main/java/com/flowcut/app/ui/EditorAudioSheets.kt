@@ -7,12 +7,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +23,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,9 +37,12 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
@@ -43,6 +50,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -61,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -427,6 +436,25 @@ internal fun AudioSoundsSheet(
     }
 }
 
+private const val AUDIO_FX_PREFS = "flowcut_audio_fx_prefs"
+private const val KEY_RECENT_FX_IDS = "recent_fx_ids_v1"
+private const val KEY_SAVED_FX_IDS = "saved_fx_ids_v1"
+
+private fun loadAudioFxIdList(context: Context, key: String): List<String> {
+    val raw = context.getSharedPreferences(AUDIO_FX_PREFS, Context.MODE_PRIVATE)
+        .getString(key, null)
+        .orEmpty()
+    if (raw.isBlank()) return emptyList()
+    return raw.split(",").filter { it.isNotBlank() }
+}
+
+private fun saveAudioFxIdList(context: Context, key: String, ids: List<String>) {
+    context.getSharedPreferences(AUDIO_FX_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putString(key, ids.joinToString(","))
+        .apply()
+}
+
 @Composable
 internal fun AudioEffectsSheet(
     context: Context,
@@ -446,6 +474,30 @@ internal fun AudioEffectsSheet(
             SoundFx("beep", "Beep", 0.3f)
         )
     }
+    var activeTab by remember { mutableIntStateOf(0) } // 0: All, 1: Recent, 2: Saved
+    var recentIds by remember { mutableStateOf(loadAudioFxIdList(context, KEY_RECENT_FX_IDS)) }
+    var savedIds by remember { mutableStateOf(loadAudioFxIdList(context, KEY_SAVED_FX_IDS).toSet()) }
+
+    fun markRecent(fxId: String) {
+        val updated = (listOf(fxId) + recentIds.filterNot { it == fxId }).take(16)
+        recentIds = updated
+        saveAudioFxIdList(context, KEY_RECENT_FX_IDS, updated)
+    }
+
+    fun toggleSaved(fxId: String) {
+        val updated = if (fxId in savedIds) savedIds - fxId else savedIds + fxId
+        savedIds = updated
+        saveAudioFxIdList(context, KEY_SAVED_FX_IDS, updated.toList())
+    }
+
+    val displayedEffects = remember(effects, activeTab, recentIds, savedIds) {
+        when (activeTab) {
+            1 -> recentIds.mapNotNull { id -> effects.firstOrNull { it.id == id } }
+            2 -> effects.filter { it.id in savedIds }
+            else -> effects
+        }
+    }
+
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var previewingId by remember { mutableStateOf<String?>(null) }
     var previewRequestSeq by remember { mutableIntStateOf(0) }
@@ -470,168 +522,339 @@ internal fun AudioEffectsSheet(
         }
     }
 
+    BackHandler {
+        stopPreview()
+        onDismiss()
+    }
+
+    val isDarkSurface = colors.surface1.red < 0.5f
+    val selectionBorderColor = if (isDarkSurface) Color.White else colors.textPrimary
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = {
             stopPreview()
             onDismiss()
         },
-        wrapContentHeight = true,
+        wrapContentHeight = false,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    end = EditorBottomSheetTokens.CompactHorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
+                    top = 4.dp,
                     bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+                )
         ) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+            // Top Menu matching Animation Bottom Sheet (Bookmark | All · Recent · Saved | ✓)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                    .height(EditorBottomSheetTokens.ActionBarHeight)
+                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(effects, key = { it.id }) { fx ->
-                    val isPlaying = previewingId == fx.id
-                    EditorSheetSquareTile(
-                        isSelected = isPlaying,
-                        showCheckBadge = false,
-                        onClick = {
-                            stopPreview()
-                            sheetScope.launch {
-                                val path = try {
-                                    withContext(Dispatchers.IO) {
-                                        generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
-                                    }
-                                } catch (_: Throwable) {
-                                    null
-                                }
-                                if (!isDisposed && path != null) {
-                                    onAddEffect(path, fx.title, fx.durationSec)
-                                }
-                            }
-                        }
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 4.dp, vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(FlowCutShapes.Control)
-                                    .background(if (isPlaying) colors.accent else colors.surface1)
-                                    .border(
-                                        width = EditorBottomSheetTokens.UnselectedBorderWidth,
-                                        color = if (isPlaying) colors.accent else colors.border,
-                                        shape = FlowCutShapes.Control
-                                    )
-                                    .clickable {
-                                        if (isPlaying) {
-                                            stopPreview()
-                                        } else {
-                                            stopPreview()
-                                            val token = ++previewRequestSeq
-                                            previewingId = fx.id
-                                            sheetScope.launch {
-                                                val path = try {
-                                                    withContext(Dispatchers.IO) {
-                                                        generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
-                                                    }
-                                                } catch (_: Throwable) {
-                                                    null
-                                                }
-                                                if (isDisposed || token != previewRequestSeq || path == null) {
-                                                    if (token == previewRequestSeq) previewingId = null
-                                                    return@launch
-                                                }
-                                                val mp = MediaPlayer()
-                                                try {
-                                                    mp.setDataSource(path)
-                                                    mp.prepare()
-                                                    mp.setOnCompletionListener { player ->
-                                                        if (previewPlayer === player) {
-                                                            previewPlayer = null
-                                                            previewingId = null
-                                                        }
-                                                        try { player.release() } catch (_: Throwable) {}
-                                                    }
-                                                    mp.setOnErrorListener { player, _, _ ->
-                                                        if (previewPlayer === player) {
-                                                            previewPlayer = null
-                                                            previewingId = null
-                                                        }
-                                                        try { player.release() } catch (_: Throwable) {}
-                                                        true
-                                                    }
-                                                    mp.start()
-                                                    previewPlayer = mp
-                                                } catch (_: Throwable) {
-                                                    try { mp.release() } catch (_: Throwable) {}
-                                                    if (token == previewRequestSeq) previewingId = null
-                                                }
-                                            }
-                                        }
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    contentDescription = "Preview ${fx.title}",
-                                    tint = if (isPlaying) colors.onAccent else colors.accent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable {
+                            activeTab = if (activeTab == 2) 0 else 2
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (activeTab == 2) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        contentDescription = "Saved Effects",
+                        tint = if (activeTab == 2) colors.accent else colors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(colors.border)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
 
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally
+                val tabs = listOf(
+                    Triple(0, "All", false),
+                    Triple(1, "Recent", recentIds.isNotEmpty()),
+                    Triple(2, "Saved", savedIds.isNotEmpty())
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    tabs.forEach { (idx, label, hasItems) ->
+                        val selected = activeTab == idx
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable { activeTab = idx }
+                                .padding(horizontal = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
                                 Text(
-                                    text = fx.title,
-                                    color = if (isPlaying) colors.accent else colors.textPrimary,
-                                    fontSize = 10.sp,
-                                    lineHeight = 12.sp,
-                                    fontWeight = if (isPlaying) FontWeight.Bold else FontWeight.SemiBold,
+                                    text = label,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Center
+                                    softWrap = false
                                 )
-                                Text(
-                                    text = "${fx.durationSec}s",
-                                    color = colors.textSecondary,
-                                    fontSize = 9.sp,
-                                    lineHeight = 11.sp,
-                                    maxLines = 1,
-                                    textAlign = TextAlign.Center
+                                if (hasItems) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .width(24.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(1.5.dp))
+                                        .background(colors.accent)
                                 )
                             }
                         }
                     }
                 }
+
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable {
+                            stopPreview()
+                            onDismiss()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Done",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
 
-            EditorSheetBottomBar(
-                title = "Sound Effects",
-                onLeadingClick = {
-                    stopPreview()
-                    onDismiss()
-                },
-                onConfirm = {
-                    stopPreview()
-                    onDismiss()
-                }
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (displayedEffects.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (activeTab == 1) {
+                            "No recent sound effects yet"
+                        } else {
+                            "Tap bookmark on any effect to save it"
+                        },
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(EditorBottomSheetTokens.GridColumns),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        horizontal = EditorBottomSheetTokens.HorizontalPadding,
+                        vertical = 2.dp
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(displayedEffects, key = { it.id }) { fx ->
+                        val isPlaying = previewingId == fx.id
+                        val isSaved = fx.id in savedIds
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    stopPreview()
+                                    markRecent(fx.id)
+                                    sheetScope.launch {
+                                        val path = try {
+                                            withContext(Dispatchers.IO) {
+                                                generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
+                                            }
+                                        } catch (_: Throwable) {
+                                            null
+                                        }
+                                        if (!isDisposed && path != null) {
+                                            onAddEffect(path, fx.title, fx.durationSec)
+                                        }
+                                    }
+                                },
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .then(
+                                        if (isPlaying) {
+                                            Modifier
+                                                .border(
+                                                    BorderStroke(1.8.dp, selectionBorderColor),
+                                                    shape = RoundedCornerShape(8.dp)
+                                                )
+                                                .padding(2.dp)
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color(0xFF283044), Color(0xFF1A1F2C))
+                                        )
+                                    )
+                            ) {
+                                // Centered Play/Stop Preview button
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isPlaying) colors.accent else Color(0x40FFFFFF))
+                                        .clickable {
+                                            if (isPlaying) {
+                                                stopPreview()
+                                            } else {
+                                                stopPreview()
+                                                markRecent(fx.id)
+                                                val token = ++previewRequestSeq
+                                                previewingId = fx.id
+                                                sheetScope.launch {
+                                                    val path = try {
+                                                        withContext(Dispatchers.IO) {
+                                                            generateSynthesizedAudioFile(context, fx.id, "fx", fx.title, fx.durationSec)
+                                                        }
+                                                    } catch (_: Throwable) {
+                                                        null
+                                                    }
+                                                    if (isDisposed || token != previewRequestSeq || path == null) {
+                                                        if (token == previewRequestSeq) previewingId = null
+                                                        return@launch
+                                                    }
+                                                    val mp = MediaPlayer()
+                                                    try {
+                                                        mp.setDataSource(path)
+                                                        mp.prepare()
+                                                        mp.setOnCompletionListener { player ->
+                                                            if (previewPlayer === player) {
+                                                                previewPlayer = null
+                                                                previewingId = null
+                                                            }
+                                                            try { player.release() } catch (_: Throwable) {}
+                                                        }
+                                                        mp.setOnErrorListener { player, _, _ ->
+                                                            if (previewPlayer === player) {
+                                                                previewPlayer = null
+                                                                previewingId = null
+                                                            }
+                                                            try { player.release() } catch (_: Throwable) {}
+                                                            true
+                                                        }
+                                                        mp.start()
+                                                        previewPlayer = mp
+                                                    } catch (_: Throwable) {
+                                                        try { mp.release() } catch (_: Throwable) {}
+                                                        if (token == previewRequestSeq) previewingId = null
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        contentDescription = "Preview ${fx.title}",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                // Top-right Bookmark toggle
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(26.dp)
+                                        .clip(FlowCutShapes.Control)
+                                        .clickable { toggleSaved(fx.id) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                        contentDescription = if (isSaved) "Unsave ${fx.title}" else "Save ${fx.title}",
+                                        tint = if (isSaved) colors.accent else Color.White.copy(alpha = 0.72f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+
+                                // Subtle duration badge at bottom-start
+                                Text(
+                                    text = "${fx.durationSec}s",
+                                    color = Color.White.copy(alpha = 0.75f),
+                                    fontSize = 9.sp,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(horizontal = 5.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(5.dp))
+
+                            Text(
+                                text = fx.title,
+                                color = if (isPlaying) colors.textPrimary else colors.textSecondary,
+                                fontSize = 10.5.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (isPlaying) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -732,7 +955,8 @@ internal fun AudioVoiceRecordSheet(
             onDismiss()
         },
         wrapContentHeight = true,
-        scrollContent = true,
+        scrollContent = false,
+        fitContent = true,
         scrimColor = Color.Black.copy(alpha = 0.45f)
     ) {
         Column(
@@ -741,109 +965,130 @@ internal fun AudioVoiceRecordSheet(
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
+                    top = 8.dp,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Timer text: "00:03.2"
             val min = elapsedMs / 60000L
             val sec = (elapsedMs % 60000L) / 1000.0
             val timerStr = String.format(Locale.US, "%02d:%04.1f", min, sec)
-            Text(
-                text = timerStr,
-                color = if (isRecording) colors.accent else colors.textPrimary,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold
-            )
 
-            Text(
-                text = errorMessage ?: if (isRecording) "Recording... Tap to Stop & Add" else "Tap button to record",
-                color = if (errorMessage != null) colors.danger else colors.textSecondary,
-                fontSize = 12.sp
-            )
-
-            // Big circular Record / Stop button
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(68.dp)
-                    .clip(RoundedCornerShape(34.dp))
-                    .background(colors.danger)
-                    .clickable {
-                        if (!isRecording) {
-                            val hasPerm = ContextCompat.checkSelfPermission(
-                                context,
-                                android.Manifest.permission.RECORD_AUDIO
-                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = timerStr,
+                        color = if (isRecording) colors.accent else colors.textPrimary,
+                        fontSize = 24.sp,
+                        lineHeight = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = errorMessage ?: if (isRecording) {
+                            "Recording... Tap to stop & add"
+                        } else {
+                            "Tap button to record"
+                        },
+                        color = if (errorMessage != null) colors.danger else colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
-                            if (!hasPerm) {
-                                permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                                return@clickable
-                            }
+                // Circular Record / Stop button (56dp touch target)
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(colors.danger)
+                        .clickable {
+                            if (!isRecording) {
+                                val hasPerm = ContextCompat.checkSelfPermission(
+                                    context,
+                                    android.Manifest.permission.RECORD_AUDIO
+                                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
-                            errorMessage = null
-                            elapsedMs = 0L
-                            val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
-                            recordFile = outFile
-                            val startedRecorder = try {
-                                try {
-                                    createAndStartRecorder(outFile, 48_000)
+                                if (!hasPerm) {
+                                    permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                                    return@clickable
+                                }
+
+                                errorMessage = null
+                                elapsedMs = 0L
+                                val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
+                                recordFile = outFile
+                                val startedRecorder = try {
+                                    try {
+                                        createAndStartRecorder(outFile, 48_000)
+                                    } catch (_: Exception) {
+                                        if (outFile.exists()) outFile.delete()
+                                        createAndStartRecorder(outFile, 44_100)
+                                    }
                                 } catch (_: Exception) {
                                     if (outFile.exists()) outFile.delete()
-                                    createAndStartRecorder(outFile, 44_100)
+                                    recordFile = null
+                                    null
                                 }
-                            } catch (_: Exception) {
-                                if (outFile.exists()) outFile.delete()
-                                recordFile = null
-                                null
-                            }
 
-                            if (startedRecorder != null) {
-                                activeRecorder = startedRecorder
-                                isRecording = true
+                                if (startedRecorder != null) {
+                                    activeRecorder = startedRecorder
+                                    isRecording = true
+                                } else {
+                                    errorMessage = "Microphone unavailable. Close other recording apps and try again."
+                                    Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
+                                }
                             } else {
-                                errorMessage = "Microphone unavailable. Close other recording apps and try again."
-                                Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
-                            }
-                        } else {
-                            isRecording = false
-                            var stopSucceeded = true
-                            try {
-                                activeRecorder?.stop()
-                            } catch (_: Exception) {
-                                stopSucceeded = false
-                            }
-                            try {
-                                activeRecorder?.release()
-                            } catch (_: Exception) {}
-                            activeRecorder = null
+                                isRecording = false
+                                var stopSucceeded = true
+                                try {
+                                    activeRecorder?.stop()
+                                } catch (_: Exception) {
+                                    stopSucceeded = false
+                                }
+                                try {
+                                    activeRecorder?.release()
+                                } catch (_: Exception) {}
+                                activeRecorder = null
 
-                            val finalFile = recordFile
-                            val recordedMs = elapsedMs
-                            val durUs = (recordedMs * 1000L).coerceAtLeast(OverlayItem.MIN_DURATION_US)
-                            if (stopSucceeded && recordedMs >= 200L && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
-                                onAddRecording(finalFile.absolutePath, durUs)
-                            } else {
-                                try { finalFile?.delete() } catch (_: Exception) {}
-                                recordFile = null
-                                elapsedMs = 0L
-                                errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
-                                Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
+                                val finalFile = recordFile
+                                val recordedMs = elapsedMs
+                                val durUs = (recordedMs * 1000L).coerceAtLeast(OverlayItem.MIN_DURATION_US)
+                                if (stopSucceeded && recordedMs >= 200L && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
+                                    onAddRecording(finalFile.absolutePath, durUs)
+                                } else {
+                                    try { finalFile?.delete() } catch (_: Exception) {}
+                                    recordFile = null
+                                    elapsedMs = 0L
+                                    errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
+                                    Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
+                                }
                             }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                if (isRecording) {
-                    Box(modifier = Modifier.size(22.dp).background(Color.White, RoundedCornerShape(4.dp)))
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.Mic,
-                        contentDescription = "Record",
-                        tint = Color.White,
-                        modifier = Modifier.size(34.dp)
-                    )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isRecording) {
+                        Box(modifier = Modifier.size(18.dp).background(Color.White, RoundedCornerShape(4.dp)))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Record",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
                 }
             }
 

@@ -450,7 +450,7 @@ internal fun ToolGridSheetActionBar(
                 ToolSheetIconAction(
                     icon = Icons.Default.Add,
                     contentDescription = "Add $title",
-                    tint = colors.accent,
+                    tint = colors.textPrimary,
                     enabled = addEnabled,
                     onClick = onAddClick
                 )
@@ -478,7 +478,7 @@ internal fun ToolGridSheetActionBar(
                 ToolSheetIconAction(
                     icon = Icons.Default.Delete,
                     contentDescription = "Delete $title",
-                    tint = colors.danger,
+                    tint = colors.textPrimary,
                     enabled = deleteEnabled,
                     onClick = onDeleteClick
                 )
@@ -1130,24 +1130,6 @@ internal fun EffectIntensityAdjustSheet(
                 )
             }
 
-            // Quick Precision Intensity Chips
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
-                    val stepPercent = FilterSheetUiSpec.intensityPercent(step)
-                    val isActive = abs(currentIntensity - step) < 0.02f
-                    EditorSheetToggleChip(
-                        label = "$stepPercent%",
-                        selected = isActive,
-                        onClick = { applyLiveIntensity(step) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
             EditorSheetBottomBar(
                 title = "Effect",
                 badgeText = presetName,
@@ -1485,24 +1467,6 @@ internal fun MosaicIntensityAdjustSheet(
                 valueText = "$featherPercent%",
                 accentValueText = true
             )
-
-            // Quick Precision Intensity Chips
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                for (step in FilterSheetUiSpec.INTENSITY_QUICK_STEPS) {
-                    val stepPercent = FilterSheetUiSpec.intensityPercent(step)
-                    val isActive = abs(currentIntensity - step) < 0.02f
-                    EditorSheetToggleChip(
-                        label = "$stepPercent%",
-                        selected = isActive,
-                        onClick = { applyLive(step, currentFeather) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
 
             EditorSheetBottomBar(
                 title = "Mosaic",

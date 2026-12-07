@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -67,6 +69,7 @@ import com.flowcut.app.editor.EditorUiState
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.editor.SrtImportError
 import com.flowcut.app.editor.SrtParseResult
+import com.flowcut.app.engine.LayerAnimPreset
 import com.flowcut.app.engine.OverlayItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -605,114 +608,135 @@ fun TextColorSheet(
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
+        wrapContentHeight = false,
         applyImePadding = true,
         allowBackgroundInteraction = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
                     top = EditorBottomSheetTokens.TopPadding,
                     bottom = EditorBottomSheetTokens.BottomPadding
-                ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+                )
         ) {
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+                    .weight(1f)
             ) {
-                // 4 Mode Tabs (TEXT | LABEL | BORDER | SHADOW)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                val estimatedRowsHeight = if (activeTab == 2) 204.dp else 190.dp
+                val uniformGap = ((maxHeight - estimatedRowsHeight) / 5f)
+                    .coerceAtLeast(EditorBottomSheetTokens.ControlSpacing)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(uniformGap)
                 ) {
-                    val borderVisible = com.flowcut.app.engine.TextBorderMath.isBorderVisible(borderAlpha, borderThickness)
-                    val tabs = listOf(
-                        Triple("TEXT", textColor, textAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
-                        Triple("LABEL", labelColor, labelAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
-                        Triple("BORDER", borderColor, borderVisible),
-                        Triple("SHADOW", shadowColor, shadowAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
-                    )
-                    tabs.forEachIndexed { index, (title, tabColor, isEffectActive) ->
-                        EditorSheetCategoryTab(
-                            selected = activeTab == index,
-                            label = title,
-                            showActiveDot = isEffectActive,
-                            activeDotColor = Color(tabColor or 0xFF000000.toInt()),
-                            onClick = {
-                                focusManager.clearFocus()
-                                activeTab = index
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                // Unified RGB Color Mixer with clickable Color Preview opening Color Palette
-                FlowCutRgbColorControl(
-                    colorArgb = currentSelectedColor,
-                    onColorChange = { pickedArgb -> pickColor(pickedArgb) },
-                    verticalSpacing = EditorBottomSheetTokens.ControlSpacing
-                )
-
-                // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
-                // single full-width Chroma-style slider row for Text / Label / Shadow tabs.
-                if (activeTab == 2) {
+                    // Top Selection Menu (TEXT | LABEL | BORDER | SHADOW) + Done (✓) on far right
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SideBySideSliderGap),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        EditorSheetCompactSliderColumn(
-                            label = "Thickness",
-                            value = borderThickness,
-                            onValueChange = { changeBorderThickness(it) },
-                            valueRange = 0.0f..1.0f,
-                            valueText = "${(borderThickness * 100).roundToInt()}%",
-                            modifier = Modifier.weight(1f)
+                        val borderVisible = com.flowcut.app.engine.TextBorderMath.isBorderVisible(borderAlpha, borderThickness)
+                        val tabs = listOf(
+                            Triple("TEXT", textColor, textAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                            Triple("LABEL", labelColor, labelAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON),
+                            Triple("BORDER", borderColor, borderVisible),
+                            Triple("SHADOW", shadowColor, shadowAlpha >= com.flowcut.app.engine.TextBorderMath.MIN_VISIBLE_EPSILON)
                         )
-                        EditorSheetCompactSliderColumn(
+                        tabs.forEachIndexed { index, (title, tabColor, isEffectActive) ->
+                            EditorSheetCategoryTab(
+                                selected = activeTab == index,
+                                label = title,
+                                showActiveDot = isEffectActive,
+                                activeDotColor = Color(tabColor or 0xFF000000.toInt()),
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    activeTab = index
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(2.dp))
+
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(FlowCutShapes.Control)
+                                .clickable {
+                                    focusManager.clearFocus()
+                                    onDone(
+                                        textColor, textAlpha,
+                                        labelColor, labelAlpha,
+                                        borderColor, borderAlpha, borderThickness,
+                                        shadowColor, shadowAlpha
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Apply Color",
+                                tint = colors.textPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    // Unified RGB Color Mixer with clickable Color Preview opening Color Palette
+                    FlowCutRgbColorControl(
+                        colorArgb = currentSelectedColor,
+                        onColorChange = { pickedArgb -> pickColor(pickedArgb) },
+                        verticalSpacing = uniformGap
+                    )
+
+                    // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
+                    // single full-width Chroma-style slider row for Text / Label / Shadow tabs.
+                    if (activeTab == 2) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SideBySideSliderGap),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            EditorSheetCompactSliderColumn(
+                                label = "Thickness",
+                                value = borderThickness,
+                                onValueChange = { changeBorderThickness(it) },
+                                valueRange = 0.0f..1.0f,
+                                valueText = "${(borderThickness * 100).roundToInt()}%",
+                                modifier = Modifier.weight(1f)
+                            )
+                            EditorSheetCompactSliderColumn(
+                                label = "Opacity",
+                                value = borderAlpha,
+                                onValueChange = { changeAlpha(it) },
+                                valueRange = 0.0f..1.0f,
+                                valueText = "${(borderAlpha * 100).roundToInt()}%",
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        EditorSheetSliderRow(
                             label = "Opacity",
-                            value = borderAlpha,
+                            value = currentSelectedAlpha,
                             onValueChange = { changeAlpha(it) },
                             valueRange = 0.0f..1.0f,
-                            valueText = "${(borderAlpha * 100).roundToInt()}%",
-                            modifier = Modifier.weight(1f)
+                            valueText = "${(currentSelectedAlpha * 100).roundToInt()}%",
+                            labelWidth = 54.dp,
+                            valueWidth = FlowCutColorControlUiSpec.VALUE_FIELD_WIDTH,
+                            accentValueText = true
                         )
                     }
-                } else {
-                    EditorSheetSliderRow(
-                        label = "Opacity",
-                        value = currentSelectedAlpha,
-                        onValueChange = { changeAlpha(it) },
-                        valueRange = 0.0f..1.0f,
-                        valueText = "${(currentSelectedAlpha * 100).roundToInt()}%",
-                        accentValueText = true
-                    )
                 }
             }
-
-            // Chroma-reference Bottom Action Bar (Close ✕ | Color | Done ✓)
-            EditorSheetBottomBar(
-                title = "Color",
-                onLeadingClick = onCancel,
-                onConfirm = {
-                    focusManager.clearFocus()
-                    onDone(
-                        textColor, textAlpha,
-                        labelColor, labelAlpha,
-                        borderColor, borderAlpha, borderThickness,
-                        shadowColor, shadowAlpha
-                    )
-                }
-            )
         }
     }
 }
@@ -786,6 +810,30 @@ fun TextFontSheet(
         }
     }
 
+    val fontCategories = remember { listOf("All", "Sans", "Serif", "Script", "Mono", "Custom") }
+    var activeCategory by remember {
+        mutableStateOf(if (initialCustomFontPath.isNotEmpty()) "Custom" else "All")
+    }
+
+    val filteredCustomFonts = remember(validCustomFonts, activeCategory) {
+        if (activeCategory == "All" || activeCategory == "Custom") validCustomFonts else emptyList()
+    }
+    val filteredBuiltInPresets = remember(builtInPresets, activeCategory) {
+        when (activeCategory) {
+            "All" -> builtInPresets
+            "Sans" -> builtInPresets.filter {
+                it.id in setOf(
+                    "Roboto-Medium", "Roboto-Black", "BEBAS", "Condensed",
+                    "Aileron", "Roboto-Thin", "Roboto-Italic", "SmallCaps"
+                )
+            }
+            "Serif" -> builtInPresets.filter { it.id.startsWith("Serif-") }
+            "Script" -> builtInPresets.filter { it.id in setOf("PermanentMarker", "Cursive") }
+            "Mono" -> builtInPresets.filter { it.id in setOf("Monospace", "Mono-Bold", "Slab-Mono") }
+            else -> emptyList()
+        }
+    }
+
     fun selectBuiltin(preset: FontPreset) {
         selectedFontName = preset.id
         selectedCustomPath = ""
@@ -800,6 +848,8 @@ fun TextFontSheet(
 
     BackHandler { onCancel() }
 
+    val colors = FlowCutTheme.colors
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
@@ -809,76 +859,198 @@ fun TextFontSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    end = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    top = TextFontSheetUiSpec.SHEET_TOP_PADDING,
+                    top = 4.dp,
                     bottom = TextFontSheetUiSpec.SHEET_BOTTOM_PADDING
-                ),
-            verticalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.SECTION_SPACING)
+                )
         ) {
-            // 4-Column Vertical Grid of uniform square font boxes
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(TextFontSheetUiSpec.GRID_COLUMNS),
+            // Top Menu Bar matching Animation Bottom Sheet (Import + | Categories | ✓)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(0.dp),
-                horizontalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING),
-                verticalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING)
+                    .height(EditorBottomSheetTokens.ActionBarHeight)
+                    .padding(horizontal = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(
-                    items = validCustomFonts,
-                    key = { (path, _) -> "custom:$path" }
-                ) { (customPath, fontName) ->
-                    val isSelected = selectedCustomPath == customPath
-                    val customTf = remember(customPath) {
-                        try {
-                            android.graphics.Typeface.createFromFile(File(customPath))
-                        } catch (_: Exception) {
-                            android.graphics.Typeface.DEFAULT
-                        }
-                    }
-
-                    FontGridBox(
-                        previewGlyph = "Aa",
-                        displayName = fontName,
-                        typeface = customTf,
-                        isSelected = isSelected,
-                        onClick = { selectCustom(customPath) }
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable(onClick = onPickCustomFont),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Import Custom Font",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(colors.border)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
 
-                items(
-                    items = builtInPresets,
-                    key = { preset -> "builtin:${preset.id}" }
-                ) { preset ->
-                    val isSelected = selectedFontName == preset.id && selectedCustomPath.isEmpty()
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    fontCategories.forEach { category ->
+                        val selected = activeCategory == category
+                        val hasCustomDot = category == "Custom" && validCustomFonts.isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable { activeCategory = category }
+                                .padding(horizontal = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = category,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (hasCustomDot) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .width(24.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(1.5.dp))
+                                        .background(colors.accent)
+                                )
+                            }
+                        }
+                    }
+                }
 
-                    FontGridBox(
-                        previewGlyph = preset.previewText,
-                        displayName = preset.displayName,
-                        typeface = preset.typeface,
-                        isSelected = isSelected,
-                        onClick = { selectBuiltin(preset) }
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable { onDone(selectedFontName, selectedCustomPath) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Apply Font",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            EditorSheetBottomBar(
-                title = "Font",
-                onLeadingClick = onCancel,
-                onConfirm = { onDone(selectedFontName, selectedCustomPath) },
-                trailingExtra = {
-                    EditorSheetToggleChip(
-                        label = "Import",
-                        selected = false,
-                        icon = Icons.Default.Add,
-                        onClick = onPickCustomFont
-                    )
-                }
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (filteredCustomFonts.isEmpty() && filteredBuiltInPresets.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "No custom fonts imported yet",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        EditorSheetToggleChip(
+                            label = "Import Font",
+                            selected = false,
+                            icon = Icons.Default.Add,
+                            onClick = onPickCustomFont
+                        )
+                    }
+                }
+            } else {
+                // 4-Column Vertical Grid of uniform square font boxes
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(TextFontSheetUiSpec.GRID_COLUMNS),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        horizontal = TextFontSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                        vertical = 2.dp
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING),
+                    verticalArrangement = Arrangement.spacedBy(TextFontSheetUiSpec.GRID_SPACING)
+                ) {
+                    items(
+                        items = filteredCustomFonts,
+                        key = { (path, _) -> "custom:$path" }
+                    ) { (customPath, fontName) ->
+                        val isSelected = selectedCustomPath == customPath
+                        val customTf = remember(customPath) {
+                            try {
+                                android.graphics.Typeface.createFromFile(File(customPath))
+                            } catch (_: Exception) {
+                                android.graphics.Typeface.DEFAULT
+                            }
+                        }
+
+                        FontGridBox(
+                            previewGlyph = "Aa",
+                            displayName = fontName,
+                            typeface = customTf,
+                            isSelected = isSelected,
+                            onClick = { selectCustom(customPath) }
+                        )
+                    }
+
+                    items(
+                        items = filteredBuiltInPresets,
+                        key = { preset -> "builtin:${preset.id}" }
+                    ) { preset ->
+                        val isSelected = selectedFontName == preset.id && selectedCustomPath.isEmpty()
+
+                        FontGridBox(
+                            previewGlyph = preset.previewText,
+                            displayName = preset.displayName,
+                            typeface = preset.typeface,
+                            isSelected = isSelected,
+                            onClick = { selectBuiltin(preset) }
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -952,45 +1124,47 @@ fun TextAnimationSheet(
     var animOutType by remember { mutableIntStateOf(initialAnimOutType) }
     var animOutDurationUs by remember { mutableLongStateOf(initialAnimOutDurationUs) }
     var animLoopType by remember { mutableIntStateOf(initialAnimLoopType) }
-    var activeTab by remember { mutableIntStateOf(0) } // 0: IN, 1: OUT, 2: LOOP
+    var activeTab by remember { mutableIntStateOf(0) } // 0: In, 1: Out, 2: Combo
+    var showBookmarkedOnly by remember { mutableStateOf(false) }
+    var bookmarkedKeys by remember { mutableStateOf(setOf<String>()) }
 
     val inPresets = remember {
         listOf(
-            AnimPreset(0, "None"),
-            AnimPreset(1, "Fade In"),
-            AnimPreset(2, "Zoom In"),
-            AnimPreset(3, "Slide Up"),
-            AnimPreset(4, "Slide Down"),
-            AnimPreset(5, "Slide Left"),
-            AnimPreset(6, "Slide Right"),
-            AnimPreset(7, "Bounce In"),
-            AnimPreset(8, "Spin In"),
-            AnimPreset(9, "Pop In")
+            LayerAnimPreset(0, "None"),
+            LayerAnimPreset(1, "Fade In"),
+            LayerAnimPreset(2, "Zoom In"),
+            LayerAnimPreset(3, "Slide Up"),
+            LayerAnimPreset(4, "Slide Down"),
+            LayerAnimPreset(5, "Slide Left"),
+            LayerAnimPreset(6, "Slide Right"),
+            LayerAnimPreset(7, "Bounce In"),
+            LayerAnimPreset(8, "Spin In"),
+            LayerAnimPreset(9, "Pop In")
         )
     }
 
     val outPresets = remember {
         listOf(
-            AnimPreset(0, "None"),
-            AnimPreset(1, "Fade Out"),
-            AnimPreset(2, "Zoom Out"),
-            AnimPreset(3, "Slide Up"),
-            AnimPreset(4, "Slide Down"),
-            AnimPreset(5, "Slide Left"),
-            AnimPreset(6, "Slide Right"),
-            AnimPreset(7, "Spin Out")
+            LayerAnimPreset(0, "None"),
+            LayerAnimPreset(1, "Fade Out"),
+            LayerAnimPreset(2, "Zoom Out"),
+            LayerAnimPreset(3, "Slide Up"),
+            LayerAnimPreset(4, "Slide Down"),
+            LayerAnimPreset(5, "Slide Left"),
+            LayerAnimPreset(6, "Slide Right"),
+            LayerAnimPreset(7, "Spin Out")
         )
     }
 
     val loopPresets = remember {
         listOf(
-            AnimPreset(0, "None"),
-            AnimPreset(1, "Pulse"),
-            AnimPreset(2, "Shake"),
-            AnimPreset(3, "Float"),
-            AnimPreset(4, "Spin"),
-            AnimPreset(5, "Flash"),
-            AnimPreset(6, "Rainbow")
+            LayerAnimPreset(0, "None"),
+            LayerAnimPreset(1, "Pulse"),
+            LayerAnimPreset(2, "Shake"),
+            LayerAnimPreset(3, "Float"),
+            LayerAnimPreset(4, "Spin"),
+            LayerAnimPreset(5, "Flash"),
+            LayerAnimPreset(6, "Rainbow")
         )
     }
 
@@ -1008,74 +1182,98 @@ fun TextAnimationSheet(
         1 -> animOutType
         else -> animLoopType
     }
-    val showDurationSlider = (activeTab == 0 && animInType > 0) || (activeTab == 1 && animOutType > 0)
+    val activeBookmarkedIds = remember(bookmarkedKeys, activeTab) {
+        val prefix = "${activeTab}_"
+        bookmarkedKeys.mapNotNull { key ->
+            if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
+        }.toSet()
+    }
+    val displayedPresets = remember(currentPresets, showBookmarkedOnly, activeBookmarkedIds) {
+        filterAnimationPresets(
+            presets = currentPresets,
+            showBookmarkedOnly = showBookmarkedOnly,
+            bookmarkedIds = activeBookmarkedIds
+        )
+    }
+    val sliderEnabled = (activeTab == 0 && animInType > 0) || (activeTab == 1 && animOutType > 0)
+    val currentDurSec = (if (activeTab == 0) animInDurationUs else animOutDurationUs) / 1_000_000.0f
 
     BackHandler { onCancel() }
 
     val tabBadgeText = when (activeTab) {
         0 -> "IN"
         1 -> "OUT"
-        else -> "LOOP"
+        else -> "COMBO"
     }
+    val colors = FlowCutTheme.colors
 
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
-        wrapContentHeight = true,
+        wrapContentHeight = false,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    end = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    top = LayerAnimationSheetUiSpec.SHEET_TOP_PADDING,
+                    top = 4.dp,
                     bottom = LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING
-                ),
-            verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.SECTION_SPACING)
-        ) {
-            // Compact 3 Mode Tabs (IN | OUT | LOOP)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.TAB_SPACING)
-            ) {
-                val tabs = listOf(
-                    "IN" to (animInType > 0),
-                    "OUT" to (animOutType > 0),
-                    "LOOP" to (animLoopType > 0)
                 )
-                tabs.forEachIndexed { idx, (tabTitle, hasActiveAnim) ->
-                    EditorSheetCategoryTab(
-                        selected = activeTab == idx,
-                        label = tabTitle,
-                        showActiveDot = hasActiveAnim,
-                        onClick = { activeTab = idx },
-                        modifier = Modifier.weight(1f)
-                    )
+        ) {
+            AnimationSheetHeader(
+                activeTab = activeTab,
+                hasIn = animInType > 0,
+                hasOut = animOutType > 0,
+                hasCombo = animLoopType > 0,
+                showBookmarkedOnly = showBookmarkedOnly,
+                onBookmarkToggle = { showBookmarkedOnly = !showBookmarkedOnly },
+                onTabSelected = { activeTab = it },
+                onDone = {
+                    onDone(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
                 }
-            }
+            )
 
-            // 4-Column Vertical Grid of Uniform Square Animation Boxes (selected-only background)
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 4-Column Vertical Grid of Uniform Square Preview Boxes with names below
             LazyVerticalGrid(
                 columns = GridCells.Fixed(LayerAnimationSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(0.dp),
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    vertical = 0.dp
+                ),
                 horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
-                verticalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(
-                    items = currentPresets,
+                    items = displayedPresets,
                     key = { preset -> "anim:$activeTab:${preset.id}" }
                 ) { preset ->
                     val isSelected = currentSelectedPresetId == preset.id
+                    val bookmarkKey = "${activeTab}_${preset.id}"
                     AnimationPresetSquareItem(
                         name = preset.name,
                         emblemText = tabBadgeText,
                         isNone = preset.id == 0,
                         isSelected = isSelected,
+                        activeTab = activeTab,
+                        isBookmarked = bookmarkKey in bookmarkedKeys,
+                        onLongClick = {
+                            bookmarkedKeys = if (bookmarkKey in bookmarkedKeys) {
+                                bookmarkedKeys - bookmarkKey
+                            } else {
+                                bookmarkedKeys + bookmarkKey
+                            }
+                        },
                         onClick = {
                             when (activeTab) {
                                 0 -> animInType = preset.id
@@ -1088,34 +1286,19 @@ fun TextAnimationSheet(
                 }
             }
 
-            // Chroma-reference Duration Slider for active IN or OUT animations
-            if (showDurationSlider) {
-                val currentDurUs = if (activeTab == 0) animInDurationUs else animOutDurationUs
-                val currentDurSec = currentDurUs / 1_000_000.0f
-                val durLabel = String.format(Locale.US, "%.1fs", currentDurSec)
-
-                EditorSheetSliderRow(
-                    label = "Duration",
-                    value = currentDurSec,
-                    valueRange = 0.1f..2.0f,
-                    valueText = durLabel,
-                    onValueChange = { newSec ->
-                        val newUs = (newSec * 1_000_000L).toLong()
-                        if (activeTab == 0) {
-                            animInDurationUs = newUs
-                        } else {
-                            animOutDurationUs = newUs
-                        }
-                        notifyChange()
+            Spacer(modifier = Modifier.height(LayerAnimationSheetUiSpec.SECTION_SPACING))
+            AnimationDurationSliderBar(
+                valueSec = currentDurSec.coerceIn(0.1f, 2.0f),
+                valueRange = 0.1f..2.0f,
+                enabled = sliderEnabled,
+                onValueChange = { newSec ->
+                    val newUs = (newSec * 1_000_000L).toLong()
+                    if (activeTab == 0) {
+                        animInDurationUs = newUs
+                    } else if (activeTab == 1) {
+                        animOutDurationUs = newUs
                     }
-                )
-            }
-
-            EditorSheetBottomBar(
-                title = "Animation",
-                onLeadingClick = onCancel,
-                onConfirm = {
-                    onDone(animInType, animInDurationUs, animOutType, animOutDurationUs, animLoopType)
+                    notifyChange()
                 }
             )
         }
@@ -1124,10 +1307,10 @@ fun TextAnimationSheet(
 
 /**
  * Pure UI specification for [TextAdjustSheet], enforcing clean zero-box inactive controls,
- * selective highlighting on active/selected states, and compact wrap-content vertical alignment.
+ * selective highlighting on active/selected states, and full Control Bar ceiling height.
  */
 object TextAdjustSheetUiSpec {
-    const val WRAP_CONTENT_HEIGHT = true
+    const val WRAP_CONTENT_HEIGHT = false
     const val SHOW_UNSELECTED_ALIGNMENT_BOX = false
     const val SHOW_UNSELECTED_FORMAT_BOX = false
     val FORMAT_TOGGLE_HEIGHT = 46.dp
@@ -1188,7 +1371,7 @@ fun TextAdjustSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -1197,142 +1380,162 @@ fun TextAdjustSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
         ) {
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+                    .weight(1f)
             ) {
-                // Alignment Options Row (Left | Center | Right) — selected-only highlight box
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(TextAdjustSheetUiSpec.HORIZONTAL_GAP)
+                val useEvenDistribution = maxHeight >= 210.dp
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = maxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = if (useEvenDistribution) {
+                        Arrangement.SpaceBetween
+                    } else {
+                        Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
+                    }
                 ) {
-                    val aligns = listOf(
-                        Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
-                        Triple(1, "Center", Icons.Default.FormatAlignCenter),
-                        Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
-                    )
-                    aligns.forEach { (alignVal, alignLabel, icon) ->
-                        EditorSheetCategoryTab(
-                            selected = textAlign == alignVal,
-                            label = alignLabel,
-                            icon = icon,
-                            onClick = {
-                                textAlign = alignVal
-                                notifyChange()
-                            },
-                            modifier = Modifier.weight(1f)
+                    // 1. Alignment Options Row (Left | Center | Right) — selected-only highlight
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(TextAdjustSheetUiSpec.HORIZONTAL_GAP)
+                    ) {
+                        val aligns = listOf(
+                            Triple(0, "Left", Icons.AutoMirrored.Filled.FormatAlignLeft),
+                            Triple(1, "Center", Icons.Default.FormatAlignCenter),
+                            Triple(2, "Right", Icons.AutoMirrored.Filled.FormatAlignRight)
                         )
-                    }
-                }
-
-                // 1. Line Slider
-                EditorSheetSliderRow(
-                    label = "Line",
-                    value = lineSpacing,
-                    valueRange = 0.55f..2.80f,
-                    valueText = String.format(Locale.US, "%.1fx", lineSpacing),
-                    onValueChange = {
-                        lineSpacing = it
-                        notifyChange()
-                    }
-                )
-
-                // 2. Character Slider
-                EditorSheetSliderRow(
-                    label = "Character",
-                    value = letterSpacing,
-                    valueRange = -0.08f..1.40f,
-                    valueText = "${(letterSpacing * 100).roundToInt()}%",
-                    onValueChange = {
-                        letterSpacing = it
-                        notifyChange()
-                    }
-                )
-
-                // 3. Opacity Slider
-                EditorSheetSliderRow(
-                    label = "Opacity",
-                    value = textAlpha,
-                    valueRange = 0.0f..1.0f,
-                    valueText = "${(textAlpha * 100).roundToInt()}%",
-                    onValueChange = {
-                        textAlpha = it
-                        notifyChange()
-                    }
-                )
-
-                // 4 Formatting Toggles — Bold (B), Italic (I), Underline (U), Uppercase (AA)
-                // Clean transparent surface when inactive; highlight box shown ONLY when active.
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(TextAdjustSheetUiSpec.HORIZONTAL_GAP)
-                ) {
-                    val toggles = listOf(
-                        Triple("B", "Bold", isBold),
-                        Triple("I", "Italic", isItalic),
-                        Triple("U", "Underline", isUnderline),
-                        Triple("AA", "Uppercase", isUppercase)
-                    )
-                    toggles.forEachIndexed { idx, (symbol, caption, active) ->
-                        val showBox = EditorBottomSheetMath.shouldShowControlBackground(isSelected = active)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
-                                .clip(FlowCutShapes.Control)
-                                .then(
-                                    if (showBox) {
-                                        Modifier
-                                            .background(colors.bgAccent)
-                                            .border(
-                                                BorderStroke(
-                                                    width = EditorBottomSheetTokens.SelectionBorderWidth,
-                                                    color = colors.accent
-                                                ),
-                                                shape = FlowCutShapes.Control
-                                            )
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .clickable {
-                                    when (idx) {
-                                        0 -> isBold = !isBold
-                                        1 -> isItalic = !isItalic
-                                        2 -> isUnderline = !isUnderline
-                                        3 -> isUppercase = !isUppercase
-                                    }
+                        aligns.forEach { (alignVal, alignLabel, icon) ->
+                            EditorSheetCategoryTab(
+                                selected = textAlign == alignVal,
+                                label = alignLabel,
+                                icon = icon,
+                                onClick = {
+                                    textAlign = alignVal
                                     notifyChange()
                                 },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    // 2. Line Slider
+                    EditorSheetSliderRow(
+                        label = "Line",
+                        value = lineSpacing,
+                        valueRange = 0.55f..2.80f,
+                        valueText = String.format(Locale.US, "%.1fx", lineSpacing),
+                        labelWidth = 74.dp,
+                        valueWidth = 44.dp,
+                        accentValueText = true,
+                        onValueChange = {
+                            lineSpacing = it
+                            notifyChange()
+                        }
+                    )
+
+                    // 3. Character Slider
+                    EditorSheetSliderRow(
+                        label = "Character",
+                        value = letterSpacing,
+                        valueRange = -0.08f..1.40f,
+                        valueText = "${(letterSpacing * 100).roundToInt()}%",
+                        labelWidth = 74.dp,
+                        valueWidth = 44.dp,
+                        accentValueText = true,
+                        onValueChange = {
+                            letterSpacing = it
+                            notifyChange()
+                        }
+                    )
+
+                    // 4. Opacity Slider
+                    EditorSheetSliderRow(
+                        label = "Opacity",
+                        value = textAlpha,
+                        valueRange = 0.0f..1.0f,
+                        valueText = "${(textAlpha * 100).roundToInt()}%",
+                        labelWidth = 74.dp,
+                        valueWidth = 44.dp,
+                        accentValueText = true,
+                        onValueChange = {
+                            textAlpha = it
+                            notifyChange()
+                        }
+                    )
+
+                    // 5. Formatting Toggles — Bold (B), Italic (I), Underline (U), Uppercase (AA)
+                    // Clean transparent surface when inactive; highlight box shown ONLY when active.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(TextAdjustSheetUiSpec.HORIZONTAL_GAP)
+                    ) {
+                        val toggles = listOf(
+                            Triple("B", "Bold", isBold),
+                            Triple("I", "Italic", isItalic),
+                            Triple("U", "Underline", isUnderline),
+                            Triple("AA", "Uppercase", isUppercase)
+                        )
+                        toggles.forEachIndexed { idx, (symbol, caption, active) ->
+                            val showBox = EditorBottomSheetMath.shouldShowControlBackground(isSelected = active)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
+                                    .clip(FlowCutShapes.Control)
+                                    .then(
+                                        if (showBox) {
+                                            Modifier
+                                                .background(colors.bgAccent)
+                                                .border(
+                                                    BorderStroke(
+                                                        width = EditorBottomSheetTokens.SelectionBorderWidth,
+                                                        color = colors.accent
+                                                    ),
+                                                    shape = FlowCutShapes.Control
+                                                )
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .clickable {
+                                        when (idx) {
+                                            0 -> isBold = !isBold
+                                            1 -> isItalic = !isItalic
+                                            2 -> isUnderline = !isUnderline
+                                            3 -> isUppercase = !isUppercase
+                                        }
+                                        notifyChange()
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = symbol,
-                                    color = if (active) colors.accent else colors.textPrimary,
-                                    fontSize = if (idx == 3) 14.sp else 15.sp,
-                                    lineHeight = 17.sp,
-                                    fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
-                                    fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
-                                    textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = caption,
-                                    color = if (active) colors.accent else colors.textSecondary,
-                                    fontSize = 9.5.sp,
-                                    lineHeight = 11.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = symbol,
+                                        color = if (active) colors.accent else colors.textPrimary,
+                                        fontSize = if (idx == 3) 14.sp else 15.sp,
+                                        lineHeight = 17.sp,
+                                        fontWeight = if (active || idx == 0 || idx == 3) FontWeight.Bold else FontWeight.SemiBold,
+                                        fontStyle = if (idx == 1) FontStyle.Italic else FontStyle.Normal,
+                                        textDecoration = if (idx == 2) TextDecoration.Underline else TextDecoration.None
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = caption,
+                                        color = if (active) colors.accent else colors.textSecondary,
+                                        fontSize = 9.5.sp,
+                                        lineHeight = 11.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -1779,7 +1982,6 @@ fun PipCropSheet(
     var selectedMode by remember {
         mutableStateOf<AspectRatioMode?>(if (initiallyUncropped) AspectRatioMode.ORIGINAL else null)
     }
-    var isCustomCrop by remember { mutableStateOf(!initiallyUncropped) }
 
     val otherRatios = remember { AspectRatioMode.entries.filter { it != AspectRatioMode.ORIGINAL } }
 
@@ -1788,7 +1990,6 @@ fun PipCropSheet(
     }
 
     fun applyPreset(mode: AspectRatioMode) {
-        isCustomCrop = false
         selectedMode = mode
         if (mode == AspectRatioMode.ORIGINAL) {
             cropLeft = 0.0f
@@ -1842,11 +2043,10 @@ fun PipCropSheet(
         notifyChange()
     }
 
-    // Build unified 5-column grid entries: Original, Custom (null), then all aspect ratio presets
+    // Build unified 4-column grid entries: Original, then all aspect ratio presets
     val gridItems = remember(otherRatios) {
-        buildList<AspectRatioMode?> {
+        buildList<AspectRatioMode> {
             add(AspectRatioMode.ORIGINAL)
-            add(null) // Custom Crop
             addAll(otherRatios)
         }
     }
@@ -1878,7 +2078,7 @@ fun PipCropSheet(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(CropSheetUiSpec.SECTION_SPACING)
             ) {
-                // 4-Column Square Grid (Original + Custom Crop + all Aspect Ratio options)
+                // 4-Column Square Grid (Original + all Aspect Ratio options)
                 val rows = remember(gridItems) { gridItems.chunked(CropSheetUiSpec.GRID_COLUMNS) }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -1890,23 +2090,12 @@ fun PipCropSheet(
                             horizontalArrangement = Arrangement.spacedBy(CropSheetUiSpec.GRID_SPACING)
                         ) {
                             rowEntries.forEach { entry ->
-                                if (entry == null) {
-                                    CustomCropSquareTile(
-                                        isSelected = isCustomCrop,
-                                        onClick = {
-                                            isCustomCrop = true
-                                            selectedMode = null
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                } else {
-                                    AspectRatioSquareTile(
-                                        mode = entry,
-                                        isSelected = !isCustomCrop && selectedMode == entry,
-                                        onClick = { applyPreset(entry) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
+                                AspectRatioSquareTile(
+                                    mode = entry,
+                                    isSelected = selectedMode == entry,
+                                    onClick = { applyPreset(entry) },
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                             repeat(CropSheetUiSpec.GRID_COLUMNS - rowEntries.size) {
                                 Spacer(modifier = Modifier.weight(1f))
@@ -1914,73 +2103,11 @@ fun PipCropSheet(
                         }
                     }
                 }
-
-                // Manual Custom Crop Edge Trim Sliders (shown cleanly when Custom Crop is active)
-                if (isCustomCrop) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.ControlSpacing)
-                    ) {
-                        EditorSheetSliderRow(
-                            label = "Left",
-                            value = cropLeft,
-                            onValueChange = { v ->
-                                cropLeft = v.coerceIn(0f, (cropRight - minSpan).coerceAtLeast(0f))
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueText = "${(cropLeft * 100f).roundToInt()}%",
-                            labelWidth = 58.dp,
-                            valueWidth = 42.dp
-                        )
-
-                        EditorSheetSliderRow(
-                            label = "Top",
-                            value = cropTop,
-                            onValueChange = { v ->
-                                cropTop = v.coerceIn(0f, (cropBottom - minSpan).coerceAtLeast(0f))
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueText = "${(cropTop * 100f).roundToInt()}%",
-                            labelWidth = 58.dp,
-                            valueWidth = 42.dp
-                        )
-
-                        EditorSheetSliderRow(
-                            label = "Right",
-                            value = 1.0f - cropRight,
-                            onValueChange = { trim ->
-                                cropRight = (1.0f - trim).coerceIn((cropLeft + minSpan).coerceAtMost(1f), 1f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueText = "${((1.0f - cropRight) * 100f).roundToInt()}%",
-                            labelWidth = 58.dp,
-                            valueWidth = 42.dp
-                        )
-
-                        EditorSheetSliderRow(
-                            label = "Bottom",
-                            value = 1.0f - cropBottom,
-                            onValueChange = { trim ->
-                                cropBottom = (1.0f - trim).coerceIn((cropTop + minSpan).coerceAtMost(1f), 1f)
-                                notifyChange()
-                            },
-                            valueRange = 0f..0.92f,
-                            valueText = "${((1.0f - cropBottom) * 100f).roundToInt()}%",
-                            labelWidth = 58.dp,
-                            valueWidth = 42.dp
-                        )
-                    }
-                }
             }
 
             EditorSheetBottomBar(
                 title = "Crop",
-                badgeText = if (isCustomCrop) "Custom" else selectedMode?.label,
+                badgeText = selectedMode?.label,
                 onLeadingClick = onCancel,
                 onConfirm = { onDone(cropLeft, cropTop, cropRight, cropBottom) },
                 trailingExtra = {

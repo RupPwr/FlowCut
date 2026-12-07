@@ -10,23 +10,20 @@ package com.flowcut.app.features.trim
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,7 +38,12 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.model.map
@@ -473,20 +475,20 @@ fun TrimSheetUi(
 
     val trackMarginDp = 24.dp
     EditorBottomSheet(
-        size = EditorSheetSize.COMPACT,
+        size = EditorSheetSize.LARGE,
         onDismiss = handleClose,
         wrapContentHeight = true,
-        scrollContent = true,
+        fitContent = true,
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
-                    top = EditorBottomSheetTokens.TopPadding,
+                    top = 12.dp,
                     bottom = EditorBottomSheetTokens.BottomPadding
                 ),
-            verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             TrimTrackCanvas(
                 tempInUs = tempInUs,
@@ -550,43 +552,79 @@ fun TrimSheetUi(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 38.dp)
-                    .padding(horizontal = trackMarginDp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = EditorBottomSheetTokens.HorizontalPadding),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "In ${TimeFormatters.formatDurationUs(displayInUs)}",
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
-
-                IconButton(
-                    onClick = {
-                        if (!isScrubbingClipRef[0]) {
-                            isPreviewPlaying = !isPreviewPlaying
-                        }
-                    },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(if (isPreviewPlaying) colors.accent else colors.surface2)
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Icon(
-                        imageVector = if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPreviewPlaying) "Pause trimmed preview" else "Play trimmed preview",
-                        tint = if (isPreviewPlaying) colors.onAccent else colors.textPrimary,
-                        modifier = Modifier.size(20.dp)
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = colors.textSecondary, fontWeight = FontWeight.Medium)) {
+                                append("In ")
+                            }
+                            withStyle(SpanStyle(color = colors.textPrimary, fontWeight = FontWeight.SemiBold)) {
+                                append(TimeFormatters.formatDurationUs(displayInUs))
+                            }
+                        },
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                Text(
-                    text = "Out ${TimeFormatters.formatDurationUs(displayOutUs)}",
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            role = Role.Button,
+                            onClick = {
+                                if (!isScrubbingClipRef[0]) {
+                                    isPreviewPlaying = !isPreviewPlaying
+                                }
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(if (isPreviewPlaying) colors.accent else colors.surface2),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isPreviewPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (isPreviewPlaying) "Pause trimmed preview" else "Play trimmed preview",
+                            tint = if (isPreviewPlaying) colors.onAccent else colors.textPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = colors.textSecondary, fontWeight = FontWeight.Medium)) {
+                                append("Out ")
+                            }
+                            withStyle(SpanStyle(color = colors.textPrimary, fontWeight = FontWeight.SemiBold)) {
+                                append(TimeFormatters.formatDurationUs(displayOutUs))
+                            }
+                        },
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             EditorSheetBottomBar(
@@ -600,7 +638,7 @@ fun TrimSheetUi(
                 onConfirm = handleDone,
                 leadingContentDescription = "Discard trim and close",
                 confirmContentDescription = "Commit trim",
-                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.CompactHorizontalPadding)
+                modifier = Modifier.padding(horizontal = EditorBottomSheetTokens.HorizontalPadding)
             )
         }
     }

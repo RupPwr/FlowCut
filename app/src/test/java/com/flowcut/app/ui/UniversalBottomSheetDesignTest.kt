@@ -166,8 +166,8 @@ class UniversalBottomSheetDesignTest {
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = true))
         assertTrue(EditorBottomSheetMath.shouldShowControlBackground(isSelected = false, hasExplicitSurface = true))
 
-        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, adaptive height up to Control Bar ceiling
-        assertTrue(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // Text Adjust bottom sheet contract: no unnecessary inactive boxes, flush up to Control Bar ceiling
+        assertFalse(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_ALIGNMENT_BOX)
         assertFalse(TextAdjustSheetUiSpec.SHOW_UNSELECTED_FORMAT_BOX)
         assertEquals(46.dp, TextAdjustSheetUiSpec.FORMAT_TOGGLE_HEIGHT)
@@ -258,8 +258,8 @@ class UniversalBottomSheetDesignTest {
         assertTrue(ToolbarOrderingSpec.STICKER_TOOLBAR_UNIFORM_WHITE_ICONS)
         assertTrue(ToolbarOrderingSpec.STICKER_OPTIONS.containsAll(listOf("Add", "Animation", "Adjust", "Delete")))
 
-        // 3. Sticker Adjust sub-tool aligns identically with Text Adjust
-        assertEquals(TextAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT, OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // 3. Sticker Adjust sub-tool uses compact adaptive sizing with uniform control spacing
+        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertEquals(EditorBottomSheetTokens.ControlSpacing, OverlayAdjustSheetUiSpec.CONTROL_SPACING)
     }
 
@@ -284,9 +284,9 @@ class UniversalBottomSheetDesignTest {
         assertEquals(FilterSheetUiSpec.SHEET_BOTTOM_PADDING, RatioSheetUiSpec.SHEET_BOTTOM_PADDING)
         assertEquals(FilterSheetUiSpec.SECTION_SPACING, RatioSheetUiSpec.SECTION_SPACING)
 
-        // 3. Crop Bottom Sheet matches Ratio Bottom Sheet layout & design and includes Custom Crop
+        // 3. Crop Bottom Sheet matches Ratio Bottom Sheet layout & design (without Custom Crop)
         assertEquals(RatioSheetUiSpec.GRID_COLUMNS, CropSheetUiSpec.GRID_COLUMNS)
-        assertTrue(CropSheetUiSpec.INCLUDES_CUSTOM_CROP_OPTION)
+        assertFalse(CropSheetUiSpec.INCLUDES_CUSTOM_CROP_OPTION)
         assertEquals(RatioSheetUiSpec.WRAP_CONTENT_HEIGHT, CropSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(CropSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertFalse(CropSheetUiSpec.SHOW_ANGLE_NUDGE_BACKGROUND)
