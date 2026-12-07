@@ -60,6 +60,8 @@ object TimelineHitTester {
     const val TIMELINE_TOTAL_HEIGHT_DP = 260f
     const val JUNCTION_BOX_SIZE_DP = 20f
     const val JUNCTION_TOUCH_TARGET_DP = 22f
+    const val JUNCTION_HANDLE_CLEARANCE_DP = 4f
+    const val JUNCTION_MIN_GAP_DP = 4f
     const val RULER_HEIGHT_DP = 20f
     const val RULER_TOP_HEIGHT_DP = 18f
 
@@ -106,6 +108,101 @@ object TimelineHitTester {
 
     fun rowCBottomDp(isUpperPinLayerSelected: Boolean): Float =
         if (isUpperPinLayerSelected) ROW_C_BOTTOM_STATE_B_DP else ROW_C_BOTTOM_STATE_A_DP
+
+    /**
+     * Returns true when a transition junction button centered at [junctionX] would overlap or crowd
+     * the selected clip's body or its external left/right trim handles (`[selectedLeftX - handleWidthPx,
+     * selectedRightX + handleWidthPx]`) plus [clearancePx] visual breathing space.
+     * Zero allocations (Rule R10).
+     */
+    fun collidesWithSelectedClipHandles(
+        junctionX: Float,
+        selectedLeftX: Float,
+        selectedRightX: Float,
+        handleWidthPx: Float,
+        junctionHalfBoxPx: Float,
+        clearancePx: Float
+    ): Boolean {
+        val minBlockedX = selectedLeftX - handleWidthPx - junctionHalfBoxPx - clearancePx
+        val maxBlockedX = selectedRightX + handleWidthPx + junctionHalfBoxPx + clearancePx
+        return junctionX > minBlockedX && junctionX < maxBlockedX
+    }
+
+    /**
+     * Deterministic visibility check for transition junction [targetJunction] matching `TimelineCanvas`
+     * rendering 1:1: hides junctions directly adjacent to or colliding with the selected clip's trim
+     * handles, as well as junctions that would collide horizontally with a neighboring visible button.
+     */
+    fun isJunctionButtonVisible(
+        targetJunction: Int,
+        snapshot: TimelineSnapshot,
+        activeClipIndex: Int,
+        selectedJunctionIndex: Int,
+        playheadUs: Long,
+        halfWidthPx: Float,
+        density: Float,
+        zoomState: TimelineZoomState
+    ): Boolean {
+        val n = snapshot.main.n
+        if (n <= 1 || targetJunction !in 0 until (n - 1)) return false
+        val hasSelectedClip = activeClipIndex in 0 until n
+        if (hasSelectedClip && (targetJunction == activeClipIndex - 1 || targetJunction == activeClipIndex)) {
+            return false
+        }
+
+        val handleWidthPx = TRIM_HANDLE_WIDTH_DP * density
+        val junctionBoxPx = JUNCTION_BOX_SIZE_DP * density
+        val junctionHalfBoxPx = junctionBoxPx / 2f
+        val handleClearancePx = JUNCTION_HANDLE_CLEARANCE_DP * density
+        val minSpacingPx = junctionBoxPx + (JUNCTION_MIN_GAP_DP * density)
+
+        val selLeftX = if (hasSelectedClip) {
+            zoomState.timeUsToX(msToUs(snapshot.main.startMs[activeClipIndex]), playheadUs, halfWidthPx, density)
+        } else 0f
+        val selRightX = if (hasSelectedClip) {
+            zoomState.timeUsToX(msToUs(snapshot.main.endMs[activeClipIndex]), playheadUs, halfWidthPx, density)
+        } else 0f
+
+        var selectedJunctionVisible = false
+        var selectedJunctionX = Float.NaN
+        if (selectedJunctionIndex in 0 until (n - 1)) {
+            val isSelBlockedByClip = hasSelectedClip &&
+                (selectedJunctionIndex == activeClipIndex - 1 || selectedJunctionIndex == activeClipIndex)
+            if (!isSelBlockedByClip) {
+                val selCenterMs = (snapshot.main.startMs[selectedJunctionIndex + 1] + snapshot.main.endMs[selectedJunctionIndex]) / 2L
+                val selJx = zoomState.timeUsToX(msToUs(selCenterMs), playheadUs, halfWidthPx, density)
+                if (!hasSelectedClip || !collidesWithSelectedClipHandles(selJx, selLeftX, selRightX, handleWidthPx, junctionHalfBoxPx, handleClearancePx)) {
+                    selectedJunctionVisible = true
+                    selectedJunctionX = selJx
+                }
+            }
+        }
+
+        var lastVisibleJx = Float.NEGATIVE_INFINITY
+        for (j in 0..targetJunction) {
+            if (hasSelectedClip && (j == activeClipIndex - 1 || j == activeClipIndex)) {
+                if (j == targetJunction) return false
+                continue
+            }
+            val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L
+            val jx = zoomState.timeUsToX(msToUs(centerMs), playheadUs, halfWidthPx, density)
+            if (hasSelectedClip && collidesWithSelectedClipHandles(jx, selLeftX, selRightX, handleWidthPx, junctionHalfBoxPx, handleClearancePx)) {
+                if (j == targetJunction) return false
+                continue
+            }
+            if (j != selectedJunctionIndex && selectedJunctionVisible && abs(jx - selectedJunctionX) < minSpacingPx) {
+                if (j == targetJunction) return false
+                continue
+            }
+            if (jx - lastVisibleJx < minSpacingPx) {
+                if (j == targetJunction) return false
+                continue
+            }
+            lastVisibleJx = jx
+            if (j == targetJunction) return true
+        }
+        return false
+    }
 
     // Lower Zone / Row D (PIP & Audio Zone — 4 rows filling 124..255.dp inside 260.dp timeline)
     // State A: 124.dp .. 260.dp (4 rows of 29.dp + 5.dp gaps -> last row bottom at 255.dp, 5.dp bottom margin)
@@ -856,18 +953,30 @@ object TimelineHitTester {
 
         // -----------------------------------------------------------------------------------------
         // PRIORITY 2: Transition Junction Badges in Row C (±12.dp touch target, high priority)
-        // Hidden and hit-testing disabled only at the selected clip's left and right handles
+        // Strictly honors collision suppression against selected clip trim handles & sibling badges
         // -----------------------------------------------------------------------------------------
+        val selectedJunctionIdx = (selection as? TimelineSelection.JunctionSelected)?.index
+            ?: (selection as? TimelineSelection.TransitionClicked)?.junctionIndex ?: -1
         val junctionTouchHalfXPx = 12f * density
         if (n > 1 && tapY in rowCTopPx..rowCBottomPx) {
             val k = snapshot.main.lastStartAtOrBefore(tapTimeMs)
             val minJ = maxOf(0, k - 1)
             val maxJ = minOf(n - 2, k + 1)
             for (j in minJ..maxJ) {
-                if (activeClipIndex in 0 until n && (j == activeClipIndex - 1 || j == activeClipIndex)) {
+                if (!snapshot.main.isTransitionEligible(j)) {
                     continue
                 }
-                if (!snapshot.main.isTransitionEligible(j)) {
+                if (!isJunctionButtonVisible(
+                        targetJunction = j,
+                        snapshot = snapshot,
+                        activeClipIndex = activeClipIndex,
+                        selectedJunctionIndex = selectedJunctionIdx,
+                        playheadUs = playheadUs,
+                        halfWidthPx = halfWidthPx,
+                        density = density,
+                        zoomState = zoomState
+                    )
+                ) {
                     continue
                 }
                 val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L

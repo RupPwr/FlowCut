@@ -507,6 +507,10 @@ fun TimelineCanvas(
 
     val junctionBadgeSizePx = remember(density) { TimelineHitTester.JUNCTION_BOX_SIZE_DP * density }
     val junctionHalfBoxPx = remember(density) { junctionBadgeSizePx / 2f }
+    val junctionHandleClearancePx = remember(density) { TimelineHitTester.JUNCTION_HANDLE_CLEARANCE_DP * density }
+    val junctionMinSpacingPx = remember(density, junctionBadgeSizePx) {
+        junctionBadgeSizePx + (TimelineHitTester.JUNCTION_MIN_GAP_DP * density)
+    }
     val junctionCornerRadius = remember(density) { CornerRadius(com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density, com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density) }
     val junctionBoxSize = remember(density) { Size(junctionBadgeSizePx, junctionBadgeSizePx) }
     val junctionBoxBorderStroke = remember(density) { Stroke(width = 1f * density) }
@@ -517,7 +521,7 @@ fun TimelineCanvas(
 
     val chevronStroke = remember(density) { Stroke(width = 2f * density, cap = StrokeCap.Round) }
     val handleCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
-    val handleWidthPx = remember(density) { 15f * density }
+    val handleWidthPx = remember(density) { TimelineHitTester.TRIM_HANDLE_WIDTH_DP * density }
     val handleHeightPx = remember(density) { TimelineHitTester.TRIM_HANDLE_HEIGHT_DP * density }
     val chevronHalfWPx = remember(density) { 2.5f * density }
     val chevronHalfHPx = remember(density) { 6f * density }
@@ -986,9 +990,14 @@ fun TimelineCanvas(
                         if (clipObj.path.isEmpty()) continue
                         activeClipPaths.add(clipObj.path)
                         val clipMap = clipObj.map()
-
-                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentCount(
-                            durationUs = clipDurationUs,
+                        val safeClipOutUs = if (clipMap.outUs > clipMap.inUs) {
+                            clipMap.outUs
+                        } else {
+                            clipMap.inUs + clipDurationUs
+                        }
+                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+                            clipInUs = clipMap.inUs,
+                            clipOutUs = safeClipOutUs,
                             isStill = clipObj.isStill,
                             speedNum = clipMap.speedNum
                         )
@@ -996,8 +1005,11 @@ fun TimelineCanvas(
 
                         val clipLeftX = zoomState.timeUsToX(clipStartUs, offsetPx, effectiveHalfWInt, pxPerUs)
                         val clipRightX = zoomState.timeUsToX(clipEndUs, offsetPx, effectiveHalfWInt, pxPerUs)
+                        val safeSpeedNum = clipMap.speedNum.coerceAtLeast(1).toLong()
+                        val safeSpeedDen = clipMap.speedDen.coerceAtLeast(1).toLong()
 
-                        // 1. Exact fixed-size tile slots visible across the ENTIRE viewport (never crowded when zoomed out)
+                        // 1. Exact fixed-size tile slots visible across the ENTIRE viewport (source-anchored 10s grid
+                        //    so Split / Left-Trim reuses 100% of already-cached thumbnails without regenerating)
                         if (clipRightX > 0f && clipLeftX < effectiveWidthPx) {
                             val visSlot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
                                 clipLeftX = clipLeftX,
@@ -1011,18 +1023,12 @@ fun TimelineCanvas(
                                 tileWidthPx = fixedTileW
                             )
                             for (slotIdx in visSlot0..visSlot1) {
-                                val segIdx = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSlotSegmentIndex(
+                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
                                     slotIndex = slotIdx,
                                     tileWidthPx = fixedTileW,
                                     pxPerUs = pxPerUs,
-                                    segmentCount = segCount,
-                                    isStill = clipObj.isStill,
-                                    speedNum = clipMap.speedNum
-                                )
-                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
-                                    segmentIndex = segIdx,
                                     clipInUs = clipMap.inUs,
-                                    clipOutUs = clipMap.outUs,
+                                    clipOutUs = safeClipOutUs,
                                     speedNum = clipMap.speedNum,
                                     speedDen = clipMap.speedDen,
                                     isStill = clipObj.isStill
@@ -1030,13 +1036,13 @@ fun TimelineCanvas(
                                 val req = ThumbnailService.TileRequest.exact(clipObj.path, sampleUs)
                                 if (!seenKeys.add(req.key)) continue
 
-                                val segMidUs = clipStartUs + segIdx.toLong() * segmentStepUs + (segmentStepUs / 2L)
-                                val distToPlayheadUs = abs(segMidUs - tUs)
+                                val slotLocalUs = ((slotIdx.toDouble() * fixedTileW.toDouble()) / pxPerUs).toLong().coerceAtLeast(0L)
+                                val distToPlayheadUs = abs((clipStartUs + slotLocalUs) - tUs)
                                 visibleBand.add(PrioritizedReq(distToPlayheadUs, req))
                             }
                         }
 
-                        // 2. Near-viewport directional lookahead using the same fixed-size tile spacing
+                        // 2. Near-viewport directional lookahead using the same source-anchored 10s grid
                         if (clipRightX > nearLeftPx && clipLeftX < nearRightPx) {
                             val nearSlot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
                                 clipLeftX = clipLeftX,
@@ -1050,18 +1056,12 @@ fun TimelineCanvas(
                                 tileWidthPx = fixedTileW
                             )
                             for (slotIdx in nearSlot0..nearSlot1) {
-                                val segIdx = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSlotSegmentIndex(
+                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
                                     slotIndex = slotIdx,
                                     tileWidthPx = fixedTileW,
                                     pxPerUs = pxPerUs,
-                                    segmentCount = segCount,
-                                    isStill = clipObj.isStill,
-                                    speedNum = clipMap.speedNum
-                                )
-                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
-                                    segmentIndex = segIdx,
                                     clipInUs = clipMap.inUs,
-                                    clipOutUs = clipMap.outUs,
+                                    clipOutUs = safeClipOutUs,
                                     speedNum = clipMap.speedNum,
                                     speedDen = clipMap.speedDen,
                                     isStill = clipObj.isStill
@@ -1069,7 +1069,8 @@ fun TimelineCanvas(
                                 val req = ThumbnailService.TileRequest.exact(clipObj.path, sampleUs)
                                 if (!seenKeys.add(req.key)) continue
 
-                                val segMidUs = clipStartUs + segIdx.toLong() * segmentStepUs + (segmentStepUs / 2L)
+                                val slotLocalUs = ((slotIdx.toDouble() * fixedTileW.toDouble()) / pxPerUs).toLong().coerceAtLeast(0L)
+                                val segMidUs = clipStartUs + slotLocalUs
                                 val distToPlayheadUs = abs(segMidUs - tUs)
                                 val inDir = (scrollDir >= 0 && segMidUs >= tUs) || (scrollDir < 0 && segMidUs <= tUs)
                                 val key = if (inDir) distToPlayheadUs else distToPlayheadUs + 60_000_000L
@@ -1077,21 +1078,21 @@ fun TimelineCanvas(
                             }
                         }
 
-                        // 3. Remaining 10-second segments cached in background batches (disk cache stays complete)
+                        // 3. Remaining uncached source-anchored 10-second segments in background batches
                         if (includeBackgroundBatches) {
                             for (segIdx in 0 until segCount) {
-                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(
                                     segmentIndex = segIdx,
                                     clipInUs = clipMap.inUs,
-                                    clipOutUs = clipMap.outUs,
-                                    speedNum = clipMap.speedNum,
-                                    speedDen = clipMap.speedDen,
-                                    isStill = clipObj.isStill
+                                    clipOutUs = safeClipOutUs,
+                                    isStill = clipObj.isStill,
+                                    speedNum = clipMap.speedNum
                                 )
                                 val req = ThumbnailService.TileRequest.exact(clipObj.path, sampleUs)
                                 if (!seenKeys.add(req.key)) continue
 
-                                val segMidUs = clipStartUs + segIdx.toLong() * segmentStepUs + (segmentStepUs / 2L)
+                                val localOffsetUs = ((sampleUs - clipMap.inUs).coerceAtLeast(0L) * safeSpeedDen) / safeSpeedNum
+                                val segMidUs = clipStartUs + localOffsetUs + (segmentStepUs / 2L)
                                 backgroundBand.add(PrioritizedReq(abs(segMidUs - tUs), req))
                             }
                         }
@@ -3018,10 +3019,12 @@ fun TimelineCanvas(
                         val speedNum = clipMap?.speedNum ?: 100
                         val speedDen = clipMap?.speedDen ?: 100
                         val clipInUs = clipMap?.inUs ?: 0L
-                        val clipOutUs = clipMap?.outUs ?: clipDurationUs
+                        val rawClipOutUs = clipMap?.outUs ?: clipDurationUs
+                        val clipOutUs = if (rawClipOutUs > clipInUs) rawClipOutUs else clipInUs + clipDurationUs
 
-                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentCount(
-                            durationUs = clipDurationUs,
+                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+                            clipInUs = clipInUs,
+                            clipOutUs = clipOutUs,
                             isStill = isStillClip,
                             speedNum = speedNum
                         )
@@ -3051,16 +3054,10 @@ fun TimelineCanvas(
                                 val tileRightX = tileLeftX + fixedTileW
                                 if (tileLeftX >= rightX || tileRightX <= 0f || tileLeftX >= canvasW) continue
 
-                                val segIdx = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSlotSegmentIndex(
+                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
                                     slotIndex = slotIdx,
                                     tileWidthPx = fixedTileW,
                                     pxPerUs = pxPerUs,
-                                    segmentCount = segCount,
-                                    isStill = isStillClip,
-                                    speedNum = speedNum
-                                )
-                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
-                                    segmentIndex = segIdx,
                                     clipInUs = clipInUs,
                                     clipOutUs = clipOutUs,
                                     speedNum = speedNum,
@@ -3263,18 +3260,70 @@ fun TimelineCanvas(
                 }
             }
 
-            // Dedicated Pass: Transition Junction Badges (Row C, 18.dp x 18.dp, 4.dp corner radius)
-            // Hidden only at the selected clip's left and right handles (selectedK - 1 and selectedK)
+            // Dedicated Pass: Transition Junction Badges (Row C, 20.dp x 20.dp, 4.dp corner radius)
+            // Zero-alloc collision suppression (Rule R10): hides any badge colliding with the selected
+            // clip's left/right trim handles OR crowding another visible transition button.
             if (n > 1) {
                 val junctionCenterY = rowCTop + (mainTrackHeightPx / 2f)
                 val selectedJunctionIdx = (selection as? TimelineSelection.JunctionSelected)?.index
                     ?: (selection as? TimelineSelection.TransitionClicked)?.junctionIndex ?: -1
+                val hasSelectedClip = selectedK in 0 until n
+                val selLeftX = if (hasSelectedClip) {
+                    zoomState.timeUsToX(msToUs(snapshot.main.startMs[selectedK]), offsetPx, halfWidthInt, pxPerUs)
+                } else 0f
+                val selRightX = if (hasSelectedClip) {
+                    zoomState.timeUsToX(msToUs(snapshot.main.endMs[selectedK]), offsetPx, halfWidthInt, pxPerUs)
+                } else 0f
+
+                var selectedJunctionVisible = false
+                var selectedJunctionX = Float.NaN
+                if (selectedJunctionIdx in 0 until (n - 1)) {
+                    val blockedBySelectedClip = hasSelectedClip &&
+                        (selectedJunctionIdx == selectedK - 1 || selectedJunctionIdx == selectedK)
+                    if (!blockedBySelectedClip) {
+                        val selCenterMs = (snapshot.main.startMs[selectedJunctionIdx + 1] + snapshot.main.endMs[selectedJunctionIdx]) / 2L
+                        val selJx = zoomState.timeUsToX(msToUs(selCenterMs), offsetPx, halfWidthInt, pxPerUs)
+                        if (!hasSelectedClip || !TimelineHitTester.collidesWithSelectedClipHandles(
+                                junctionX = selJx,
+                                selectedLeftX = selLeftX,
+                                selectedRightX = selRightX,
+                                handleWidthPx = handleWidthPx,
+                                junctionHalfBoxPx = junctionHalfBoxPx,
+                                clearancePx = junctionHandleClearancePx
+                            )
+                        ) {
+                            selectedJunctionVisible = true
+                            selectedJunctionX = selJx
+                        }
+                    }
+                }
+
+                var lastVisibleJx = Float.NEGATIVE_INFINITY
                 for (j in 0 until (n - 1)) {
-                    if (selectedK in 0 until n && (j == selectedK - 1 || j == selectedK)) {
+                    if (hasSelectedClip && (j == selectedK - 1 || j == selectedK)) {
                         continue
                     }
                     val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L
                     val jx = zoomState.timeUsToX(msToUs(centerMs), offsetPx, halfWidthInt, pxPerUs)
+                    if (hasSelectedClip && TimelineHitTester.collidesWithSelectedClipHandles(
+                            junctionX = jx,
+                            selectedLeftX = selLeftX,
+                            selectedRightX = selRightX,
+                            handleWidthPx = handleWidthPx,
+                            junctionHalfBoxPx = junctionHalfBoxPx,
+                            clearancePx = junctionHandleClearancePx
+                        )
+                    ) {
+                        continue
+                    }
+                    if (j != selectedJunctionIdx && selectedJunctionVisible && abs(jx - selectedJunctionX) < junctionMinSpacingPx) {
+                        continue
+                    }
+                    if (jx - lastVisibleJx < junctionMinSpacingPx) {
+                        continue
+                    }
+                    lastVisibleJx = jx
+
                     if (jx in -50f..size.width + 50f) {
                         val isEligible = snapshot.main.isTransitionEligible(j)
                         val jType = if (isEligible) (snapshot.main.types.getOrNull(j) ?: TransitionType.NONE) else TransitionType.NONE

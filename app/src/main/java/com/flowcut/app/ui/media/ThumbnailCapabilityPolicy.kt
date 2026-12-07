@@ -734,6 +734,88 @@ object ThumbnailCapabilityPolicy {
         return (slotOffsetUs / SEGMENT_DURATION_US).toInt().coerceIn(0, segmentCount - 1)
     }
 
+    /**
+     * Computes the exact count of canonical 10-second **source-anchored** segments (`0s, 10s, 20s, ...`)
+     * intersecting `[clipInUs, clipOutUs]`.
+     *
+     * Anchoring segments to the underlying source file's 10-second grid ensures that splitting or
+     * left-trimming a clip at any arbitrary timestamp (e.g. `13.4s`) maps both halves directly onto
+     * the already-cached `0s, 10s, 20s, 30s, ...` frames instead of shifting keys to `13.4s, 23.4s...`
+     * and triggering redundant regeneration.
+     */
+    fun computeSourceAnchoredSegmentCount(
+        clipInUs: Long,
+        clipOutUs: Long,
+        isStill: Boolean = false,
+        speedNum: Int = 100
+    ): Int {
+        if (isStill) return 1
+        val inUs = clipInUs.coerceAtLeast(0L)
+        if (clipOutUs <= inUs) return 0
+        if (speedNum <= 0) return 1
+        val safeLastUs = (clipOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(inUs)
+        val firstBucket = inUs / SEGMENT_DURATION_US
+        val lastBucket = safeLastUs / SEGMENT_DURATION_US
+        return (lastBucket - firstBucket + 1L).toInt().coerceAtLeast(1)
+    }
+
+    /**
+     * Zero-allocation canonical source timestamp (`k * 10s`) for source-anchored segment index
+     * [segmentIndex] inside `[clipInUs, clipOutUs]`.
+     */
+    fun computeSourceAnchoredSegmentSampleUs(
+        segmentIndex: Int,
+        clipInUs: Long,
+        clipOutUs: Long,
+        isStill: Boolean = false,
+        speedNum: Int = 100
+    ): Long {
+        if (isStill) return 0L
+        val inUs = clipInUs.coerceAtLeast(0L)
+        val safeLastUs = (clipOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(inUs)
+        val firstBucket = inUs / SEGMENT_DURATION_US
+        if (speedNum <= 0 || segmentIndex <= 0) {
+            return firstBucket * SEGMENT_DURATION_US
+        }
+        val lastBucket = safeLastUs / SEGMENT_DURATION_US
+        val targetBucket = (firstBucket + segmentIndex.toLong()).coerceIn(firstBucket, lastBucket)
+        return targetBucket * SEGMENT_DURATION_US
+    }
+
+    /**
+     * Zero-allocation (Rule R10) source-anchored 10-second cache timestamp for a fixed-width visual
+     * timeline tile slot ([slotIndex]).
+     *
+     * Maps the slot's local timeline offset through the clip's [TimeMap] (`inUs + slotOffsetUs * speed`)
+     * and snaps onto the canonical 10-second source grid (`(sourceUs / 10s) * 10s`). Both halves of a
+     * split clip immediately resolve to the exact same cached frames at the exact same positions with
+     * zero flickering and zero unnecessary regeneration.
+     */
+    fun computeSourceAnchoredSlotSampleUs(
+        slotIndex: Int,
+        tileWidthPx: Float,
+        pxPerUs: Double,
+        clipInUs: Long,
+        clipOutUs: Long,
+        speedNum: Int = 100,
+        speedDen: Int = 100,
+        isStill: Boolean = false
+    ): Long {
+        if (isStill) return 0L
+        val inUs = clipInUs.coerceAtLeast(0L)
+        val safeOutUs = (clipOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(inUs)
+        if (speedNum <= 0 || speedDen <= 0 || pxPerUs <= 0.0 || tileWidthPx <= 0f) {
+            return (inUs / SEGMENT_DURATION_US) * SEGMENT_DURATION_US
+        }
+        val safeSlot = slotIndex.coerceAtLeast(0)
+        val slotOffsetUs = ((safeSlot.toDouble() * tileWidthPx.toDouble()) / pxPerUs)
+            .toLong()
+            .coerceAtLeast(0L)
+        val rawSourceUs = (inUs + (slotOffsetUs * speedNum.toLong()) / speedDen.toLong())
+            .coerceIn(inUs, safeOutUs)
+        return (rawSourceUs / SEGMENT_DURATION_US) * SEGMENT_DURATION_US
+    }
+
     /** Hard cap on generated thumbnails per PIP layer (largest PIP layer gets at most 3). */
     const val MAX_PIP_THUMBNAILS: Int = 3
 

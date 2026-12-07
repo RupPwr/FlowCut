@@ -530,4 +530,115 @@ class ThumbnailCapabilityPolicyTest {
         }
         assertEquals(listOf(0, 0, 1, 1, 2, 2), wideMapping)
     }
+
+    @Test
+    fun sourceAnchoredSplitReusesExistingCachedTimestampsForBothHalves() {
+        val fullClipOutUs = 60_000_000L
+        val fullCount = ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+            clipInUs = 0L,
+            clipOutUs = fullClipOutUs
+        )
+        assertEquals(6, fullCount)
+        val cachedFullClipTimestamps = (0 until fullCount).map { seg ->
+            ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(
+                segmentIndex = seg,
+                clipInUs = 0L,
+                clipOutUs = fullClipOutUs
+            )
+        }.toSet()
+        assertEquals(
+            setOf(0L, 10_000_000L, 20_000_000L, 30_000_000L, 40_000_000L, 50_000_000L),
+            cachedFullClipTimestamps
+        )
+
+        // Split at an arbitrary non-10s boundary (13.4s)
+        val splitUs = 13_400_000L
+        val leftCount = ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+            clipInUs = 0L,
+            clipOutUs = splitUs
+        )
+        val rightCount = ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+            clipInUs = splitUs,
+            clipOutUs = fullClipOutUs
+        )
+        assertEquals(2, leftCount)  // buckets 0s, 10s
+        assertEquals(5, rightCount) // buckets 10s, 20s, 30s, 40s, 50s
+
+        val leftTimestamps = (0 until leftCount).map { seg ->
+            ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(
+                segmentIndex = seg,
+                clipInUs = 0L,
+                clipOutUs = splitUs
+            )
+        }
+        val rightTimestamps = (0 until rightCount).map { seg ->
+            ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(
+                segmentIndex = seg,
+                clipInUs = splitUs,
+                clipOutUs = fullClipOutUs
+            )
+        }
+
+        assertEquals(listOf(0L, 10_000_000L), leftTimestamps)
+        assertEquals(listOf(10_000_000L, 20_000_000L, 30_000_000L, 40_000_000L, 50_000_000L), rightTimestamps)
+        // 100% cache hit on BOTH halves — zero invalidated keys, zero redundant regenerations
+        assertTrue(leftTimestamps.all { it in cachedFullClipTimestamps })
+        assertTrue(rightTimestamps.all { it in cachedFullClipTimestamps })
+
+        // Subsequent split of the right half at 27.8s still hits 100% of original cached keys
+        val secondSplitUs = 27_800_000L
+        val thirdCount = ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+            clipInUs = secondSplitUs,
+            clipOutUs = fullClipOutUs
+        )
+        val thirdTimestamps = (0 until thirdCount).map { seg ->
+            ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(
+                segmentIndex = seg,
+                clipInUs = secondSplitUs,
+                clipOutUs = fullClipOutUs
+            )
+        }
+        assertEquals(listOf(20_000_000L, 30_000_000L, 40_000_000L, 50_000_000L), thirdTimestamps)
+        assertTrue(thirdTimestamps.all { it in cachedFullClipTimestamps })
+    }
+
+    @Test
+    fun sourceAnchoredSlotLookupsHitCachedKeysAcrossZoomLevelsAndSpeed() {
+        val cachedKeys = setOf(0L, 10_000_000L, 20_000_000L, 30_000_000L, 40_000_000L, 50_000_000L)
+        val rightInUs = 13_400_000L
+        val rightOutUs = 60_000_000L
+
+        // Verify zoomed-in, default, and zoomed-out scales all resolve exclusively to canonical 10s keys
+        val scalesPxPerUs = listOf(0.000002, 0.00005, 0.00025)
+        for (pxPerUs in scalesPxPerUs) {
+            for (slot in 0..8) {
+                val sampleUs = ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
+                    slotIndex = slot,
+                    tileWidthPx = 120f,
+                    pxPerUs = pxPerUs,
+                    clipInUs = rightInUs,
+                    clipOutUs = rightOutUs,
+                    speedNum = 100,
+                    speedDen = 100,
+                    isStill = false
+                )
+                assertTrue("Expected slot sample $sampleUs at pxPerUs=$pxPerUs to hit canonical cache", sampleUs in cachedKeys)
+            }
+        }
+
+        // Still image and freeze-frame always collapse to 1 canonical key at 0L
+        assertEquals(1, ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(rightInUs, rightOutUs, isStill = true))
+        assertEquals(0L, ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentSampleUs(0, rightInUs, rightOutUs, isStill = true))
+        assertEquals(
+            0L,
+            ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
+                slotIndex = 3,
+                tileWidthPx = 120f,
+                pxPerUs = 0.0001,
+                clipInUs = rightInUs,
+                clipOutUs = rightOutUs,
+                isStill = true
+            )
+        )
+    }
 }
