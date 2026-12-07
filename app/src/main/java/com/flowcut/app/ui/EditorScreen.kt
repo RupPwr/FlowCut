@@ -804,33 +804,88 @@ fun EditorScreen(
         onCoverBitmapDecoded = { customCoverBitmap = it }
     )
 
-    var showApplyToAll by remember { mutableStateOf(false) }
-    var isAppliedToAll by remember { mutableStateOf(false) }
-    var preApplyAllTransforms by remember { mutableStateOf<Map<String, com.flowcut.app.engine.ClipTransform>>(emptyMap()) }
-    var applyToAllJob by remember { mutableStateOf<Job?>(null) }
+    var applyToAllState by remember { mutableStateOf(UniversalApplyToAllState()) }
 
-    LaunchedEffect(selectedClipIndex) {
-        applyToAllJob?.cancel()
-        showApplyToAll = false
-        isAppliedToAll = false
-        preApplyAllTransforms = emptyMap()
+    val triggerApplyToAll: (ApplyToAllRequest) -> Unit = { request ->
+        applyToAllState = UniversalApplyToAllPolicy.onSettingChanged(applyToAllState, request)
     }
 
-    val scheduleApplyToAllAutoHide: () -> Unit = {
-        applyToAllJob?.cancel()
-        applyToAllJob = coroutineScope.launch {
-            delay(4500L)
-            showApplyToAll = false
-            isAppliedToAll = false
-            preApplyAllTransforms = emptyMap()
-        }
+    val markAppliedToAllExternally: (ApplyToAllRequest, UniversalApplyToAllSnapshot?) -> Unit = { request, snapshot ->
+        applyToAllState = UniversalApplyToAllPolicy.onAppliedExternally(applyToAllState, request, snapshot)
+    }
+
+    val cancelApplyToAllForOperation: (ApplyToAllOperation) -> Unit = { operation ->
+        applyToAllState = UniversalApplyToAllPolicy.onCancelled(applyToAllState, operation)
     }
 
     val triggerApplyToAllPill: () -> Unit = {
-        isAppliedToAll = false
-        preApplyAllTransforms = emptyMap()
-        showApplyToAll = true
-        scheduleApplyToAllAutoHide()
+        val clipIndex = selectedClipIndex
+        val clipId = clipIndex?.let { resolvedViewModel?.uiState?.value?.project?.clips?.getOrNull(it)?.id }
+        if (clipIndex != null && clipId != null) {
+            triggerApplyToAll(
+                ApplyToAllRequest(
+                    operation = ApplyToAllOperation.TRANSFORM,
+                    sourceClipId = clipId,
+                    sourceClipIndex = clipIndex
+                )
+            )
+        }
+    }
+
+    // 3-second auto-hide timer that automatically cancels and restarts on every subsequent user change or toggle.
+    LaunchedEffect(applyToAllState.isVisible, applyToAllState.timerGeneration) {
+        if (!applyToAllState.isVisible) return@LaunchedEffect
+        val expectedGeneration = applyToAllState.timerGeneration
+        delay(UniversalApplyToAllPolicy.AUTO_HIDE_DELAY_MS)
+        applyToAllState = UniversalApplyToAllPolicy.onAutoHideElapsed(applyToAllState, expectedGeneration)
+    }
+
+    LaunchedEffect(selectedClipIndex, selectedJunctionIndex) {
+        applyToAllState = UniversalApplyToAllPolicy.onSelectionChanged(
+            current = applyToAllState,
+            selectedClipIndex = selectedClipIndex,
+            selectedJunctionIndex = selectedJunctionIndex
+        )
+    }
+
+    // Observe clip-level tool mutations emitted directly by ViewModel (Main Clip Animation, Chroma Key, Filter).
+    val clipToolChangeEvent by (
+        resolvedViewModel?.clipToolChangeEvent?.collectAsState()
+            ?: remember { mutableStateOf(null) }
+        )
+    LaunchedEffect(clipToolChangeEvent?.version) {
+        val event = clipToolChangeEvent ?: return@LaunchedEffect
+        val op = when (event.kind) {
+            "ANIMATION" -> ApplyToAllOperation.ANIMATION
+            "CHROMA_KEY" -> ApplyToAllOperation.CHROMA_KEY
+            "FILTER" -> ApplyToAllOperation.FILTER
+            else -> return@LaunchedEffect
+        }
+        if (event.isCancel) {
+            cancelApplyToAllForOperation(op)
+        } else if (event.clipId.isNotEmpty() && event.clipIndex >= 0) {
+            triggerApplyToAll(
+                ApplyToAllRequest(
+                    operation = op,
+                    sourceClipId = event.clipId,
+                    sourceClipIndex = event.clipIndex
+                )
+            )
+        }
+    }
+
+    // Ensure RenderStateStore & ClipAudioContributor always stay synchronized with ViewModel after any clip sheet closes
+    // (for example, if the user applied a setting to all clips via the Preview button while a sheet was open and then dismissed the sheet).
+    var hadClipSheetOpen by remember { mutableStateOf(false) }
+    val anyClipParamSheetOpen =
+        isVolumeSheetVisible || isSpeedSheetVisible || isAdjustSheetVisible || isBackgroundSheetVisible || isOpacitySheetVisible
+    LaunchedEffect(anyClipParamSheetOpen) {
+        if (hadClipSheetOpen && !anyClipParamSheetOpen) {
+            resolvedViewModel?.resyncActiveRenderAndAudioState()
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+        hadClipSheetOpen = anyClipParamSheetOpen
     }
 
     val localDensityForSheets = androidx.compose.ui.platform.LocalDensity.current
@@ -1005,30 +1060,160 @@ fun EditorScreen(
                     density = density,
                     clipCropSheet = clipCropSheet,
                     chromaKeySession = chromaKeySession,
-                    showApplyToAll = showApplyToAll,
-                    isAppliedToAll = isAppliedToAll,
+                    applyToAllState = applyToAllState,
                     accentColor = colors.accent,
                     triggerApplyToAllPill = triggerApplyToAllPill,
                     onToggleApplyToAll = {
-                        val currentProject = resolvedViewModel?.uiState?.value?.project
-                        val clip = selectedClipIndex?.let { currentProject?.clips?.getOrNull(it) }
-                        if (clip != null) {
-                            if (!isAppliedToAll) {
-                                preApplyAllTransforms = resolvedViewModel?.captureAllClipTransforms().orEmpty()
-                                resolvedViewModel?.applyTransformToAll(clip.id)
-                                isAppliedToAll = true
+                        val vm = resolvedViewModel
+                        val req = applyToAllState.activeRequest
+                        if (vm != null && req != null) {
+                            val currentProject = vm.uiState.value.project
+                            val activeClip = (req.sourceClipIndex ?: selectedClipIndex)
+                                ?.let { currentProject.clips.getOrNull(it) }
+                                ?: req.sourceClipId?.let { id -> currentProject.clips.find { it.id == id } }
+
+                            if (!applyToAllState.isApplied) {
+                                val capturedSnapshot: UniversalApplyToAllSnapshot? = when (req.operation) {
+                                    ApplyToAllOperation.TRANSFORM -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipTransforms()
+                                            vm.applyTransformToAll(clipId)
+                                            UniversalApplyToAllSnapshot.Transforms(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.CROP -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipTransforms()
+                                            vm.applyCropToAll(clipId)
+                                            UniversalApplyToAllSnapshot.Transforms(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.SPEED -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val (prevProject, prevMaps) = vm.captureSpeedState()
+                                            val targetSpeed = req.speedOverride ?: vm.getClipSpeed(clipId)
+                                            vm.commitApplySpeedToAll(targetSpeed)
+                                            UniversalApplyToAllSnapshot.Speeds(clipId, prevProject, prevMaps)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.VOLUME -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipVolumes()
+                                            val targetVolume = req.volumeOverride ?: vm.getClipVolume(clipId)
+                                            vm.commitApplyVolumeToAll(targetVolume)
+                                            UniversalApplyToAllSnapshot.Volumes(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.ADJUST -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipColorAdjusts()
+                                            val targetAdjust = req.adjustOverride ?: vm.getClipColorAdjust(clipId)
+                                            vm.commitApplyColorAdjustToAll(targetAdjust)
+                                            UniversalApplyToAllSnapshot.ColorAdjusts(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.BACKGROUND -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipBackgrounds()
+                                            val targetBg = req.backgroundOverride ?: vm.getClipBackground(clipId)
+                                            vm.commitApplyBackgroundToAll(targetBg)
+                                            UniversalApplyToAllSnapshot.Backgrounds(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.OPACITY -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipOpacities()
+                                            val targetOpacity = req.opacityOverride ?: vm.getClipOpacity(clipId)
+                                            vm.applyOpacityToAll(targetOpacity)
+                                            UniversalApplyToAllSnapshot.Opacities(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.ANIMATION -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipAnimations()
+                                            val targetAnim = req.animationOverride ?: vm.getClipAnimation(clipId)
+                                            vm.applyAnimationToAll(targetAnim)
+                                            UniversalApplyToAllSnapshot.Animations(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.CHROMA_KEY -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipChromaKeys()
+                                            val targetChroma = req.chromaKeyOverride ?: vm.getClipChromaKey(clipId)
+                                            vm.applyChromaKeyToAll(targetChroma)
+                                            UniversalApplyToAllSnapshot.ChromaKeys(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.FILTER -> {
+                                        val clipId = activeClip?.id ?: req.sourceClipId
+                                        if (clipId != null) {
+                                            val prev = vm.captureAllClipFilters()
+                                            val filterState = vm.getClipFilterState(clipId)
+                                            val presetId = req.filterPresetIdOverride ?: filterState.filterPresetId
+                                            val intensity = req.filterIntensityOverride ?: filterState.filterIntensity
+                                            vm.commitApplyFilterToAll(presetId, intensity)
+                                            UniversalApplyToAllSnapshot.Filters(clipId, prev)
+                                        } else null
+                                    }
+                                    ApplyToAllOperation.TRANSITION -> {
+                                        val junctionIdx = req.sourceJunctionIndex ?: selectedJunctionIndex
+                                        if (junctionIdx != null && currentProject.clips.size >= 2) {
+                                            val (prevTransitions, prevModes) = vm.captureAllTransitions()
+                                            val mode = req.transitionModeOverride ?: vm.getJunctionTransitionMode(junctionIdx)
+                                            val durMs = req.transitionDurationMsOverride
+                                                ?: currentProject.transitions.getOrNull(junctionIdx)?.durationMs
+                                                ?: 500L
+                                            vm.commitApplyTransitionToAll(mode, durMs)
+                                            UniversalApplyToAllSnapshot.Transitions(junctionIdx, prevTransitions, prevModes)
+                                        } else null
+                                    }
+                                }
+                                if (capturedSnapshot != null) {
+                                    applyToAllState = UniversalApplyToAllPolicy.onAppliedFromPreview(
+                                        current = applyToAllState,
+                                        snapshot = capturedSnapshot
+                                    )
+                                }
                             } else {
-                                resolvedViewModel?.restoreOtherClipTransforms(clip.id, preApplyAllTransforms)
-                                isAppliedToAll = false
+                                when (val snap = applyToAllState.preApplySnapshot) {
+                                    is UniversalApplyToAllSnapshot.Transforms ->
+                                        vm.restoreOtherClipTransforms(snap.sourceClipId, snap.previousTransforms)
+                                    is UniversalApplyToAllSnapshot.Opacities ->
+                                        vm.restoreOtherClipOpacities(snap.sourceClipId, snap.previousOpacities)
+                                    is UniversalApplyToAllSnapshot.Volumes ->
+                                        vm.restoreOtherClipVolumes(snap.sourceClipId, snap.previousVolumes)
+                                    is UniversalApplyToAllSnapshot.Speeds ->
+                                        vm.restoreOtherClipSpeeds(snap.sourceClipId, snap.previousProject, snap.previousTimeMaps)
+                                    is UniversalApplyToAllSnapshot.ColorAdjusts ->
+                                        vm.restoreOtherClipColorAdjusts(snap.sourceClipId, snap.previousAdjusts)
+                                    is UniversalApplyToAllSnapshot.Backgrounds ->
+                                        vm.restoreOtherClipBackgrounds(snap.sourceClipId, snap.previousBackgrounds)
+                                    is UniversalApplyToAllSnapshot.Animations ->
+                                        vm.restoreOtherClipAnimations(snap.sourceClipId, snap.previousAnimations)
+                                    is UniversalApplyToAllSnapshot.ChromaKeys ->
+                                        vm.restoreOtherClipChromaKeys(snap.sourceClipId, snap.previousChromaKeys)
+                                    is UniversalApplyToAllSnapshot.Filters ->
+                                        vm.restoreOtherClipFilters(snap.sourceClipId, snap.previousFilters)
+                                    is UniversalApplyToAllSnapshot.Transitions ->
+                                        vm.restoreOtherTransitions(snap.sourceJunctionIndex, snap.previousTransitions, snap.previousJunctionModes)
+                                    null -> Unit
+                                }
+                                applyToAllState = UniversalApplyToAllPolicy.onRestoredFromPreview(applyToAllState)
                             }
                             if (USE_NEW_CORE) {
-                                resolvedViewModel?.let { vm ->
-                                    snapshotHolder.current = vm.getSnapshot()
-                                }
+                                snapshotHolder.current = vm.getSnapshot()
                             }
                             previewRenderer.requestRender()
                             frameDriver.wake()
-                            scheduleApplyToAllAutoHide()
                         }
                     },
                     isTextToolbarActive = isTextToolbarActive,
@@ -1427,7 +1612,10 @@ fun EditorScreen(
             onDeselectAll = onDeselectAll,
             onCommitTrim = onCommitTrim,
             onPlayheadUpdate = onPlayheadUpdate,
-            triggerApplyToAllPill = triggerApplyToAllPill,
+            applyToAllState = applyToAllState,
+            onTriggerApplyToAll = triggerApplyToAll,
+            onAppliedToAllExternally = markAppliedToAllExternally,
+            onCancelApplyToAll = cancelApplyToAllForOperation,
             onDismissTrim = { isTrimSheetVisible = false },
             onDismissVolume = { isVolumeSheetVisible = false },
             onDismissSpeed = { isSpeedSheetVisible = false },
@@ -2451,7 +2639,10 @@ private fun EditorPrimarySheetsHost(
     onDeselectAll: () -> Unit,
     onCommitTrim: (Int, Long, Long, Long) -> Unit,
     onPlayheadUpdate: (Long) -> Unit,
-    triggerApplyToAllPill: () -> Unit,
+    applyToAllState: UniversalApplyToAllState,
+    onTriggerApplyToAll: (ApplyToAllRequest) -> Unit,
+    onAppliedToAllExternally: (ApplyToAllRequest, UniversalApplyToAllSnapshot?) -> Unit,
+    onCancelApplyToAll: (ApplyToAllOperation) -> Unit,
     onDismissTrim: () -> Unit,
     onDismissVolume: () -> Unit,
     onDismissSpeed: () -> Unit,
@@ -2473,6 +2664,10 @@ private fun EditorPrimarySheetsHost(
         frameDriver = frameDriver,
         previewRenderer = previewRenderer,
         coroutineScope = coroutineScope,
+        applyToAllState = applyToAllState,
+        onTriggerApplyToAll = onTriggerApplyToAll,
+        onAppliedToAllExternally = onAppliedToAllExternally,
+        onCancelApplyToAll = onCancelApplyToAll,
         onDeselectAll = onDeselectAll
     )
 
@@ -2501,7 +2696,10 @@ private fun EditorPrimarySheetsHost(
         resolvedViewModel = resolvedViewModel,
         onCommitTrim = onCommitTrim,
         onPlayheadUpdate = onPlayheadUpdate,
-        triggerApplyToAllPill = triggerApplyToAllPill,
+        applyToAllState = applyToAllState,
+        onTriggerApplyToAll = onTriggerApplyToAll,
+        onAppliedToAllExternally = onAppliedToAllExternally,
+        onCancelApplyToAll = onCancelApplyToAll,
         onDismissTrim = onDismissTrim,
         onDismissVolume = onDismissVolume,
         onDismissSpeed = onDismissSpeed,
@@ -2540,7 +2738,19 @@ private fun EditorPrimarySheetsHost(
         snapshotHolder = snapshotHolder,
         useNewCore = USE_NEW_CORE,
         onWakeFrameDriver = { frameDriver.wake() },
-        onCropCommitted = { triggerApplyToAllPill() }
+        onCropCommitted = {
+            val clipIdx = selectedClipIndex
+            val clipId = clipIdx?.let { currentProject.clips.getOrNull(it)?.id }
+            if (clipIdx != null && clipId != null) {
+                onTriggerApplyToAll(
+                    ApplyToAllRequest(
+                        operation = ApplyToAllOperation.CROP,
+                        sourceClipId = clipId,
+                        sourceClipIndex = clipIdx
+                    )
+                )
+            }
+        }
     )
 
     TextAndStickerSheetsHost(
@@ -2761,8 +2971,7 @@ private fun EditorPreviewSection(
     density: Float,
     clipCropSheet: ClipCropSheetState,
     chromaKeySession: ChromaKeySessionState,
-    showApplyToAll: Boolean,
-    isAppliedToAll: Boolean,
+    applyToAllState: UniversalApplyToAllState,
     accentColor: Color,
     triggerApplyToAllPill: () -> Unit,
     onToggleApplyToAll: () -> Unit,
@@ -2954,9 +3163,16 @@ private fun EditorPreviewSection(
         }
 
         // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
-        if (hasClips && selectedClipIndex != null && showApplyToAll && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+        if (UniversalApplyToAllPolicy.shouldShowPreviewButton(
+                state = applyToAllState,
+                clipCount = clips.size,
+                selectedClipIndex = selectedClipIndex,
+                isCropSheetVisible = clipCropSheet.isVisible,
+                isChromaKeyVisible = chromaKeySession.isVisible
+            )
+        ) {
             PreviewApplyToAllButton(
-                isApplied = isAppliedToAll,
+                isApplied = applyToAllState.isApplied,
                 accentColor = accentColor,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -4894,6 +5110,10 @@ private fun TransitionSheetHost(
     frameDriver: FrameDriver,
     previewRenderer: PreviewRenderer,
     coroutineScope: CoroutineScope,
+    applyToAllState: UniversalApplyToAllState,
+    onTriggerApplyToAll: (ApplyToAllRequest) -> Unit,
+    onAppliedToAllExternally: (ApplyToAllRequest, UniversalApplyToAllSnapshot?) -> Unit,
+    onCancelApplyToAll: (ApplyToAllOperation) -> Unit,
     onDeselectAll: () -> Unit
 ) {
     if (selectedJunctionIndex == null) return
@@ -4979,6 +5199,14 @@ private fun TransitionSheetHost(
             }
             previewRenderer.requestRender()
             frameDriver.wake()
+            onTriggerApplyToAll(
+                ApplyToAllRequest(
+                    operation = ApplyToAllOperation.TRANSITION,
+                    sourceJunctionIndex = j,
+                    transitionModeOverride = mode,
+                    transitionDurationMsOverride = durMs
+                )
+            )
             if (mode > 0) {
                 triggerAutoPreview()
             } else {
@@ -5000,16 +5228,36 @@ private fun TransitionSheetHost(
             }
             previewRenderer.requestRender()
             frameDriver.wake()
+            onTriggerApplyToAll(
+                ApplyToAllRequest(
+                    operation = ApplyToAllOperation.TRANSITION,
+                    sourceJunctionIndex = j,
+                    transitionModeOverride = mode,
+                    transitionDurationMsOverride = durMs
+                )
+            )
         },
         onApplyToAll = { mode, durMs ->
             previewJob?.cancel()
             previewJob = null
+            val preSnap = resolvedViewModel?.captureAllTransitions()?.let { (prevT, prevM) ->
+                UniversalApplyToAllSnapshot.Transitions(j, prevT, prevM)
+            }
             resolvedViewModel?.commitApplyTransitionToAll(mode, durMs)
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
             previewRenderer.requestRender()
             frameDriver.wake()
+            onAppliedToAllExternally(
+                ApplyToAllRequest(
+                    operation = ApplyToAllOperation.TRANSITION,
+                    sourceJunctionIndex = j,
+                    transitionModeOverride = mode,
+                    transitionDurationMsOverride = durMs
+                ),
+                preSnap
+            )
             onDeselectAll()
         },
         onDone = { mode, durMs ->
@@ -5022,11 +5270,24 @@ private fun TransitionSheetHost(
             }
             previewRenderer.requestRender()
             frameDriver.wake()
+            onTriggerApplyToAll(
+                ApplyToAllRequest(
+                    operation = ApplyToAllOperation.TRANSITION,
+                    sourceJunctionIndex = j,
+                    transitionModeOverride = mode,
+                    transitionDurationMsOverride = durMs
+                )
+            )
             onDeselectAll()
         },
         onCancel = {
             previewJob?.cancel()
-            resolvedViewModel?.cancelTransition()
+            val alreadyAppliedViaPreview =
+                applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.TRANSITION
+            if (!alreadyAppliedViaPreview) {
+                resolvedViewModel?.cancelTransition()
+                onCancelApplyToAll(ApplyToAllOperation.TRANSITION)
+            }
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
@@ -5036,7 +5297,12 @@ private fun TransitionSheetHost(
         },
         onDismiss = {
             previewJob?.cancel()
-            resolvedViewModel?.cancelTransition()
+            val alreadyAppliedViaPreview =
+                applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.TRANSITION
+            if (!alreadyAppliedViaPreview) {
+                resolvedViewModel?.cancelTransition()
+                onCancelApplyToAll(ApplyToAllOperation.TRANSITION)
+            }
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
@@ -6641,7 +6907,10 @@ private fun ClipActionSheetsHost(
     resolvedViewModel: EditorViewModel?,
     onCommitTrim: (clipIndex: Int, inUs: Long, outUs: Long, newDurationMs: Long) -> Unit,
     onPlayheadUpdate: (Long) -> Unit,
-    triggerApplyToAllPill: () -> Unit,
+    applyToAllState: UniversalApplyToAllState,
+    onTriggerApplyToAll: (ApplyToAllRequest) -> Unit,
+    onAppliedToAllExternally: (ApplyToAllRequest, UniversalApplyToAllSnapshot?) -> Unit,
+    onCancelApplyToAll: (ApplyToAllOperation) -> Unit,
     onDismissTrim: () -> Unit,
     onDismissVolume: () -> Unit,
     onDismissSpeed: () -> Unit,
@@ -6705,22 +6974,82 @@ private fun ClipActionSheetsHost(
 
     // Volume BottomSheet (0% to 200%) for selected clip
     if (isVolumeSheetVisible && selectedClipIndex != null) {
+        val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
+        var volumeCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
+        var lastObservedVolume by remember(selectedClipIndex, activeClipId) {
+            mutableFloatStateOf(activeClipId?.let { resolvedViewModel?.getClipVolume(it) } ?: 1.0f)
+        }
         VolumeSheet(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
             getClipVolume = { id -> resolvedViewModel?.getClipVolume(id) ?: 1.0f },
             getPreMuteVolume = { id -> resolvedViewModel?.getPreMuteVolume(id) ?: 1.0f },
-            onSetLiveVolume = { id, vol -> ClipAudioContributor.setClipVolume(id, vol) },
-            onCommitSingleVolume = { idx, vol -> resolvedViewModel?.commitClipVolume(idx, vol) },
-            onCommitApplyAllVolume = { vol -> resolvedViewModel?.commitApplyVolumeToAll(vol) },
-            onDismiss = onDismissVolume
+            onSetLiveVolume = { id, vol ->
+                ClipAudioContributor.setClipVolume(id, vol)
+                if (activeClipId != null && id == activeClipId && kotlin.math.abs(vol - lastObservedVolume) > 0.0005f) {
+                    lastObservedVolume = vol
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.VOLUME,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            volumeOverride = vol
+                        )
+                    )
+                }
+            },
+            onCommitSingleVolume = { idx, vol ->
+                volumeCommitted = true
+                resolvedViewModel?.commitClipVolume(idx, vol)
+                val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.VOLUME,
+                            sourceClipId = clipId,
+                            sourceClipIndex = idx,
+                            volumeOverride = vol
+                        )
+                    )
+                }
+            },
+            onCommitApplyAllVolume = { vol ->
+                volumeCommitted = true
+                val preSnap = activeClipId?.let { id ->
+                    resolvedViewModel?.captureAllClipVolumes()?.let { prev ->
+                        UniversalApplyToAllSnapshot.Volumes(id, prev)
+                    }
+                }
+                resolvedViewModel?.commitApplyVolumeToAll(vol)
+                if (activeClipId != null) {
+                    onAppliedToAllExternally(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.VOLUME,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            volumeOverride = vol
+                        ),
+                        preSnap
+                    )
+                }
+            },
+            onDismiss = {
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.VOLUME
+                if (!volumeCommitted && !appliedViaPreview) {
+                    onCancelApplyToAll(ApplyToAllOperation.VOLUME)
+                }
+                onDismissVolume()
+            }
         )
     }
 
     // Speed BottomSheet (0.2x to 4.0x) for selected clip
     if (isSpeedSheetVisible && selectedClipIndex != null) {
+        val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
         val initialProject = remember(selectedClipIndex) { currentProject }
         val initialTimeMaps = remember(selectedClipIndex) { HashMap(resolvedViewModel?.clipTimeMaps ?: emptyMap()) }
+        var speedCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
 
         SpeedSheet(
             clipIndex = selectedClipIndex,
@@ -6734,23 +7063,66 @@ private fun ClipActionSheetsHost(
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                 }
+                val clipId = currentProject.clips.getOrNull(k)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.SPEED,
+                            sourceClipId = clipId,
+                            sourceClipIndex = k,
+                            speedOverride = spd
+                        )
+                    )
+                }
             },
             onCommitSingleSpeed = { k, spd, initProj, initMaps ->
+                speedCommitted = true
                 resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                     frameDriver.wake()
                 }
+                val clipId = currentProject.clips.getOrNull(k)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.SPEED,
+                            sourceClipId = clipId,
+                            sourceClipIndex = k,
+                            speedOverride = spd
+                        )
+                    )
+                }
             },
             onCommitApplyAllSpeed = { spd, initProj, initMaps ->
+                speedCommitted = true
+                val preSnap = activeClipId?.let { id ->
+                    UniversalApplyToAllSnapshot.Speeds(id, initProj, HashMap(initMaps))
+                }
                 resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                     frameDriver.wake()
                 }
+                if (activeClipId != null) {
+                    onAppliedToAllExternally(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.SPEED,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            speedOverride = spd
+                        ),
+                        preSnap
+                    )
+                }
             },
             onRevertSpeed = { initProj, initMaps ->
-                resolvedViewModel?.revertSpeedEdit(initProj, initMaps)
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.SPEED
+                if (!appliedViaPreview) {
+                    resolvedViewModel?.revertSpeedEdit(initProj, initMaps)
+                    onCancelApplyToAll(ApplyToAllOperation.SPEED)
+                }
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                     frameDriver.wake()
@@ -6758,56 +7130,184 @@ private fun ClipActionSheetsHost(
             },
             initialProject = initialProject,
             initialTimeMaps = initialTimeMaps,
-            onDismiss = onDismissSpeed
+            onDismiss = {
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.SPEED
+                if (!speedCommitted && !appliedViaPreview) {
+                    onCancelApplyToAll(ApplyToAllOperation.SPEED)
+                }
+                onDismissSpeed()
+            }
         )
     }
 
     // Color Adjust BottomSheet (CapCut/VN style) for selected clip
     if (isAdjustSheetVisible && selectedClipIndex != null) {
+        val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
+        var adjustCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
+        var lastObservedAdjust by remember(selectedClipIndex, activeClipId) {
+            mutableStateOf(activeClipId?.let { resolvedViewModel?.getClipColorAdjust(it) } ?: ClipColorAdjust.DEFAULT)
+        }
         AdjustSheet(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
+            onWakeFrameDriver = {
+                frameDriver.wake()
+                if (!adjustCommitted && activeClipId != null) {
+                    val liveAdjust = PreviewRenderer.getClipColorAdjust(activeClipId)
+                    if (liveAdjust != lastObservedAdjust) {
+                        lastObservedAdjust = liveAdjust
+                        onTriggerApplyToAll(
+                            ApplyToAllRequest(
+                                operation = ApplyToAllOperation.ADJUST,
+                                sourceClipId = activeClipId,
+                                sourceClipIndex = selectedClipIndex,
+                                adjustOverride = liveAdjust
+                            )
+                        )
+                    }
+                }
+            },
             getClipColorAdjust = { id -> resolvedViewModel?.getClipColorAdjust(id) ?: ClipColorAdjust.DEFAULT },
             onCommitSingleAdjust = { idx, adj ->
+                adjustCommitted = true
                 resolvedViewModel?.commitClipColorAdjust(idx, adj)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.ADJUST,
+                            sourceClipId = clipId,
+                            sourceClipIndex = idx,
+                            adjustOverride = adj
+                        )
+                    )
+                }
             },
             onCommitApplyAllAdjust = { adj ->
+                adjustCommitted = true
+                val preSnap = activeClipId?.let { id ->
+                    resolvedViewModel?.captureAllClipColorAdjusts()?.let { prev ->
+                        UniversalApplyToAllSnapshot.ColorAdjusts(id, prev)
+                    }
+                }
                 resolvedViewModel?.commitApplyColorAdjustToAll(adj)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                if (activeClipId != null) {
+                    onAppliedToAllExternally(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.ADJUST,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            adjustOverride = adj
+                        ),
+                        preSnap
+                    )
+                }
             },
-            onDismiss = onDismissAdjust
+            onDismiss = {
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.ADJUST
+                if (!adjustCommitted && !appliedViaPreview) {
+                    onCancelApplyToAll(ApplyToAllOperation.ADJUST)
+                }
+                onDismissAdjust()
+            }
         )
     }
 
     // Canvas Background BottomSheet (CapCut/VN style) for selected clip
     if (isBackgroundSheetVisible && selectedClipIndex != null) {
+        val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
+        var backgroundCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
+        var lastObservedBackground by remember(selectedClipIndex, activeClipId) {
+            mutableStateOf(activeClipId?.let { resolvedViewModel?.getClipBackground(it) } ?: ClipBackground.DEFAULT)
+        }
         BackgroundSheet(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
+            onWakeFrameDriver = {
+                frameDriver.wake()
+                if (!backgroundCommitted && activeClipId != null) {
+                    val liveBg = PreviewRenderer.getClipBackground(activeClipId)
+                    if (liveBg != lastObservedBackground) {
+                        lastObservedBackground = liveBg
+                        onTriggerApplyToAll(
+                            ApplyToAllRequest(
+                                operation = ApplyToAllOperation.BACKGROUND,
+                                sourceClipId = activeClipId,
+                                sourceClipIndex = selectedClipIndex,
+                                backgroundOverride = liveBg
+                            )
+                        )
+                    }
+                }
+            },
             getClipBackground = { id -> resolvedViewModel?.getClipBackground(id) ?: ClipBackground.DEFAULT },
             onCommitSingleBackground = { idx, bg ->
+                backgroundCommitted = true
                 resolvedViewModel?.commitClipBackground(idx, bg)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.BACKGROUND,
+                            sourceClipId = clipId,
+                            sourceClipIndex = idx,
+                            backgroundOverride = bg
+                        )
+                    )
+                }
             },
             onCommitApplyAllBackground = { bg ->
+                backgroundCommitted = true
+                val preSnap = activeClipId?.let { id ->
+                    resolvedViewModel?.captureAllClipBackgrounds()?.let { prev ->
+                        UniversalApplyToAllSnapshot.Backgrounds(id, prev)
+                    }
+                }
                 resolvedViewModel?.commitApplyBackgroundToAll(bg)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                if (activeClipId != null) {
+                    onAppliedToAllExternally(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.BACKGROUND,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            backgroundOverride = bg
+                        ),
+                        preSnap
+                    )
+                }
             },
-            onDismiss = onDismissBackground
+            onDismiss = {
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.BACKGROUND
+                if (!backgroundCommitted && !appliedViaPreview) {
+                    onCancelApplyToAll(ApplyToAllOperation.BACKGROUND)
+                }
+                onDismissBackground()
+            }
         )
     }
 
     // Opacity BottomSheet (0% to 100%) for selected clip
     if (isOpacitySheetVisible && selectedClipIndex != null) {
+        val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
+        var opacityCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
+        var lastObservedOpacity by remember(selectedClipIndex, activeClipId) {
+            mutableFloatStateOf(
+                activeClipId?.let { resolvedViewModel?.getClipOpacity(it) ?: PreviewRenderer.getClipOpacity(it) } ?: 1.0f
+            )
+        }
         OpacitySheet(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
@@ -6818,19 +7318,65 @@ private fun ClipActionSheetsHost(
                 resolvedViewModel?.setClipOpacityLive(id, opacity)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                if (activeClipId != null && id == activeClipId && kotlin.math.abs(opacity - lastObservedOpacity) > 0.0005f) {
+                    lastObservedOpacity = opacity
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.OPACITY,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            opacityOverride = opacity
+                        )
+                    )
+                }
             },
             onCommitSingleOpacity = { idx, opacity ->
+                opacityCommitted = true
                 resolvedViewModel?.commitClipOpacity(idx, opacity)
                 previewRenderer.requestRender()
                 frameDriver.wake()
+                val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
+                if (clipId != null) {
+                    onTriggerApplyToAll(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.OPACITY,
+                            sourceClipId = clipId,
+                            sourceClipIndex = idx,
+                            opacityOverride = opacity
+                        )
+                    )
+                }
             },
             onCommitApplyAllOpacity = { opacity ->
+                opacityCommitted = true
+                val preSnap = activeClipId?.let { id ->
+                    resolvedViewModel?.captureAllClipOpacities()?.let { prev ->
+                        UniversalApplyToAllSnapshot.Opacities(id, prev)
+                    }
+                }
                 resolvedViewModel?.applyOpacityToAll(opacity)
                 previewRenderer.requestRender()
                 frameDriver.wake()
-                triggerApplyToAllPill()
+                if (activeClipId != null) {
+                    onAppliedToAllExternally(
+                        ApplyToAllRequest(
+                            operation = ApplyToAllOperation.OPACITY,
+                            sourceClipId = activeClipId,
+                            sourceClipIndex = selectedClipIndex,
+                            opacityOverride = opacity
+                        ),
+                        preSnap
+                    )
+                }
             },
-            onDismiss = onDismissOpacity
+            onDismiss = {
+                val appliedViaPreview =
+                    applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.OPACITY
+                if (!opacityCommitted && !appliedViaPreview) {
+                    onCancelApplyToAll(ApplyToAllOperation.OPACITY)
+                }
+                onDismissOpacity()
+            }
         )
     }
 }

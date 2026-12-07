@@ -480,6 +480,34 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var preOverlaySessionSelectedId: String? = null
     private var preOverlaySessionFocusMode: TimelineFocusState = TimelineFocusState.S0_NONE
 
+    /**
+     * Lightweight notification emitted by clip-level tools hosted outside EditorScreen
+     * (e.g. Main Clip Animation, Chroma Key, Filter) so the Universal Apply to All pill
+     * appears and resets its 3-second timer immediately upon any change.
+     */
+    data class ClipToolChangeEvent(
+        val version: Long,
+        val kind: String,
+        val clipId: String,
+        val clipIndex: Int,
+        val isCancel: Boolean = false
+    )
+
+    private var clipToolChangeSeq: Long = 0L
+    private val _clipToolChangeEvent = MutableStateFlow<ClipToolChangeEvent?>(null)
+    val clipToolChangeEvent: StateFlow<ClipToolChangeEvent?> = _clipToolChangeEvent.asStateFlow()
+
+    private fun emitClipToolChange(kind: String, clipId: String, clipIndex: Int, isCancel: Boolean = false) {
+        clipToolChangeSeq += 1L
+        _clipToolChangeEvent.value = ClipToolChangeEvent(
+            version = clipToolChangeSeq,
+            kind = kind,
+            clipId = clipId,
+            clipIndex = clipIndex,
+            isCancel = isCancel
+        )
+    }
+
     private var trimAnchorItemId: String? = null
     private var trimAnchorStartUs: Long = 0L
     private var trimAnchorEndUs: Long = 0L
@@ -709,10 +737,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipChromaKeys[clip.id] = chromaKey
         RenderStateStore.setClipChromaKey(clip.id, chromaKey)
         updateProject(currentProject, recordUndo = false)
+        emitClipToolChange("CHROMA_KEY", clip.id, clipIndex)
     }
 
     fun discardPendingChromaKeyUndo() {
         pendingChromaKeyUndoSnapshot = null
+        emitClipToolChange("CHROMA_KEY", "", -1, isCancel = true)
     }
 
     fun getClipAnimation(clipId: String): ClipAnimation =
@@ -720,6 +750,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setClipAnimationLive(clipIndex: Int, animation: ClipAnimation) {
         val clip = _uiState.value.project.clips.getOrNull(clipIndex) ?: return
+        val previous = clipAnimations[clip.id] ?: ClipAnimation.DEFAULT
         if (pendingAnimationUndoSnapshot == null) {
             pendingAnimationUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
         }
@@ -729,6 +760,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             clipAnimations.remove(clip.id)
         }
         RenderStateStore.setClipAnimation(clip.id, animation)
+        if (animation != previous) {
+            emitClipToolChange("ANIMATION", clip.id, clipIndex)
+        }
     }
 
     fun commitClipAnimation(clipIndex: Int, animation: ClipAnimation) {
@@ -750,10 +784,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         RenderStateStore.setClipAnimation(clip.id, animation)
         updateProject(currentProject, recordUndo = false)
+        emitClipToolChange("ANIMATION", clip.id, clipIndex)
     }
 
     fun discardPendingAnimationUndo() {
         pendingAnimationUndoSnapshot = null
+        emitClipToolChange("ANIMATION", "", -1, isCancel = true)
     }
 
     fun commitClipBackground(clipIndex: Int, background: ClipBackground) {
@@ -951,6 +987,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val newProject = currentProject.copy(clips = updatedClips)
 
         updateProject(newProject, recordUndo = true)
+        emitClipToolChange("FILTER", clip.id, clipIndex)
     }
 
     fun commitApplyFilterToAll(presetId: Int, intensity: Float) {
@@ -3764,6 +3801,362 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         updateProject(currentProject, recordUndo = false)
+    }
+
+    // --- Universal Apply to All Capture / Apply / Restore Helpers ---
+
+    fun applyCropToAll(sourceClipId: String) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+        val sourceTransform = clipTransforms[sourceClipId] ?: ClipTransform.DEFAULT
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            val current = clipTransforms[c.id] ?: ClipTransform.DEFAULT
+            val updated = current.copy(
+                rotationDeg = sourceTransform.rotationDeg,
+                cropAspectMode = sourceTransform.cropAspectMode,
+                customCropEnabled = sourceTransform.customCropEnabled,
+                cropLeft = sourceTransform.cropLeft,
+                cropTop = sourceTransform.cropTop,
+                cropRight = sourceTransform.cropRight,
+                cropBottom = sourceTransform.cropBottom
+            )
+            clipTransforms[c.id] = updated
+            PreviewRenderer.setClipTransform(c.id, updated)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipOpacities(): Map<String, Float> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipTransforms[c.id]?.opacity ?: ClipTransform.DEFAULT.opacity)
+        }
+    }
+
+    fun restoreOtherClipOpacities(sourceClipId: String, previousOpacities: Map<String, Float>) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val current = clipTransforms[c.id] ?: ClipTransform.DEFAULT
+            val restoredOpacity = (previousOpacities[c.id] ?: ClipTransform.DEFAULT.opacity).coerceIn(0f, 1f)
+            val restored = current.copy(opacity = restoredOpacity)
+            clipTransforms[c.id] = restored
+            PreviewRenderer.setClipTransform(c.id, restored)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipVolumes(): Map<String, Float> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipVolumes[c.id] ?: 1.0f)
+        }
+    }
+
+    fun restoreOtherClipVolumes(sourceClipId: String, previousVolumes: Map<String, Float>) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restoredVol = (previousVolumes[c.id] ?: 1.0f).coerceIn(0.0f, 2.0f)
+            clipVolumes[c.id] = restoredVol
+            ClipAudioContributor.setClipVolume(c.id, restoredVol)
+            if (restoredVol > 0.0001f) {
+                savedPreMuteVolumes[c.id] = restoredVol
+            }
+        }
+
+        val isAllMuted = isAllClipsMuted()
+        ClipAudioContributor.isMainTrackMuted = isAllMuted
+        _uiState.update { it.copy(isMainTrackMuted = isAllMuted) }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureSpeedState(): Pair<Project, Map<String, TimeMap>> {
+        return _uiState.value.project to HashMap(clipTimeMaps)
+    }
+
+    fun restoreOtherClipSpeeds(
+        sourceClipId: String,
+        previousProject: Project,
+        previousTimeMaps: Map<String, TimeMap>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        val prevById = previousProject.clips.associateBy { it.id }
+        pushUndoState(projectSnapshot = currentProject, timeMapsSnapshot = HashMap(clipTimeMaps))
+
+        val restoredClips = currentProject.clips.map { c ->
+            if (c.id == sourceClipId) {
+                c
+            } else {
+                val prevClip = prevById[c.id]
+                if (prevClip != null) c.copy(durationMs = prevClip.durationMs) else c
+            }
+        }
+        for (c in restoredClips) {
+            if (c.id == sourceClipId) continue
+            val prevMap = previousTimeMaps[c.id]
+            if (prevMap != null) {
+                clipTimeMaps[c.id] = prevMap
+            } else {
+                clipTimeMaps.remove(c.id)
+            }
+        }
+        val restoredProject = currentProject.copy(clips = restoredClips)
+        reconcileLayerItemsToProject(restoredProject)
+        updateProject(restoredProject, recordUndo = false)
+    }
+
+    fun captureAllClipColorAdjusts(): Map<String, ClipColorAdjust> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipColorAdjusts[c.id] ?: ClipColorAdjust.DEFAULT).copy()
+        }
+    }
+
+    fun restoreOtherClipColorAdjusts(
+        sourceClipId: String,
+        previousAdjusts: Map<String, ClipColorAdjust>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restored = (previousAdjusts[c.id] ?: ClipColorAdjust.DEFAULT).copy()
+            clipColorAdjusts[c.id] = restored
+            PreviewRenderer.setClipColorAdjust(c.id, restored)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipBackgrounds(): Map<String, ClipBackground> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipBackgrounds[c.id] ?: ClipBackground.DEFAULT).copy()
+        }
+    }
+
+    fun restoreOtherClipBackgrounds(
+        sourceClipId: String,
+        previousBackgrounds: Map<String, ClipBackground>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restored = (previousBackgrounds[c.id] ?: ClipBackground.DEFAULT).copy()
+            clipBackgrounds[c.id] = restored
+            PreviewRenderer.setClipBackground(c.id, restored)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipAnimations(): Map<String, ClipAnimation> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipAnimations[c.id] ?: ClipAnimation.DEFAULT).copy()
+        }
+    }
+
+    fun applyAnimationToAll(animation: ClipAnimation) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        val preEdit = pendingAnimationUndoSnapshot
+        pendingAnimationUndoSnapshot = null
+        if (preEdit != null) {
+            pushCapturedUndoSnapshot(preEdit)
+        } else {
+            pushUndoState(projectSnapshot = currentProject)
+        }
+
+        for (c in currentProject.clips) {
+            if (animation.isActive) {
+                clipAnimations[c.id] = animation
+            } else {
+                clipAnimations.remove(c.id)
+            }
+            RenderStateStore.setClipAnimation(c.id, animation)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun restoreOtherClipAnimations(
+        sourceClipId: String,
+        previousAnimations: Map<String, ClipAnimation>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restored = (previousAnimations[c.id] ?: ClipAnimation.DEFAULT).copy()
+            if (restored.isActive) {
+                clipAnimations[c.id] = restored
+            } else {
+                clipAnimations.remove(c.id)
+            }
+            RenderStateStore.setClipAnimation(c.id, restored)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipChromaKeys(): Map<String, ClipChromaKey> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to (clipChromaKeys[c.id] ?: ClipChromaKey.DEFAULT).copy()
+        }
+    }
+
+    fun applyChromaKeyToAll(chromaKey: ClipChromaKey) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        val preEdit = pendingChromaKeyUndoSnapshot
+        pendingChromaKeyUndoSnapshot = null
+        if (preEdit != null) {
+            pushCapturedUndoSnapshot(preEdit)
+        } else {
+            pushUndoState(projectSnapshot = currentProject)
+        }
+
+        for (c in currentProject.clips) {
+            clipChromaKeys[c.id] = chromaKey
+            RenderStateStore.setClipChromaKey(c.id, chromaKey)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun restoreOtherClipChromaKeys(
+        sourceClipId: String,
+        previousChromaKeys: Map<String, ClipChromaKey>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        for (c in currentProject.clips) {
+            if (c.id == sourceClipId) continue
+            val restored = (previousChromaKeys[c.id] ?: ClipChromaKey.DEFAULT).copy()
+            clipChromaKeys[c.id] = restored
+            RenderStateStore.setClipChromaKey(c.id, restored)
+        }
+
+        updateProject(currentProject, recordUndo = false)
+    }
+
+    fun captureAllClipFilters(): Map<String, com.flowcut.app.engine.ClipFilterState> {
+        val currentProject = _uiState.value.project
+        return currentProject.clips.associate { c ->
+            c.id to c.renderParams.filter.copy()
+        }
+    }
+
+    fun restoreOtherClipFilters(
+        sourceClipId: String,
+        previousFilters: Map<String, com.flowcut.app.engine.ClipFilterState>
+    ) {
+        val currentProject = _uiState.value.project
+        if (currentProject.clips.isEmpty()) return
+
+        PreviewRenderer.clearLiveFilterOverride()
+        val updatedClips = currentProject.clips.map { c ->
+            if (c.id == sourceClipId) {
+                c
+            } else {
+                val prev = previousFilters[c.id] ?: com.flowcut.app.engine.ClipFilterState.DEFAULT
+                c.copy(
+                    renderParams = c.renderParams.copy(
+                        filter = c.renderParams.filter.copy(
+                            filterPresetId = prev.filterPresetId,
+                            filterIntensity = prev.filterIntensity
+                        )
+                    )
+                )
+            }
+        }
+        val newProject = currentProject.copy(clips = updatedClips)
+        updateProject(newProject, recordUndo = true)
+    }
+
+    fun captureAllTransitions(): Pair<List<Transition>, Map<Int, Int>> {
+        val currentProject = _uiState.value.project
+        return currentProject.transitions.map { it.copy() } to HashMap(junctionTransitionModes)
+    }
+
+    fun restoreOtherTransitions(
+        sourceJunctionIndex: Int,
+        previousTransitions: List<Transition>,
+        previousModes: Map<Int, Int>
+    ) {
+        val currentProject = _uiState.value.project
+        val targetSize = maxOf(0, currentProject.clips.size - 1)
+        if (targetSize <= 0) return
+
+        pushUndoState(projectSnapshot = currentProject)
+
+        val currentTransitions = currentProject.transitions
+        val restoredTransitions = MutableList(targetSize) { j ->
+            if (j == sourceJunctionIndex) {
+                currentTransitions.getOrNull(j) ?: Transition()
+            } else {
+                previousTransitions.getOrNull(j) ?: Transition()
+            }
+        }
+
+        for (j in 0 until targetSize) {
+            if (j == sourceJunctionIndex) continue
+            val prevMode = previousModes[j] ?: 0
+            if (prevMode > 0) {
+                junctionTransitionModes[j] = prevMode
+                PreviewRenderer.setJunctionTransitionType(j, prevMode)
+            } else {
+                junctionTransitionModes.remove(j)
+                PreviewRenderer.setJunctionTransitionType(j, 0)
+            }
+        }
+
+        val restoredProject = currentProject.copy(transitions = restoredTransitions)
+        reconcileLayerItemsToProject(restoredProject)
+        updateProject(restoredProject, recordUndo = false)
+    }
+
+    fun resyncActiveRenderAndAudioState() {
+        val currentProject = _uiState.value.project
+        syncAllRenderAndAudioState(
+            project = currentProject,
+            aspectRatioMode = _uiState.value.aspectRatioMode,
+            mainTrackMuted = isAllClipsMuted()
+        )
     }
 
     fun commitClipScale(clipIndex: Int, scale: Float, panX: Float, panY: Float) {

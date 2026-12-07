@@ -662,6 +662,72 @@ object ThumbnailCapabilityPolicy {
         @Suppress("UNUSED_PARAMETER") speedDen: Int = 100,
         @Suppress("UNUSED_PARAMETER") isStill: Boolean = false
     ): Long = 0L
+
+    /**
+     * Returns the constant, zoom-independent visual tile width (in px) for Main Clip Layer
+     * filmstrip thumbnails. Matching track height produces uniform, clear 1:1 square tiles
+     * that never shrink or distort regardless of how far the timeline is zoomed out.
+     */
+    fun computeFixedTileWidthPx(trackHeightPx: Float): Float = trackHeightPx.coerceAtLeast(1f)
+
+    /**
+     * Computes the first visible fixed-width tile slot index for a clip spanning [clipLeftX]
+     * inside a viewport starting at [viewportLeftX]. Zero allocations (Rule R10).
+     */
+    fun computeVisibleSlotStart(
+        clipLeftX: Float,
+        viewportLeftX: Float,
+        tileWidthPx: Float
+    ): Int {
+        if (tileWidthPx <= 0f || clipLeftX >= viewportLeftX) return 0
+        return kotlin.math.floor(((viewportLeftX - clipLeftX) / tileWidthPx).toDouble())
+            .toInt()
+            .coerceAtLeast(0)
+    }
+
+    /**
+     * Computes the last visible fixed-width tile slot index (inclusive) for a clip spanning
+     * [clipLeftX]..[clipRightX] inside a viewport ending at [viewportRightX].
+     * Returns `-1` if the clip has no visible width in the viewport.
+     */
+    fun computeVisibleSlotEnd(
+        clipLeftX: Float,
+        clipRightX: Float,
+        viewportRightX: Float,
+        tileWidthPx: Float
+    ): Int {
+        if (tileWidthPx <= 0f) return -1
+        val visibleRight = minOf(clipRightX, viewportRightX)
+        if (visibleRight <= clipLeftX) return -1
+        return (kotlin.math.ceil(((visibleRight - clipLeftX) / tileWidthPx).toDouble()).toInt() - 1)
+            .coerceAtLeast(0)
+    }
+
+    /**
+     * Maps a fixed-width visual tile slot ([slotIndex]) to its canonical 10-second segment index.
+     *
+     * - When zoomed out (`tileWidthPx / pxPerUs > 10s`): automatically skips intermediate
+     *   segments so only evenly spaced, legible thumbnails are displayed without shrinking or crowding.
+     * - When zoomed in (`tileWidthPx / pxPerUs < 10s`): tiles repeat the segment's cached frame
+     *   at constant visual size with zero extra decodes.
+     */
+    fun computeSlotSegmentIndex(
+        slotIndex: Int,
+        tileWidthPx: Float,
+        pxPerUs: Double,
+        segmentCount: Int,
+        isStill: Boolean,
+        speedNum: Int
+    ): Int {
+        if (segmentCount <= 1 || isStill || speedNum <= 0 || pxPerUs <= 0.0 || tileWidthPx <= 0f) {
+            return 0
+        }
+        val safeSlot = slotIndex.coerceAtLeast(0)
+        val slotOffsetUs = ((safeSlot.toDouble() * tileWidthPx.toDouble()) / pxPerUs)
+            .toLong()
+            .coerceAtLeast(0L)
+        return (slotOffsetUs / SEGMENT_DURATION_US).toInt().coerceIn(0, segmentCount - 1)
+    }
 }
 
 /**
