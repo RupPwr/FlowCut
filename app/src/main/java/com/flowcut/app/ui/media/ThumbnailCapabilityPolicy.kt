@@ -4,6 +4,7 @@ import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.GpuTier
 import com.flowcut.app.engine.perf.Level
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Five-level hardware capability classification tailored for Android 11+ (API 30–36)
@@ -19,7 +20,7 @@ enum class ThumbnailTier {
 
 /**
  * Unified adaptive execution profile controlling all thumbnail producers across FlowCut
- * (Timeline filmstrip, PIP track, Pre-Edit trim scrubber, and Gallery grid).
+ * (Timeline 10-second filmstrip, PIP track, Pre-Edit trim scrubber, and Gallery grid).
  *
  * Strictly pure Kotlin (zero `android.*` dependencies) for deterministic JVM verification.
  */
@@ -56,59 +57,86 @@ data class ThumbnailProfile(
     val gpuTier: GpuTier = GpuTier.MID,
     val notifyThrottleMs: Long = 32L,
     val interTileYieldMs: Long = 2L,
-    val maxGpuTextureBytes: Long = 8L * 1024L * 1024L
+    val maxGpuTextureBytes: Long = 1L * 1024L * 1024L,
+    /** Number of off-screen 10-second segments processed per background batch before yielding. */
+    val backgroundBatchSize: Int = 8,
+    /** Cooperative yield (ms) between tiles when decoding at low priority during playback. */
+    val playbackDecodeYieldMs: Long = 48L,
+    /** Lossy WebP compression quality (0..100) targeting ~4-5 MB total disk cache for 90 tiles. */
+    val webpQuality: Int = jpegQuality
 ) {
     companion object {
+        /** Canonical 10-second segment cadence: 1 min = 6, 7m30s = 45, 15 min = 90 thumbnails. */
+        val SEGMENT_DURATION_US: Long = TimeUnit.SECONDS.toMicros(10L)
+
+        /** Target disk cache cap (~4.5-5 MB for 90 thumbnails in lossy WebP format). */
+        const val TARGET_DISK_CACHE_BYTES_LOW: Long = 4L * 1024L * 1024L
+        const val TARGET_DISK_CACHE_BYTES_MID: Long = 4_718_592L // 4.5 MB
+        const val TARGET_DISK_CACHE_BYTES_HIGH: Long = 5L * 1024L * 1024L // 5.0 MB
+
         val DEFAULT_MID: ThumbnailProfile = ThumbnailProfile(
             tier = ThumbnailTier.MID,
             governorLevel = Level.FULL,
             tileWidthPx = 128,
-            tileHeightPx = 96,
+            tileHeightPx = 72,
             maxDecodeWorkers = 2,
             maxRetrieverSlots = 2,
-            maxMemEntries = 224,
-            maxMemBytes = 8L * 1024L * 1024L,
-            maxDiskBytes = 100L * 1024L * 1024L,
-            jpegQuality = 76,
-            accurateDecodeBudgetMs = 150L,
-            accurateSlowStreakThreshold = 3,
-            accurateCooldownMs = 20_000L,
+            maxMemEntries = 32,
+            maxMemBytes = 1024L * 1024L, // 1 MB bounded LRU (never holds all 90 tiles in RAM)
+            maxDiskBytes = TARGET_DISK_CACHE_BYTES_MID,
+            jpegQuality = 75,
+            accurateDecodeBudgetMs = 220L,
+            accurateSlowStreakThreshold = 4,
+            accurateCooldownMs = 15_000L,
             allowAccurateRefinement = true,
             allowLiveSingleLaneWhileScrub = true,
-            allowLiveSingleLaneWhilePlaying = false,
-            slowScrubMaxPxPerSec = 900f,
+            allowLiveSingleLaneWhilePlaying = true,
+            slowScrubMaxPxPerSec = 850f,
             idleRetrieverReleaseMs = 2_400L,
-            maxAnchorsPerClip = 20,
-            maxTotalAnchors = 80,
-            maxBatchRequests = 64,
+            maxAnchorsPerClip = 90,
+            maxTotalAnchors = 96,
+            maxBatchRequests = 96,
             galleryDecodeParallelism = 3,
             galleryThumbSizePx = 224,
-            pipThumbMaxEntries = 192,
+            pipThumbMaxEntries = 128,
             pipDecodeParallelism = 2,
             pipThumbSizePx = 96,
             preEditFilmstripCount = 8,
             preEditThumbWidthPx = 128,
-            preEditThumbHeightPx = 96,
+            preEditThumbHeightPx = 72,
             gpuTier = GpuTier.MID,
             notifyThrottleMs = 36L,
-            interTileYieldMs = 2L,
-            maxGpuTextureBytes = 8L * 1024L * 1024L
+            interTileYieldMs = 4L,
+            maxGpuTextureBytes = 1024L * 1024L,
+            backgroundBatchSize = 8,
+            playbackDecodeYieldMs = 56L,
+            webpQuality = 75
         )
     }
 }
 
 /**
- * Pure-Kotlin hardware & runtime capability resolver for the entire Thumbnail Generation System.
+ * Pure-Kotlin hardware & runtime capability resolver and canonical 10-second segment planner
+ * for the FlowCut Timeline Thumbnail System.
  *
  * Guarantees:
+ * - Strict 10-second segment frequency: 1 min = 6, 7m30s = 45, 15 min = 90 unique thumbnails,
+ *   including any final partial segment.
+ * - Low-resolution yet crisp aspect-preserving dimensions (`96x54` .. `160x90`) compressed as
+ *   Android 11+ `WEBP_LOSSY` with a tight 4–5 MB disk cache budget and a strictly bounded LRU
+ *   RAM cache (`18..48` entries, `<= 2 MB`) so all 90 thumbnails are never resident in RAM at once.
  * - Always reserves at least 2 hardware AVC decoder slots for PreviewRenderer / ExportEngine
- *   so background thumbnail extraction never causes MediaCodec exhaustion (`ERROR_INSUFFICIENT_RESOURCE`).
- * - Scales tile dimensions, worker concurrency, RAM/GPU/disk budgets, UI draw batching, CPU yield
- *   pacing, and accurate-seek budgets smoothly from 2 GB low-RAM Android 11 phones up to 12+ GB
- *   Android 15/16 flagships.
- * - Reacts instantaneously to QualityGovernor thermal / memory / dropped-frame pressure.
+ *   so background thumbnail extraction never causes MediaCodec exhaustion.
+ * - Adapts batch size, worker parallelism, memory usage, and playback throttling smoothly across
+ *   Android 11+ low-end, mid-range, and high-end/flagship devices.
  */
 object ThumbnailCapabilityPolicy {
+
+    /** Canonical 10-second segment interval in microseconds (Rule R5). */
+    val SEGMENT_DURATION_US: Long = ThumbnailProfile.SEGMENT_DURATION_US
+
+    /** Safety margin before clip EOF (~1 frame at 30fps) so decoders never return null at exact end. */
+    private const val EOF_SAFETY_MARGIN_US: Long = 33_333L
 
     /**
      * Classifies a device into one of 5 thumbnail performance tiers using RAM, CPU cores,
@@ -161,194 +189,211 @@ object ThumbnailCapabilityPolicy {
             ThumbnailTier.ULTRA_LOW -> ThumbnailProfile(
                 tier = tier,
                 tileWidthPx = 96,
-                tileHeightPx = 72,
+                tileHeightPx = 54,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = 96,
-                maxMemBytes = 3L * 1024L * 1024L,
-                maxDiskBytes = 40L * 1024L * 1024L,
+                maxMemEntries = 18,
+                maxMemBytes = 512L * 1024L,
+                maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_LOW,
                 jpegQuality = 68,
-                accurateDecodeBudgetMs = 115L,
-                accurateSlowStreakThreshold = 2,
-                accurateCooldownMs = 30_000L,
+                accurateDecodeBudgetMs = 180L,
+                accurateSlowStreakThreshold = 3,
+                accurateCooldownMs = 25_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false,
                 slowScrubMaxPxPerSec = 0f,
                 idleRetrieverReleaseMs = 1_000L,
-                maxAnchorsPerClip = 10,
-                maxTotalAnchors = 36,
-                maxBatchRequests = 32,
+                maxAnchorsPerClip = 90,
+                maxTotalAnchors = 96,
+                maxBatchRequests = 48,
                 galleryDecodeParallelism = 2,
                 galleryThumbSizePx = 180,
-                pipThumbMaxEntries = 96,
+                pipThumbMaxEntries = 64,
                 pipDecodeParallelism = 1,
                 pipThumbSizePx = 80,
                 preEditFilmstripCount = 6,
                 preEditThumbWidthPx = 96,
-                preEditThumbHeightPx = 72,
+                preEditThumbHeightPx = 54,
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 72L,
-                interTileYieldMs = 14L,
-                maxGpuTextureBytes = 3L * 1024L * 1024L
+                interTileYieldMs = 16L,
+                maxGpuTextureBytes = 512L * 1024L,
+                backgroundBatchSize = 4,
+                playbackDecodeYieldMs = 120L,
+                webpQuality = 68
             )
 
             ThumbnailTier.LOW -> ThumbnailProfile(
                 tier = tier,
                 tileWidthPx = 112,
-                tileHeightPx = 84,
+                tileHeightPx = 63,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = 144,
-                maxMemBytes = 5L * 1024L * 1024L,
-                maxDiskBytes = 64L * 1024L * 1024L,
+                maxMemEntries = 24,
+                maxMemBytes = 768L * 1024L,
+                maxDiskBytes = 4_404_019L, // ~4.2 MB
                 jpegQuality = 72,
-                accurateDecodeBudgetMs = 135L,
-                accurateSlowStreakThreshold = 2,
-                accurateCooldownMs = 25_000L,
+                accurateDecodeBudgetMs = 200L,
+                accurateSlowStreakThreshold = 3,
+                accurateCooldownMs = 20_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false,
                 slowScrubMaxPxPerSec = 450f,
                 idleRetrieverReleaseMs = 1_400L,
-                maxAnchorsPerClip = 14,
-                maxTotalAnchors = 56,
-                maxBatchRequests = 44,
+                maxAnchorsPerClip = 90,
+                maxTotalAnchors = 96,
+                maxBatchRequests = 64,
                 galleryDecodeParallelism = 2,
                 galleryThumbSizePx = 200,
-                pipThumbMaxEntries = 128,
+                pipThumbMaxEntries = 96,
                 pipDecodeParallelism = 1,
                 pipThumbSizePx = 88,
                 preEditFilmstripCount = 8,
                 preEditThumbWidthPx = 112,
-                preEditThumbHeightPx = 84,
+                preEditThumbHeightPx = 63,
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 48L,
-                interTileYieldMs = 6L,
-                maxGpuTextureBytes = 5L * 1024L * 1024L
+                interTileYieldMs = 8L,
+                maxGpuTextureBytes = 768L * 1024L,
+                backgroundBatchSize = 6,
+                playbackDecodeYieldMs = 96L,
+                webpQuality = 72
             )
 
             ThumbnailTier.MID -> ThumbnailProfile(
                 tier = tier,
                 tileWidthPx = 128,
-                tileHeightPx = 96,
+                tileHeightPx = 72,
                 maxDecodeWorkers = minOf(2, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(2, safeCodecHeadroom),
-                maxMemEntries = 224,
-                maxMemBytes = 8L * 1024L * 1024L,
-                maxDiskBytes = 100L * 1024L * 1024L,
-                jpegQuality = 76,
-                accurateDecodeBudgetMs = 165L,
-                accurateSlowStreakThreshold = 3,
-                accurateCooldownMs = 20_000L,
+                maxMemEntries = 32,
+                maxMemBytes = 1024L * 1024L, // 1.0 MB
+                maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_MID, // 4.5 MB
+                jpegQuality = 75,
+                accurateDecodeBudgetMs = 240L,
+                accurateSlowStreakThreshold = 4,
+                accurateCooldownMs = 18_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = safeCodecHeadroom >= 2,
-                allowLiveSingleLaneWhilePlaying = false,
+                allowLiveSingleLaneWhilePlaying = safeCodecHeadroom >= 2,
                 slowScrubMaxPxPerSec = 850f,
                 idleRetrieverReleaseMs = 2_400L,
-                maxAnchorsPerClip = 20,
-                maxTotalAnchors = 80,
-                maxBatchRequests = 64,
+                maxAnchorsPerClip = 90,
+                maxTotalAnchors = 96,
+                maxBatchRequests = 96,
                 galleryDecodeParallelism = 3,
                 galleryThumbSizePx = 224,
-                pipThumbMaxEntries = 192,
+                pipThumbMaxEntries = 128,
                 pipDecodeParallelism = 2,
                 pipThumbSizePx = 96,
                 preEditFilmstripCount = 8,
                 preEditThumbWidthPx = 128,
-                preEditThumbHeightPx = 96,
+                preEditThumbHeightPx = 72,
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 36L,
-                interTileYieldMs = 2L,
-                maxGpuTextureBytes = 8L * 1024L * 1024L
+                interTileYieldMs = 4L,
+                maxGpuTextureBytes = 1024L * 1024L,
+                backgroundBatchSize = 8,
+                playbackDecodeYieldMs = 64L,
+                webpQuality = 75
             )
 
             ThumbnailTier.HIGH -> ThumbnailProfile(
                 tier = tier,
-                tileWidthPx = 160,
-                tileHeightPx = 120,
+                tileWidthPx = 144,
+                tileHeightPx = 81,
                 maxDecodeWorkers = minOf(2, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(2, safeCodecHeadroom),
-                maxMemEntries = 320,
-                maxMemBytes = 14L * 1024L * 1024L,
-                maxDiskBytes = 130L * 1024L * 1024L,
-                jpegQuality = 80,
-                accurateDecodeBudgetMs = 210L,
-                accurateSlowStreakThreshold = 3,
-                accurateCooldownMs = 15_000L,
+                maxMemEntries = 40,
+                maxMemBytes = 1536L * 1024L, // 1.5 MB
+                maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_HIGH, // 5.0 MB
+                jpegQuality = 78,
+                accurateDecodeBudgetMs = 280L,
+                accurateSlowStreakThreshold = 4,
+                accurateCooldownMs = 14_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = true,
-                allowLiveSingleLaneWhilePlaying = false,
+                allowLiveSingleLaneWhilePlaying = safeCodecHeadroom >= 2,
                 slowScrubMaxPxPerSec = 1_150f,
-                idleRetrieverReleaseMs = 3_500L,
-                maxAnchorsPerClip = 24,
-                maxTotalAnchors = 108,
-                maxBatchRequests = 72,
+                idleRetrieverReleaseMs = 3_200L,
+                maxAnchorsPerClip = 90,
+                maxTotalAnchors = 112,
+                maxBatchRequests = 112,
                 galleryDecodeParallelism = 4,
                 galleryThumbSizePx = 256,
-                pipThumbMaxEntries = 256,
+                pipThumbMaxEntries = 160,
                 pipDecodeParallelism = 2,
                 pipThumbSizePx = 112,
                 preEditFilmstripCount = 10,
-                preEditThumbWidthPx = 152,
-                preEditThumbHeightPx = 114,
+                preEditThumbWidthPx = 144,
+                preEditThumbHeightPx = 81,
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 28L,
-                interTileYieldMs = 0L,
-                maxGpuTextureBytes = 14L * 1024L * 1024L
+                interTileYieldMs = 2L,
+                maxGpuTextureBytes = 1536L * 1024L,
+                backgroundBatchSize = 12,
+                playbackDecodeYieldMs = 48L,
+                webpQuality = 78
             )
 
             ThumbnailTier.FLAGSHIP -> ThumbnailProfile(
                 tier = tier,
-                tileWidthPx = 176,
-                tileHeightPx = 132,
+                tileWidthPx = 160,
+                tileHeightPx = 90,
                 maxDecodeWorkers = minOf(3, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(3, safeCodecHeadroom),
-                maxMemEntries = 440,
-                maxMemBytes = 20L * 1024L * 1024L,
-                maxDiskBytes = 160L * 1024L * 1024L,
-                jpegQuality = 82,
-                accurateDecodeBudgetMs = 260L,
-                accurateSlowStreakThreshold = 4,
-                accurateCooldownMs = 12_000L,
+                maxMemEntries = 48,
+                maxMemBytes = 2048L * 1024L, // 2.0 MB
+                maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_HIGH, // 5.0 MB
+                jpegQuality = 80,
+                accurateDecodeBudgetMs = 320L,
+                accurateSlowStreakThreshold = 5,
+                accurateCooldownMs = 10_000L,
                 allowAccurateRefinement = true,
                 allowLiveSingleLaneWhileScrub = true,
-                allowLiveSingleLaneWhilePlaying = false,
+                allowLiveSingleLaneWhilePlaying = safeCodecHeadroom >= 3,
                 slowScrubMaxPxPerSec = 1_450f,
                 idleRetrieverReleaseMs = 4_000L,
-                maxAnchorsPerClip = 28,
+                maxAnchorsPerClip = 90,
                 maxTotalAnchors = 128,
-                maxBatchRequests = 84,
+                maxBatchRequests = 128,
                 galleryDecodeParallelism = 4,
                 galleryThumbSizePx = 280,
-                pipThumbMaxEntries = 320,
+                pipThumbMaxEntries = 192,
                 pipDecodeParallelism = 2,
                 pipThumbSizePx = 128,
                 preEditFilmstripCount = 10,
-                preEditThumbWidthPx = 168,
-                preEditThumbHeightPx = 126,
+                preEditThumbWidthPx = 160,
+                preEditThumbHeightPx = 90,
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 24L,
                 interTileYieldMs = 0L,
-                maxGpuTextureBytes = 20L * 1024L * 1024L
+                maxGpuTextureBytes = 2048L * 1024L,
+                backgroundBatchSize = 16,
+                playbackDecodeYieldMs = 36L,
+                webpQuality = 80
             )
         }
 
         // Adapt RAM/GPU budgets to Dalvik heap class & weak-GPU texture upload limits
-        val heapSafeBytes = (device.memoryClassMb.toLong().coerceAtLeast(64L) * 1024L * 1024L) / 10L
+        val heapSafeBytes = (device.memoryClassMb.toLong().coerceAtLeast(64L) * 1024L * 1024L) / 64L
         var adapted = base.copy(
-            maxMemBytes = minOf(base.maxMemBytes, heapSafeBytes).coerceAtLeast(2L * 1024L * 1024L),
-            maxGpuTextureBytes = minOf(base.maxGpuTextureBytes, heapSafeBytes).coerceAtLeast(2L * 1024L * 1024L)
+            maxMemBytes = minOf(base.maxMemBytes, heapSafeBytes).coerceAtLeast(384L * 1024L),
+            maxGpuTextureBytes = minOf(base.maxGpuTextureBytes, heapSafeBytes).coerceAtLeast(384L * 1024L)
         )
         if (device.gpuTier == GpuTier.LOW && tier != ThumbnailTier.ULTRA_LOW) {
             // Weak GPU paired with mid/high RAM: batch UI invalidations and cap HWUI texture footprint
             adapted = adapted.copy(
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 56L),
-                interTileYieldMs = maxOf(adapted.interTileYieldMs, 6L),
-                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 5L * 1024L * 1024L),
-                maxMemBytes = minOf(adapted.maxMemBytes, 6L * 1024L * 1024L),
-                maxMemEntries = minOf(adapted.maxMemEntries, 160),
-                allowLiveSingleLaneWhileScrub = false
+                interTileYieldMs = maxOf(adapted.interTileYieldMs, 8L),
+                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 768L * 1024L),
+                maxMemBytes = minOf(adapted.maxMemBytes, 768L * 1024L),
+                maxMemEntries = minOf(adapted.maxMemEntries, 24),
+                backgroundBatchSize = minOf(adapted.backgroundBatchSize, 6),
+                allowLiveSingleLaneWhileScrub = false,
+                allowLiveSingleLaneWhilePlaying = false
             )
         } else if (device.gpuTier == GpuTier.MID && (tier == ThumbnailTier.HIGH || tier == ThumbnailTier.FLAGSHIP)) {
             adapted = adapted.copy(
@@ -368,11 +413,12 @@ object ThumbnailCapabilityPolicy {
                 governorLevel = Level.REDUCED,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = (adapted.maxMemEntries * 65 / 100).coerceAtLeast(64),
-                maxMemBytes = (adapted.maxMemBytes * 65L / 100L).coerceAtLeast(2L * 1024L * 1024L),
-                maxGpuTextureBytes = (adapted.maxGpuTextureBytes * 65L / 100L).coerceAtLeast(2L * 1024L * 1024L),
+                maxMemEntries = (adapted.maxMemEntries * 65 / 100).coerceAtLeast(14),
+                maxMemBytes = (adapted.maxMemBytes * 65L / 100L).coerceAtLeast(384L * 1024L),
+                maxGpuTextureBytes = (adapted.maxGpuTextureBytes * 65L / 100L).coerceAtLeast(384L * 1024L),
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 48L),
-                interTileYieldMs = maxOf(adapted.interTileYieldMs, 8L),
+                interTileYieldMs = maxOf(adapted.interTileYieldMs, 10L),
+                backgroundBatchSize = minOf(adapted.backgroundBatchSize, 4),
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false,
                 idleRetrieverReleaseMs = minOf(adapted.idleRetrieverReleaseMs, 1_200L),
@@ -383,16 +429,17 @@ object ThumbnailCapabilityPolicy {
                 governorLevel = Level.MINIMAL,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = minOf(adapted.maxMemEntries, 48),
-                maxMemBytes = minOf(adapted.maxMemBytes, 2L * 1024L * 1024L),
-                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 2L * 1024L * 1024L),
+                maxMemEntries = minOf(adapted.maxMemEntries, 12),
+                maxMemBytes = minOf(adapted.maxMemBytes, 384L * 1024L),
+                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 384L * 1024L),
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 80L),
-                interTileYieldMs = maxOf(adapted.interTileYieldMs, 16L),
+                interTileYieldMs = maxOf(adapted.interTileYieldMs, 18L),
+                backgroundBatchSize = 2,
                 allowAccurateRefinement = false,
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false,
                 idleRetrieverReleaseMs = 500L,
-                maxAnchorsPerClip = minOf(adapted.maxAnchorsPerClip, 8),
+                maxAnchorsPerClip = minOf(adapted.maxAnchorsPerClip, 16),
                 maxTotalAnchors = minOf(adapted.maxTotalAnchors, 24),
                 galleryDecodeParallelism = 1,
                 pipDecodeParallelism = 1
@@ -401,9 +448,14 @@ object ThumbnailCapabilityPolicy {
     }
 
     /**
-     * Velocity- and hardware-aware throttle decision so Timeline scrubbing, flinging, and Preview
-     * playback maintain locked 60 FPS while capable devices still stream live thumbnails during
-     * gentle scrolling.
+     * Velocity-, playback-, and hardware-aware throttle decision so Timeline scrubbing, flinging,
+     * and Preview playback maintain smooth frame rates:
+     * - Flinging / explicit deferral -> `DISK_ONLY` (fast <1ms WebP reads only, zero HW decode).
+     * - Live playback -> `LOW_PRIORITY` on Mid/High/Flagship when `Level.FULL` (single lowest-priority
+     *   worker with cooperative yield for visible/playhead-near misses only), or `DISK_ONLY` on
+     *   Low-End / throttled devices.
+     * - Gentle scrubbing -> `SINGLE_LANE` on Mid/High/Flagship when `Level.FULL`, else `DISK_ONLY`.
+     * - Settled idle -> `FULL` adaptive workers.
      */
     fun resolveThrottleMode(
         isFlinging: Boolean,
@@ -411,8 +463,12 @@ object ThumbnailCapabilityPolicy {
         isPlaying: Boolean,
         scrollSpeedPxPerSec: Float,
         backgroundWorkDeferred: Boolean,
-        profile: ThumbnailProfile
+        profile: ThumbnailProfile,
+        isExplicitlyPaused: Boolean = false
     ): ThumbnailService.ThrottleMode {
+        if (isExplicitlyPaused) {
+            return ThumbnailService.ThrottleMode.DISK_ONLY
+        }
         if (isFlinging) {
             return ThumbnailService.ThrottleMode.DISK_ONLY
         }
@@ -427,9 +483,11 @@ object ThumbnailCapabilityPolicy {
             }
         }
         if (isPlaying) {
-            // Never contend with PreviewRenderer + AudioEngine hardware codecs during live playback;
-            // RAM + disk cache tiles still stream live with <1ms reads.
-            return ThumbnailService.ThrottleMode.DISK_ONLY
+            return if (profile.allowLiveSingleLaneWhilePlaying && profile.governorLevel == Level.FULL) {
+                ThumbnailService.ThrottleMode.LOW_PRIORITY
+            } else {
+                ThumbnailService.ThrottleMode.DISK_ONLY
+            }
         }
         if (backgroundWorkDeferred) {
             return ThumbnailService.ThrottleMode.DISK_ONLY
@@ -438,43 +496,58 @@ object ThumbnailCapabilityPolicy {
     }
 
     /**
-     * Canonical timeline filmstrip cell interval shared by BOTH the thumbnail scheduler and
-     * TimelineCanvas onDraw so every visible cell maps 1:1 to a scheduled tile request.
+     * Canonical timeline filmstrip segment duration: strictly 10 seconds across all zoom levels.
+     * Ensures 1 min = 6, 7m30s = 45, and 15 min = 90 unique thumbnails without zoom-driven
+     * duplicate regeneration.
      */
-    fun computeTimelineCellStepUs(pxPerSec: Double, dpPerSec: Double): Long {
-        val baseStepUs = when {
-            pxPerSec >= 120.0 -> 500_000L
-            pxPerSec >= 40.0 -> 1_000_000L
-            pxPerSec >= 15.0 -> 2_000_000L
-            else -> 5_000_000L
-        }
-        return if (dpPerSec < 30.0) maxOf(baseStepUs, 1_000_000L) else baseStepUs
+    fun computeTimelineCellStepUs(
+        @Suppress("UNUSED_PARAMETER") pxPerSec: Double = 0.0,
+        @Suppress("UNUSED_PARAMETER") dpPerSec: Double = 0.0
+    ): Long = SEGMENT_DURATION_US
+
+    /**
+     * Computes exact number of unique thumbnails required for a clip of [durationUs] at 10-second
+     * cadence, ALWAYS including the final partial segment:
+     * - 60s (1 min) -> 6
+     * - 450s (7m 30s) -> 45
+     * - 900s (15 min) -> 90
+     * - 65s -> 7 (6 full + 1 partial 5s segment)
+     * - Static image or freeze frame -> 1
+     */
+    fun computeSegmentCount(
+        durationUs: Long,
+        isStill: Boolean = false,
+        speedNum: Int = 100
+    ): Int {
+        if (durationUs <= 0L) return 0
+        if (isStill || speedNum <= 0) return 1
+        return ((durationUs + SEGMENT_DURATION_US - 1L) / SEGMENT_DURATION_US)
+            .toInt()
+            .coerceAtLeast(1)
     }
 
     /**
-     * Computes a responsive scroll bucket for thumbnail scheduling so zoomed-out timelines
-     * (e.g. 5s cell step) still trigger requests promptly as new clips enter the viewport edges.
+     * Computes a responsive playhead scroll bucket so viewport prioritization updates smoothly
+     * as the user scrolls across 10-second segments.
      */
     fun computePlayheadScrollBucket(playheadUs: Long, cellStepUs: Long): Long {
-        val triggerGranularityUs = minOf(cellStepUs.coerceAtLeast(250_000L), 1_000_000L)
+        val triggerGranularityUs = minOf(cellStepUs.coerceAtLeast(1_000_000L), 2_000_000L)
         return playheadUs.coerceAtLeast(0L) / triggerGranularityUs
     }
 
     /**
-     * Computes the exact, trim-clamped, speed-aware source timestamp for a single timeline cell.
+     * Computes the exact, trim-clamped, speed-aware source timestamp representing 10-second
+     * segment [segmentIndex] inside a clip.
      *
      * Guarantees:
-     * - Cell 0 (`localTimelineUs == 0L`) ALWAYS samples the exact trim start (`clipInUs`), never
-     *   flooring backwards into trimmed-out footage.
-     * - Slow-motion clips (e.g. 0.25x / 0.5x) adapt to a finer 50ms/250ms quantization grid so
-     *   adjacent timeline cells decode distinct frames instead of colliding into duplicates.
-     * - Still images (`isStill = true`) always collapse to `0L` (single shared decode).
-     * - Freeze-frame video clips (`speedNum == 0`) always sample `clipInUs`.
-     * - Every output is strictly clamped inside `[clipInUs, safeOutUs]`.
+     * - Segment 0 (`segmentIndex == 0`) ALWAYS samples exact `clipInUs`.
+     * - Every subsequent segment `k` maps `k * 10s` through `TimeMap` speed ratio
+     *   `clipInUs + (localTimelineUs * speedNum) / speedDen`, clamped strictly to `[clipInUs, safeOutUs]`.
+     * - Zero coarse grid quantization that could cause duplicate timestamps on trimmed or slow-mo clips.
+     * - Still images collapse to `0L`; freeze-frame clips hold `clipInUs`.
      */
-    fun computeTileSampleUs(
-        localTimelineUs: Long,
-        cellStepUs: Long,
+    fun computeSegmentSampleUs(
+        segmentIndex: Int,
         clipInUs: Long,
         clipOutUs: Long,
         speedNum: Int = 100,
@@ -483,7 +556,80 @@ object ThumbnailCapabilityPolicy {
     ): Long {
         if (isStill) return 0L
         val inUs = clipInUs.coerceAtLeast(0L)
-        val safeOutUs = (clipOutUs - 33_333L).coerceAtLeast(inUs)
+        val safeOutUs = (clipOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(inUs)
+        if (speedNum <= 0 || speedDen <= 0 || segmentIndex <= 0) {
+            return inUs.coerceAtMost(safeOutUs)
+        }
+        val localTimelineUs = segmentIndex.toLong() * SEGMENT_DURATION_US
+        val rawSourceUs = inUs + (localTimelineUs * speedNum.toLong()) / speedDen.toLong()
+        return rawSourceUs.coerceIn(inUs, safeOutUs)
+    }
+
+    /**
+     * Plans all unique representative timestamps for a clip at exact 10-second intervals,
+     * including the final partial segment.
+     *
+     * Every returned timestamp is strictly inside `[clipInUs, safeOutUs]` and strictly unique
+     * (never emits duplicate timestamps even for ultra-short trailing partial segments).
+     */
+    fun planClipSegmentTimestampsUs(
+        clipDurationUs: Long,
+        clipInUs: Long,
+        clipOutUs: Long,
+        speedNum: Int = 100,
+        speedDen: Int = 100,
+        isStill: Boolean = false
+    ): LongArray {
+        val count = computeSegmentCount(
+            durationUs = clipDurationUs,
+            isStill = isStill,
+            speedNum = speedNum
+        )
+        if (count <= 0) return LongArray(0)
+        if (count == 1) {
+            return longArrayOf(
+                computeSegmentSampleUs(
+                    segmentIndex = 0,
+                    clipInUs = clipInUs,
+                    clipOutUs = clipOutUs,
+                    speedNum = speedNum,
+                    speedDen = speedDen,
+                    isStill = isStill
+                )
+            )
+        }
+        val out = LongArray(count)
+        for (segIdx in 0 until count) {
+            out[segIdx] = computeSegmentSampleUs(
+                segmentIndex = segIdx,
+                clipInUs = clipInUs,
+                clipOutUs = clipOutUs,
+                speedNum = speedNum,
+                speedDen = speedDen,
+                isStill = false
+            )
+        }
+        return out
+    }
+
+    /**
+     * Computes the exact, trim-clamped, speed-aware source timestamp for a timeline cell at
+     * [localTimelineUs]. For the canonical 10-second timeline model (`cellStepUs == SEGMENT_DURATION_US`),
+     * maps directly to the owning 10-second segment index so every point in `[k*10s, (k+1)*10s)`
+     * resolves to the exact unique timestamp of segment `k`.
+     */
+    fun computeTileSampleUs(
+        localTimelineUs: Long,
+        cellStepUs: Long = SEGMENT_DURATION_US,
+        clipInUs: Long,
+        clipOutUs: Long,
+        speedNum: Int = 100,
+        speedDen: Int = 100,
+        isStill: Boolean = false
+    ): Long {
+        if (isStill) return 0L
+        val inUs = clipInUs.coerceAtLeast(0L)
+        val safeOutUs = (clipOutUs - EOF_SAFETY_MARGIN_US).coerceAtLeast(inUs)
         if (speedNum <= 0 || speedDen <= 0) {
             return inUs.coerceAtMost(safeOutUs)
         }
@@ -491,34 +637,31 @@ object ThumbnailCapabilityPolicy {
         if (clampedLocalUs == 0L) {
             return inUs.coerceAtMost(safeOutUs)
         }
-        val rawSourceUs = inUs + (clampedLocalUs * speedNum.toLong()) / speedDen.toLong()
-        val cellSourceStepUs = ((cellStepUs.coerceAtLeast(100_000L) * speedNum.toLong()) / speedDen.toLong())
-            .coerceAtLeast(33_333L)
-        val gridUs = when {
-            cellSourceStepUs <= 300_000L -> 50_000L
-            cellSourceStepUs <= 750_000L -> 250_000L
-            else -> 500_000L
+        if (cellStepUs >= SEGMENT_DURATION_US) {
+            val segIdx = (clampedLocalUs / SEGMENT_DURATION_US).toInt()
+            return computeSegmentSampleUs(
+                segmentIndex = segIdx,
+                clipInUs = inUs,
+                clipOutUs = clipOutUs,
+                speedNum = speedNum,
+                speedDen = speedDen,
+                isStill = false
+            )
         }
-        val quantizedUs = ((rawSourceUs + (gridUs / 2L)) / gridUs) * gridUs
-        return quantizedUs.coerceIn(inUs, safeOutUs)
+        val rawSourceUs = inUs + (clampedLocalUs * speedNum.toLong()) / speedDen.toLong()
+        return rawSourceUs.coerceIn(inUs, safeOutUs)
     }
 
     /**
-     * Computes a tight temporary fallback window (in source microseconds) used ONLY while an exact
-     * tile is still decoding in the background. Strictly bounded to `[500ms, 1.5s]` so unrelated
-     * scenes 3–4 seconds away are never stretched across timeline cells.
+     * Exact-match policy for 10-second timeline segments: returns `0L` so adjacent 10-second
+     * segments NEVER substitute each other's frames (no duplicate or wrong frames).
      */
     fun computeMaxFallbackDeltaUs(
-        cellStepUs: Long,
-        speedNum: Int = 100,
-        speedDen: Int = 100,
-        isStill: Boolean = false
-    ): Long {
-        if (isStill || speedNum <= 0 || speedDen <= 0) return 0L
-        val cellSourceStepUs = ((cellStepUs.coerceAtLeast(100_000L) * speedNum.toLong()) / speedDen.toLong())
-            .coerceAtLeast(100_000L)
-        return (cellSourceStepUs * 2L).coerceIn(500_000L, 1_500_000L)
-    }
+        @Suppress("UNUSED_PARAMETER") cellStepUs: Long = SEGMENT_DURATION_US,
+        @Suppress("UNUSED_PARAMETER") speedNum: Int = 100,
+        @Suppress("UNUSED_PARAMETER") speedDen: Int = 100,
+        @Suppress("UNUSED_PARAMETER") isStill: Boolean = false
+    ): Long = 0L
 }
 
 /**
@@ -544,7 +687,6 @@ class ClipDecodeLatencyTracker(
             val now = nowMsProvider()
             if (m.cooldownUntilMs > now) return false
             if (m.cooldownUntilMs != 0L && now >= m.cooldownUntilMs) {
-                // Cooldown expired: allow a fresh probe with reset streak
                 m.cooldownUntilMs = 0L
                 m.slowStreak = 0
             }

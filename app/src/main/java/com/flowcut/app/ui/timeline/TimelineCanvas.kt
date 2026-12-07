@@ -528,6 +528,9 @@ fun TimelineCanvas(
     val rulerMinorTickColor = remember { Color(0xFF38383A) }
     val clipBgColor = remember { Color(0xFF2C3E50) }
     val clipBorderColor = remember { Color(0xFF34495E) }
+    val thumbPlaceholderBgColor = remember { Color(0xFF1F242D) }
+    val thumbPlaceholderHighlightColor = remember { Color(0x14FFFFFF) }
+    val thumbPlaceholderDividerColor = remember { Color(0x18000000) }
     val junctionBgColor = remember { Color(0xFF297CE8) }
     val junctionNoneColor = remember { Color(0xFF1E1F26) }
     val junctionSelectedColor = remember { Color(0xFF297CE8) }
@@ -772,20 +775,7 @@ fun TimelineCanvas(
     val context = LocalContext.current
     val scrollSpeedPxPerSecRef = remember { FloatArray(1) }
     val thumbnailService = remember(context, coroutineScope) {
-        ThumbnailService(context, coroutineScope).apply {
-            throttleMode = {
-                val m1 = playhead.mode
-                val m2 = controller.playhead.mode
-                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolveThrottleMode(
-                    isFlinging = (m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING),
-                    isScrubbing = (m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING),
-                    isPlaying = (m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING),
-                    scrollSpeedPxPerSec = scrollSpeedPxPerSecRef[0],
-                    backgroundWorkDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork(),
-                    profile = ThumbnailService.activeProfile
-                )
-            }
-        }
+        ThumbnailService.getOrCreateShared(context, coroutineScope)
     }
     val waveformService = remember(context, coroutineScope) { WaveformService(context, coroutineScope) }
 
@@ -795,16 +785,35 @@ fun TimelineCanvas(
     val thumbDrawTick = remember { mutableLongStateOf(0L) }
 
     DisposableEffect(thumbnailService, waveformService, pipThumbLoader) {
+        val prevThrottle = thumbnailService.throttleMode
+        thumbnailService.throttleMode = {
+            val m1 = playhead.mode
+            val m2 = controller.playhead.mode
+            com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolveThrottleMode(
+                isFlinging = (m1 == PlayMode.FLINGING || m2 == PlayMode.FLINGING),
+                isScrubbing = (m1 == PlayMode.SCRUBBING || m2 == PlayMode.SCRUBBING),
+                isPlaying = (m1 == PlayMode.PLAYING || m2 == PlayMode.PLAYING),
+                scrollSpeedPxPerSec = scrollSpeedPxPerSecRef[0],
+                backgroundWorkDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork(),
+                profile = ThumbnailService.activeProfile,
+                isExplicitlyPaused = thumbnailService.isProcessingPaused()
+            )
+        }
+        thumbnailService.onVisualChanged = {
+            thumbDrawTick.longValue++
+        }
         thumbnailService.onGeneratingChanged = { isGen ->
             currentOnThumbnailGeneratingChanged(isGen)
         }
         waveformService.onGeneratingChanged = { isGen ->
             currentOnWaveformGeneratingChanged(isGen)
         }
+        thumbnailService.notifyThrottleStateChanged()
         onDispose {
+            thumbnailService.throttleMode = prevThrottle
+            thumbnailService.onVisualChanged = null
             thumbnailService.onGeneratingChanged = null
             waveformService.onGeneratingChanged = null
-            thumbnailService.clearMemory()
             pipThumbLoader.clearMemory()
         }
     }
@@ -829,14 +838,12 @@ fun TimelineCanvas(
         }
     }
 
-    // Main-Track Filmstrip Thumbnail Scheduler (Rule R3 & R10 compliant: zero recompositions,
-    // real-time streaming during scroll/play, velocity-adaptive throttling, directional lookahead,
-    // and automatic coarse clip anchor prewarming)
+    // Main-Track 10-Second Segment Filmstrip Scheduler (Rule R3 & R10 compliant: zero recompositions,
+    // strict 10-second cadence without zoom-driven duplicates, visible/playhead-first priority,
+    // and background batch generation across all remaining clip segments)
     LaunchedEffect(thumbnailService, holder, density) {
         withContext(Dispatchers.Default) {
         var lastSnapVersion = Long.MIN_VALUE
-        var lastAnchorSignature = Long.MIN_VALUE
-        var lastZoomKey = Long.MIN_VALUE
         var lastPlayheadBucket = Long.MIN_VALUE
         var lastWidthBucket = -1
         var lastMode = playhead.mode
@@ -845,10 +852,13 @@ fun TimelineCanvas(
         var scrollDir = 0
         var idleCycles = 0
         val msPerSecond = java.util.concurrent.TimeUnit.SECONDS.toMillis(1L).toDouble()
+        val segmentStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.SEGMENT_DURATION_US
 
-        class PrioritizedReq(val sortKey: Long, val isOnScreen: Boolean, val req: ThumbnailService.TileRequest)
-        val prioritized = ArrayList<PrioritizedReq>(64)
-        val seenKeys = HashSet<String>(96)
+        class PrioritizedReq(val sortKey: Long, val req: ThumbnailService.TileRequest)
+        val visibleBand = ArrayList<PrioritizedReq>(32)
+        val nearBand = ArrayList<PrioritizedReq>(32)
+        val backgroundBand = ArrayList<PrioritizedReq>(96)
+        val seenKeys = HashSet<String>(128)
 
         while (isActive) {
             val mode = playhead.mode
@@ -863,8 +873,6 @@ fun TimelineCanvas(
 
             val snap = holder.current
             val tUs = playhead.timeUs
-            val dpPerSec = zoomState.dpPerSecond
-            val pxPerSec = dpPerSec * density
             val pxPerUs = zoomState.pxPerUs(density)
 
             // Measure live scroll velocity & direction for adaptive throttling and directional lookahead
@@ -886,60 +894,23 @@ fun TimelineCanvas(
             lastSampleTimeMs = nowMs
             lastSampleTUs = tUs
 
-            // Schedule anchor prewarm ONLY when settled & not actively dragging a trim handle
-            val isActivelyTrimming = activeTrimPlayheadUs.longValue != Long.MIN_VALUE || liveTrimOverlayId.value != null
-            if (mode == PlayMode.PAUSED && !isActivelyTrimming) {
-                val clips = snap.project.clips
-                var anchorSig = clips.size.toLong()
-                for (i in clips.indices) {
-                    val c = clips[i]
-                    val m = c.map()
-                    anchorSig = (anchorSig * 31L) + c.path.hashCode().toLong()
-                    anchorSig = (anchorSig * 31L) + (m.inUs / 250_000L)
-                    anchorSig = (anchorSig * 31L) + (m.outUs / 250_000L)
-                }
-                if (anchorSig != lastAnchorSignature) {
-                    lastAnchorSignature = anchorSig
-                    if (clips.isNotEmpty()) {
-                        val anchors = ArrayList<ThumbnailService.ClipAnchorSpec>(clips.size)
-                        for (c in clips) {
-                            if (c.path.isNotEmpty()) {
-                                val m = c.map()
-                                val safeOutUs = (m.outUs - 33_333L).coerceAtLeast(m.inUs)
-                                anchors.add(ThumbnailService.ClipAnchorSpec(c.path, m.inUs, safeOutUs))
-                            }
-                        }
-                        thumbnailService.prewarmClipAnchors(anchors) {
-                            thumbDrawTick.longValue++
-                        }
-                    }
-                }
-            }
-
-            val cellStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTimelineCellStepUs(
-                pxPerSec = pxPerSec,
-                dpPerSec = dpPerSec
-            )
-
             val widthPx = viewportWidthRef[0]
             val widthBucket = (widthPx / 32f).toInt()
-            val zoomKey = (dpPerSec * 4.0).roundToLong()
             val playheadBucket = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePlayheadScrollBucket(
                 playheadUs = tUs,
-                cellStepUs = cellStepUs
+                cellStepUs = segmentStepUs
             )
 
             val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
             val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING || lastMode == PlayMode.PLAYING) &&
                 mode == PlayMode.PAUSED
             val stateChanged = snap.version != lastSnapVersion ||
-                zoomKey != lastZoomKey ||
                 playheadBucket != lastPlayheadBucket ||
                 widthBucket != lastWidthBucket
 
             if (stateChanged || justSettled) {
+                val snapshotChanged = (snap.version != lastSnapVersion)
                 lastSnapVersion = snap.version
-                lastZoomKey = zoomKey
                 lastPlayheadBucket = playheadBucket
                 lastWidthBucket = widthBucket
 
@@ -947,68 +918,53 @@ fun TimelineCanvas(
                 if (nClips > 0) {
                     val effectiveHalfW = if (widthPx > 10f) widthPx / 2f else (220f * density)
                     val visibleHalfUs = if (pxPerUs > 0.0) {
-                        (effectiveHalfW / pxPerUs).toLong().coerceIn(1_500_000L, 90_000_000L)
+                        (effectiveHalfW / pxPerUs).toLong().coerceIn(segmentStepUs, 900_000_000L)
                     } else {
-                        8_000_000L
+                        30_000_000L
                     }
+                    val visibleMinUs = (tUs - visibleHalfUs).coerceAtLeast(0L)
+                    val visibleMaxUs = tUs + visibleHalfUs
 
-                    // During FLINGING or PLAYING, only serve disk-cached tiles not already in RAM
-                    val diskOnlyMotion = !justSettled && (mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
+                    // Playhead-adjacent lookahead band biased in active scroll/playback direction
+                    val nearLeftUs = if (scrollDir < 0) visibleHalfUs * 2L + 30_000_000L else visibleHalfUs + 20_000_000L
+                    val nearRightUs = if (scrollDir >= 0) visibleHalfUs * 2L + 30_000_000L else visibleHalfUs + 20_000_000L
+                    val nearMinUs = (tUs - nearLeftUs).coerceAtLeast(0L)
+                    val nearMaxUs = tUs + nearRightUs
 
-                    // Directional lookahead: bias prefetch ahead in scroll direction so tiles arrive before entering screen
-                    val leftSpanUs: Long
-                    val rightSpanUs: Long
-                    when {
-                        diskOnlyMotion -> {
-                            leftSpanUs = (visibleHalfUs * 1.1).toLong()
-                            rightSpanUs = (visibleHalfUs * 1.35).toLong()
-                        }
-                        scrollDir > 0 -> {
-                            leftSpanUs = (visibleHalfUs * 1.15).toLong()
-                            rightSpanUs = (visibleHalfUs * 2.25).toLong()
-                        }
-                        scrollDir < 0 -> {
-                            leftSpanUs = (visibleHalfUs * 2.25).toLong()
-                            rightSpanUs = (visibleHalfUs * 1.15).toLong()
-                        }
-                        else -> {
-                            leftSpanUs = (visibleHalfUs * 1.6).toLong()
-                            rightSpanUs = (visibleHalfUs * 1.6).toLong()
-                        }
-                    }
+                    val isActivelyTrimming = activeTrimPlayheadUs.longValue != Long.MIN_VALUE || liveTrimOverlayId.value != null
+                    val includeBackgroundBatches = !isActivelyTrimming && (mode == PlayMode.PAUSED || snapshotChanged)
 
-                    val minVisibleUs = (tUs - leftSpanUs).coerceAtLeast(0L)
-                    val maxVisibleUs = tUs + rightSpanUs
-
-                    prioritized.clear()
+                    visibleBand.clear()
+                    nearBand.clear()
+                    backgroundBand.clear()
                     seenKeys.clear()
-                    var onScreenCount = 0
 
                     for (k in 0 until nClips) {
                         val clipStartUs = msToUs(snap.main.startMs[k])
                         val clipEndUs = msToUs(snap.main.endMs[k])
-                        if (clipEndUs < minVisibleUs || clipStartUs > maxVisibleUs) continue
+                        val clipDurationUs = (clipEndUs - clipStartUs).coerceAtLeast(0L)
+                        if (clipDurationUs <= 0L) continue
 
                         val clipObj = snap.project.clips.getOrNull(k) ?: continue
                         if (clipObj.path.isEmpty()) continue
                         val clipMap = clipObj.map()
 
-                        // Exact same cell alignment and timestamp sampling as Canvas onDraw
-                        val visibleStartUs = maxOf(clipStartUs, minVisibleUs)
-                        val visibleEndUs = minOf(clipEndUs, maxVisibleUs)
-                        val cell0 = maxOf(0L, (visibleStartUs - clipStartUs) / cellStepUs)
-                        val cell1 = minOf(
-                            (clipEndUs - clipStartUs) / cellStepUs,
-                            (visibleEndUs - clipStartUs) / cellStepUs
+                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentCount(
+                            durationUs = clipDurationUs,
+                            isStill = clipObj.isStill,
+                            speedNum = clipMap.speedNum
                         )
+                        for (segIdx in 0 until segCount) {
+                            val segStartUs = clipStartUs + segIdx.toLong() * segmentStepUs
+                            val segEndUs = minOf(clipEndUs, segStartUs + segmentStepUs)
+                            val segMidUs = segStartUs + ((segEndUs - segStartUs) / 2L)
 
-                        for (cellIdx in cell0..cell1) {
-                            val cellTimeUs = clipStartUs + cellIdx * cellStepUs
-                            if (cellTimeUs >= clipEndUs) break
-                            val localUs = (cellTimeUs - clipStartUs).coerceAtLeast(0L)
-                            val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTileSampleUs(
-                                localTimelineUs = localUs,
-                                cellStepUs = cellStepUs,
+                            val isVisibleSeg = segEndUs >= visibleMinUs && segStartUs <= visibleMaxUs
+                            val isNearSeg = !isVisibleSeg && (segEndUs >= nearMinUs && segStartUs <= nearMaxUs)
+                            if (!isVisibleSeg && !isNearSeg && !includeBackgroundBatches) continue
+
+                            val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                                segmentIndex = segIdx,
                                 clipInUs = clipMap.inUs,
                                 clipOutUs = clipMap.outUs,
                                 speedNum = clipMap.speedNum,
@@ -1016,48 +972,40 @@ fun TimelineCanvas(
                                 isStill = clipObj.isStill
                             )
                             val req = ThumbnailService.TileRequest.exact(clipObj.path, sampleUs)
-                            // During playback/fling: skip tiles already in RAM or confirmed absent from disk
-                            if (diskOnlyMotion &&
-                                (thumbnailService.hasExactInMemory(req.key) || !thumbnailService.isKnownOnDisk(req.key))
-                            ) {
-                                continue
-                            }
                             if (!seenKeys.add(req.key)) continue
 
-                            val rawDistUs = abs(cellTimeUs - tUs)
-                            val isOnScreen = rawDistUs <= visibleHalfUs
-                            if (isOnScreen) onScreenCount++
-                            val isInScrollDir = (scrollDir > 0 && cellTimeUs >= tUs) || (scrollDir < 0 && cellTimeUs <= tUs)
-                            val sortKey = when {
-                                isOnScreen -> rawDistUs
-                                isInScrollDir -> visibleHalfUs + (rawDistUs - visibleHalfUs)
-                                else -> (visibleHalfUs * 4L) + rawDistUs
+                            val distToPlayheadUs = abs(segMidUs - tUs)
+                            when {
+                                isVisibleSeg -> visibleBand.add(PrioritizedReq(distToPlayheadUs, req))
+                                isNearSeg -> {
+                                    val inDir = (scrollDir >= 0 && segMidUs >= tUs) || (scrollDir < 0 && segMidUs <= tUs)
+                                    val key = if (inDir) distToPlayheadUs else distToPlayheadUs + 60_000_000L
+                                    nearBand.add(PrioritizedReq(key, req))
+                                }
+                                else -> backgroundBand.add(PrioritizedReq(distToPlayheadUs, req))
                             }
-                            prioritized.add(
-                                PrioritizedReq(
-                                    sortKey = sortKey,
-                                    isOnScreen = isOnScreen,
-                                    req = req
-                                )
-                            )
                         }
                     }
 
-                    // Order: On-screen center-outward -> Directional lookahead -> Trailing margin
-                    if (prioritized.isNotEmpty()) {
-                        prioritized.sortBy { it.sortKey }
-                        val requests = ArrayList<ThumbnailService.TileRequest>(prioritized.size)
-                        for (i in prioritized.indices) {
-                            requests.add(prioritized[i].req)
-                        }
-                        thumbnailService.requestTiles(
-                            requests = requests,
-                            visibleCount = onScreenCount.coerceAtLeast(1)
-                        ) {
-                            thumbDrawTick.longValue++
-                        }
-                    } else if (!diskOnlyMotion) {
-                        thumbnailService.cancelStaleRequests(emptySet())
+                    visibleBand.sortBy { it.sortKey }
+                    nearBand.sortBy { it.sortKey }
+                    backgroundBand.sortBy { it.sortKey }
+
+                    val visReqs = ArrayList<ThumbnailService.TileRequest>(visibleBand.size)
+                    for (i in visibleBand.indices) visReqs.add(visibleBand[i].req)
+
+                    val nearReqs = ArrayList<ThumbnailService.TileRequest>(nearBand.size)
+                    for (i in nearBand.indices) nearReqs.add(nearBand[i].req)
+
+                    val bgReqs = ArrayList<ThumbnailService.TileRequest>(backgroundBand.size)
+                    for (i in backgroundBand.indices) bgReqs.add(backgroundBand[i].req)
+
+                    thumbnailService.updateViewportAndBackgroundBatches(
+                        visibleRequests = visReqs,
+                        playheadNearRequests = nearReqs,
+                        backgroundBatchRequests = bgReqs
+                    ) {
+                        thumbDrawTick.longValue++
                     }
                 } else {
                     thumbnailService.cancelStaleRequests(emptySet())
@@ -1071,7 +1019,7 @@ fun TimelineCanvas(
             }
             lastMode = mode
             val pollDelayMs = when {
-                mode == PlayMode.FLINGING || mode == PlayMode.PLAYING -> 96L
+                mode == PlayMode.FLINGING || mode == PlayMode.PLAYING -> 120L
                 mode == PlayMode.SCRUBBING -> 64L
                 idleCycles < 4 -> 100L
                 idleCycles < 10 -> 250L
@@ -2872,10 +2820,8 @@ fun TimelineCanvas(
             val k0 = maxOf(0, snapshot.main.lastStartAtOrBefore(leftMs) - 1)
             val k1 = minOf(n - 1, snapshot.main.lastStartAtOrBefore(rightMs) + 1)
 
-            val cellStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTimelineCellStepUs(
-                pxPerSec = pxPerSec,
-                dpPerSec = zoomState.dpPerSecond.toDouble()
-            )
+            val cellStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.SEGMENT_DURATION_US
+            val nowRevealUptimeMs = android.os.SystemClock.uptimeMillis()
 
             val selectedK = (selection as? TimelineSelection.ClipSelected)?.index ?: -1
             for (k in k0..k1) {
@@ -2908,85 +2854,187 @@ fun TimelineCanvas(
                     val clipObj = snapshot.project.clips.getOrNull(k)
                     val clipMediaPath = clipObj?.path.orEmpty()
 
-                    // Internal Filmstrip Thumbnails (Task T4.2 & Rule R10) — seamless tiles without internal dividers or +Ns markers
+                    // Internal 10-Second Segment Filmstrip Thumbnails (Rule R10 zero-allocation)
                     if (clipMediaPath.isNotEmpty()) {
-                        val visibleStartUs = maxOf(clipStartUs, tUs - spanUs)
-                        val visibleEndUs = minOf(clipEndUs, tUs + spanUs)
-                        val cell0 = maxOf(0L, (visibleStartUs - clipStartUs) / cellStepUs)
-                        val cell1 = minOf((clipEndUs - clipStartUs) / cellStepUs + 1L, ((visibleEndUs - clipStartUs) / cellStepUs) + 1L)
-
+                        val clipDurationUs = (clipEndUs - clipStartUs).coerceAtLeast(0L)
                         val clipMap = clipObj?.map()
                         val isStillClip = clipObj?.isStill == true
-                        val minSourceUs = if (isStillClip) 0L else (clipMap?.inUs?.coerceAtLeast(0L) ?: 0L)
-                        val maxSafeSourceUs = if (isStillClip) {
-                            0L
-                        } else if (clipMap != null) {
-                            (clipMap.outUs - 33_333L).coerceAtLeast(minSourceUs)
-                        } else 0L
-                        val maxFallbackDeltaUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeMaxFallbackDeltaUs(
-                            cellStepUs = cellStepUs,
-                            speedNum = clipMap?.speedNum ?: 100,
-                            speedDen = clipMap?.speedDen ?: 100,
-                            isStill = isStillClip
+                        val speedNum = clipMap?.speedNum ?: 100
+                        val speedDen = clipMap?.speedDen ?: 100
+                        val clipInUs = clipMap?.inUs ?: 0L
+                        val clipOutUs = clipMap?.outUs ?: clipDurationUs
+
+                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentCount(
+                            durationUs = clipDurationUs,
+                            isStill = isStillClip,
+                            speedNum = speedNum
                         )
+                        if (segCount > 0) {
+                            val visibleStartUs = maxOf(clipStartUs, tUs - spanUs)
+                            val visibleEndUs = minOf(clipEndUs, tUs + spanUs)
+                            val seg0 = if (isStillClip || speedNum <= 0) {
+                                0
+                            } else {
+                                ((visibleStartUs - clipStartUs).coerceAtLeast(0L) / cellStepUs)
+                                    .toInt()
+                                    .coerceIn(0, segCount - 1)
+                            }
+                            val seg1 = if (isStillClip || speedNum <= 0) {
+                                0
+                            } else {
+                                ((visibleEndUs - clipStartUs).coerceAtLeast(0L) / cellStepUs)
+                                    .toInt()
+                                    .coerceIn(seg0, segCount - 1)
+                            }
 
-                        for (cellIdx in cell0..cell1) {
-                            val cellTimeUs = clipStartUs + cellIdx * cellStepUs
-                            if (cellTimeUs >= clipEndUs) break
+                            val cellHInt = maxOf(1, mainClipHeight.toInt())
+                            val cellTopInt = mainClipTop.toInt()
+                            val canvasW = size.width
 
-                            val cellX = zoomState.timeUsToX(cellTimeUs, offsetPx, halfWidthInt, pxPerUs)
-                            val nextCellTimeUs = minOf(clipEndUs, cellTimeUs + cellStepUs)
-                            val nextCellX = zoomState.timeUsToX(nextCellTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                            for (segIdx in seg0..seg1) {
+                                val segStartUs = if (isStillClip || speedNum <= 0) {
+                                    clipStartUs
+                                } else {
+                                    clipStartUs + segIdx.toLong() * cellStepUs
+                                }
+                                val segEndUs = if (isStillClip || speedNum <= 0) {
+                                    clipEndUs
+                                } else {
+                                    minOf(clipEndUs, segStartUs + cellStepUs)
+                                }
+                                if (segStartUs >= clipEndUs) break
 
-                            val localTimelineUs = (cellTimeUs - clipStartUs).coerceAtLeast(0L)
-                            val sampleUs = if (clipMap != null) {
-                                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeTileSampleUs(
-                                    localTimelineUs = localTimelineUs,
-                                    cellStepUs = cellStepUs,
-                                    clipInUs = clipMap.inUs,
-                                    clipOutUs = clipMap.outUs,
-                                    speedNum = clipMap.speedNum,
-                                    speedDen = clipMap.speedDen,
+                                val segLeftX = zoomState.timeUsToX(segStartUs, offsetPx, halfWidthInt, pxPerUs)
+                                val segRightX = zoomState.timeUsToX(segEndUs, offsetPx, halfWidthInt, pxPerUs)
+                                if (segRightX < 0f || segLeftX > canvasW) continue
+                                val segWidthPx = (segRightX - segLeftX).coerceAtLeast(1f)
+
+                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                                    segmentIndex = segIdx,
+                                    clipInUs = clipInUs,
+                                    clipOutUs = clipOutUs,
+                                    speedNum = speedNum,
+                                    speedDen = speedDen,
                                     isStill = isStillClip
                                 )
-                            } else localTimelineUs
-                            val thumb = thumbnailService.peek(
-                                path = clipMediaPath,
-                                timeUs = sampleUs,
-                                minSourceUs = minSourceUs,
-                                maxSourceUs = maxSafeSourceUs,
-                                maxFallbackDeltaUs = maxFallbackDeltaUs
-                            )
-
-                            if (thumb != null) {
-                                val dstLeft = cellX.toInt()
-                                val dstRight = nextCellX.toInt()
-                                val cellW = maxOf(1, dstRight - dstLeft)
-                                val cellH = maxOf(1, mainClipHeight.toInt())
-                                val imgW = thumb.width
-                                val imgH = thumb.height
-                                val srcW: Int
-                                val srcH: Int
-                                val srcX: Int
-                                val srcY: Int
-                                if (imgW.toLong() * cellH > imgH.toLong() * cellW) {
-                                    srcH = imgH
-                                    srcW = ((imgH.toLong() * cellW) / cellH).toInt().coerceIn(1, imgW)
-                                    srcX = (imgW - srcW) / 2
-                                    srcY = 0
+                                val thumb = thumbnailService.peekExact(clipMediaPath, sampleUs)
+                                val revealAlpha = if (thumb != null) {
+                                    thumbnailService.peekRevealAlpha(clipMediaPath, sampleUs, nowRevealUptimeMs)
                                 } else {
-                                    srcW = imgW
-                                    srcH = ((imgW.toLong() * cellH) / cellW).toInt().coerceIn(1, imgH)
-                                    srcX = 0
-                                    srcY = (imgH - srcH) / 2
+                                    0f
                                 }
-                                drawImage(
-                                    image = thumb,
-                                    srcOffset = IntOffset(srcX, srcY),
-                                    srcSize = IntSize(srcW, srcH),
-                                    dstOffset = IntOffset(dstLeft, mainClipTop.toInt()),
-                                    dstSize = IntSize(cellW, cellH)
-                                )
+
+                                // Show lightweight placeholder while generating or cross-fading in
+                                if (thumb == null || revealAlpha < 1f) {
+                                    val phLeft = maxOf(segLeftX, 0f)
+                                    val phRight = minOf(segRightX, canvasW)
+                                    val phW = phRight - phLeft
+                                    if (phW > 0f) {
+                                        drawRect(
+                                            color = thumbPlaceholderBgColor,
+                                            topLeft = Offset(phLeft, mainClipTop),
+                                            size = Size(phW, mainClipHeight)
+                                        )
+                                        drawRect(
+                                            color = thumbPlaceholderHighlightColor,
+                                            topLeft = Offset(phLeft, mainClipTop),
+                                            size = Size(phW, mainClipHeight * 0.38f)
+                                        )
+                                        if (segLeftX >= 0f && segLeftX <= canvasW) {
+                                            drawLine(
+                                                color = thumbPlaceholderDividerColor,
+                                                start = Offset(segLeftX, mainClipTop),
+                                                end = Offset(segLeftX, mainClipBottom),
+                                                strokeWidth = 1f
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (thumb != null && revealAlpha > 0.01f) {
+                                    val imgW = thumb.width
+                                    val imgH = thumb.height
+                                    if (imgW > 0 && imgH > 0) {
+                                        val aspect = imgW.toFloat() / imgH.toFloat()
+                                        val naturalTileW = (mainClipHeight * aspect)
+                                            .coerceIn(mainClipHeight * 0.75f, mainClipHeight * 1.85f)
+
+                                        if (segWidthPx <= naturalTileW * 1.5f) {
+                                            // Zoomed-out / balanced: single center-cropped draw filling segment
+                                            val dstLeft = segLeftX.toInt()
+                                            val dstRight = segRightX.toInt()
+                                            val cellW = maxOf(1, dstRight - dstLeft)
+                                            val srcW: Int
+                                            val srcH: Int
+                                            val srcX: Int
+                                            val srcY: Int
+                                            if (imgW.toLong() * cellHInt > imgH.toLong() * cellW) {
+                                                srcH = imgH
+                                                srcW = ((imgH.toLong() * cellW) / cellHInt).toInt().coerceIn(1, imgW)
+                                                srcX = (imgW - srcW) / 2
+                                                srcY = 0
+                                            } else {
+                                                srcW = imgW
+                                                srcH = ((imgW.toLong() * cellHInt) / cellW).toInt().coerceIn(1, imgH)
+                                                srcX = 0
+                                                srcY = (imgH - srcH) / 2
+                                            }
+                                            drawImage(
+                                                image = thumb,
+                                                srcOffset = IntOffset(srcX, srcY),
+                                                srcSize = IntSize(srcW, srcH),
+                                                dstOffset = IntOffset(dstLeft, cellTopInt),
+                                                dstSize = IntSize(cellW, cellHInt),
+                                                alpha = revealAlpha
+                                            )
+                                        } else {
+                                            // Zoomed-in: cleanly tile the segment's single unique thumbnail
+                                            // at natural aspect ratio within the viewport-visible span (zero extra decodes)
+                                            val clipL = maxOf(segLeftX, 0f)
+                                            val clipR = minOf(segRightX, canvasW)
+                                            if (clipR > clipL) {
+                                                val tileWInt = maxOf(1, naturalTileW.toInt())
+                                                val srcW: Int
+                                                val srcH: Int
+                                                val srcX: Int
+                                                val srcY: Int
+                                                if (imgW.toLong() * cellHInt > imgH.toLong() * tileWInt) {
+                                                    srcH = imgH
+                                                    srcW = ((imgH.toLong() * tileWInt) / cellHInt).toInt().coerceIn(1, imgW)
+                                                    srcX = (imgW - srcW) / 2
+                                                    srcY = 0
+                                                } else {
+                                                    srcW = imgW
+                                                    srcH = ((imgW.toLong() * cellHInt) / tileWInt).toInt().coerceIn(1, imgH)
+                                                    srcX = 0
+                                                    srcY = (imgH - srcH) / 2
+                                                }
+                                                val firstTileIdx = kotlin.math.floor(((clipL - segLeftX) / naturalTileW).toDouble())
+                                                    .toInt()
+                                                    .coerceAtLeast(0)
+                                                var tileX = segLeftX + firstTileIdx * naturalTileW
+                                                clipRect(
+                                                    left = clipL,
+                                                    top = mainClipTop,
+                                                    right = clipR,
+                                                    bottom = mainClipBottom
+                                                ) {
+                                                    while (tileX < clipR) {
+                                                        drawImage(
+                                                            image = thumb,
+                                                            srcOffset = IntOffset(srcX, srcY),
+                                                            srcSize = IntSize(srcW, srcH),
+                                                            dstOffset = IntOffset(tileX.toInt(), cellTopInt),
+                                                            dstSize = IntSize(tileWInt + 1, cellHInt),
+                                                            alpha = revealAlpha
+                                                        )
+                                                        tileX += naturalTileW
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -5001,6 +5001,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
         val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(deviceProfile)
         ThumbnailService.applyGlobalProfile(initialThumbProfile)
+        ThumbnailService.getOrCreateShared(application, viewModelScope)
 
         // Load persisted app settings and apply either user-configured or device-recommended export defaults
         val loadedSettings = settingsStore.load()
@@ -5080,6 +5081,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             ExportCoordinator.state.collect { state ->
                 when (state) {
                     is ExportState.Exporting -> {
+                        ThumbnailService.pauseActiveProcessing("export")
                         _uiState.update {
                             it.copy(
                                 exportState = state,
@@ -5089,6 +5091,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     is ExportState.Paused -> {
+                        ThumbnailService.resumeActiveProcessing("export")
                         _uiState.update {
                             it.copy(
                                 exportState = state,
@@ -5100,6 +5103,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     is ExportState.Done -> {
+                        ThumbnailService.resumeActiveProcessing("export")
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Done,
@@ -5112,6 +5116,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     is ExportState.Failed -> {
+                        ThumbnailService.resumeActiveProcessing("export")
                         _uiState.update {
                             it.copy(
                                 exportState = ExportState.Failed,
@@ -5123,7 +5128,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     is ExportState.Ready -> {
-                        // Idle state
+                        ThumbnailService.resumeActiveProcessing("export")
                     }
                 }
             }
@@ -6047,6 +6052,46 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return ClampedImportResult(clampedClips, hitCap)
     }
 
+    private fun scheduleBackgroundThumbnailsForClips(
+        clips: List<Clip>,
+        timelineStartOffsetUs: Long = 0L,
+        priorityPlayheadUs: Long = msToUs(_uiState.value.currentMs)
+    ) {
+        if (clips.isEmpty()) return
+        val specs = ArrayList<ThumbnailService.ClipSegmentSpec>(clips.size)
+        var cursorUs = timelineStartOffsetUs.coerceAtLeast(0L)
+        for (clip in clips) {
+            val durUs = msToUs(clip.durationMs).coerceAtLeast(0L)
+            if (clip.path.isNotEmpty() && durUs > 0L) {
+                val tm = clipTimeMaps[clip.id]
+                val inUs = tm?.inUs ?: 0L
+                val outUs = tm?.outUs ?: durUs
+                val speedNum = tm?.speedNum ?: 100
+                val speedDen = tm?.speedDen ?: 100
+                specs.add(
+                    ThumbnailService.ClipSegmentSpec(
+                        path = clip.path,
+                        durationUs = durUs,
+                        sourceInUs = inUs,
+                        sourceOutUs = outUs,
+                        speedNum = speedNum,
+                        speedDen = speedDen,
+                        isStill = clip.isStill,
+                        timelineStartUs = cursorUs
+                    )
+                )
+            }
+            cursorUs += durUs
+        }
+        if (specs.isNotEmpty()) {
+            ThumbnailService.getOrCreateShared(getApplication(), viewModelScope)
+                .scheduleImportBatchGeneration(
+                    clips = specs,
+                    priorityPlayheadUs = priorityPlayheadUs
+                )
+        }
+    }
+
     private suspend fun commitNewImportedProject(clampedClips: List<Clip>) {
         val existingSummaries = withContext(Dispatchers.IO) {
             projectStore.listDrafts()
@@ -6062,6 +6107,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
         PreviewRenderer.setCanvasAspectRatio(effective)
         updateProject(newProject, recordUndo = false)
+        scheduleBackgroundThumbnailsForClips(clampedClips, timelineStartOffsetUs = 0L, priorityPlayheadUs = 0L)
 
         // Atomically dismiss the blocking import dialog and navigate into EditorScreen
         _uiState.update {
@@ -6311,6 +6357,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     if (clamped.clips.isNotEmpty()) {
                         val newProject = ProgramTimeline.addClips(_uiState.value.project, clamped.clips)
                         updateProject(newProject, recordUndo = true)
+                        scheduleBackgroundThumbnailsForClips(
+                            clips = clamped.clips,
+                            timelineStartOffsetUs = startAccUs
+                        )
 
                         if (wasEmpty && !isAspectRatioUserLocked) {
                             val firstClip = clamped.clips.first()
@@ -6529,6 +6579,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     if (clamped.clips.isNotEmpty()) {
                         val newProject = ProgramTimeline.addClips(_uiState.value.project, clamped.clips)
                         updateProject(newProject, recordUndo = true)
+                        scheduleBackgroundThumbnailsForClips(
+                            clips = clamped.clips,
+                            timelineStartOffsetUs = startAccUs
+                        )
                         if (wasEmpty && !isAspectRatioUserLocked) {
                             val firstClip = clamped.clips.first()
                             val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
@@ -6732,8 +6786,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         if (importedClips.isNotEmpty()) {
+                            val appendStartUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
                             val newProject = ProgramTimeline.addClips(_uiState.value.project, importedClips)
                             updateProject(newProject, recordUndo = true)
+                            scheduleBackgroundThumbnailsForClips(
+                                clips = importedClips,
+                                timelineStartOffsetUs = appendStartUs
+                            )
 
                             if (wasEmpty && !isAspectRatioUserLocked) {
                                 val firstClip = importedClips.first()
@@ -7419,12 +7478,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 isMemoryLow = true
             )
             ThumbnailService.applyGlobalProfile(emergencyProfile)
-            ThumbnailService.trimActiveMemory(32)
+            ThumbnailService.trimActiveMemory(emergencyProfile.maxMemEntries)
             PipThumbLoader.trimActiveMemory(24)
             GalleryThumbnailCache.trimMemory()
         } else if (isUiHiddenOrBg) {
-            // Normal backgrounding: gently trim caches without downgrading preview quality.
-            ThumbnailService.trimActiveMemory(64)
+            // Normal backgrounding: gently trim caches while keeping visible window light.
+            ThumbnailService.trimActiveMemory(minOf(ThumbnailService.activeProfile.maxMemEntries, 16))
             PipThumbLoader.trimActiveMemory(48)
             GalleryThumbnailCache.trimMemory()
         }
@@ -7445,6 +7504,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             ClipAudioContributor.releaseSharedOverlayDecoders()
         } catch (_: Throwable) {}
         try {
+            ThumbnailService.activeInstance?.clearMemory()
             GalleryThumbnailCache.clear()
             com.flowcut.app.ui.DraftThumbnailCache.clear()
         } catch (_: Throwable) {}
