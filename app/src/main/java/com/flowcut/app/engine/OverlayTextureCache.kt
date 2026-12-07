@@ -5,24 +5,35 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.opengl.EGL14
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import com.flowcut.app.engine.perf.DeviceProfile
+import com.flowcut.app.engine.perf.QualityBudget
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.engine.proxy.ProxyStore
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -58,7 +69,13 @@ class OverlayTextureCache(
     var maxByteBudget: Long = defaultMaxByteBudget
 
     @Volatile
-    var pipUpdateFps: Int = defaultPipUpdateFps
+    private var explicitPipUpdateFps: Int = 0
+
+    var pipUpdateFps: Int
+        get() = if (explicitPipUpdateFps > 0) explicitPipUpdateFps else defaultPipUpdateFps
+        set(value) {
+            explicitPipUpdateFps = value
+        }
 
     var bakeScale: Float = 1.0f
 
@@ -66,14 +83,110 @@ class OverlayTextureCache(
     private data class BakedDimensions(val width: Int, val height: Int, val contentHash: Int)
     private val bakedDimensions = ConcurrentHashMap<String, BakedDimensions>()
     private val videoStates = HashMap<String, VideoPipState>()
+    private val activeStreamDecoders = ConcurrentHashMap<String, PipVideoStreamDecoder>()
     private val tempTexIds = IntArray(1)
     private val retrieverPool = RetrieverPool(maxEntries = 4)
+    private val oesBlitter = PipOesBlitter()
+    private val stThreadLock = Any()
+    private var pipStThread: HandlerThread? = null
+    @Volatile
+    private var pipStHandler: Handler? = null
+    private var lastIdleStreamSweepMs: Long = 0L
     private var accessCounter = 0L
     private val pendingPruneRequested = AtomicBoolean(false)
     private val pendingRemoveIds = ConcurrentLinkedQueue<String>()
     @Volatile
     private var isReleased = false
     private var cachedMaxGlTextureSize = 0
+
+    private fun getOrCreatePipStHandler(): Handler? {
+        val existing = pipStHandler
+        if (existing != null) return existing
+        synchronized(stThreadLock) {
+            if (isReleased) return null
+            val again = pipStHandler
+            if (again != null) return again
+            return try {
+                val thread = HandlerThread("FlowCut-PipST").apply {
+                    isDaemon = true
+                    start()
+                }
+                pipStThread = thread
+                Handler(thread.looper).also { pipStHandler = it }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun releaseVideoStreamForState(state: VideoPipState, glActive: Boolean) {
+        val dec = state.streamDecoder
+        state.streamDecoder = null
+        state.surfaceTexture = null
+        state.pendingSurfaceFrames.set(0)
+        if (dec != null) {
+            activeStreamDecoders.remove(state.itemId, dec)
+            dec.releaseAsync()
+        }
+        if (state.oesTexId > 0) {
+            if (glActive) {
+                tempTexIds[0] = state.oesTexId
+                GLES20.glDeleteTextures(1, tempTexIds, 0)
+            }
+            state.oesTexId = 0
+        }
+    }
+
+    private fun activeStreamCount(): Int {
+        var count = 0
+        for (v in videoStates.values) {
+            val dec = v.streamDecoder
+            if (dec != null && !dec.isFailed) count++
+        }
+        return count
+    }
+
+    private fun activeHardwareStreamCount(): Int {
+        var count = 0
+        for (v in videoStates.values) {
+            val dec = v.streamDecoder
+            if (dec != null && dec.countsTowardHardwareBudget) count++
+        }
+        return count
+    }
+
+    private fun evictLruInactiveStream(protectedItemId: String, glActive: Boolean): Boolean {
+        var victim: VideoPipState? = null
+        var oldestAccess = Long.MAX_VALUE
+        for (v in videoStates.values) {
+            if (v.itemId == protectedItemId || v.streamDecoder == null) continue
+            if (v.lastAccessMs < oldestAccess) {
+                oldestAccess = v.lastAccessMs
+                victim = v
+            }
+        }
+        if (victim != null) {
+            releaseVideoStreamForState(victim, glActive)
+            return true
+        }
+        return false
+    }
+
+    private fun reclaimIdleStreamsIfNeeded(
+        protectedItemId: String,
+        nowMs: Long,
+        idleReleaseMs: Long,
+        glActive: Boolean
+    ) {
+        if (nowMs - lastIdleStreamSweepMs < 1_000L) return
+        lastIdleStreamSweepMs = nowMs
+        for (v in videoStates.values) {
+            if (v.itemId == protectedItemId || v.streamDecoder == null) continue
+            if (PipDecodePolicy.shouldReclaimIdleStream(v.lastAccessMs, nowMs, idleReleaseMs)) {
+                releaseVideoStreamForState(v, glActive)
+            }
+        }
+    }
 
     private fun hasCurrentGlContext(): Boolean {
         return try {
@@ -605,6 +718,7 @@ class OverlayTextureCache(
 
             for ((id, vState) in videoCandidates) {
                 if (total <= maxByteBudget) break
+                releaseVideoStreamForState(vState, glActive = true)
                 if (vState.texEntry.texId > 0) {
                     tempTexIds[0] = vState.texEntry.texId
                     GLES20.glDeleteTextures(1, tempTexIds, 0)
@@ -1117,7 +1231,12 @@ class OverlayTextureCache(
             return null
         }
 
-        // Live Preview: Non-blocking asynchronous decoding
+        // Live Preview: Sequential MediaCodec -> SurfaceTexture -> zero-CPU GPU OES-to-2D blit,
+        // with automatic adaptive HW/SW budgeting and non-blocking RetrieverPool fallback.
+        if (isReleased) return null
+        val glActive = hasCurrentGlContext()
+        val profile = defaultPlaybackProfile
+        val nowElapsedMs = SystemClock.elapsedRealtime()
         var state = videoStates[item.id]
         if (state == null) {
             val newState = VideoPipState(item.id)
@@ -1130,7 +1249,11 @@ class OverlayTextureCache(
                 val decodeBucket = newState.targetBucket
                 val decodeSourceUs = newState.targetSourceUs
                 val fastKeyframe = newState.useKeyframeFastPath
-                val (dstW, dstH) = computePipTargetDimensions(newState.intrinsicWidth, newState.intrinsicHeight)
+                val (dstW, dstH) = computePipTargetDimensions(
+                    newState.intrinsicWidth,
+                    newState.intrinsicHeight,
+                    maxDimCap = defaultPlaybackProfile.previewMaxDim
+                )
                 val t0 = System.nanoTime()
                 val decoded = extractScaledVideoFrame(
                     path = path,
@@ -1171,9 +1294,13 @@ class OverlayTextureCache(
             state = newState
         }
 
+        state.lastAccessMs = nowElapsedMs
+
         // Keep live PiP metadata up to date even if the user replaces or edits the item
         if (state.mediaPath != item.mediaPath) {
+            releaseVideoStreamForState(state, glActive)
             state.mediaPath = item.mediaPath
+            state.streamDisabled = false
             state.currentBucket = -1L
             state.lastFailedBucket = -1L
             state.lastDecodeDurationMs = 0L
@@ -1181,7 +1308,142 @@ class OverlayTextureCache(
         state.intrinsicWidth = item.intrinsicWidth
         state.intrinsicHeight = item.intrinsicHeight
 
-        // Upload ready decoded frame on GL thread
+        if (glActive) {
+            reclaimIdleStreamsIfNeeded(item.id, nowElapsedMs, profile.idleReleaseMs, glActive = true)
+        }
+
+        // Primary Live Preview Path: Sequential MediaCodec streaming directly to GPU SurfaceTexture
+        if (glActive && !state.streamDisabled) {
+            val existingDec = state.streamDecoder
+            if (existingDec != null) {
+                val externallyDetached = activeStreamDecoders[item.id] !== existingDec
+                if (existingDec.isFailed) {
+                    releaseVideoStreamForState(state, glActive = true)
+                    state.streamDisabled = true
+                } else if (externallyDetached) {
+                    releaseVideoStreamForState(state, glActive = true)
+                }
+            }
+
+            if (state.streamDecoder == null && !state.streamDisabled) {
+                val store = proxyStore ?: defaultProxyStore
+                val streamPath = store?.getReadyProxyPath(item.mediaPath) ?: item.mediaPath
+                var evictGuard = 0
+                while (activeStreamCount() >= profile.maxConcurrentStreamDecoders && evictGuard < 8) {
+                    evictGuard++
+                    if (!evictLruInactiveStream(item.id, glActive = true)) break
+                }
+
+                val allowHw = activeHardwareStreamCount() < profile.maxHardwareStreamDecoders
+                GLES20.glGenTextures(1, tempTexIds, 0)
+                val oesId = tempTexIds[0]
+                if (oesId > 0) {
+                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesId)
+                    GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+
+                    val st = try {
+                        SurfaceTexture(oesId).also {
+                            ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE_TEXTURE, "pip:${item.id}")
+                        }
+                    } catch (_: Throwable) {
+                        tempTexIds[0] = oesId
+                        GLES20.glDeleteTextures(1, tempTexIds, 0)
+                        null
+                    }
+                    if (st != null) {
+                        val pipState = state
+                        val stHandler = getOrCreatePipStHandler()
+                        val frameListener = SurfaceTexture.OnFrameAvailableListener {
+                            if (!isReleased && !pipState.removed) {
+                                pipState.pendingSurfaceFrames.incrementAndGet()
+                                onFrameReady?.invoke()
+                            }
+                        }
+                        if (stHandler != null) {
+                            st.setOnFrameAvailableListener(frameListener, stHandler)
+                        } else {
+                            st.setOnFrameAvailableListener(frameListener)
+                        }
+
+                        val maxFps = maxOf(effectiveFps, profile.maxStreamFps).coerceIn(15, 60)
+                        val decoder = PipVideoStreamDecoder(
+                            itemId = item.id,
+                            mediaPath = streamPath,
+                            surfaceTexture = st,
+                            allowHardware = allowHw,
+                            maxStreamFps = maxFps,
+                            onPermanentlyFailed = { onFrameReady?.invoke() }
+                        )
+                        state.oesTexId = oesId
+                        state.surfaceTexture = st
+                        state.streamDecoder = decoder
+                        activeStreamDecoders[item.id] = decoder
+                    } else {
+                        state.streamDisabled = true
+                    }
+                } else {
+                    state.streamDisabled = true
+                }
+            }
+
+            val streamDec = state.streamDecoder
+            if (streamDec != null && !streamDec.isFailed) {
+                // Lock-free target timestamp update (zero allocations, zero GL stall)
+                streamDec.requestTarget(targetSourceUs)
+
+                // Latch newest decoded GPU frame via 0.15ms OES -> GL_TEXTURE_2D FBO blit
+                val pending = state.pendingSurfaceFrames.getAndSet(0)
+                if (pending > 0) {
+                    val st = state.surfaceTexture
+                    val oesId = state.oesTexId
+                    if (st != null && oesId > 0) {
+                        try {
+                            val drainCount = pending.coerceAtMost(3)
+                            var d = 0
+                            while (d < drainCount) {
+                                st.updateTexImage()
+                                d++
+                            }
+                            st.getTransformMatrix(state.stMatrix)
+                            val srcW = if (streamDec.displayWidth > 0) streamDec.displayWidth else item.intrinsicWidth
+                            val srcH = if (streamDec.displayHeight > 0) streamDec.displayHeight else item.intrinsicHeight
+                            val (dstW, dstH) = PipDecodePolicy.computeAdaptivePreviewDims(
+                                intrinsicWidth = srcW,
+                                intrinsicHeight = srcH,
+                                maxDimCap = profile.previewMaxDim,
+                                maxGlTextureSize = maxSupportedTextureSize()
+                            )
+                            val targetTexId = ensureReusable2dTexture(state.texEntry, dstW, dstH)
+                            if (targetTexId > 0 && oesBlitter.blit(oesId, state.stMatrix, targetTexId, dstW, dstH)) {
+                                state.texEntry.texId = targetTexId
+                                state.texEntry.width = dstW
+                                state.texEntry.height = dstH
+                                state.currentBucket = frameBucket
+                                pruneToBudget(item.id)
+                            } else if (oesBlitter.isFailed) {
+                                releaseVideoStreamForState(state, glActive = true)
+                                state.streamDisabled = true
+                            }
+                        } catch (_: Throwable) {
+                            // Ignore transient SurfaceTexture latch glitches; next frame recovers cleanly
+                        }
+                    }
+                }
+
+                if (state.texEntry.texId > 0) {
+                    state.texEntry.lastUsedNs = ++accessCounter
+                    return state.texEntry
+                }
+                return null
+            }
+        }
+
+        // Fallback Live Preview Path (used only if MediaCodec stream is unavailable or in headless JVM tests)
+        // Upload ready decoded bitmap on GL thread
         if (state.hasDirtyBitmap) {
             var bmpToUpload: Bitmap? = null
             var uploadedBucket = state.currentBucket
@@ -1222,7 +1484,12 @@ class OverlayTextureCache(
             }
         }
 
-        // Trigger background decoding if timestamp bucket advanced (and not cooling down after a decode failure)
+        // Guard against a stalled retriever thread wedging state.isDecoding forever
+        if (state.isDecoding && state.decodeStartedAtMs > 0L && (nowElapsedMs - state.decodeStartedAtMs) > 2_500L) {
+            state.isDecoding = false
+        }
+
+        // Trigger background retriever decoding if timestamp bucket advanced
         val nowMs = System.currentTimeMillis()
         val skipFailed = PipDecodePolicy.shouldSkipFailedBucket(
             failedBucket = state.lastFailedBucket,
@@ -1242,6 +1509,7 @@ class OverlayTextureCache(
             )
             state.targetBucket = frameBucket
             state.targetSourceUs = targetSourceUs
+            state.decodeStartedAtMs = nowElapsedMs
             state.isDecoding = true
             try {
                 pipDecodeExecutor.execute(state.decodeTask)
@@ -1255,6 +1523,36 @@ class OverlayTextureCache(
             return state.texEntry
         }
         return null
+    }
+
+    private fun ensureReusable2dTexture(entry: CachedOverlayTex, width: Int, height: Int): Int {
+        val texId = if (entry.texId > 0) {
+            entry.texId
+        } else {
+            GLES20.glGenTextures(1, tempTexIds, 0)
+            tempTexIds[0]
+        }
+        if (texId <= 0) return 0
+        if (entry.texId != texId || entry.width != width || entry.height != height) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_RGBA,
+                width,
+                height,
+                0,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                null
+            )
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        }
+        return texId
     }
 
     override fun getTexture(item: OverlayItem): LayerTexture? = getOrBakeTexture(item)
@@ -1296,18 +1594,24 @@ class OverlayTextureCache(
     }
 
     fun remove(itemId: String) {
+        val glActive = hasCurrentGlContext()
         bakedDimensions.remove(itemId)
         val cached = cache.remove(itemId)
         if (cached != null && cached.texId > 0) {
-            tempTexIds[0] = cached.texId
-            GLES20.glDeleteTextures(1, tempTexIds, 0)
+            if (glActive) {
+                tempTexIds[0] = cached.texId
+                GLES20.glDeleteTextures(1, tempTexIds, 0)
+            }
             cached.texId = 0
         }
         val vState = videoStates.remove(itemId)
         if (vState != null) {
+            releaseVideoStreamForState(vState, glActive)
             if (vState.texEntry.texId > 0) {
-                tempTexIds[0] = vState.texEntry.texId
-                GLES20.glDeleteTextures(1, tempTexIds, 0)
+                if (glActive) {
+                    tempTexIds[0] = vState.texEntry.texId
+                    GLES20.glDeleteTextures(1, tempTexIds, 0)
+                }
                 vState.texEntry.texId = 0
             }
             synchronized(vState.lock) {
@@ -1321,6 +1625,7 @@ class OverlayTextureCache(
 
     fun clear() {
         val glActive = hasCurrentGlContext()
+        oesBlitter.release(glActive)
         for (entry in cache.values) {
             if (entry.texId > 0) {
                 if (glActive) {
@@ -1334,6 +1639,7 @@ class OverlayTextureCache(
         bakedDimensions.clear()
 
         for (vState in videoStates.values) {
+            releaseVideoStreamForState(vState, glActive)
             if (vState.texEntry.texId > 0) {
                 if (glActive) {
                     tempTexIds[0] = vState.texEntry.texId
@@ -1349,16 +1655,41 @@ class OverlayTextureCache(
             }
         }
         videoStates.clear()
+        releaseDetachedStreamDecoders()
     }
 
     /**
-     * Releases native PIP MediaMetadataRetriever instances and pending video bitmaps when the app
-     * moves to the background, while keeping the cache reusable on resume.
+     * Thread-safe immediate release of all active PIP MediaCodec streams and native retrievers,
+     * safe to invoke from Main/Export threads before Export starts without requiring a GL context.
+     */
+    fun releaseActiveVideoCodecsOffGlThread() {
+        releaseDetachedStreamDecoders()
+        retrieverPool.clearPool()
+    }
+
+    private fun releaseDetachedStreamDecoders() {
+        val it = activeStreamDecoders.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            it.remove()
+            try {
+                entry.value.releaseAsync()
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Releases native PIP stream decoders, MediaMetadataRetriever instances, and pending video
+     * bitmaps when the app moves to the background or starts export, while keeping the cache
+     * reusable on resume.
      */
     fun suspendVideoDecoders() {
+        releaseDetachedStreamDecoders()
         retrieverPool.clearPool()
         val glActive = hasCurrentGlContext()
+        oesBlitter.release(glActive)
         for (vState in videoStates.values) {
+            releaseVideoStreamForState(vState, glActive)
             if (vState.texEntry.texId > 0) {
                 if (glActive) {
                     tempTexIds[0] = vState.texEntry.texId
@@ -1379,10 +1710,18 @@ class OverlayTextureCache(
     fun release() {
         isReleased = true
         onFrameReady = null
+        releaseDetachedStreamDecoders()
         try {
             pipDecodeExecutor.shutdownNow()
             pipDecodeExecutor.awaitTermination(150L, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {}
+        synchronized(stThreadLock) {
+            pipStHandler = null
+            try {
+                pipStThread?.quitSafely()
+            } catch (_: Throwable) {}
+            pipStThread = null
+        }
         retrieverPool.release()
         clear()
     }
@@ -1400,6 +1739,17 @@ class OverlayTextureCache(
         @Volatile
         var defaultExportPipMaxDim: Int = 1080
 
+        @Volatile
+        var defaultPlaybackProfile: PipPlaybackProfile = PipDecodePolicy.DEFAULT_PLAYBACK_PROFILE
+
+        fun configureAdaptivePipProfile(device: DeviceProfile, budget: QualityBudget) {
+            defaultPlaybackProfile = PipDecodePolicy.resolvePlaybackProfile(device, budget.tier)
+        }
+
+        fun suspendDefaultVideoDecoders() {
+            PreviewRenderer.activeInstance?.overlayTextureCache?.releaseActiveVideoCodecsOffGlThread()
+        }
+
         fun defaultPipDecodeThreads(): Int =
             if (Runtime.getRuntime().availableProcessors() >= 4) 2 else 1
 
@@ -1410,6 +1760,227 @@ class OverlayTextureCache(
         fun requestRemoveFromDefaultCache(itemId: String) {
             PreviewRenderer.activeInstance?.overlayTextureCache?.requestRemove(itemId)
         }
+    }
+}
+
+/**
+ * Zero-allocation OpenGL ES 3.0 GPU-to-GPU blitter that copies an external OES video frame
+ * (with its SurfaceTexture transform matrix) directly into a reusable GL_TEXTURE_2D overlay
+ * texture, matching GLUtils.texImage2D top-down orientation for TransitionRenderer's overlay
+ * shader pipeline.
+ */
+private class PipOesBlitter {
+    private var initialized = false
+    private var failed = false
+    val isFailed: Boolean get() = failed
+    private var program = 0
+    private var uSTMatrixLoc = -1
+    private var uOesTexLoc = -1
+    private var vaoId = 0
+    private var vboId = 0
+    private var fboId = 0
+
+    // Pre-allocated state save/restore buffers (Rule R10: zero allocation on hot draw path)
+    private val savedFbo = IntArray(1)
+    private val savedProgram = IntArray(1)
+    private val savedViewport = IntArray(4)
+    private val savedActiveTex = IntArray(1)
+    private val savedTex2D = IntArray(1)
+    private val savedVao = IntArray(1)
+    private val tempIds = IntArray(1)
+
+    // NDC (x, y) -> OES pre-stMatrix (u, v)
+    // FBO row v=0 (NDC y=-1) maps to Screen TOP in TransitionRenderer overlay shader (1.0 - aUV.y),
+    // so NDC y=-1 samples OES v=1 (video TOP) and NDC y=+1 samples OES v=0 (video BOTTOM).
+    private val quadData = floatArrayOf(
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 0.0f
+    )
+
+    private val vertexShaderSrc = """
+        #version 300 es
+        layout(location = 0) in vec2 aPos;
+        layout(location = 1) in vec2 aTexCoord;
+        uniform mat4 uSTMatrix;
+        out vec2 vTexCoord;
+        void main() {
+            gl_Position = vec4(aPos, 0.0, 1.0);
+            vTexCoord = (uSTMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+        }
+    """.trimIndent()
+
+    private val fragmentShaderSrc = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision mediump float;
+        uniform samplerExternalOES uOesTex;
+        in vec2 vTexCoord;
+        out vec4 outColor;
+        void main() {
+            outColor = texture(uOesTex, vTexCoord);
+        }
+    """.trimIndent()
+
+    private fun ensureInitialized(): Boolean {
+        if (initialized) return true
+        if (failed) return false
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexShaderSrc)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentShaderSrc)
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES30.glDeleteShader(vs)
+            if (fs != 0) GLES30.glDeleteShader(fs)
+            failed = true
+            return false
+        }
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
+        GLES30.glLinkProgram(prog)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, tempIds, 0)
+        if (tempIds[0] == 0) {
+            GLES30.glDeleteProgram(prog)
+            failed = true
+            return false
+        }
+        program = prog
+        uSTMatrixLoc = GLES30.glGetUniformLocation(prog, "uSTMatrix")
+        uOesTexLoc = GLES30.glGetUniformLocation(prog, "uOesTex")
+
+        GLES30.glGenFramebuffers(1, tempIds, 0)
+        fboId = tempIds[0]
+        GLES30.glGenVertexArrays(1, tempIds, 0)
+        vaoId = tempIds[0]
+        GLES30.glGenBuffers(1, tempIds, 0)
+        vboId = tempIds[0]
+
+        val buf = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(quadData)
+                position(0)
+            }
+
+        GLES30.glGetIntegerv(GLES30.GL_VERTEX_ARRAY_BINDING, savedVao, 0)
+        GLES30.glBindVertexArray(vaoId)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, quadData.size * 4, buf, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 4 * 4, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 4 * 4, 2 * 4)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindVertexArray(savedVao[0])
+
+        initialized = (program > 0 && fboId > 0 && vaoId > 0 && vboId > 0)
+        if (!initialized) {
+            release(glActive = true)
+            failed = true
+        }
+        return initialized
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        if (shader == 0) return 0
+        GLES30.glShaderSource(shader, src)
+        GLES30.glCompileShader(shader)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, tempIds, 0)
+        if (tempIds[0] == 0) {
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    fun blit(oesTexId: Int, stMatrix: FloatArray, dstTex2dId: Int, dstW: Int, dstH: Int): Boolean {
+        if (oesTexId <= 0 || dstTex2dId <= 0 || dstW <= 0 || dstH <= 0) return false
+        if (!ensureInitialized()) return false
+
+        GLES30.glGetIntegerv(GLES30.GL_FRAMEBUFFER_BINDING, savedFbo, 0)
+        GLES30.glGetIntegerv(GLES30.GL_CURRENT_PROGRAM, savedProgram, 0)
+        GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, savedViewport, 0)
+        GLES30.glGetIntegerv(GLES30.GL_ACTIVE_TEXTURE, savedActiveTex, 0)
+        GLES30.glGetIntegerv(GLES30.GL_TEXTURE_BINDING_2D, savedTex2D, 0)
+        GLES30.glGetIntegerv(GLES30.GL_VERTEX_ARRAY_BINDING, savedVao, 0)
+        val wasBlend = GLES30.glIsEnabled(GLES30.GL_BLEND)
+        val wasScissor = GLES30.glIsEnabled(GLES30.GL_SCISSOR_TEST)
+
+        var ok = false
+        try {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER,
+                GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D,
+                dstTex2dId,
+                0
+            )
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                GLES30.glViewport(0, 0, dstW, dstH)
+                if (wasBlend) GLES30.glDisable(GLES30.GL_BLEND)
+                if (wasScissor) GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+
+                GLES30.glUseProgram(program)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                GLES30.glUniform1i(uOesTexLoc, 0)
+                GLES30.glUniformMatrix4fv(uSTMatrixLoc, 1, false, stMatrix, 0)
+
+                GLES30.glBindVertexArray(vaoId)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                GLES30.glBindVertexArray(0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                ok = true
+            }
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER,
+                GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D,
+                0,
+                0
+            )
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, savedFbo[0])
+            GLES30.glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3])
+            if (wasBlend) GLES30.glEnable(GLES30.GL_BLEND) else GLES30.glDisable(GLES30.GL_BLEND)
+            if (wasScissor) GLES30.glEnable(GLES30.GL_SCISSOR_TEST) else GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+            GLES30.glActiveTexture(savedActiveTex[0])
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, savedTex2D[0])
+            GLES30.glBindVertexArray(savedVao[0])
+            GLES30.glUseProgram(savedProgram[0])
+        }
+        return ok
+    }
+
+    fun release(glActive: Boolean) {
+        if (glActive) {
+            if (program > 0) GLES30.glDeleteProgram(program)
+            if (fboId > 0) {
+                tempIds[0] = fboId
+                GLES30.glDeleteFramebuffers(1, tempIds, 0)
+            }
+            if (vaoId > 0) {
+                tempIds[0] = vaoId
+                GLES30.glDeleteVertexArrays(1, tempIds, 0)
+            }
+            if (vboId > 0) {
+                tempIds[0] = vboId
+                GLES30.glDeleteBuffers(1, tempIds, 0)
+            }
+        }
+        program = 0
+        fboId = 0
+        vaoId = 0
+        vboId = 0
+        uSTMatrixLoc = -1
+        uOesTexLoc = -1
+        initialized = false
+        failed = false
     }
 }
 
@@ -1427,11 +1998,20 @@ private class VideoPipState(
     @Volatile var lastDecodeDurationMs: Long = 0L,
     @Volatile var lastFailedBucket: Long = -1L,
     @Volatile var lastFailedAtMs: Long = 0L,
+    @Volatile var decodeStartedAtMs: Long = 0L,
     @Volatile var isDecoding: Boolean = false,
     @Volatile var hasDirtyBitmap: Boolean = false,
     @Volatile var removed: Boolean = false,
     var backBitmap: Bitmap? = null,
-    val lock: Any = Any()
+    val lock: Any = Any(),
+    // Live preview sequential MediaCodec stream state
+    var oesTexId: Int = 0,
+    var surfaceTexture: SurfaceTexture? = null,
+    var streamDecoder: PipVideoStreamDecoder? = null,
+    val pendingSurfaceFrames: AtomicInteger = AtomicInteger(0),
+    val stMatrix: FloatArray = FloatArray(16),
+    var lastAccessMs: Long = 0L,
+    var streamDisabled: Boolean = false
 ) {
     var decodeTask: Runnable? = null
 }

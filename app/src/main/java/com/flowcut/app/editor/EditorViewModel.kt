@@ -5489,6 +5489,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultMaxByteBudget = qualityBudget.overlayTexBudgetMb * 1024L * 1024L
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
         OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
+        OverlayTextureCache.configureAdaptivePipProfile(deviceProfile, qualityBudget)
         ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
         val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(deviceProfile)
         ThumbnailService.applyGlobalProfile(initialThumbProfile)
@@ -5572,6 +5573,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             ExportCoordinator.state.collect { state ->
                 when (state) {
                     is ExportState.Exporting -> {
+                        OverlayTextureCache.suspendDefaultVideoDecoders()
                         ThumbnailService.pauseActiveProcessing("export")
                         _uiState.update {
                             it.copy(
