@@ -208,7 +208,7 @@ class KeyframeSystemTest {
         )
 
         // Opacity at midpoint (1_000_000L -> interpolated opacity 0.5f): inserts midpoint keyframe cleanly
-        val updatedOp = KeyframeOps.withUpdatedOpacity(item, opacity = 0.25f, playheadUs = 1_000_000L, evaluator = evaluator)
+        val updatedOp = KeyframeOps.withUpdatedOpacity(item, opacity = 0.25f, playheadUs = 1_000_000L, animEvaluator = evaluator)
         assertEquals(3, updatedOp.keyframes.size)
         assertEquals(1_000_000L, updatedOp.keyframes[1].offsetUs)
         assertEquals(0.25f, updatedOp.keyframes[1].opacity, 0.0001f)
@@ -217,13 +217,13 @@ class KeyframeSystemTest {
         assertEquals(1.0f, updatedOp.transform.opacity, 0.0001f)
 
         // Rotate at kf0 (270° -> 360° clockwise, NOT wrapping to 0°)
-        val (rotItem, rotTf) = KeyframeOps.computeNextRotation(item, playheadUs = 0L, evaluator = evaluator)
+        val (rotItem, rotTf) = KeyframeOps.computeNextRotation(item, playheadUs = 0L, animEvaluator = evaluator)
         assertEquals(360f, rotTf.rotationDeg, 0.0001f)
         assertEquals(360f, rotItem.keyframes[0].rotationDeg, 0.0001f)
 
         // Without keyframes: Rotate wraps 270° -> 0° on base transform
         val noKfItem = visualItem(transform = ClipTransform(rotationDeg = 270f))
-        val (noKfRot, noKfTf) = KeyframeOps.computeNextRotation(noKfItem, playheadUs = 1_000_000L, evaluator = evaluator)
+        val (noKfRot, noKfTf) = KeyframeOps.computeNextRotation(noKfItem, playheadUs = 1_000_000L, animEvaluator = evaluator)
         assertEquals(0f, noKfTf.rotationDeg, 0.0001f)
         assertEquals(0f, noKfRot.transform.rotationDeg, 0.0001f)
     }
@@ -241,7 +241,7 @@ class KeyframeSystemTest {
             baseKeyframes = kfs,
             deltaStartUs = 1_000_000L,
             newDurationUs = 2_000_000L,
-            evaluator = evaluator
+            animEvaluator = evaluator
         )
         assertEquals(2, trimmed.size)
         assertEquals(0L, trimmed[0].offsetUs)
@@ -261,7 +261,7 @@ class KeyframeSystemTest {
             animInType = 8, // Spin In
             animOutType = 2
         )
-        val (leftKfs, rightKfs) = KeyframeOps.splitKeyframes(splitItem, splitOffsetUs = 2_000_000L, playheadUs = 2_000_000L, evaluator = evaluator)
+        val (leftKfs, rightKfs) = KeyframeOps.splitKeyframes(splitItem, splitOffsetUs = 2_000_000L, playheadUs = 2_000_000L, animEvaluator = evaluator)
         assertEquals(2, leftKfs.size)
         assertEquals(2, rightKfs.size)
         assertEquals(2_000_000L, leftKfs.last().offsetUs)
@@ -287,7 +287,7 @@ class KeyframeSystemTest {
         assertEquals(0, explicitIdx)
 
         // Right-edge keyframe seek clamps inside half-open [startUs, endUs) so CompiledLayerPlan stays active
-        val visibleSeekUs = KeyframeOps.computeVisibleSeekUs(textLowZ, targetOffsetUs = textLowZ.durationUs)
+        val visibleSeekUs = KeyframeOps.computeVisibleSeekUs(textLowZ, localOffsetUs = textLowZ.durationUs)
         assertEquals(2_999_000L, visibleSeekUs)
 
         val plan = CompiledLayerPlan.compile(listOf(textLowZ))

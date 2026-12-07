@@ -884,6 +884,8 @@ fun TimelineCanvas(
         var lastPlayheadBucket = Long.MIN_VALUE
         var lastWidthBucket = -1
         var lastZoomBucket = Int.MIN_VALUE
+        var lastPipExpanded = false
+        var lastPipPlanSize = -1
         var lastDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
         var lastMode = playhead.mode
         var lastSampleTimeMs = android.os.SystemClock.uptimeMillis()
@@ -944,13 +946,18 @@ fun TimelineCanvas(
                 cellStepUs = segmentStepUs
             )
 
+            val focusNow = currentFocusMode
+            val pipExpandedNow = focusNow is TimelineFocusState.S1_PIP_GROUP || focusNow is TimelineFocusState.S2_PIP_ITEM
+            val pipPlanSizeNow = currentPipThumbnailPlan.size
             val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
             val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING || lastMode == PlayMode.PLAYING) &&
                 mode == PlayMode.PAUSED
             val stateChanged = snap.version != lastSnapVersion ||
                 playheadBucket != lastPlayheadBucket ||
                 widthBucket != lastWidthBucket ||
-                zoomBucket != lastZoomBucket
+                zoomBucket != lastZoomBucket ||
+                pipExpandedNow != lastPipExpanded ||
+                pipPlanSizeNow != lastPipPlanSize
 
             if (stateChanged || justSettled) {
                 val snapshotChanged = (snap.version != lastSnapVersion)
@@ -958,6 +965,8 @@ fun TimelineCanvas(
                 lastPlayheadBucket = playheadBucket
                 lastWidthBucket = widthBucket
                 lastZoomBucket = zoomBucket
+                lastPipExpanded = pipExpandedNow
+                lastPipPlanSize = pipPlanSizeNow
 
                 val nClips = snap.main.n
                 if (nClips > 0) {
@@ -1110,8 +1119,14 @@ fun TimelineCanvas(
                     val pipPlanSnapshot = currentPipThumbnailPlan
                     for (pIdx in pipPlanSnapshot.indices) {
                         val pipReq = pipPlanSnapshot[pIdx]
-                        if (!thumbnailService.hasExactInMemory(pipReq.key) && seenKeys.add(pipReq.key)) {
-                            nearBand.add(PrioritizedReq(pIdx.toLong(), pipReq))
+                        if (seenKeys.add(pipReq.key)) {
+                            if (pipExpandedNow) {
+                                // Keep expanded PIP thumbnails inside activeVisibleKeys so main-track
+                                // background batches never evict visible PIP tiles on low-RAM devices.
+                                visibleBand.add(PrioritizedReq(pIdx.toLong(), pipReq))
+                            } else if (!thumbnailService.hasExactInMemory(pipReq.key)) {
+                                nearBand.add(PrioritizedReq(pIdx.toLong(), pipReq))
+                            }
                         }
                     }
 

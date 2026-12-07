@@ -159,7 +159,7 @@ object KeyframeOps {
         val list = item.keyframes.toMutableList()
         val matchIdx = findClosestIndex(list, localUs)
         if (matchIdx >= 0) {
-            list[matchIdx] = updatedKf
+            list[matchIdx] = updatedKf.copy(offsetUs = list[matchIdx].offsetUs)
         } else {
             list.add(updatedKf)
             list.sortBy { it.offsetUs }
@@ -198,13 +198,18 @@ object KeyframeOps {
         playheadUs: Long?,
         animEvaluator: AnimatedTransformEvaluator
     ): Pair<OverlayItem, ClipTransform> {
-        val currentTransform = if (item.keyframes.isNotEmpty() && playheadUs != null) {
-            val clampedUs = playheadUs.coerceIn(item.startUs, item.endUs)
+        val hasKeyframes = item.keyframes.isNotEmpty() && playheadUs != null
+        val currentTransform = if (hasKeyframes) {
+            val clampedUs = playheadUs!!.coerceIn(item.startUs, item.endUs)
             evaluateWithoutTransientAnimations(animEvaluator, item, clampedUs)
         } else {
             item.transform
         }
-        val nextDeg = (((Math.round(currentTransform.rotationDeg / 90.0) * 90 + 90) % 360 + 360) % 360).toFloat()
+        val nextDeg = if (hasKeyframes) {
+            (Math.round(currentTransform.rotationDeg / 90.0) * 90 + 90).toFloat()
+        } else {
+            (((Math.round(currentTransform.rotationDeg / 90.0) * 90 + 90) % 360 + 360) % 360).toFloat()
+        }
         val nextTransform = currentTransform.copy(rotationDeg = nextDeg)
         val updatedItem = applyTransformForEdit(item, nextTransform, playheadUs)
         return updatedItem to nextTransform
@@ -214,14 +219,60 @@ object KeyframeOps {
         baseKeyframes: List<OverlayKeyframe>,
         deltaStartUs: Long,
         newDurationUs: Long,
-        @Suppress("UNUSED_PARAMETER") animEvaluator: AnimatedTransformEvaluator
+        animEvaluator: AnimatedTransformEvaluator
     ): List<OverlayKeyframe> {
         if (baseKeyframes.isEmpty()) return emptyList()
         val safeDur = newDurationUs.coerceAtLeast(0L)
-        return baseKeyframes
+        val endSourceUs = deltaStartUs + safeDur
+        val sortedBase = baseKeyframes.sortedBy { it.offsetUs }
+        val kept = sortedBase
             .map { kf -> kf.copy(offsetUs = kf.offsetUs - deltaStartUs) }
             .filter { it.offsetUs in 0L..safeDur }
-            .sortedBy { it.offsetUs }
+            .toMutableList()
+
+        val spanEndUs = maxOf(sortedBase.last().offsetUs, endSourceUs, 1L)
+        val synthetic = OverlayItem(
+            id = "",
+            type = LayerType.TEXT,
+            startUs = 0L,
+            endUs = spanEndUs,
+            laneIndex = 0,
+            zIndex = 0,
+            keyframes = sortedBase
+        )
+
+        val straddlesStart = sortedBase.first().offsetUs < deltaStartUs && sortedBase.last().offsetUs > deltaStartUs
+        if (straddlesStart && findClosestIndex(kept, 0L, 1_000L) < 0) {
+            val evalStart = evaluateWithoutTransientAnimations(animEvaluator, synthetic, deltaStartUs)
+            kept.add(
+                OverlayKeyframe(
+                    offsetUs = 0L,
+                    panX = evalStart.panX,
+                    panY = evalStart.panY,
+                    scale = evalStart.scale,
+                    rotationDeg = evalStart.rotationDeg,
+                    opacity = evalStart.opacity
+                )
+            )
+        }
+
+        val straddlesEnd = sortedBase.first().offsetUs < endSourceUs && sortedBase.last().offsetUs > endSourceUs
+        if (straddlesEnd && findClosestIndex(kept, safeDur, 1_000L) < 0) {
+            val evalEnd = evaluateWithoutTransientAnimations(animEvaluator, synthetic, endSourceUs)
+            kept.add(
+                OverlayKeyframe(
+                    offsetUs = safeDur,
+                    panX = evalEnd.panX,
+                    panY = evalEnd.panY,
+                    scale = evalEnd.scale,
+                    rotationDeg = evalEnd.rotationDeg,
+                    opacity = evalEnd.opacity
+                )
+            )
+        }
+
+        kept.sortBy { it.offsetUs }
+        return kept
     }
 
     fun splitKeyframes(
