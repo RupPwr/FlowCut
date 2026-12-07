@@ -16,7 +16,7 @@ class ToolbarOrderingSpecTest {
     @Test
     fun mainToolbarOrderMatchesExactSpec() {
         assertEquals(
-            listOf("Trim", "Audio", "Text", "Sticker", "Overlay", "Filter", "Effect", "Mosaic"),
+            listOf("Trim", "Audio", "Text", "Caption", "Sticker", "Overlay", "Filter", "Effect", "Mosaic"),
             ToolbarOrderingSpec.MAIN_TOOLS
         )
     }
@@ -70,13 +70,15 @@ class ToolbarOrderingSpecTest {
     @Test
     fun audioToolOptionsMatchExactSpec() {
         assertEquals(
-            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Animation", "Copy", "Caption"),
+            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Animation", "Copy"),
             ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS
         )
         assertEquals(
-            listOf("Local", "Effects", "Extract", "Record", "Caption"),
+            listOf("Local", "Effects", "Extract", "Record"),
             ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS
         )
+        assertFalse(ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS.contains("Caption"))
+        assertFalse(ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS.contains("Caption"))
         assertFalse(ToolbarOrderingSpec.AUDIO_GROUP_OPTIONS.contains("Sounds"))
     }
 
@@ -265,5 +267,60 @@ class ToolbarOrderingSpecTest {
         )
         assertEquals(2, finalFrameClamped.filterPresetId)
         assertEquals(7, finalFrameClamped.effectPresetId)
+    }
+
+    @Test
+    fun adaptiveToolbarLayoutCentersFewItemsEvenlyAndScrollsOverflow() {
+        // 1 item (e.g. Cutout -> Chroma Key) sits centered without scrolling
+        val single = AdaptiveToolbarLayoutMath.computePlacements(
+            viewportWidthPx = 300,
+            itemWidthsPx = listOf(64),
+            edgePaddingPx = 8,
+            minSpacingPx = 10,
+            maxItemGapPx = 56
+        )
+        assertFalse(single.needsScroll)
+        assertEquals(300, single.contentWidthPx)
+        assertEquals(listOf(118), single.xPositionsPx)
+
+        // 2 items sit symmetrically centered with balanced gap
+        val pair = AdaptiveToolbarLayoutMath.computePlacements(
+            viewportWidthPx = 300,
+            itemWidthsPx = listOf(52, 52),
+            edgePaddingPx = 8,
+            minSpacingPx = 10,
+            maxItemGapPx = 56
+        )
+        assertFalse(pair.needsScroll)
+        val pairGap = pair.xPositionsPx[1] - (pair.xPositionsPx[0] + 52)
+        val pairRightMargin = 300 - (pair.xPositionsPx[1] + 52)
+        assertEquals(56, pairGap)
+        assertTrue(kotlin.math.abs(pair.xPositionsPx[0] - pairRightMargin) <= 1)
+
+        // 3 items get equal even spacing across the center
+        val trio = AdaptiveToolbarLayoutMath.computePlacements(
+            viewportWidthPx = 316,
+            itemWidthsPx = listOf(52, 52, 52),
+            edgePaddingPx = 8,
+            minSpacingPx = 10,
+            maxItemGapPx = 56
+        )
+        assertFalse(trio.needsScroll)
+        val gap1 = trio.xPositionsPx[1] - (trio.xPositionsPx[0] + 52)
+        val gap2 = trio.xPositionsPx[2] - (trio.xPositionsPx[1] + 52)
+        assertEquals(40, gap1)
+        assertEquals(gap1, gap2)
+
+        // Overflowing items switch cleanly to horizontal scroll with minSpacing
+        val many = AdaptiveToolbarLayoutMath.computePlacements(
+            viewportWidthPx = 300,
+            itemWidthsPx = List(8) { 52 },
+            edgePaddingPx = 8,
+            minSpacingPx = 10,
+            maxItemGapPx = 56
+        )
+        assertTrue(many.needsScroll)
+        assertEquals(8, many.xPositionsPx.first())
+        assertTrue(many.contentWidthPx > 300)
     }
 }

@@ -3,8 +3,6 @@ package com.flowcut.app.ui.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Process
@@ -1209,22 +1207,6 @@ class ThumbnailService(
         onChanged: () -> Unit
     ) {
         if (requests.isEmpty() || poolCleared) return
-        val existingActivePaths = activeProjectPaths
-        var needsActiveMerge = false
-        for (req in requests) {
-            if (req.path.isNotEmpty() && !existingActivePaths.contains(req.path)) {
-                needsActiveMerge = true
-                break
-            }
-        }
-        if (needsActiveMerge) {
-            val merged = HashSet<String>(existingActivePaths.size + requests.size)
-            merged.addAll(existingActivePaths)
-            for (req in requests) {
-                if (req.path.isNotEmpty()) merged.add(req.path)
-            }
-            activeProjectPaths = merged
-        }
         var anyQueued = false
         synchronized(queueLock) {
             var orderCounter = 0
@@ -2113,12 +2095,7 @@ class ThumbnailService(
             return img?.let { DecodedFrame(it, isAccurate = true) }
         }
 
-        val slot = checkoutRetrieverSlot(path)
-        if (slot == null) {
-            // Safe fallback for extensionless or non-standard image files imported into PIP layers
-            val fallbackImg = decodeStaticImageTile(path, maxDim, maxDim)
-            return fallbackImg?.let { DecodedFrame(it, isAccurate = true) }
-        }
+        val slot = checkoutRetrieverSlot(path) ?: return null
         var broken = false
 
         return try {
@@ -2300,47 +2277,9 @@ class ThumbnailService(
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-            val oriented = applyExifOrientationIfNeeded(path, raw)
-            normalizeVideoTileBitmap(oriented, targetW, targetH)
+            normalizeVideoTileBitmap(raw, targetW, targetH)
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    private fun applyExifOrientationIfNeeded(path: String, bmp: Bitmap): Bitmap {
-        val orientation = try {
-            ExifInterface(path).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        } catch (_: Throwable) {
-            ExifInterface.ORIENTATION_NORMAL
-        }
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> {
-                matrix.postRotate(90f)
-                matrix.postScale(-1f, 1f)
-            }
-            ExifInterface.ORIENTATION_TRANSVERSE -> {
-                matrix.postRotate(270f)
-                matrix.postScale(-1f, 1f)
-            }
-            else -> return bmp
-        }
-        return try {
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-            if (rotated !== bmp) {
-                bmp.recycle()
-            }
-            rotated
-        } catch (_: Throwable) {
-            bmp
         }
     }
 
@@ -2904,8 +2843,7 @@ class ThumbnailService(
             if (dot < 0 || dot >= path.length - 1) return false
             val ext = path.substring(dot + 1).lowercase()
             return ext == "jpg" || ext == "jpeg" || ext == "png" ||
-                ext == "webp" || ext == "bmp" || ext == "heic" || ext == "heif" ||
-                ext == "gif" || ext == "avif"
+                ext == "webp" || ext == "bmp" || ext == "heic" || ext == "heif"
         }
 
         /**

@@ -17,6 +17,7 @@ import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.model.Clip
+import com.flowcut.app.storage.StillClipMediaDecoder
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -288,6 +289,8 @@ class FrameSource(
                 lastKeyframePtsUs = -1L
                 lastSeekTargetUs = -1L
                 prewarmSeekSyncUs = -1L
+                directStillUploaded = false
+                exportFirstFrameReported = false
                 isAccuratePausedFrameLatched = false
                 outputEos = false
                 inputEos = false
@@ -318,6 +321,11 @@ class FrameSource(
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
+    private val surfaceLock = Any()
+    @Volatile private var directStillUploaded = false
+    private var exportFirstFrameReported = false
+    private val isDirectStillSource: Boolean
+        get() = StillClipMediaDecoder.isDirectStillClipPath(clip.path)
     private val reusableBufferInfo: MediaCodec.BufferInfo = MediaCodec.BufferInfo()
     private var isPrepared = false
     private var inputEos = false
@@ -482,6 +490,9 @@ class FrameSource(
     }
 
     fun hasValidFrameNear(targetUs: Long): Boolean {
+        if (isDirectStillSource) {
+            return isPrepared && directStillUploaded
+        }
         checkCatchUpTimeout()
         if (isAccuratePausedFrameLatched) return true
         if (effSpeed > 1.5f && lastRenderedPtsUs != -1L &&
@@ -547,6 +558,15 @@ class FrameSource(
     }
 
     fun prepareExtractorOnly(): Boolean {
+        if (isDirectStillSource) {
+            if (prewarmStage >= 1) return true
+            val file = File(clip.path)
+            if (!file.exists()) return false
+            mediaDurationUs = (clip.durationMs * 1000L).coerceAtLeast(0L)
+            currentMime = "image/*"
+            prewarmStage = 1
+            return true
+        }
         if (prewarmStage >= 1 && extractor != null) return true
         val file = File(clip.path)
         if (!file.exists()) return false
@@ -697,6 +717,10 @@ class FrameSource(
     }
 
     fun startCodecAndSeek(targetUs: Long): Boolean {
+        if (isDirectStillSource) {
+            if (!prepareExtractorOnly()) return false
+            return renderDirectStillInternal(targetUs = targetUs, forceRender = false)
+        }
         stopFast()
         lastHopKfUs = -1L
         if (prewarmStage >= 2 && codec != null) return true
@@ -844,6 +868,13 @@ class FrameSource(
     }
 
     fun stepPrewarmTo(targetUs: Long, budgetNs: Long = 18_000_000L): Boolean {
+        if (isDirectStillSource) {
+            return if (directStillUploaded && prewarmStage >= 3) {
+                true
+            } else {
+                startCodecAndSeek(targetUs)
+            }
+        }
         if (prewarmStage >= 3) return true
         if (prewarmStage < 2) return false
         checkCatchUpTimeout()
@@ -1044,6 +1075,17 @@ class FrameSource(
     }
 
     fun ensureDecodedAt(targetUs: Long): Boolean {
+        if (isDirectStillSource) {
+            didReleaseOutputBuffer = false
+            if (!directStillUploaded || prewarmStage < 3) {
+                return startCodecAndSeek(targetUs)
+            }
+            lastRenderedLocalUs = targetUs
+            isCatchingUpFromSeek = false
+            isAccuratePausedFrameLatched = true
+            prewarmStage = 3
+            return true
+        }
         checkCatchUpTimeout()
         if (prewarmStage >= 3 && codec != null && !isCatchingUpFromSeek && hasValidFrameNear(targetUs)) return true
         val clipDurationUs = effectiveMediaDurationUs
@@ -1101,6 +1143,24 @@ class FrameSource(
     fun recoverCodec(targetUs: Long): Boolean {
         if (isRecoveringCodec) return false
         isRecoveringCodec = true
+        if (isDirectStillSource) {
+            return try {
+                synchronized(surfaceLock) {
+                    val oldSurface = surface
+                    surface = null
+                    directStillUploaded = false
+                    exportFirstFrameReported = false
+                    if (oldSurface != null) {
+                        try { oldSurface.release() } catch (_: Throwable) {}
+                        ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE, clip.id)
+                    }
+                }
+                prewarmStage = 1
+                startCodecAndSeek(targetUs)
+            } finally {
+                isRecoveringCodec = false
+            }
+        }
         PreviewEventLog.log(PreviewEventType.FRAMESOURCE_RELEASE, slot = slot, clipId = clip.id, reason = "recoverCodec")
         try {
             try { codec?.stop() } catch (e: Exception) { PreviewEventLog.logSwallowedException("FrameSource.recoverCodec_stop", e) }
@@ -1149,10 +1209,62 @@ class FrameSource(
      * Check if decoder can be reused for another clip with same mime & dimensions (Section 19.7).
      */
     fun canReuse(other: Clip): Boolean {
+        if (isDirectStillSource || StillClipMediaDecoder.isDirectStillClipPath(other.path)) {
+            return isPrepared && directStillUploaded && surface != null &&
+                clip.path == other.path && clip.width == other.width && clip.height == other.height
+        }
         return isPrepared && codec != null && clip.path == other.path && clip.width == other.width && clip.height == other.height
     }
 
     val currentPath: String get() = clip.path
+
+    private fun renderDirectStillInternal(targetUs: Long, forceRender: Boolean): Boolean {
+        synchronized(surfaceLock) {
+            if (!forceRender && directStillUploaded && surface?.isValid == true) {
+                isPrepared = true
+                prewarmStage = 3
+                currentPtsUs = 0L
+                lastRenderedPtsUs = 0L
+                lastVideoPtsUs = maxOf(0L, effectiveMediaDurationUs)
+                lastRenderedLocalUs = targetUs
+                isCatchingUpFromSeek = false
+                isAccuratePausedFrameLatched = true
+                return true
+            }
+            val currentSurface = surface?.takeIf { it.isValid } ?: Surface(surfaceTexture).also { created ->
+                val old = surface
+                if (old != null && old !== created) {
+                    try { old.release() } catch (_: Throwable) {}
+                    ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE, clip.id)
+                }
+                surface = created
+                ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, clip.id)
+            }
+            val rendered = StillClipMediaDecoder.renderDirectStillToSurface(
+                surface = currentSurface,
+                surfaceTexture = surfaceTexture,
+                clipWidth = clip.width,
+                clipHeight = clip.height,
+                path = clip.path
+            )
+            if (!rendered) {
+                didReleaseOutputBuffer = false
+                return false
+            }
+            directStillUploaded = true
+            isPrepared = true
+            prewarmStage = 3
+            currentPtsUs = 0L
+            lastRenderedPtsUs = 0L
+            lastVideoPtsUs = maxOf(0L, effectiveMediaDurationUs)
+            lastRenderedLocalUs = targetUs
+            isCatchingUpFromSeek = false
+            isAccuratePausedFrameLatched = true
+            didReleaseOutputBuffer = true
+            notifyFirstFrame()
+            return true
+        }
+    }
 
     fun seekTo(
         localUs: Long,
@@ -1160,6 +1272,29 @@ class FrameSource(
         isExport: Boolean = false,
         exportFps: Int = 30
     ): Boolean {
+        if (isDirectStillSource) {
+            acceptedTargetUs = -1L
+            if (!directStillUploaded || prewarmStage < 3) {
+                if (!startCodecAndSeek(localUs)) return false
+                if (isExport) exportFirstFrameReported = true
+                return true
+            }
+            if (isExport) {
+                // If this is a fallback re-seek retry after prepare(), re-post so gateA/B signals cleanly.
+                if (exportFirstFrameReported) {
+                    return renderDirectStillInternal(targetUs = localUs, forceRender = true)
+                }
+                exportFirstFrameReported = true
+                lastRenderedLocalUs = localUs
+                didReleaseOutputBuffer = false
+                return true
+            }
+            lastRenderedLocalUs = localUs
+            isCatchingUpFromSeek = false
+            isAccuratePausedFrameLatched = true
+            didReleaseOutputBuffer = false
+            return true
+        }
         acceptedTargetUs = -1L
         if (BuildConfig.DEBUG) {
             android.util.Log.w("SEEKTRACE", "ENTER target=$localUs fast=$fastKeyframeOnly export=$isExport lastVideoPts=$lastVideoPtsUs lastRendered=$lastRenderedPtsUs eos=$outputEos")
@@ -2206,6 +2341,16 @@ class FrameSource(
         mode: PlayMode = if (isPaused) PlayMode.PAUSED else if (isScrubbing) PlayMode.SCRUBBING else PlayMode.PLAYING
     ): Boolean {
         didReleaseOutputBuffer = false
+        if (isDirectStillSource) {
+            if (!directStillUploaded || prewarmStage < 3) {
+                return startCodecAndSeek(localUs)
+            }
+            lastRenderedLocalUs = localUs
+            isCatchingUpFromSeek = false
+            isAccuratePausedFrameLatched = true
+            prewarmStage = 3
+            return false
+        }
         checkCatchUpTimeout()
         if (isScrubbing || (lastRenderedLocalUs != -1L && kotlin.math.abs(localUs - lastRenderedLocalUs) > 15_000L)) {
             isAccuratePausedFrameLatched = false
@@ -2495,6 +2640,22 @@ class FrameSource(
      * with render=true (guaranteeing FrameGate receives onFrameAvailable).
      */
     fun frameAtExport(localUs: Long, exportFps: Int = 30): Boolean {
+        if (isDirectStillSource) {
+            if (!directStillUploaded || prewarmStage < 3) {
+                val ok = renderDirectStillInternal(targetUs = localUs, forceRender = true)
+                if (ok) exportFirstFrameReported = true
+                return ok
+            }
+            if (!exportFirstFrameReported) {
+                exportFirstFrameReported = true
+                lastRenderedLocalUs = localUs
+                return true
+            }
+            lastRenderedLocalUs = localUs
+            currentPtsUs = 0L
+            lastRenderedPtsUs = 0L
+            return false
+        }
         val ext = extractor ?: return false
         val dec = codec ?: return false
 
@@ -2671,6 +2832,8 @@ class FrameSource(
         prewarmStage = 0
         mediaDurationUs = -1L
         didReleaseOutputBuffer = false
+        directStillUploaded = false
+        exportFirstFrameReported = false
         seekState = SeekState()
         seekConsecutiveNoProgress = 0
         lastSeekAttemptPtsUs = -1L
@@ -2691,7 +2854,9 @@ class FrameSource(
             }
             try {
                 if (oldSurface != null) {
-                    oldSurface.release()
+                    synchronized(surfaceLock) {
+                        oldSurface.release()
+                    }
                     ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE, clip.id)
                 }
             } catch (e: Throwable) {

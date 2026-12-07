@@ -20,6 +20,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -78,8 +79,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -88,6 +93,7 @@ object ToolbarOrderingSpec {
         "Trim",
         "Audio",
         "Text",
+        "Caption",
         "Sticker",
         "Overlay",
         "Filter",
@@ -173,16 +179,14 @@ object ToolbarOrderingSpec {
         "Delete",
         "Fade",
         "Animation",
-        "Copy",
-        "Caption"
+        "Copy"
     )
 
     val AUDIO_GROUP_OPTIONS: List<String> = listOf(
         "Local",
         "Effects",
         "Extract",
-        "Record",
-        "Caption"
+        "Record"
     )
 }
 
@@ -198,6 +202,141 @@ enum class ToolbarMode {
     S8_MOSAIC,
     MAIN_CLIP,
     SELECTED_OVERLAY
+}
+
+internal data class AdaptiveToolbarPlacement(
+    val contentWidthPx: Int,
+    val xPositionsPx: List<Int>,
+    val needsScroll: Boolean
+)
+
+/**
+ * Computes responsive horizontal placement for nested & main toolbar items:
+ * - 1 item: centered cleanly within the available action track.
+ * - 2+ fitting items: balanced equal spacing (SpaceEvenly up to [maxItemGapPx], then centered).
+ * - Overflowing items: left-to-right [minSpacingPx] layout inside horizontal scroll.
+ */
+internal object AdaptiveToolbarLayoutMath {
+    fun computePlacements(
+        viewportWidthPx: Int,
+        itemWidthsPx: List<Int>,
+        edgePaddingPx: Int,
+        minSpacingPx: Int,
+        maxItemGapPx: Int
+    ): AdaptiveToolbarPlacement {
+        val count = itemWidthsPx.size
+        if (count == 0) {
+            return AdaptiveToolbarPlacement(
+                contentWidthPx = viewportWidthPx.coerceAtLeast(0),
+                xPositionsPx = emptyList(),
+                needsScroll = false
+            )
+        }
+        val safeViewport = viewportWidthPx.coerceAtLeast(0)
+        val safeEdge = edgePaddingPx.coerceAtLeast(0)
+        val safeMinSpacing = minSpacingPx.coerceAtLeast(0)
+        val safeMaxGap = maxItemGapPx.coerceAtLeast(safeMinSpacing)
+        val sumWidths = itemWidthsPx.sumOf { it.coerceAtLeast(0) }
+        val minRequiredWidth = sumWidths + safeEdge * 2 + safeMinSpacing * (count - 1)
+
+        if (safeViewport <= 0 || minRequiredWidth > safeViewport) {
+            val xs = ArrayList<Int>(count)
+            var x = safeEdge
+            for (w in itemWidthsPx) {
+                val safeW = w.coerceAtLeast(0)
+                xs.add(x)
+                x += safeW + safeMinSpacing
+            }
+            val totalWidth = (sumWidths + safeEdge * 2 + safeMinSpacing * (count - 1)).coerceAtLeast(safeViewport)
+            return AdaptiveToolbarPlacement(
+                contentWidthPx = totalWidth,
+                xPositionsPx = xs,
+                needsScroll = minRequiredWidth > safeViewport && safeViewport > 0
+            )
+        }
+
+        if (count == 1) {
+            val w = itemWidthsPx[0].coerceAtLeast(0)
+            val centeredX = ((safeViewport - w) / 2).coerceAtLeast(safeEdge)
+            return AdaptiveToolbarPlacement(
+                contentWidthPx = safeViewport,
+                xPositionsPx = listOf(centeredX),
+                needsScroll = false
+            )
+        }
+
+        val rawEvenGap = (safeViewport - sumWidths) / (count + 1)
+        val gap = rawEvenGap.coerceIn(safeMinSpacing, safeMaxGap)
+        val groupWidth = sumWidths + gap * (count - 1)
+        var x = ((safeViewport - groupWidth) / 2).coerceAtLeast(safeEdge)
+        val xs = ArrayList<Int>(count)
+        for (w in itemWidthsPx) {
+            val safeW = w.coerceAtLeast(0)
+            xs.add(x)
+            x += safeW + gap
+        }
+        return AdaptiveToolbarPlacement(
+            contentWidthPx = safeViewport,
+            xPositionsPx = xs,
+            needsScroll = false
+        )
+    }
+}
+
+@Composable
+private fun AdaptiveToolbarActionRow(
+    modifier: Modifier = Modifier,
+    edgePadding: Dp = 8.dp,
+    minSpacing: Dp = 10.dp,
+    maxItemGap: Dp = 56.dp,
+    content: @Composable () -> Unit
+) {
+    BoxWithConstraints(modifier = modifier.fillMaxHeight()) {
+        val density = LocalDensity.current
+        val viewportWidthPx = with(density) { maxWidth.roundToPx() }
+        val edgePaddingPx = with(density) { edgePadding.roundToPx() }
+        val minSpacingPx = with(density) { minSpacing.roundToPx() }
+        val maxItemGapPx = with(density) { maxItemGap.roundToPx() }
+        val fallbackHeightPx = with(density) { 56.dp.roundToPx() }
+        val scrollState = rememberScrollState()
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(scrollState)
+        ) {
+            Layout(
+                modifier = Modifier.fillMaxHeight(),
+                content = content
+            ) { measurables, constraints ->
+                val layoutHeight = if (constraints.hasBoundedHeight) {
+                    constraints.maxHeight
+                } else {
+                    fallbackHeightPx
+                }
+                val childConstraints = constraints.copy(
+                    minWidth = 0,
+                    maxWidth = Constraints.Infinity,
+                    minHeight = layoutHeight,
+                    maxHeight = layoutHeight
+                )
+                val placeables = measurables.map { it.measure(childConstraints) }
+                val placement = AdaptiveToolbarLayoutMath.computePlacements(
+                    viewportWidthPx = viewportWidthPx,
+                    itemWidthsPx = placeables.map { it.width },
+                    edgePaddingPx = edgePaddingPx,
+                    minSpacingPx = minSpacingPx,
+                    maxItemGapPx = maxItemGapPx
+                )
+                layout(placement.contentWidthPx, layoutHeight) {
+                    placeables.forEachIndexed { index, placeable ->
+                        val x = placement.xPositionsPx.getOrElse(index) { 0 }
+                        placeable.placeRelative(x = x, y = 0)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -498,8 +637,7 @@ fun BottomToolbar(
                             onAudioLocalClick = onAudioLocalClick,
                             onAudioEffectsClick = onAudioEffectsClick,
                             onAudioExtractClick = onAudioExtractClick,
-                            onAudioRecordClick = onAudioRecordClick,
-                            onCaptionsClick = onCaptionsClick
+                            onAudioRecordClick = onAudioRecordClick
                         )
                     }
                     ToolbarMode.SELECTED_OVERLAY -> {
@@ -524,6 +662,7 @@ fun BottomToolbar(
                             onTrimClick = onTrimClick,
                             onTextClick = onTextClick,
                             onAddTextClick = onAddTextClick,
+                            onCaptionsClick = onCaptionsClick,
                             onStickerClick = onStickerClick,
                             onMosaicClick = onMosaicClick,
                             onOverlayClick = onOverlayClick,
@@ -594,15 +733,7 @@ private fun SelectedClipToolbar(
 
         // Ordered Main Clip Tools:
         // Trim, Split, Volume, Speed, Delete, Crop, Adjust, followed by other Main Clip tools
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
             // 1. Trim
             ToolbarActionButton(
                 icon = Icons.Default.ContentCut,
@@ -779,15 +910,7 @@ private fun StickerToolbarContent(
         )
 
         // Ordered Sticker Tool Actions: Add, Split, Animation, Adjust, Delete, Replace, Copy
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
             // 1. Add
             ToolbarActionButton(
                 icon = Icons.Default.SentimentSatisfiedAlt,
@@ -889,14 +1012,10 @@ private fun TextToolbarContent(
         )
 
         // Ordered Text Tool Actions: Add Text, Split, Edit, Font, Delete, Color, Animation, Adjust, Copy
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
+        AdaptiveToolbarActionRow(
+            modifier = Modifier.weight(1f),
+            edgePadding = 10.dp,
+            minSpacing = 12.dp
         ) {
             // 1. Add Text
             ToolbarActionButton(
@@ -1012,15 +1131,7 @@ private fun FilterEffectToolbarContent(
                 .background(colors.border)
         )
 
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
             ToolbarActionButton(
                 icon = Icons.Default.Add,
                 label = "Add",
@@ -1111,15 +1222,7 @@ private fun MosaicToolbarContent(
                 .background(colors.border)
         )
 
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
             ToolbarActionButton(
                 icon = Icons.Default.Add,
                 label = "Add",
@@ -1203,16 +1306,8 @@ private fun PipCutoutToolbarContent(
                 .background(colors.border)
         )
 
-        // Cutout tool menu (currently contains Chroma Key only)
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        // Cutout tool menu (adapts cleanly for 1, 2, 3, or more options)
+        AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
             ToolbarActionButton(
                 icon = Icons.Default.Colorize,
                 label = "Chroma Key",
@@ -1281,15 +1376,7 @@ private fun PipToolbarContent(
 
                 // Ordered PIP / Overlay Tool Actions:
                 // Add, Split, Speed, Volume, Delete, Crop, Animation, Adjust, Copy, Mask, Cutout, Opacity, Rotate, Flip
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
                     // 1. Add (ALWAYS enabled in both S1 and S2)
                     ToolbarActionButton(
                         icon = Icons.Default.AddPhotoAlternate,
@@ -1423,12 +1510,11 @@ private fun AudioToolbarContent(
     onAudioLocalClick: () -> Unit,
     onAudioEffectsClick: () -> Unit,
     onAudioExtractClick: () -> Unit,
-    onAudioRecordClick: () -> Unit,
-    onCaptionsClick: () -> Unit = {}
+    onAudioRecordClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
     if (isAudioItemSelected) {
-        // S6 Selected Audio Item Toolbar: Add, Split, Speed, Volume, Delete, Fade, Copy, Caption
+        // S6 Selected Audio Item Toolbar: Add, Split, Speed, Volume, Delete, Fade, Animation, Copy
         val splitEnabled = canSplitAudio
         Row(
             modifier = Modifier
@@ -1460,15 +1546,7 @@ private fun AudioToolbarContent(
                     .background(colors.border)
             )
 
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
                 // 1. Add (switches to S5_AUDIO_GROUP to add Sounds/Local/Effects/Extract/Record)
                 ToolbarActionButton(
                     icon = Icons.Default.Add,
@@ -1527,17 +1605,10 @@ private fun AudioToolbarContent(
                     tint = colors.textPrimary,
                     onClick = onCopyClick
                 )
-                // 8. Caption
-                ToolbarActionButton(
-                    icon = Icons.Default.Subtitles,
-                    label = "Caption",
-                    tint = colors.textPrimary,
-                    onClick = onCaptionsClick
-                )
             }
         }
     } else {
-        // S5 Audio Group Toolbar: Sounds, Local, Effects, Extract, Record, Caption
+        // S5 Audio Group Toolbar: Local, Effects, Extract, Record
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1568,15 +1639,7 @@ private fun AudioToolbarContent(
                     .background(colors.border)
             )
 
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
                 // 1. Local
                 ToolbarActionButton(
                     icon = Icons.Default.FolderOpen,
@@ -1598,19 +1661,12 @@ private fun AudioToolbarContent(
                     tint = colors.textPrimary,
                     onClick = onAudioExtractClick
                 )
-                // 5. Record
+                // 4. Record
                 ToolbarActionButton(
                     icon = Icons.Default.Mic,
                     label = "Record",
                     tint = colors.accent,
                     onClick = onAudioRecordClick
-                )
-                // 6. Caption
-                ToolbarActionButton(
-                    icon = Icons.Default.Subtitles,
-                    label = "Caption",
-                    tint = colors.textPrimary,
-                    onClick = onCaptionsClick
                 )
             }
         }
@@ -1664,15 +1720,7 @@ private fun SelectedOverlayToolbar(
                 )
 
                 // Actions: ADD (for PIP), EDIT (for text), SPLIT, COPY, OPACITY, ROTATE, FLIP, DELETE
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                AdaptiveToolbarActionRow(modifier = Modifier.weight(1f)) {
                     // Add Action (for PIP overlays)
                     if (isPipOverlaySelected || !isTextOverlaySelected) {
                         Column(
@@ -1920,6 +1968,7 @@ private fun MainToolbarContent(
     onTrimClick: () -> Unit,
     onTextClick: () -> Unit,
     onAddTextClick: () -> Unit = onTextClick,
+    onCaptionsClick: () -> Unit = {},
     onStickerClick: () -> Unit,
     onMosaicClick: () -> Unit,
     onOverlayClick: () -> Unit,
@@ -1929,15 +1978,11 @@ private fun MainToolbarContent(
     onLockedItemClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    // Ordered Main Toolbar: Trim, Audio, Text, Sticker, Overlay, Filter, Effect, Mosaic
-    Row(
+    // Ordered Main Toolbar: Trim, Audio, Text, Caption, Sticker, Overlay, Filter, Effect, Mosaic
+    AdaptiveToolbarActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
         // 1. Trim
         ToolbarActionButton(
@@ -1960,7 +2005,14 @@ private fun MainToolbarContent(
             tint = colors.textPrimary,
             onClick = onTextClick
         )
-        // 4. Sticker
+        // 4. Caption
+        ToolbarActionButton(
+            icon = Icons.Default.Subtitles,
+            label = "Caption",
+            tint = colors.textPrimary,
+            onClick = onCaptionsClick
+        )
+        // 5. Sticker
         ToolbarActionButton(
             icon = Icons.Default.EmojiEmotions,
             label = "Sticker",

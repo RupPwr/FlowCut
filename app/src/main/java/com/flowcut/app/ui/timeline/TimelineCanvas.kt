@@ -162,8 +162,9 @@ private fun buildClipCornerPath(
 ) {
     path.reset()
     val width = right - left
-    if (width <= 0f) return
-    val r = if (radius * 2f > width) width / 2f else radius
+    val height = bottom - top
+    if (width <= 0f || height <= 0f) return
+    val r = minOf(radius, width / 2f, height / 2f).coerceAtLeast(0f)
     val startX = if (roundLeft) left + r else left
     path.moveTo(startX, top)
     val endTopX = if (roundRight) right - r else right
@@ -491,15 +492,17 @@ fun TimelineCanvas(
     val pinHeightPx = remember(density) { TimelineHitTester.PIN_HEIGHT_DP * density }
     val pinCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val pinUnderlineStrokePx = remember(density) { 2.5f * density }
-    val whitePinSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val connectorTickStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
-    val stackedCapStroke = remember(density) { Stroke(width = 1f * density) }
     val pinIconStroke = remember(density) { Stroke(width = 1.8f * density, cap = StrokeCap.Round) }
     val pinMosaicStroke = remember(density) { Stroke(width = 1.6f * density, cap = StrokeCap.Round) }
 
     val cornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val selectionStroke = remember(density) { Stroke(width = 2.5f * density) }
-    val unselectedStroke = remember(density) { Stroke(width = 1f * density) }
+    val unselectedInnerStroke = remember(density) { Stroke(width = 2f * density) }
+    val pinSelectionInnerStroke = remember(density) { Stroke(width = 3f * density) }
+    val mainSelectionInnerStroke = remember(density) { Stroke(width = 4f * density) }
+    val pipSelectionInnerStroke = remember(density) { Stroke(width = 3f * density) }
+    val audioSelectionInnerStroke = remember(density) { Stroke(width = 4f * density) }
     val playheadStrokeWidth = remember(density) { 2.5f * density }
 
     val junctionBadgeSizePx = remember(density) { TimelineHitTester.JUNCTION_BOX_SIZE_DP * density }
@@ -512,7 +515,6 @@ fun TimelineCanvas(
     val slashInsetPx = remember(density) { 5f * density }
     val junctionBowtiePath = remember { androidx.compose.ui.graphics.Path() }
 
-    val whiteSelectionStroke = remember(density) { Stroke(width = 2f * density) }
     val chevronStroke = remember(density) { Stroke(width = 2f * density, cap = StrokeCap.Round) }
     val handleCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
     val handleWidthPx = remember(density) { 15f * density }
@@ -558,7 +560,6 @@ fun TimelineCanvas(
     val colorPipAmberGold = remember { Color(0xFFC8B84A) }
     val colorPipExpandedBg = remember { Color(0xFF1E232A) }
     val colorYellowHandle = remember { Color(0xFFEAB308) }
-    val pipSelectionStroke = remember(density) { Stroke(width = 1.5f * density) }
     val pipHandleWidthPx = remember(density) { 10f * density }
     val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val pipGripColor = remember { Color(0xFF141414) }
@@ -625,7 +626,6 @@ fun TimelineCanvas(
     }
 
     // Track Mute/Unmute constants
-    val muteBtnBorderStroke = remember(density) { Stroke(width = 1f * density) }
     val muteBtnCardBg = remember { Color(0xFF1C1D24) }
     val muteBtnBorderColor = remember { Color(0x33FFFFFF) }
 
@@ -672,7 +672,6 @@ fun TimelineCanvas(
     val colorAudioHandle = remember { Color.White }
     val colorAudioTrackBg = remember { Color(0x14FFFFFF) }
     val colorSoundWaveformTick = remember { Color(0x66FFFFFF) }
-    val audioWhiteSelectionStroke = remember { Stroke(width = 2f * density) }
     val audioLabelStyle = remember { TextStyle(fontSize = 11.sp, color = Color(0xFF0F172A), fontWeight = FontWeight.Bold) }
     val audioCardPath = remember { Path() }
     val audioFadePath = remember { Path() }
@@ -2537,7 +2536,9 @@ fun TimelineCanvas(
                         cornerRadius = pinCornerRadiusPx
                     )
                     drawPath(path = stackedCapPath, color = underColor)
-                    drawPath(path = stackedCapPath, color = stackedCapBorderColor, style = stackedCapStroke)
+                    clipPath(path = stackedCapPath) {
+                        drawPath(path = stackedCapPath, color = stackedCapBorderColor, style = unselectedInnerStroke)
+                    }
                     capSlot--
                 }
             }
@@ -2627,9 +2628,11 @@ fun TimelineCanvas(
                 }
             }
 
-            // If selected: 1.5.dp crisp white outline stroke and vertical white connector tick pointing down toward Row B
+            // If selected: 1.5.dp crisp inner white outline stroke and vertical white connector tick pointing down toward Row B
             if (frontIsSelected) {
-                drawPath(path = pinPath, color = whiteColor, style = whitePinSelectionStroke)
+                clipPath(path = pinPath) {
+                    drawPath(path = pinPath, color = whiteColor, style = pinSelectionInnerStroke)
+                }
 
                 val pinTipY = pinTopY + pinBodyHeightPx + pinTipHeightPx
                 connectorTickPath.reset()
@@ -2848,7 +2851,7 @@ fun TimelineCanvas(
                 bottom = coverBottom,
                 roundLeft = true,
                 roundRight = true,
-                radius = 6f * density
+                radius = cornerRadiusPx
             )
 
             val customCover = currentCustomCoverBitmap
@@ -2859,11 +2862,13 @@ fun TimelineCanvas(
                         dstOffset = IntOffset(coverLeft.toInt(), coverTop.toInt()),
                         dstSize = IntSize(coverW.toInt(), coverH.toInt())
                     )
+                    drawPath(path = coverCardPath, color = Color(0x44FFFFFF), style = unselectedInnerStroke)
                 }
-                drawPath(path = coverCardPath, color = Color(0x44FFFFFF), style = unselectedStroke)
             } else {
                 drawPath(path = coverCardPath, color = colorCoverCardBg)
-                drawPath(path = coverCardPath, color = Color(0x33FFFFFF), style = unselectedStroke)
+                clipPath(coverCardPath) {
+                    drawPath(path = coverCardPath, color = Color(0x33FFFFFF), style = unselectedInnerStroke)
+                }
 
                 // Vector landscape icon: Sun + Mountains (scaled proportionally to coverW x coverH)
                 drawCircle(
@@ -2928,14 +2933,16 @@ fun TimelineCanvas(
                 bottom = muteBtnBottom,
                 roundLeft = true,
                 roundRight = true,
-                radius = 6f * density
+                radius = cornerRadiusPx
             )
             drawPath(path = muteBtnCardPath, color = muteBtnCardBg)
-            drawPath(
-                path = muteBtnCardPath,
-                color = if (isMuted) Color(0x66FF453A) else muteBtnBorderColor,
-                style = muteBtnBorderStroke
-            )
+            clipPath(muteBtnCardPath) {
+                drawPath(
+                    path = muteBtnCardPath,
+                    color = if (isMuted) Color(0x66FF453A) else muteBtnBorderColor,
+                    style = unselectedInnerStroke
+                )
+            }
 
             // Official Google Material Icons for Mute/Unmute centered cleanly inside Mute card
             val iconX = muteBtnLeft + (muteBtnW - muteIconSize.width) / 2f
@@ -2980,8 +2987,8 @@ fun TimelineCanvas(
                 val clipWidth = rightX - leftX
                 if (clipWidth <= 0f) continue
 
-                val roundLeft = (k == 0) || (snapshot.main.types.getOrNull(k - 1) != null && snapshot.main.types[k - 1] != TransitionType.NONE)
-                val roundRight = (k == n - 1) || (snapshot.main.types.getOrNull(k) != null && snapshot.main.types[k] != TransitionType.NONE)
+                val roundLeft = true
+                val roundRight = true
 
                 buildClipCornerPath(
                     path = clipPath,
@@ -3176,11 +3183,13 @@ fun TimelineCanvas(
                 }
 
                 if (selectedK != k) {
-                    drawPath(
-                        path = clipPath,
-                        color = clipBorderColor,
-                        style = unselectedStroke
-                    )
+                    clipPath(path = clipPath) {
+                        drawPath(
+                            path = clipPath,
+                            color = clipBorderColor,
+                            style = unselectedInnerStroke
+                        )
+                    }
                 }
             }
 
@@ -3193,18 +3202,19 @@ fun TimelineCanvas(
                 val sClipWidth = sRightX - sLeftX
 
                 if (sClipWidth > 0f && sRightX >= -handleWidthPx && sLeftX <= size.width + handleWidthPx) {
-                    val halfStroke = whiteSelectionStroke.width / 2f
                     buildClipCornerPath(
                         path = selectionPath,
-                        left = sLeftX + halfStroke,
-                        top = mainClipTop + halfStroke,
-                        right = maxOf(sLeftX + halfStroke, sRightX - halfStroke),
-                        bottom = mainClipBottom - halfStroke,
+                        left = sLeftX,
+                        top = mainClipTop,
+                        right = sRightX,
+                        bottom = mainClipBottom,
                         roundLeft = true,
                         roundRight = true,
-                        radius = maxOf(0f, cornerRadiusPx - halfStroke)
+                        radius = cornerRadiusPx
                     )
-                    drawPath(path = selectionPath, color = whiteColor, style = whiteSelectionStroke)
+                    clipPath(path = selectionPath) {
+                        drawPath(path = selectionPath, color = whiteColor, style = mainSelectionInnerStroke)
+                    }
 
                     val clipCenterY = (mainClipTop + mainClipBottom) / 2f
                     val handleTop = clipCenterY - handleHeightPx / 2f
@@ -3376,7 +3386,7 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
+                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
                         style = draggedGlowStroke
                     )
                 }
@@ -3541,8 +3551,10 @@ fun TimelineCanvas(
                     }
                 }
 
-                // Draw dark split boundary line
-                drawPath(path = pipLaneCardPath, color = muteBtnBorderColor, style = unselectedStroke)
+                // Draw border with exact cornerRadiusPx rounding aligned inside the card bounds
+                clipPath(path = pipLaneCardPath) {
+                    drawPath(path = pipLaneCardPath, color = muteBtnBorderColor, style = unselectedInnerStroke)
+                }
             }
 
             // PASS 2: Draw the selected PIP item's Yellow Handle, selection border, and badges LAST on top of all bars
@@ -3562,7 +3574,9 @@ fun TimelineCanvas(
                     radius = cornerRadiusPx
                 )
 
-                drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionStroke)
+                clipPath(path = pipLaneCardPath) {
+                    drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionInnerStroke)
+                }
 
                 // Volume badge: VIDEO PIP only (hidden for IMAGE PIP), reflecting live volume/mute state (M4, Rule R10)
                 val showVolBadge = selPipItem.type == LayerType.VIDEO && (eX - sX > 56f * density)
@@ -3710,7 +3724,7 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx + 0.5f * density, cornerRadiusPx + 0.5f * density),
+                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
                         style = draggedGlowStroke
                     )
                 }
@@ -3772,8 +3786,10 @@ fun TimelineCanvas(
                     )
                 }
 
-                // Crisp dark divider stroke at clip boundaries
-                drawPath(path = audioCardPath, color = junctionBoxBorderColor, style = unselectedStroke)
+                // Crisp divider stroke at clip boundaries aligned identically to selection border
+                clipPath(path = audioCardPath) {
+                    drawPath(path = audioCardPath, color = junctionBoxBorderColor, style = unselectedInnerStroke)
+                }
             }
 
             // PASS 2: Draw the selected audio item's border, duration badge, and trim handles LAST on top of all bars
@@ -3793,7 +3809,9 @@ fun TimelineCanvas(
                     radius = cornerRadiusPx
                 )
 
-                drawPath(path = audioCardPath, color = whiteColor, style = audioWhiteSelectionStroke)
+                clipPath(path = audioCardPath) {
+                    drawPath(path = audioCardPath, color = whiteColor, style = audioSelectionInnerStroke)
+                }
 
                 val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, lowerRowHeightPx / 2f)
                 val leftHandleLeft = sX - handleWidthPx
@@ -3858,8 +3876,8 @@ fun TimelineCanvas(
             }
         } else {
             // Collapsed states (S0, S3, S4, S7):
-            // 1. Yellow/gold PIP indicator bars (ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP tall, ROW_D_PIP_COLLAPSED_STEP_DP step)
-            val pipLineRadiusPx = pipCollapsedLineHeightPx / 2f
+            // 1. Yellow/gold PIP indicator bars
+            val pipLineRadiusPx = cornerRadiusPx
             for (lane in 0 until activePipLaneCount) {
                 val lineY = rowDTop + (lane * pipCollapsedStepPx)
                 for (itemIdx in overlayItems.indices) {
@@ -3909,7 +3927,7 @@ fun TimelineCanvas(
                 )
                 clipPath(path = soundBarPath) {
                     drawPath(path = soundBarPath, color = colorSoundBarBg)
-                    drawPath(path = soundBarPath, color = Color(0x26FFFFFF), style = unselectedStroke)
+                    drawPath(path = soundBarPath, color = Color(0x26FFFFFF), style = unselectedInnerStroke)
 
                     // When NO audio items exist: show "♪ Sound collection" placeholder label centered vertically
                     if (!hasAudioItems) {

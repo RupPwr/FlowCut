@@ -263,7 +263,8 @@ fun FlowCutRgbColorControl(
     colorArgb: Int,
     onColorChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    verticalSpacing: Dp = EditorBottomSheetTokens.ControlSpacing
+    verticalSpacing: Dp = EditorBottomSheetTokens.ControlSpacing,
+    channelSpacing: Dp = verticalSpacing
 ) {
     val colors = FlowCutTheme.colors
     val focusManager = LocalFocusManager.current
@@ -334,33 +335,38 @@ fun FlowCutRgbColorControl(
             )
         }
 
-        // 3 RGB Sliders (Red, Green, Blue — Range 0..255 with Direct Numeric Input)
-        FlowCutRgbChannelSliderRow(
-            channelLabel = "R",
-            badgeColor = Color(0xFFFF453A),
-            value = currentRed,
-            trackStartColor = Color(0, currentGreen, currentBlue),
-            trackEndColor = Color(255, currentGreen, currentBlue),
-            onValueChange = { newR -> updateRgb(r = newR) }
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(channelSpacing)
+        ) {
+            // 3 RGB Sliders (Red, Green, Blue — Range 0..255 with Direct Numeric Input)
+            FlowCutRgbChannelSliderRow(
+                channelLabel = "R",
+                badgeColor = Color(0xFFFF453A),
+                value = currentRed,
+                trackStartColor = Color(0, currentGreen, currentBlue),
+                trackEndColor = Color(255, currentGreen, currentBlue),
+                onValueChange = { newR -> updateRgb(r = newR) }
+            )
 
-        FlowCutRgbChannelSliderRow(
-            channelLabel = "G",
-            badgeColor = Color(0xFF32D74B),
-            value = currentGreen,
-            trackStartColor = Color(currentRed, 0, currentBlue),
-            trackEndColor = Color(currentRed, 255, currentBlue),
-            onValueChange = { newG -> updateRgb(g = newG) }
-        )
+            FlowCutRgbChannelSliderRow(
+                channelLabel = "G",
+                badgeColor = Color(0xFF32D74B),
+                value = currentGreen,
+                trackStartColor = Color(currentRed, 0, currentBlue),
+                trackEndColor = Color(currentRed, 255, currentBlue),
+                onValueChange = { newG -> updateRgb(g = newG) }
+            )
 
-        FlowCutRgbChannelSliderRow(
-            channelLabel = "B",
-            badgeColor = Color(0xFF0A84FF),
-            value = currentBlue,
-            trackStartColor = Color(currentRed, currentGreen, 0),
-            trackEndColor = Color(currentRed, currentGreen, 255),
-            onValueChange = { newB -> updateRgb(b = newB) }
-        )
+            FlowCutRgbChannelSliderRow(
+                channelLabel = "B",
+                badgeColor = Color(0xFF0A84FF),
+                value = currentBlue,
+                trackStartColor = Color(currentRed, currentGreen, 0),
+                trackEndColor = Color(currentRed, currentGreen, 255),
+                onValueChange = { newB -> updateRgb(b = newB) }
+            )
+        }
     }
 
     if (isPaletteDialogOpen) {

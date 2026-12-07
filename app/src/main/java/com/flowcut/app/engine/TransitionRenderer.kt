@@ -196,6 +196,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var uAdjustSaturationLoc = -1
     private var uAdjustClarityLoc = -1
     private var uAdjustUhdLoc = -1
+    private var uUseClipColorAdjustLoc = -1
+    private var uClipAdj0Loc = -1
+    private var uClipAdj1Loc = -1
+    private var uClipAdj2Loc = -1
     private var uOverlayTexelSizeLoc = -1
     private val overlayMvp = FloatArray(16)
 
@@ -1188,6 +1192,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uniform float uAdjustSaturation;
         uniform float uAdjustClarity;
         uniform float uAdjustUhd;
+        uniform int uUseClipColorAdjust;
+        uniform vec4 uClipAdj0;
+        uniform vec4 uClipAdj1;
+        uniform vec4 uClipAdj2;
         uniform vec2 uOverlayTexelSize;
         uniform vec4 uCropBounds;
 
@@ -1269,48 +1277,140 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             vec2 uvMin = uCropBounds.xy;
             vec2 uvMax = uCropBounds.zw;
 
-            if (abs(uAdjustClarity) > 0.001) {
-                vec2 cStep = uOverlayTexelSize * 2.2;
-                vec3 cAvg = (
-                    texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x,  cStep.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x,  cStep.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x, -cStep.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x, -cStep.y), uvMin, uvMax)).rgb
-                ) * 0.25;
-                float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-                float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
-                vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
-                rgb += localDetail * (uAdjustClarity * 0.85 * midWeight);
+            if (uUseClipColorAdjust == 1) {
+                float cBrightness = uClipAdj0.x;
+                float cContrast   = uClipAdj0.y;
+                float cSaturation = uClipAdj0.z;
+                float cExposure   = uClipAdj0.w;
+
+                float cWarmth     = uClipAdj1.x;
+                float cTint       = uClipAdj1.y;
+                float cHighlights = uClipAdj1.z;
+                float cShadows    = uClipAdj1.w;
+
+                float cSharpness  = uClipAdj2.x;
+                float cVignette   = uClipAdj2.y;
+                float cClarity    = uClipAdj2.z;
+                float cUhd        = uClipAdj2.w;
+
+                if (cSharpness > 0.001) {
+                    vec3 nLeft  = texture(uOverlayTex, clamp(vTexUV - vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 nRight = texture(uOverlayTex, clamp(vTexUV + vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 nDown  = texture(uOverlayTex, clamp(vTexUV - vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 nUp    = texture(uOverlayTex, clamp(vTexUV + vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 neighbors = nLeft + nRight + nDown + nUp;
+                    rgb += (rgb * 4.0 - neighbors) * (cSharpness * 1.2);
+                }
+
+                if (abs(cClarity) > 0.001) {
+                    vec2 cStep = uOverlayTexelSize * 2.2;
+                    vec3 cAvg = (
+                        texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x, -cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x, -cStep.y), uvMin, uvMax)).rgb
+                    ) * 0.25;
+                    float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                    vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
+                    rgb += localDetail * (cClarity * 0.85 * midWeight);
+                }
+
+                if (cUhd > 0.001) {
+                    vec3 uL = texture(uOverlayTex, clamp(vTexUV - vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 uR = texture(uOverlayTex, clamp(vTexUV + vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 uD = texture(uOverlayTex, clamp(vTexUV - vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 uU = texture(uOverlayTex, clamp(vTexUV + vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                    vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+
+                    vec2 uStep2 = uOverlayTexelSize * 2.0;
+                    vec3 wideAvg = (
+                        texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x, -uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x, -uStep2.y), uvMin, uvMax)).rgb
+                    ) * 0.25;
+                    vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+
+                    rgb += fineDetail * (cUhd * 1.15) + structDetail * (cUhd * 0.42);
+                    rgb = (rgb - 0.5) * (1.0 + cUhd * 0.14) + 0.5;
+                    float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    rgb = mix(vec3(uLuma), rgb, 1.0 + cUhd * 0.12);
+                }
+
+                rgb *= exp2(cExposure * 1.2);
+                rgb += cBrightness * 0.35;
+
+                float cLuma2 = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                float shadowWeight = (1.0 - clamp(cLuma2, 0.0, 1.0)) * (1.0 - clamp(cLuma2, 0.0, 1.0));
+                float highlightWeight = clamp(cLuma2, 0.0, 1.0) * clamp(cLuma2, 0.0, 1.0);
+                rgb += (cShadows * shadowWeight + cHighlights * highlightWeight) * 0.35;
+
+                rgb = (rgb - 0.5) * (1.0 + cContrast * 0.85) + 0.5;
+
+                float lumaAfter = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                rgb = mix(vec3(lumaAfter), rgb, max(0.0, 1.0 + cSaturation));
+
+                rgb.r += cWarmth * 0.12;
+                rgb.b -= cWarmth * 0.12;
+                rgb.g -= cTint * 0.10;
+                rgb.r += cTint * 0.05;
+                rgb.b += cTint * 0.05;
+
+                float dist = length(vLocalUV - vec2(0.5, 0.5));
+                float vigFactor = smoothstep(0.25, 0.85, dist);
+                if (cVignette > 0.0) {
+                    rgb *= max(0.0, 1.0 - cVignette * vigFactor);
+                } else if (cVignette < 0.0) {
+                    rgb *= (1.0 + cVignette * vigFactor);
+                }
+
+                rgb = clamp(rgb, 0.0, 1.0);
+            } else {
+                if (abs(uAdjustClarity) > 0.001) {
+                    vec2 cStep = uOverlayTexelSize * 2.2;
+                    vec3 cAvg = (
+                        texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x,  cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2( cStep.x, -cStep.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-cStep.x, -cStep.y), uvMin, uvMax)).rgb
+                    ) * 0.25;
+                    float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                    vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
+                    rgb += localDetail * (uAdjustClarity * 0.85 * midWeight);
+                }
+
+                if (uAdjustUhd > 0.001) {
+                    vec3 uL = texture(uOverlayTex, clamp(vTexUV - vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 uR = texture(uOverlayTex, clamp(vTexUV + vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
+                    vec3 uD = texture(uOverlayTex, clamp(vTexUV - vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 uU = texture(uOverlayTex, clamp(vTexUV + vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
+                    vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                    vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+
+                    vec2 uStep2 = uOverlayTexelSize * 2.0;
+                    vec3 wideAvg = (
+                        texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x, -uStep2.y), uvMin, uvMax)).rgb +
+                        texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x, -uStep2.y), uvMin, uvMax)).rgb
+                    ) * 0.25;
+                    vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+
+                    rgb += fineDetail * (uAdjustUhd * 1.15) + structDetail * (uAdjustUhd * 0.42);
+                    rgb = (rgb - 0.5) * (1.0 + uAdjustUhd * 0.14) + 0.5;
+                    float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    rgb = mix(vec3(uLuma), rgb, 1.0 + uAdjustUhd * 0.12);
+                }
+
+                rgb += uAdjustBrightness;
+                rgb = (rgb - 0.5) * uAdjustContrast + 0.5;
+                float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                rgb = mix(vec3(luma), rgb, uAdjustSaturation);
+                rgb = clamp(rgb, 0.0, 1.0);
             }
-
-            if (uAdjustUhd > 0.001) {
-                vec3 uL = texture(uOverlayTex, clamp(vTexUV - vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
-                vec3 uR = texture(uOverlayTex, clamp(vTexUV + vec2(uOverlayTexelSize.x, 0.0), uvMin, uvMax)).rgb;
-                vec3 uD = texture(uOverlayTex, clamp(vTexUV - vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
-                vec3 uU = texture(uOverlayTex, clamp(vTexUV + vec2(0.0, uOverlayTexelSize.y), uvMin, uvMax)).rgb;
-                vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
-                vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
-
-                vec2 uStep2 = uOverlayTexelSize * 2.0;
-                vec3 wideAvg = (
-                    texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x,  uStep2.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2( uStep2.x, -uStep2.y), uvMin, uvMax)).rgb +
-                    texture(uOverlayTex, clamp(vTexUV + vec2(-uStep2.x, -uStep2.y), uvMin, uvMax)).rgb
-                ) * 0.25;
-                vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
-
-                rgb += fineDetail * (uAdjustUhd * 1.15) + structDetail * (uAdjustUhd * 0.42);
-                rgb = (rgb - 0.5) * (1.0 + uAdjustUhd * 0.14) + 0.5;
-                float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-                rgb = mix(vec3(uLuma), rgb, 1.0 + uAdjustUhd * 0.12);
-            }
-
-            rgb += uAdjustBrightness;
-            rgb = (rgb - 0.5) * uAdjustContrast + 0.5;
-            float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-            rgb = mix(vec3(luma), rgb, uAdjustSaturation);
-            rgb = clamp(rgb, 0.0, 1.0);
 
             outColor = vec4(rgb, finalAlpha);
         }
@@ -1664,6 +1764,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uAdjustSaturationLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustSaturation")
         uAdjustClarityLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustClarity")
         uAdjustUhdLoc = GLES30.glGetUniformLocation(overlayProgramId, "uAdjustUhd")
+        uUseClipColorAdjustLoc = GLES30.glGetUniformLocation(overlayProgramId, "uUseClipColorAdjust")
+        uClipAdj0Loc = GLES30.glGetUniformLocation(overlayProgramId, "uClipAdj0")
+        uClipAdj1Loc = GLES30.glGetUniformLocation(overlayProgramId, "uClipAdj1")
+        uClipAdj2Loc = GLES30.glGetUniformLocation(overlayProgramId, "uClipAdj2")
         uOverlayTexelSizeLoc = GLES30.glGetUniformLocation(overlayProgramId, "uOverlayTexelSize")
         return overlayProgramId
     }
@@ -2036,6 +2140,114 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         adjustClarity: Float,
         adjustUhd: Float
     ) {
+        drawOverlayQuadInternal(
+            texId = texId,
+            texWidth = texWidth,
+            texHeight = texHeight,
+            transform = transform,
+            opacity = opacity,
+            displayWidth = displayWidth,
+            displayHeight = displayHeight,
+            cropLeft = cropLeft,
+            cropTop = cropTop,
+            cropRight = cropRight,
+            cropBottom = cropBottom,
+            maskType = maskType,
+            maskFeather = maskFeather,
+            maskInvert = maskInvert,
+            chromaEnabled = chromaEnabled,
+            chromaColorArgb = chromaColorArgb,
+            chromaThreshold = chromaThreshold,
+            chromaBlend = chromaBlend,
+            adjustBrightness = adjustBrightness,
+            adjustContrast = adjustContrast,
+            adjustSaturation = adjustSaturation,
+            adjustClarity = adjustClarity,
+            adjustUhd = adjustUhd,
+            colorAdjust = ClipColorAdjust.DEFAULT
+        )
+    }
+
+    override fun drawOverlayQuadWithClipAdjust(
+        texId: Int,
+        texWidth: Int,
+        texHeight: Int,
+        transform: ClipTransform,
+        opacity: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        cropLeft: Float,
+        cropTop: Float,
+        cropRight: Float,
+        cropBottom: Float,
+        maskType: Int,
+        maskFeather: Float,
+        maskInvert: Boolean,
+        chromaEnabled: Boolean,
+        chromaColorArgb: Int,
+        chromaThreshold: Float,
+        chromaBlend: Float,
+        colorAdjust: ClipColorAdjust,
+        legacyBrightness: Float,
+        legacyContrast: Float,
+        legacySaturation: Float,
+        legacyClarity: Float,
+        legacyUhd: Float
+    ) {
+        drawOverlayQuadInternal(
+            texId = texId,
+            texWidth = texWidth,
+            texHeight = texHeight,
+            transform = transform,
+            opacity = opacity,
+            displayWidth = displayWidth,
+            displayHeight = displayHeight,
+            cropLeft = cropLeft,
+            cropTop = cropTop,
+            cropRight = cropRight,
+            cropBottom = cropBottom,
+            maskType = maskType,
+            maskFeather = maskFeather,
+            maskInvert = maskInvert,
+            chromaEnabled = chromaEnabled,
+            chromaColorArgb = chromaColorArgb,
+            chromaThreshold = chromaThreshold,
+            chromaBlend = chromaBlend,
+            adjustBrightness = legacyBrightness,
+            adjustContrast = legacyContrast,
+            adjustSaturation = legacySaturation,
+            adjustClarity = legacyClarity,
+            adjustUhd = legacyUhd,
+            colorAdjust = colorAdjust
+        )
+    }
+
+    private fun drawOverlayQuadInternal(
+        texId: Int,
+        texWidth: Int,
+        texHeight: Int,
+        transform: ClipTransform,
+        opacity: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        cropLeft: Float,
+        cropTop: Float,
+        cropRight: Float,
+        cropBottom: Float,
+        maskType: Int,
+        maskFeather: Float,
+        maskInvert: Boolean,
+        chromaEnabled: Boolean,
+        chromaColorArgb: Int,
+        chromaThreshold: Float,
+        chromaBlend: Float,
+        adjustBrightness: Float,
+        adjustContrast: Float,
+        adjustSaturation: Float,
+        adjustClarity: Float,
+        adjustUhd: Float,
+        colorAdjust: ClipColorAdjust
+    ) {
         if (texId <= 0) return
         // Callers pass opacity = effTransform.opacity; avoid squaring opacity while respecting distinct external multipliers.
         val effectiveOpacity = (if (kotlin.math.abs(opacity - transform.opacity) < 0.0001f) opacity else transform.opacity * opacity).coerceIn(0f, 1f)
@@ -2076,6 +2288,29 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1f(uAdjustSaturationLoc, adjustSaturation)
         GLES30.glUniform1f(uAdjustClarityLoc, adjustClarity)
         GLES30.glUniform1f(uAdjustUhdLoc, adjustUhd)
+        val useClipAdjust = !colorAdjust.isIdentity
+        GLES30.glUniform1i(uUseClipColorAdjustLoc, if (useClipAdjust) 1 else 0)
+        GLES30.glUniform4f(
+            uClipAdj0Loc,
+            colorAdjust.brightness,
+            colorAdjust.contrast,
+            colorAdjust.saturation,
+            colorAdjust.exposure
+        )
+        GLES30.glUniform4f(
+            uClipAdj1Loc,
+            colorAdjust.warmth,
+            colorAdjust.tint,
+            colorAdjust.highlights,
+            colorAdjust.shadows
+        )
+        GLES30.glUniform4f(
+            uClipAdj2Loc,
+            colorAdjust.sharpness,
+            colorAdjust.vignette,
+            colorAdjust.clarity,
+            colorAdjust.sharpPlus
+        )
         val invTexW = 1.0f / texWidth.coerceAtLeast(1).toFloat()
         val invTexH = 1.0f / texHeight.coerceAtLeast(1).toFloat()
         GLES30.glUniform2f(uOverlayTexelSizeLoc, invTexW, invTexH)

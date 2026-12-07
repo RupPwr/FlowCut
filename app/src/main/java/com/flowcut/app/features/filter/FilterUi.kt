@@ -95,11 +95,6 @@ fun AdjustSheetUi(
         currentSnapshot.project.clips.associate { it.id to getClipColorAdjust(it.id) }
     }
 
-    var currentAdjust by remember(clip.id) { mutableStateOf(originalClipAdjust) }
-    var selectedTool by remember { mutableStateOf(AdjustTool.BRIGHTNESS) }
-    var isApplyToAll by remember { mutableStateOf(false) }
-    var isCommitted by remember { mutableStateOf(false) }
-
     fun applyLive(adjust: ClipColorAdjust, toAll: Boolean) {
         if (toAll) {
             for (c in snapshotHolder.current.project.clips) {
@@ -114,21 +109,57 @@ fun AdjustSheetUi(
         onWakeFrameDriver()
     }
 
+    fun restoreAll() {
+        for ((id, origAdj) in originalAllAdjusts) {
+            PreviewRenderer.setClipColorAdjust(id, origAdj)
+        }
+        previewRenderer.requestRender()
+        onWakeFrameDriver()
+    }
+
+    ColorAdjustBottomSheetContent(
+        initialAdjust = originalClipAdjust,
+        onApplyLive = { adjust, toAll -> applyLive(adjust, toAll) },
+        onRevertUncommitted = { restoreAll() },
+        onConfirm = { adjust, toAll ->
+            if (toAll) onCommitApplyAllAdjust(adjust) else onCommitSingleAdjust(clipIndex, adjust)
+            onDismiss()
+        },
+        onDismiss = onDismiss,
+        modifier = modifier
+    )
+}
+
+/**
+ * Shared Color Adjust Bottom Sheet UI used identically by both Main Clip Adjust and PIP Adjust.
+ */
+@Composable
+internal fun ColorAdjustBottomSheetContent(
+    initialAdjust: ClipColorAdjust,
+    onApplyLive: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onRevertUncommitted: () -> Unit,
+    onConfirm: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = FlowCutTheme.colors
+    val hapticFeedback = LocalHapticFeedback.current
+
+    var currentAdjust by remember(initialAdjust) { mutableStateOf(initialAdjust) }
+    var selectedTool by remember { mutableStateOf(AdjustTool.BRIGHTNESS) }
+    var isApplyToAll by remember { mutableStateOf(false) }
+    var isCommitted by remember { mutableStateOf(false) }
+
     val handleClose = {
         if (!isCommitted) {
-            for ((id, origAdj) in originalAllAdjusts) {
-                PreviewRenderer.setClipColorAdjust(id, origAdj)
-            }
-            previewRenderer.requestRender()
-            onWakeFrameDriver()
+            onRevertUncommitted()
         }
         onDismiss()
     }
 
     val handleDone = {
         isCommitted = true
-        if (isApplyToAll) onCommitApplyAllAdjust(currentAdjust) else onCommitSingleAdjust(clipIndex, currentAdjust)
-        onDismiss()
+        onConfirm(currentAdjust, isApplyToAll)
     }
 
     BackHandler { handleClose() }
@@ -136,11 +167,7 @@ fun AdjustSheetUi(
     DisposableEffect(Unit) {
         onDispose {
             if (!isCommitted) {
-                for ((id, origAdj) in originalAllAdjusts) {
-                    PreviewRenderer.setClipColorAdjust(id, origAdj)
-                }
-                previewRenderer.requestRender()
-                onWakeFrameDriver()
+                onRevertUncommitted()
             }
         }
     }
@@ -200,7 +227,7 @@ fun AdjustSheetUi(
 
                     val newAdjust = FilterLogic.withToolValue(currentAdjust, selectedTool, newNormalized)
                     currentAdjust = newAdjust
-                    applyLive(newAdjust, isApplyToAll)
+                    onApplyLive(newAdjust, isApplyToAll)
                 },
                 valueRange = if (selectedTool.isBipolar) -50f..50f else 0f..100f,
                 valueText = valueReadout,
@@ -269,7 +296,7 @@ fun AdjustSheetUi(
                                 FilterLogic.withToolValue(currentAdjust, selectedTool, 0f)
                             } else ClipColorAdjust.DEFAULT
                             currentAdjust = newAdjust
-                            applyLive(newAdjust, isApplyToAll)
+                            onApplyLive(newAdjust, isApplyToAll)
                         }
                     )
                 },
@@ -280,7 +307,7 @@ fun AdjustSheetUi(
                         selected = isApplyToAll,
                         onClick = {
                             isApplyToAll = !isApplyToAll
-                            applyLive(currentAdjust, isApplyToAll)
+                            onApplyLive(currentAdjust, isApplyToAll)
                         }
                     )
                 }

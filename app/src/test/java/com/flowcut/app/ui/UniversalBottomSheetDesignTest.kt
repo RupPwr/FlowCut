@@ -258,8 +258,8 @@ class UniversalBottomSheetDesignTest {
         assertTrue(ToolbarOrderingSpec.STICKER_TOOLBAR_UNIFORM_WHITE_ICONS)
         assertTrue(ToolbarOrderingSpec.STICKER_OPTIONS.containsAll(listOf("Add", "Animation", "Adjust", "Delete")))
 
-        // 3. Sticker Adjust sub-tool uses compact adaptive sizing with uniform control spacing
-        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // 3. Sticker / Overlay Adjust sub-tool fills up to Control Bar ceiling with uniform control spacing
+        assertFalse(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertEquals(EditorBottomSheetTokens.ControlSpacing, OverlayAdjustSheetUiSpec.CONTROL_SPACING)
     }
 
@@ -294,9 +294,9 @@ class UniversalBottomSheetDesignTest {
         assertEquals(RatioSheetUiSpec.SHEET_HORIZONTAL_PADDING, CropSheetUiSpec.SHEET_HORIZONTAL_PADDING)
         assertEquals(RatioSheetUiSpec.SECTION_SPACING, CropSheetUiSpec.SECTION_SPACING)
 
-        // 4. Mask, Animation, and Adjust Bottom Sheets share universal 4-column grid & adaptive Main ceiling
-        assertEquals(4, MaskSheetUiSpec.GRID_COLUMNS)
-        assertTrue(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        // 4. Mask uses 5-column Animation-style fixed LARGE layout; Animation & Adjust share universal design
+        assertEquals(5, MaskSheetUiSpec.GRID_COLUMNS)
+        assertFalse(MaskSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(MaskSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertEquals(EditorBottomSheetTokens.GridSpacing, MaskSheetUiSpec.GRID_SPACING)
         assertEquals(FilterSheetUiSpec.SECTION_SPACING, MaskSheetUiSpec.SECTION_SPACING)
@@ -304,6 +304,11 @@ class UniversalBottomSheetDesignTest {
         assertEquals(4, LayerAnimationSheetUiSpec.GRID_COLUMNS)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_UNSELECTED_ITEM_BACKGROUND)
         assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
-        assertTrue(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
+
+        // 5. Caption Bottom Sheet extends flush up to Control Bar without outer scrolling
+        assertEquals(EditorSheetSize.LARGE, CaptionSheetUiSpec.SHEET_SIZE)
+        assertFalse(CaptionSheetUiSpec.WRAP_CONTENT_HEIGHT)
+        assertFalse(CaptionSheetUiSpec.ENABLE_OUTER_SCROLL)
     }
 }

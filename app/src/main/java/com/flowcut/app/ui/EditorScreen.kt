@@ -4803,46 +4803,87 @@ private fun Phase8SheetsHost(
     if (isOverlayAdjustVisible && selectedOverlayId != null) {
         val overlayItem = resolvedViewModel?.getOverlayItem(selectedOverlayId)
         if (overlayItem != null) {
-            val sessionPlayheadUs = remember(selectedOverlayId) { playheadUs }
-            val initialOpacity = remember(selectedOverlayId) {
-                resolvedViewModel.getOverlayTransformAt(selectedOverlayId, sessionPlayheadUs)?.opacity ?: overlayItem.transform.opacity
-            }
             LaunchedEffect(selectedOverlayId) {
                 resolvedViewModel.beginOverlayEditSession()
             }
 
-            OverlayAdjustSheet(
-                initialOpacity = initialOpacity,
-                initialBrightness = overlayItem.adjustBrightness,
-                initialContrast = overlayItem.adjustContrast,
-                initialSaturation = overlayItem.adjustSaturation,
-                initialClarity = overlayItem.adjustClarity,
-                initialUhd = overlayItem.adjustUhd,
-                onLiveChange = { op, br, co, sa, cl, uh ->
-                    resolvedViewModel.liveUpdateOverlayAdjust(
-                        selectedOverlayId, op, br, co, sa, cl, uh,
-                        playheadUs = sessionPlayheadUs
-                    )
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                },
-                onDone = { op, br, co, sa, cl, uh ->
-                    resolvedViewModel.updateOverlayAdjust(
-                        selectedOverlayId, op, br, co, sa, cl, uh,
-                        playheadUs = sessionPlayheadUs
-                    )
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                    onDismissOverlayAdjust()
-                },
-                onCancel = {
-                    resolvedViewModel.cancelOverlayEditSession()
-                    previewRenderer.requestRender()
-                    onWakeFrameDriver()
-                    onDismissOverlayAdjust()
-                },
-                sheetSize = EditorSheetSize.LARGE
-            )
+            if (overlayItem.type == com.flowcut.app.engine.LayerType.VIDEO ||
+                overlayItem.type == com.flowcut.app.engine.LayerType.IMAGE
+            ) {
+                val initialPipAdjust = remember(selectedOverlayId) {
+                    resolvedViewModel.getEffectivePipColorAdjust(overlayItem)
+                }
+                val originalPipAdjusts = remember(selectedOverlayId) {
+                    resolvedViewModel.getAllPipColorAdjusts()
+                }
+                PipAdjustSheet(
+                    initialAdjust = initialPipAdjust,
+                    onLiveChange = { adjust, applyToAll ->
+                        resolvedViewModel.liveUpdatePipColorAdjust(
+                            itemId = selectedOverlayId,
+                            adjust = adjust,
+                            applyToAllPip = applyToAll,
+                            originalPipAdjusts = originalPipAdjusts
+                        )
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                    },
+                    onRevertUncommitted = {
+                        resolvedViewModel.cancelOverlayEditSession()
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                    },
+                    onDone = { adjust, applyToAll ->
+                        resolvedViewModel.commitPipColorAdjust(
+                            itemId = selectedOverlayId,
+                            adjust = adjust,
+                            applyToAllPip = applyToAll
+                        )
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                        onDismissOverlayAdjust()
+                    },
+                    onDismiss = onDismissOverlayAdjust
+                )
+            } else {
+                val sessionPlayheadUs = remember(selectedOverlayId) { playheadUs }
+                val initialOpacity = remember(selectedOverlayId) {
+                    resolvedViewModel.getOverlayTransformAt(selectedOverlayId, sessionPlayheadUs)?.opacity ?: overlayItem.transform.opacity
+                }
+
+                OverlayAdjustSheet(
+                    initialOpacity = initialOpacity,
+                    initialBrightness = overlayItem.adjustBrightness,
+                    initialContrast = overlayItem.adjustContrast,
+                    initialSaturation = overlayItem.adjustSaturation,
+                    initialClarity = overlayItem.adjustClarity,
+                    initialUhd = overlayItem.adjustUhd,
+                    onLiveChange = { op, br, co, sa, cl, uh ->
+                        resolvedViewModel.liveUpdateOverlayAdjust(
+                            selectedOverlayId, op, br, co, sa, cl, uh,
+                            playheadUs = sessionPlayheadUs
+                        )
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                    },
+                    onDone = { op, br, co, sa, cl, uh ->
+                        resolvedViewModel.updateOverlayAdjust(
+                            selectedOverlayId, op, br, co, sa, cl, uh,
+                            playheadUs = sessionPlayheadUs
+                        )
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                        onDismissOverlayAdjust()
+                    },
+                    onCancel = {
+                        resolvedViewModel.cancelOverlayEditSession()
+                        previewRenderer.requestRender()
+                        onWakeFrameDriver()
+                        onDismissOverlayAdjust()
+                    },
+                    sheetSize = EditorSheetSize.LARGE
+                )
+            }
         } else {
             onDismissOverlayAdjust()
         }

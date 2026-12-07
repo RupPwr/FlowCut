@@ -18,6 +18,9 @@ object TextBoxUpwardShiftMath {
     const val FOCUSED_BORDER_WIDTH_DP: Float = 1.5f
     const val UNFOCUSED_BORDER_WIDTH_DP: Float = 1f
     const val MIN_BOX_HEIGHT_DP: Float = 48f
+    const val WRAP_CONTENT_HEIGHT: Boolean = true
+    const val FIT_CONTENT: Boolean = true
+    const val IME_COMPACT_MIN_HEIGHT_DP: Float = 132f
 
     /**
      * Computes the invariant height of the text box in dp.

@@ -161,7 +161,8 @@ internal fun AnimationPresetSquareItem(
     modifier: Modifier = Modifier,
     activeTab: Int = 0,
     isBookmarked: Boolean = false,
-    onLongClick: (() -> Unit)? = null
+    onLongClick: (() -> Unit)? = null,
+    customIcon: ImageVector? = null
 ) {
     val colors = FlowCutTheme.colors
     val isDarkSurface = colors.surface1.red < 0.5f
@@ -221,7 +222,7 @@ internal fun AnimationPresetSquareItem(
                 )
             } else {
                 Icon(
-                    imageVector = presetIcon,
+                    imageVector = customIcon ?: presetIcon,
                     contentDescription = name,
                     tint = Color.White.copy(alpha = 0.92f),
                     modifier = Modifier.size(24.dp)

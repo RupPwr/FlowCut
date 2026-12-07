@@ -2,8 +2,11 @@ package com.flowcut.app.storage
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class GalleryLogicTest {
 
@@ -154,5 +157,40 @@ class GalleryLogicTest {
                 )
             )
         )
+    }
+
+    @Test
+    fun directStillPathClassificationAndColorDescriptorRoundTrip() {
+        assertTrue(StillClipMediaDecoder.isColorPresetPath("/tmp/clip.fcolor"))
+        assertFalse(StillClipMediaDecoder.isColorPresetPath("/tmp/clip.jpg"))
+        assertTrue(StillClipMediaDecoder.isStaticImageFilePath("/tmp/photo.JPG"))
+        assertTrue(StillClipMediaDecoder.isStaticImageFilePath("/tmp/photo.webp"))
+        assertTrue(StillClipMediaDecoder.isDirectStillClipPath("/tmp/clip.fcolor"))
+        assertTrue(StillClipMediaDecoder.isDirectStillClipPath("/tmp/photo.png"))
+        assertFalse(StillClipMediaDecoder.isDirectStillClipPath("/tmp/video.mp4"))
+
+        val solidFile = File.createTempFile("solid_", ".fcolor")
+        val gradFile = File.createTempFile("grad_", ".fcolor")
+        try {
+            StillClipMediaDecoder.writeColorDescriptor(solidFile, 720, 1280, 0xFFE50914.toInt(), null)
+            StillClipMediaDecoder.writeColorDescriptor(gradFile, 1080, 1920, 0xFF112233.toInt(), 0xFF445566.toInt())
+
+            val solid = StillClipMediaDecoder.readColorDescriptor(solidFile.absolutePath)
+            assertNotNull(solid)
+            assertEquals(720, solid!!.width)
+            assertEquals(1280, solid.height)
+            assertEquals(0xFFE50914.toInt(), solid.primaryArgb)
+            assertNull(solid.secondaryArgb)
+
+            val grad = StillClipMediaDecoder.readColorDescriptor(gradFile.absolutePath)
+            assertNotNull(grad)
+            assertEquals(1080, grad!!.width)
+            assertEquals(1920, grad.height)
+            assertEquals(0xFF112233.toInt(), grad.primaryArgb)
+            assertEquals(0xFF445566.toInt(), grad.secondaryArgb)
+        } finally {
+            solidFile.delete()
+            gradFile.delete()
+        }
     }
 }

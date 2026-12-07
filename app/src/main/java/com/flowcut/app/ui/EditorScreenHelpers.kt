@@ -39,6 +39,7 @@ import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.model.Clip
 import com.flowcut.app.shared.BackgroundWorkGate
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.storage.StillClipMediaDecoder
 import com.flowcut.app.ui.timeline.TimelineFocusState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -762,46 +763,62 @@ internal fun EditorSeekAndCoverEffects(
                         clipStartUs = 0L
                     }
 
-                    val retriever = android.media.MediaMetadataRetriever()
-                    try {
-                        val file = File(targetClip.path)
-                        if (file.exists()) {
-                            retriever.setDataSource(targetClip.path)
-                            val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
-                            val inUs = tm?.inUs ?: 0L
-                            val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
-                            val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
-                            val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
-                            val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-                                retriever.getScaledFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                    128,
-                                    128
-                                ) ?: retriever.getFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                            } else {
-                                retriever.getFrameAtTime(
-                                    sourceTimeUs,
-                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                )
-                            }
-                            if (raw != null) {
-                                val scaled = android.graphics.Bitmap.createScaledBitmap(raw, 76, 84, true)
-                                if (scaled != raw) raw.recycle()
-                                scaled.asImageBitmap()
-                            } else {
-                                null
-                            }
+                    val file = File(targetClip.path)
+                    if (file.exists() && StillClipMediaDecoder.isDirectStillClipPath(targetClip.path)) {
+                        val raw = StillClipMediaDecoder.decodePreviewBitmap(
+                            path = targetClip.path,
+                            maxW = 128,
+                            maxH = 128,
+                            preferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        if (raw != null) {
+                            val scaled = android.graphics.Bitmap.createScaledBitmap(raw, 76, 84, true)
+                            if (scaled !== raw && !raw.isRecycled) raw.recycle()
+                            scaled.asImageBitmap()
                         } else {
                             null
                         }
-                    } catch (_: Exception) {
-                        null
-                    } finally {
-                        try { retriever.release() } catch (_: Exception) {}
+                    } else {
+                        val retriever = android.media.MediaMetadataRetriever()
+                        try {
+                            if (file.exists()) {
+                                retriever.setDataSource(targetClip.path)
+                                val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
+                                val inUs = tm?.inUs ?: 0L
+                                val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
+                                val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
+                                val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
+                                val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                                    retriever.getScaledFrameAtTime(
+                                        sourceTimeUs,
+                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                        128,
+                                        128
+                                    ) ?: retriever.getFrameAtTime(
+                                        sourceTimeUs,
+                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                                    )
+                                } else {
+                                    retriever.getFrameAtTime(
+                                        sourceTimeUs,
+                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                                    )
+                                }
+                                if (raw != null) {
+                                    val scaled = android.graphics.Bitmap.createScaledBitmap(raw, 76, 84, true)
+                                    if (scaled != raw) raw.recycle()
+                                    scaled.asImageBitmap()
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            try { retriever.release() } catch (_: Exception) {}
+                        }
                     }
                 } else {
                     null

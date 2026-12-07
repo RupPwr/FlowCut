@@ -64,6 +64,59 @@ interface QuadDrawer {
         adjustClarity: Float = 0.0f,
         adjustUhd: Float = 0.0f
     )
+
+    fun drawOverlayQuadWithClipAdjust(
+        texId: Int,
+        texWidth: Int,
+        texHeight: Int,
+        transform: ClipTransform,
+        opacity: Float = 1.0f,
+        displayWidth: Int = 1080,
+        displayHeight: Int = 1920,
+        cropLeft: Float = 0.0f,
+        cropTop: Float = 0.0f,
+        cropRight: Float = 1.0f,
+        cropBottom: Float = 1.0f,
+        maskType: Int = 0,
+        maskFeather: Float = 0.05f,
+        maskInvert: Boolean = false,
+        chromaEnabled: Boolean = false,
+        chromaColorArgb: Int = 0xFF00FF00.toInt(),
+        chromaThreshold: Float = 0.25f,
+        chromaBlend: Float = 0.10f,
+        colorAdjust: ClipColorAdjust = ClipColorAdjust.DEFAULT,
+        legacyBrightness: Float = 0.0f,
+        legacyContrast: Float = 1.0f,
+        legacySaturation: Float = 1.0f,
+        legacyClarity: Float = 0.0f,
+        legacyUhd: Float = 0.0f
+    ) {
+        drawOverlayQuad(
+            texId = texId,
+            texWidth = texWidth,
+            texHeight = texHeight,
+            transform = transform,
+            opacity = opacity,
+            displayWidth = displayWidth,
+            displayHeight = displayHeight,
+            cropLeft = cropLeft,
+            cropTop = cropTop,
+            cropRight = cropRight,
+            cropBottom = cropBottom,
+            maskType = maskType,
+            maskFeather = maskFeather,
+            maskInvert = maskInvert,
+            chromaEnabled = chromaEnabled,
+            chromaColorArgb = chromaColorArgb,
+            chromaThreshold = chromaThreshold,
+            chromaBlend = chromaBlend,
+            adjustBrightness = legacyBrightness,
+            adjustContrast = legacyContrast,
+            adjustSaturation = legacySaturation,
+            adjustClarity = legacyClarity,
+            adjustUhd = legacyUhd
+        )
+    }
 }
 
 /**

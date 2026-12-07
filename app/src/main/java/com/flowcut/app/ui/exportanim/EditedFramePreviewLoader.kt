@@ -15,6 +15,7 @@ import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.model.Clip
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.storage.StillClipMediaDecoder
 import java.io.File
 
 /**
@@ -71,6 +72,14 @@ object LithographyExportBridge {
     }
 
     private fun decodeCompactFrame(clip: Clip, maxDim: Int): Bitmap? {
+        if (StillClipMediaDecoder.isDirectStillClipPath(clip.path)) {
+            return StillClipMediaDecoder.decodePreviewBitmap(
+                path = clip.path,
+                maxW = maxDim,
+                maxH = maxDim,
+                preferredConfig = Bitmap.Config.ARGB_8888
+            )
+        }
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(clip.path)

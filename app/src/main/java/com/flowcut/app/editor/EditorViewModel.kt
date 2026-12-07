@@ -105,9 +105,13 @@ import com.flowcut.app.shared.ExportState
 import com.flowcut.app.ui.media.PipThumbLoader
 import com.flowcut.app.ui.media.ThumbnailCapabilityPolicy
 import com.flowcut.app.ui.media.ThumbnailService
+import com.flowcut.app.ui.media.ThumbnailTier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -115,8 +119,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 enum class AppScreen {
@@ -2576,6 +2584,96 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             adjustClarity = clarity.coerceIn(-1.0f, 1.0f),
             adjustUhd = uhd.coerceIn(0.0f, 1.0f)
         ))
+    }
+
+    private fun isPipOverlayType(type: LayerType): Boolean =
+        type == LayerType.VIDEO || type == LayerType.IMAGE
+
+    fun getEffectivePipColorAdjust(item: OverlayItem): ClipColorAdjust {
+        if (!item.colorAdjust.isIdentity) return item.colorAdjust
+        val hasLegacy = item.adjustBrightness != 0.0f ||
+            item.adjustContrast != 1.0f ||
+            item.adjustSaturation != 1.0f ||
+            item.adjustClarity != 0.0f ||
+            item.adjustUhd != 0.0f
+        if (!hasLegacy) return ClipColorAdjust.DEFAULT
+        return ClipColorAdjust(
+            brightness = (item.adjustBrightness / 0.35f).coerceIn(-1.0f, 1.0f),
+            contrast = ((item.adjustContrast - 1.0f) / 0.85f).coerceIn(-1.0f, 1.0f),
+            saturation = (item.adjustSaturation - 1.0f).coerceIn(-1.0f, 1.0f),
+            clarity = item.adjustClarity.coerceIn(-1.0f, 1.0f),
+            sharpPlus = item.adjustUhd.coerceIn(0.0f, 1.0f)
+        )
+    }
+
+    fun getAllPipColorAdjusts(): Map<String, ClipColorAdjust> =
+        _layerItems
+            .filter { isPipOverlayType(it.type) }
+            .associate { it.id to getEffectivePipColorAdjust(it) }
+
+    private fun OverlayItem.withPipColorAdjust(adjust: ClipColorAdjust): OverlayItem = copy(
+        colorAdjust = adjust,
+        adjustBrightness = 0.0f,
+        adjustContrast = 1.0f,
+        adjustSaturation = 1.0f,
+        adjustClarity = 0.0f,
+        adjustUhd = 0.0f
+    )
+
+    fun liveUpdatePipColorAdjust(
+        itemId: String,
+        adjust: ClipColorAdjust,
+        applyToAllPip: Boolean,
+        originalPipAdjusts: Map<String, ClipColorAdjust>
+    ) {
+        if (_layerItems.none { it.id == itemId }) return
+        captureOverlayUndoIfNeeded()
+        var changed = false
+        for (i in _layerItems.indices) {
+            val cur = _layerItems[i]
+            if (!isPipOverlayType(cur.type)) continue
+            val targetAdjust = if (applyToAllPip || cur.id == itemId) {
+                adjust
+            } else {
+                originalPipAdjusts[cur.id] ?: cur.colorAdjust
+            }
+            if (cur.colorAdjust != targetAdjust ||
+                cur.adjustBrightness != 0.0f ||
+                cur.adjustContrast != 1.0f ||
+                cur.adjustSaturation != 1.0f ||
+                cur.adjustClarity != 0.0f ||
+                cur.adjustUhd != 0.0f
+            ) {
+                _layerItems[i] = cur.withPipColorAdjust(targetAdjust)
+                changed = true
+            }
+        }
+        if (changed) {
+            syncLayerPlan(audioChanged = false, scheduleSave = false)
+        }
+    }
+
+    fun commitPipColorAdjust(
+        itemId: String,
+        adjust: ClipColorAdjust,
+        applyToAllPip: Boolean
+    ): Boolean {
+        val targetItem = _layerItems.firstOrNull { it.id == itemId } ?: return false
+        pushOverlayUndoFromPendingOrNow()
+        for (i in _layerItems.indices) {
+            val cur = _layerItems[i]
+            if (applyToAllPip) {
+                if (isPipOverlayType(cur.type)) {
+                    _layerItems[i] = cur.withPipColorAdjust(adjust)
+                }
+            } else if (cur.id == itemId) {
+                _layerItems[i] = cur.withPipColorAdjust(adjust)
+            }
+        }
+        val affectsAudio = targetItem.type == LayerType.VIDEO
+        syncLayerPlan(audioChanged = affectsAudio, scheduleSave = true)
+        updateProject(_uiState.value.project, recordUndo = false)
+        return true
     }
 
     fun getRemainingCaptionSlots(): Int {
@@ -6888,16 +6986,34 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val itemsToProcess = items.take(availableSlots)
+        val hasVideos = itemsToProcess.any { it.kind == GalleryMediaKind.VIDEO }
         isNewerProjectBlocked = false
 
         activeImportJob = viewModelScope.launch {
+            var progressOverlayJob: Job? = null
             try {
-                _uiState.update {
-                    it.copy(
-                        isImporting = true,
-                        importProgressText = "Preparing 1/${itemsToProcess.size}...",
-                        importProgressFraction = 0.03f
-                    )
+                val totalCount = itemsToProcess.size
+                if (hasVideos) {
+                    _uiState.update {
+                        it.copy(
+                            isImporting = true,
+                            importProgressText = "Preparing 1/$totalCount...",
+                            importProgressFraction = 0.03f
+                        )
+                    }
+                } else {
+                    // Photos & Colors usually complete in a few milliseconds; defer the modal
+                    // spinner briefly so fast imports enter the Editor without loading flash.
+                    progressOverlayJob = launch {
+                        delay(160L)
+                        _uiState.update {
+                            it.copy(
+                                isImporting = true,
+                                importProgressText = "Preparing 1/$totalCount...",
+                                importProgressFraction = 0.08f
+                            )
+                        }
+                    }
                 }
 
                 if (mode == GalleryMode.NEW_PROJECT && _uiState.value.project.clips.isNotEmpty()) {
@@ -6907,117 +7023,134 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     } catch (_: Throwable) {}
                 }
 
-                val importedClips = ArrayList<Clip>(itemsToProcess.size)
-                var runningTotalMs = if (mode == GalleryMode.APPEND_TO_EDITOR) timeline.total else 0L
-                val totalCount = itemsToProcess.size
+                val activeProfile = ThumbnailService.activeProfile
+                val photoMaxLongSide = when (activeProfile.tier) {
+                    ThumbnailTier.ULTRA_LOW, ThumbnailTier.LOW -> 1080
+                    else -> StillClipGenerator.DEFAULT_PHOTO_MAX_LONG_SIDE
+                }
+                val stillSemaphore = Semaphore(activeProfile.galleryDecodeParallelism.coerceIn(1, 3))
+                val videoSemaphore = Semaphore(1)
 
-                for ((index, item) in itemsToProcess.withIndex()) {
-                    val stepStart = 0.04f + (index.toFloat() / totalCount.toFloat()) * 0.90f
-                    val stepEnd = 0.04f + ((index + 1).toFloat() / totalCount.toFloat()) * 0.90f
-                    _uiState.update {
-                        it.copy(
-                            importProgressText = "Preparing ${index + 1}/$totalCount...",
-                            importProgressFraction = stepStart
-                        )
-                    }
+                val slotResults = arrayOfNulls<List<Clip>>(totalCount)
+                val completedCount = AtomicInteger(0)
+                val failedMessages = Collections.synchronizedList(mutableListOf<String>())
+                var runningVideoTotalMs = if (mode == GalleryMode.APPEND_TO_EDITOR) timeline.total else 0L
 
-                    when (item.kind) {
-                        GalleryMediaKind.COLOR -> {
-                            val preset = item.colorPreset ?: continue
-                            val clip = withContext(Dispatchers.IO) {
-                                stillClipGenerator.generateFromColorPreset(
-                                    preset = preset,
-                                    isCancelled = { !coroutineContext.isActive },
-                                    onProgress = { localFrac ->
-                                        _uiState.update { st ->
-                                            st.copy(
-                                                importProgressFraction = ImportProgressMath.stageProgress(
-                                                    stepStart,
-                                                    stepEnd,
-                                                    localFrac
-                                                )
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-                            if (clip != null) {
-                                importedClips.add(clip)
-                                runningTotalMs += clip.durationMs
-                            }
-                        }
-
-                        GalleryMediaKind.PHOTO -> {
-                            val uriStr = item.uriString ?: continue
-                            val clip = withContext(Dispatchers.IO) {
-                                stillClipGenerator.generateFromPhoto(
-                                    uri = Uri.parse(uriStr),
-                                    isCancelled = { !coroutineContext.isActive },
-                                    onProgress = { localFrac ->
-                                        _uiState.update { st ->
-                                            st.copy(
-                                                importProgressFraction = ImportProgressMath.stageProgress(
-                                                    stepStart,
-                                                    stepEnd,
-                                                    localFrac
-                                                )
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-                            if (clip != null) {
-                                importedClips.add(clip)
-                                runningTotalMs += clip.durationMs
-                            } else {
-                                showToast("Could not prepare photo: ${item.displayName}")
-                            }
-                        }
-
-                        GalleryMediaKind.VIDEO -> {
-                            val uriStr = item.uriString ?: continue
-                            val candidates = clipImporter.probeUris(
-                                uris = listOf(Uri.parse(uriStr)),
-                                onProgress = { _, _ -> },
-                                onError = { msg -> showToast(msg) }
+                fun reportItemCompleted() {
+                    val done = completedCount.incrementAndGet()
+                    if (hasVideos || _uiState.value.isImporting) {
+                        val nextIdx = (done + 1).coerceAtMost(totalCount)
+                        val frac = (0.04f + (done.toFloat() / totalCount.toFloat()) * 0.90f).coerceIn(0.04f, 0.96f)
+                        _uiState.update { st ->
+                            st.copy(
+                                importProgressText = "Preparing $nextIdx/$totalCount...",
+                                importProgressFraction = frac
                             )
-                            val candidate = candidates.firstOrNull() ?: continue
-                            if (candidate.durationMs > com.flowcut.app.model.MAX_CLIP_MS) {
-                                showToast("Videos over 15 minutes must be trimmed separately")
-                                continue
-                            }
-                            val imported = clipImporter.importProbedCandidates(
-                                candidates = listOf(candidate),
-                                currentTotalMs = runningTotalMs,
-                                onProgress = { _, _ -> },
-                                onError = { msg -> showToast(msg) },
-                                onProgressFraction = { localFrac ->
-                                    _uiState.update { st ->
-                                        st.copy(
-                                            importProgressFraction = ImportProgressMath.stageProgress(
-                                                stepStart,
-                                                stepEnd,
-                                                localFrac
-                                            )
+                        }
+                    }
+                }
+
+                coroutineScope {
+                    itemsToProcess.mapIndexed { index, item ->
+                        async(Dispatchers.IO) {
+                            when (item.kind) {
+                                GalleryMediaKind.COLOR -> {
+                                    val preset = item.colorPreset
+                                    if (preset != null) {
+                                        val clip = stillClipGenerator.generateFromColorPreset(
+                                            preset = preset,
+                                            isCancelled = { !isActive }
                                         )
+                                        if (clip != null) {
+                                            slotResults[index] = listOf(clip)
+                                        }
                                     }
-                                },
-                                onClipReady = { clip, tm ->
-                                    val offsetUs = msToUs(runningTotalMs)
-                                    scheduleSingleImportedClipThumbnails(
-                                        clip = clip,
-                                        timeMap = tm,
-                                        timelineStartOffsetUs = offsetUs,
-                                        priorityPlayheadUs = if (mode == GalleryMode.NEW_PROJECT) 0L else msToUs(_uiState.value.currentMs)
-                                    )
+                                    reportItemCompleted()
                                 }
-                            )
-                            if (imported.isNotEmpty()) {
-                                importedClips.addAll(imported)
-                                runningTotalMs += imported.sumOf { it.durationMs }
+
+                                GalleryMediaKind.PHOTO -> {
+                                    val uriStr = item.uriString
+                                    if (!uriStr.isNullOrBlank()) {
+                                        val clip = stillSemaphore.withPermit {
+                                            stillClipGenerator.generateFromPhoto(
+                                                uri = Uri.parse(uriStr),
+                                                maxLongSide = photoMaxLongSide,
+                                                isCancelled = { !isActive }
+                                            )
+                                        }
+                                        if (clip != null) {
+                                            slotResults[index] = listOf(clip)
+                                        } else {
+                                            failedMessages.add("Could not prepare photo: ${item.displayName}")
+                                        }
+                                    }
+                                    reportItemCompleted()
+                                }
+
+                                GalleryMediaKind.VIDEO -> {
+                                    val uriStr = item.uriString
+                                    if (!uriStr.isNullOrBlank()) {
+                                        videoSemaphore.withPermit {
+                                            val stepStart = 0.04f + (completedCount.get().toFloat() / totalCount.toFloat()) * 0.90f
+                                            val stepEnd = 0.04f + ((completedCount.get() + 1).toFloat() / totalCount.toFloat()) * 0.90f
+                                            val candidates = clipImporter.probeUris(
+                                                uris = listOf(Uri.parse(uriStr)),
+                                                onProgress = { _, _ -> },
+                                                onError = { msg -> failedMessages.add(msg) }
+                                            )
+                                            val candidate = candidates.firstOrNull()
+                                            if (candidate != null) {
+                                                if (candidate.durationMs > com.flowcut.app.model.MAX_CLIP_MS) {
+                                                    failedMessages.add("Videos over 15 minutes must be trimmed separately")
+                                                } else {
+                                                    val baseOffsetMs = runningVideoTotalMs
+                                                    val imported = clipImporter.importProbedCandidates(
+                                                        candidates = listOf(candidate),
+                                                        currentTotalMs = baseOffsetMs,
+                                                        onProgress = { _, _ -> },
+                                                        onError = { msg -> failedMessages.add(msg) },
+                                                        onProgressFraction = { localFrac ->
+                                                            _uiState.update { st ->
+                                                                st.copy(
+                                                                    importProgressFraction = ImportProgressMath.stageProgress(
+                                                                        stepStart,
+                                                                        stepEnd,
+                                                                        localFrac
+                                                                    )
+                                                                )
+                                                            }
+                                                        },
+                                                        onClipReady = { clip, tm ->
+                                                            val offsetUs = msToUs(baseOffsetMs)
+                                                            scheduleSingleImportedClipThumbnails(
+                                                                clip = clip,
+                                                                timeMap = tm,
+                                                                timelineStartOffsetUs = offsetUs,
+                                                                priorityPlayheadUs = if (mode == GalleryMode.NEW_PROJECT) 0L else msToUs(_uiState.value.currentMs)
+                                                            )
+                                                        }
+                                                    )
+                                                    if (imported.isNotEmpty()) {
+                                                        slotResults[index] = imported
+                                                        runningVideoTotalMs += imported.sumOf { it.durationMs }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    reportItemCompleted()
+                                }
                             }
                         }
-                    }
+                    }.awaitAll()
+                }
+
+                progressOverlayJob?.cancel()
+                failedMessages.firstOrNull()?.let { showToast(it) }
+
+                val importedClips = ArrayList<Clip>(totalCount)
+                for (slot in slotResults) {
+                    if (!slot.isNullOrEmpty()) importedClips.addAll(slot)
                 }
 
                 if (importedClips.isEmpty()) {
@@ -7070,6 +7203,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: Throwable) {
                 showToast(e.message ?: "Failed to prepare selected media")
             } finally {
+                progressOverlayJob?.cancel()
                 activeImportJob = null
                 resetImportUiState()
             }

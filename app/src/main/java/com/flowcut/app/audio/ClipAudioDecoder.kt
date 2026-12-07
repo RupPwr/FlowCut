@@ -8,6 +8,7 @@ import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.time.AUDIO_FRAMES_PER_MS
 import com.flowcut.app.core.time.US_PER_MS
 import com.flowcut.app.core.time.usToAudioFrames
+import com.flowcut.app.storage.StillClipMediaDecoder
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -104,6 +105,12 @@ class ClipAudioDecoder(val filePath: String) {
             val file = File(filePath)
             if (!file.exists()) {
                 hasAudio = false
+                return
+            }
+
+            if (StillClipMediaDecoder.isDirectStillClipPath(filePath)) {
+                hasAudio = false
+                isPrepared = true
                 return
             }
 

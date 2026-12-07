@@ -57,3 +57,26 @@ fun AdjustSheet(
         modifier = modifier
     )
 }
+
+/**
+ * Shared Color Adjust Bottom Sheet entry point used by PIP Adjust so PIP and Main Clip Adjust
+ * share 100% identical controls, layout, sliders, icons, spacing, and behavior.
+ */
+@Composable
+fun ColorAdjustBottomSheet(
+    initialAdjust: ClipColorAdjust,
+    onApplyLive: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onRevertUncommitted: () -> Unit,
+    onConfirm: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    ColorAdjustBottomSheetContent(
+        initialAdjust = initialAdjust,
+        onApplyLive = onApplyLive,
+        onRevertUncommitted = onRevertUncommitted,
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
+        modifier = modifier
+    )
+}

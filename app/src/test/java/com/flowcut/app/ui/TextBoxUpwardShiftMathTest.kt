@@ -156,4 +156,23 @@ class TextBoxUpwardShiftMathTest {
             )
         )
     }
+
+    @Test
+    fun textEditorSheetUsesAdaptiveWrapHeightWithConsistentChromeSpacing() {
+        assertTrue(TextBoxUpwardShiftMath.WRAP_CONTENT_HEIGHT)
+        assertTrue(TextBoxUpwardShiftMath.FIT_CONTENT)
+        assertEquals(132f, TextBoxUpwardShiftMath.IME_COMPACT_MIN_HEIGHT_DP, 0.001f)
+        assertTrue(
+            EditorBottomSheetMath.usesAdaptiveHeight(
+                size = EditorSheetSize.LARGE,
+                wrapContentHeight = TextBoxUpwardShiftMath.WRAP_CONTENT_HEIGHT
+            )
+        )
+        assertFalse(
+            EditorBottomSheetMath.isFixedHeight(
+                size = EditorSheetSize.LARGE,
+                wrapContentHeight = TextBoxUpwardShiftMath.WRAP_CONTENT_HEIGHT
+            )
+        )
+    }
 }

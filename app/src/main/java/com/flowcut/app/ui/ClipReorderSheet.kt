@@ -73,6 +73,7 @@ import com.flowcut.app.model.Project
 import com.flowcut.app.model.Transition
 import com.flowcut.app.model.TransitionType
 import com.flowcut.app.model.ProgramTimeline
+import com.flowcut.app.storage.StillClipMediaDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -87,7 +88,10 @@ import java.util.concurrent.TimeUnit
  */
 object ClipReorderLogic {
     const val GRID_COLUMNS = 4
-    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif")
+    private val IMAGE_EXTENSIONS = setOf(
+        "jpg", "jpeg", "png", "webp", "bmp", "heic", "heif",
+        StillClipMediaDecoder.COLOR_FILE_EXTENSION
+    )
 
     fun <T> reorderList(items: List<T>, fromIndex: Int, toIndex: Int): List<T> {
         if (items.isEmpty()) return items
@@ -279,23 +283,12 @@ private object ClipReorderThumbnailCache {
     }
 
     private fun decodeSampledImage(path: String): Bitmap? {
-        return runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, bounds)
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) return null
-
-            var sample = 1
-            while ((srcW / (sample * 2)) >= TARGET_SIZE_PX && (srcH / (sample * 2)) >= TARGET_SIZE_PX) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            BitmapFactory.decodeFile(path, opts)
-        }.getOrNull()
+        return StillClipMediaDecoder.decodePreviewBitmap(
+            path = path,
+            maxW = TARGET_SIZE_PX,
+            maxH = TARGET_SIZE_PX,
+            preferredConfig = Bitmap.Config.RGB_565
+        )
     }
 
     private fun decodeVideoFrame(path: String, sourceInUs: Long): Bitmap? {

@@ -78,10 +78,12 @@ class ThumbnailServiceTest {
         assertTrue(ThumbnailService.isStaticImagePath("/storage/photo.JPEG"))
         assertTrue(ThumbnailService.isStaticImagePath("/storage/photo.png"))
         assertTrue(ThumbnailService.isStaticImagePath("/storage/photo.webp"))
+        assertTrue(ThumbnailService.isStaticImagePath("/storage/solid.fcolor"))
         assertFalse(ThumbnailService.isStaticImagePath("/storage/video.mp4"))
         assertFalse(ThumbnailService.isStaticImagePath("/storage/video.mkv"))
 
         assertEquals(0L, ThumbnailService.canonicalExactUs("/storage/photo.png", 20_000_000L))
+        assertEquals(0L, ThumbnailService.canonicalExactUs("/storage/solid.fcolor", 20_000_000L))
         assertEquals(20_000_000L, ThumbnailService.canonicalExactUs("/storage/video.mp4", 20_000_000L))
     }
 

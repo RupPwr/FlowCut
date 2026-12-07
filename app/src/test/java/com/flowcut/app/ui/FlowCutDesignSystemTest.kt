@@ -17,7 +17,7 @@ class FlowCutDesignSystemTest {
         assertEquals(6.dp, FlowCutCorners.Dialog)
         assertEquals(6.dp, FlowCutCorners.SheetTop)
         assertEquals(6.dp, FlowCutCorners.Control)
-        assertEquals(6.dp, FlowCutCorners.TimelineLayer)
+        assertEquals(0.5.dp, FlowCutCorners.TimelineLayer)
         assertEquals(FlowCutCorners.SheetTop, EditorBottomSheetTokens.CornerRadius)
         assertEquals(FlowCutShapes.BottomSheet, EditorBottomSheetTokens.Shape)
     }

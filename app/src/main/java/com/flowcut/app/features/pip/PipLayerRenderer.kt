@@ -53,7 +53,7 @@ class PipLayerRenderer(
         val cached = s.pipTextureProvider.getVideoTexture(item, ctx.tUs) ?: return
 
         if (cached.texId > 0) {
-            s.quadDrawer.drawOverlayQuad(
+            s.quadDrawer.drawOverlayQuadWithClipAdjust(
                 texId = cached.texId,
                 texWidth = cached.width,
                 texHeight = cached.height,
@@ -72,11 +72,12 @@ class PipLayerRenderer(
                 chromaColorArgb = item.chromaColorArgb,
                 chromaThreshold = item.chromaThreshold,
                 chromaBlend = item.chromaBlend,
-                adjustBrightness = item.adjustBrightness,
-                adjustContrast = item.adjustContrast,
-                adjustSaturation = item.adjustSaturation,
-                adjustClarity = item.adjustClarity,
-                adjustUhd = item.adjustUhd
+                colorAdjust = item.colorAdjust,
+                legacyBrightness = item.adjustBrightness,
+                legacyContrast = item.adjustContrast,
+                legacySaturation = item.adjustSaturation,
+                legacyClarity = item.adjustClarity,
+                legacyUhd = item.adjustUhd
             )
         }
     }

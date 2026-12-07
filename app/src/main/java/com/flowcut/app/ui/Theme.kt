@@ -41,7 +41,7 @@ object FlowCutCorners {
     val Dialog = 6.dp
     val SheetTop = 6.dp
     val Control = 6.dp
-    val TimelineLayer = 6.dp
+    val TimelineLayer = 0.5.dp
     val Micro = 3.dp
 }
 

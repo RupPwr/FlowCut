@@ -7,6 +7,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Process
 import com.flowcut.app.shared.BackgroundWorkGate
+import com.flowcut.app.storage.StillClipMediaDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -105,6 +106,10 @@ class WaveformService(
     fun ensure(paths: Collection<String>, onChanged: () -> Unit) {
         for (path in paths) {
             if (path.isEmpty() || ready.containsKey(path) || noAudioPaths.contains(path) || inFlight.containsKey(path)) {
+                continue
+            }
+            if (StillClipMediaDecoder.isDirectStillClipPath(path)) {
+                noAudioPaths.add(path)
                 continue
             }
 

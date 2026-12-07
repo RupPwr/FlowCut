@@ -91,6 +91,8 @@ import androidx.compose.material.icons.automirrored.filled.FormatAlignRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Circle
@@ -141,6 +143,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -290,12 +293,14 @@ fun TextEditorSheet(
             size = EditorSheetSize.LARGE,
             onDismiss = onCancel,
             modifier = modifier,
+            wrapContentHeight = TextBoxUpwardShiftMath.WRAP_CONTENT_HEIGHT,
+            fitContent = TextBoxUpwardShiftMath.FIT_CONTENT,
             applyImePadding = true,
-            imeCompactMinHeight = 132.dp
+            imeCompactMinHeight = TextBoxUpwardShiftMath.IME_COMPACT_MIN_HEIGHT_DP.dp
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .fillMaxWidth()
                     .padding(
                         start = EditorBottomSheetTokens.HorizontalPadding,
                         end = EditorBottomSheetTokens.HorizontalPadding,
@@ -304,11 +309,12 @@ fun TextEditorSheet(
                     ),
                 verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
             ) {
-                // 1. Fixed-dimension Text Input Box whose text shifts upward as new lines are added
+                // 1. Fixed-dimension Text Input Box whose text shifts upward as new lines are added.
+                // Using fill = false prevents empty vertical expansion when the keyboard dismisses.
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
+                        .weight(1f, fill = false)
                 ) {
                     val textLineHeight = TextBoxUpwardShiftMath.TEXT_LINE_HEIGHT_SP.sp
                     val lineHeightDp = with(density) { textLineHeight.toDp().value }
@@ -619,8 +625,8 @@ fun TextColorSheet(
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
-                    top = EditorBottomSheetTokens.TopPadding,
-                    bottom = EditorBottomSheetTokens.BottomPadding
+                    top = 8.dp,
+                    bottom = 8.dp
                 )
         ) {
             BoxWithConstraints(
@@ -628,15 +634,25 @@ fun TextColorSheet(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                val estimatedRowsHeight = if (activeTab == 2) 204.dp else 190.dp
-                val uniformGap = ((maxHeight - estimatedRowsHeight) / 5f)
-                    .coerceAtLeast(EditorBottomSheetTokens.ControlSpacing)
+                val estimatedRowsHeight = if (activeTab == 2) 204.dp else 188.dp
+                val freeSpace = (maxHeight - estimatedRowsHeight).coerceAtLeast(0.dp)
+                val sectionGap = if (freeSpace >= 20.dp) {
+                    freeSpace / 5f
+                } else {
+                    (freeSpace / 3f).coerceIn(2.dp, 4.dp)
+                }
+                val channelGap = if (freeSpace >= 20.dp) {
+                    sectionGap
+                } else {
+                    ((freeSpace - sectionGap * 3f) / 2f).coerceAtLeast(0.dp)
+                }
 
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = maxHeight)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(uniformGap)
+                    verticalArrangement = Arrangement.spacedBy(sectionGap)
                 ) {
                     // Top Selection Menu (TEXT | LABEL | BORDER | SHADOW) + Done (✓) on far right
                     Row(
@@ -669,7 +685,7 @@ fun TextColorSheet(
 
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(EditorBottomSheetTokens.TabHeight)
                                 .clip(FlowCutShapes.Control)
                                 .clickable {
                                     focusManager.clearFocus()
@@ -686,7 +702,7 @@ fun TextColorSheet(
                                 imageVector = Icons.Default.Check,
                                 contentDescription = "Apply Color",
                                 tint = colors.textPrimary,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(21.dp)
                             )
                         }
                     }
@@ -695,7 +711,8 @@ fun TextColorSheet(
                     FlowCutRgbColorControl(
                         colorArgb = currentSelectedColor,
                         onColorChange = { pickedArgb -> pickColor(pickedArgb) },
-                        verticalSpacing = uniformGap
+                        verticalSpacing = sectionGap,
+                        channelSpacing = channelGap
                     )
 
                     // Sliders: Side-by-Side Horizontal layout for Border tab (Thickness | Opacity),
@@ -1675,28 +1692,16 @@ fun FilterSheet(
         }
     }
 
-    PresetGridBottomSheet(
-        title = "Filter",
+    FilterGridBottomSheet(
+        selectedPresetId = selectedPresetId,
+        onSelectPreset = { preset ->
+            selectedPresetId = preset.id
+            applyLive(preset.id, currentIntensity)
+        },
         onDismiss = handleClose,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
-    ) {
-        items(
-            items = FILTER_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            FilterSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == selectedPresetId,
-                onClick = {
-                    selectedPresetId = preset.id
-                    applyLive(preset.id, currentIntensity)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**
@@ -1765,28 +1770,16 @@ fun EffectSheet(
         }
     }
 
-    PresetGridBottomSheet(
-        title = "Effect",
+    EffectGridBottomSheet(
+        selectedPresetId = selectedPresetId,
+        onSelectPreset = { preset ->
+            selectedPresetId = preset.id
+            applyLive(preset.id, currentIntensity)
+        },
         onDismiss = handleClose,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
-    ) {
-        items(
-            items = EFFECT_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            EffectSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == selectedPresetId,
-                onClick = {
-                    selectedPresetId = preset.id
-                    applyLive(preset.id, currentIntensity)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**
@@ -1794,8 +1787,8 @@ fun EffectSheet(
  * selective highlighting, and wrap-content height with the rest of the editor's polished sheets.
  */
 object MaskSheetUiSpec {
-    const val GRID_COLUMNS = FilterSheetUiSpec.GRID_COLUMNS
-    const val WRAP_CONTENT_HEIGHT = true
+    const val GRID_COLUMNS = 5
+    const val WRAP_CONTENT_HEIGHT = false
     const val SHOW_UNSELECTED_ITEM_BACKGROUND = false
     val GRID_SPACING = FilterSheetUiSpec.GRID_SPACING
     val SHEET_HORIZONTAL_PADDING = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING
@@ -1805,9 +1798,10 @@ object MaskSheetUiSpec {
 }
 
 /**
- * Dedicated PIP Mask BottomSheet with live preview and zero heap allocations on render loop.
- * Supported Shapes:
- * 0: None, 1: Circle, 2: Rect (Rounded Rect), 3: Heart, 4: Star, 5: Linear Split, 6: Mirror Band
+ * Dedicated PIP Mask BottomSheet matching Animation Bottom Sheet's exact design & structure:
+ * - Top Menu Bar (`[Bookmark] | [All] [Shape] [Split] ... [✓]`) + divider
+ * - 5-column Square Grid with uniform preview boxes, names below, and crisp white selection border
+ * - Bottom Feather slider bar + Invert toggle
  */
 @Composable
 fun PipMaskSheet(
@@ -1822,6 +1816,9 @@ fun PipMaskSheet(
     var selectedMaskType by remember { mutableIntStateOf(initialMaskType) }
     var feather by remember { mutableFloatStateOf(initialMaskFeather.coerceIn(0.0f, 0.5f)) }
     var invert by remember { mutableStateOf(initialMaskInvert) }
+    var activeCategory by remember { mutableStateOf("All") }
+    var showBookmarkedOnly by remember { mutableStateOf(false) }
+    var bookmarkedIds by remember { mutableStateOf(setOf<Int>()) }
 
     fun notifyChange() {
         onLiveChange(selectedMaskType, feather, invert)
@@ -1843,6 +1840,28 @@ fun PipMaskSheet(
         )
     }
 
+    val categories = remember { listOf("All", "Shape", "Split") }
+    val activeSelectionCategory = when (selectedMaskType) {
+        1, 2, 3, 4 -> "Shape"
+        5, 6 -> "Split"
+        else -> null
+    }
+    val displayedShapes = remember(maskShapes, activeCategory, showBookmarkedOnly, bookmarkedIds) {
+        val noneItem = maskShapes.firstOrNull { it.first == 0 }
+        val nonNone = maskShapes.filter { it.first != 0 }
+        val catFiltered = when (activeCategory) {
+            "Shape" -> nonNone.filter { it.first in setOf(1, 2, 3, 4) }
+            "Split" -> nonNone.filter { it.first in setOf(5, 6) }
+            else -> nonNone
+        }
+        val finalList = if (showBookmarkedOnly) {
+            catFiltered.filter { it.first in bookmarkedIds }
+        } else {
+            catFiltered
+        }
+        if (noneItem != null) listOf(noneItem) + finalList else finalList
+    }
+
     EditorBottomSheet(
         size = EditorSheetSize.LARGE,
         onDismiss = onCancel,
@@ -1852,96 +1871,208 @@ fun PipMaskSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
-                    start = MaskSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    end = MaskSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    top = MaskSheetUiSpec.SHEET_TOP_PADDING,
-                    bottom = MaskSheetUiSpec.SHEET_BOTTOM_PADDING
-                ),
-            verticalArrangement = Arrangement.spacedBy(MaskSheetUiSpec.SECTION_SPACING)
+                    top = 4.dp,
+                    bottom = LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING
+                )
         ) {
-            // 4-Column Square Grid of Mask Shapes (selected-only highlight box)
+            // Top Menu Bar matching Animation Bottom Sheet header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditorBottomSheetTokens.ActionBarHeight)
+                    .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable { showBookmarkedOnly = !showBookmarkedOnly },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (showBookmarkedOnly) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        contentDescription = "Bookmarked Masks",
+                        tint = if (showBookmarkedOnly) colors.accent else colors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(colors.border)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    categories.forEach { category ->
+                        val selected = activeCategory == category
+                        val hasActiveDot = category != "All" && activeSelectionCategory == category
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable { activeCategory = category }
+                                .padding(horizontal = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = category,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (hasActiveDot) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .width(24.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(1.5.dp))
+                                        .background(colors.accent)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable { onDone(selectedMaskType, feather, invert) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Apply Mask",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 5-Column Square Grid matching Animation Bottom Sheet's item styling
             LazyVerticalGrid(
                 columns = GridCells.Fixed(MaskSheetUiSpec.GRID_COLUMNS),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(0.dp),
-                horizontalArrangement = Arrangement.spacedBy(MaskSheetUiSpec.GRID_SPACING),
-                verticalArrangement = Arrangement.spacedBy(MaskSheetUiSpec.GRID_SPACING)
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                    vertical = 0.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(maskShapes, key = { it.first }) { (typeId, label, icon) ->
-                    val isSelected = selectedMaskType == typeId
-                    EditorSheetSquareTile(
-                        isSelected = isSelected,
+                items(displayedShapes, key = { it.first }) { (typeId, label, icon) ->
+                    AnimationPresetSquareItem(
+                        name = label,
+                        emblemText = "",
+                        isNone = typeId == 0,
+                        isSelected = selectedMaskType == typeId,
+                        customIcon = icon,
+                        isBookmarked = typeId in bookmarkedIds,
+                        onLongClick = {
+                            bookmarkedIds = if (typeId in bookmarkedIds) {
+                                bookmarkedIds - typeId
+                            } else {
+                                bookmarkedIds + typeId
+                            }
+                        },
                         onClick = {
                             selectedMaskType = typeId
                             notifyChange()
                         }
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(horizontal = 3.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = label,
-                                tint = if (isSelected) colors.accent else colors.textPrimary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.height(5.dp))
-                            Text(
-                                text = label,
-                                color = if (isSelected) colors.accent else colors.textPrimary,
-                                fontSize = 10.sp,
-                                lineHeight = 11.5.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Feather Slider Row (shown adaptively when a shape is active)
-            if (selectedMaskType > 0) {
-                val featherPct = (feather / 0.5f * 100f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "Feather",
-                    value = feather / 0.5f,
-                    onValueChange = { norm ->
-                        feather = norm * 0.5f
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = "$featherPct%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-            }
-
-            EditorSheetBottomBar(
-                title = "Mask",
-                onLeadingClick = onCancel,
-                onConfirm = { onDone(selectedMaskType, feather, invert) },
-                trailingExtra = {
-                    EditorSheetToggleChip(
-                        label = "Invert",
-                        selected = invert,
-                        onClick = {
-                            invert = !invert
-                            notifyChange()
-                        }
                     )
                 }
-            )
+            }
+
+            Spacer(modifier = Modifier.height(LayerAnimationSheetUiSpec.SECTION_SPACING))
+
+            // Bottom Control Bar: Feather Slider (matching Animation Duration Bar) + Invert Toggle
+            val featherEnabled = selectedMaskType > 0
+            val featherPct = (feather / 0.5f * 100f).roundToInt()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(if (featherEnabled) 1f else 0.42f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "$featherPct%",
+                        color = colors.textPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.width(38.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    FlowCutSlider(
+                        value = feather / 0.5f,
+                        onValueChange = { norm ->
+                            feather = norm * 0.5f
+                            notifyChange()
+                        },
+                        valueRange = 0f..1f,
+                        enabled = featherEnabled,
+                        valueLabel = "$featherPct%",
+                        showValueBubble = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                EditorSheetToggleChip(
+                    label = "Invert",
+                    selected = invert,
+                    onClick = {
+                        invert = !invert
+                        notifyChange()
+                    }
+                )
+            }
         }
     }
 }
@@ -2232,17 +2363,51 @@ fun PipCutoutSheet(
 }
 
 /**
- * Pure UI specification for [OverlayAdjustSheet] (Sticker / PIP Adjust),
- * matching [TextAdjustSheetUiSpec] for consistent sub-tool layout and zero dead space.
+ * PIP Adjust Sheet — delegates directly to the Main Clip Adjust bottom sheet
+ * ([com.flowcut.app.features.filter.ColorAdjustBottomSheet]) so all 12 options, icons,
+ * slider behavior, Reset, All, Cancel, and Done are 100% identical between PIP and Main Clip.
  */
-object OverlayAdjustSheetUiSpec {
-    const val WRAP_CONTENT_HEIGHT = true
-    val CONTROL_SPACING = EditorBottomSheetTokens.ControlSpacing
+@Composable
+fun PipAdjustSheet(
+    initialAdjust: ClipColorAdjust,
+    onLiveChange: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onRevertUncommitted: () -> Unit,
+    onDone: (adjust: ClipColorAdjust, applyToAll: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    com.flowcut.app.features.filter.ColorAdjustBottomSheet(
+        initialAdjust = initialAdjust,
+        onApplyLive = onLiveChange,
+        onRevertUncommitted = onRevertUncommitted,
+        onConfirm = onDone,
+        onDismiss = onDismiss,
+        modifier = modifier
+    )
 }
 
 /**
+ * Pure UI specification for [OverlayAdjustSheet] (Sticker Adjust),
+ * matching [TextAdjustSheetUiSpec] for Control Bar ceiling height, consistent spacing, and zero dead space.
+ */
+object OverlayAdjustSheetUiSpec {
+    const val WRAP_CONTENT_HEIGHT = false
+    val CONTROL_SPACING = EditorBottomSheetTokens.ControlSpacing
+    val LABEL_WIDTH = 78.dp
+    val VALUE_WIDTH = 46.dp
+    const val EVEN_DISTRIBUTION_MIN_HEIGHT_DP = 188f
+}
+
+private data class OverlayAdjustSliderSpec(
+    val label: String,
+    val normalizedValue: Float,
+    val valueText: String,
+    val onNormalizedChange: (Float) -> Unit
+)
+
+/**
  * Overlay Adjust Sheet (Opacity, Brightness, Contrast, Saturation, Clarity, UHD)
- * matching TextAdjustSheet spacing, adaptive Main / Compact tiering, and live preview interaction.
+ * reaching flush below the Control Bar with evenly distributed compact slider rows.
  */
 @Composable
 fun OverlayAdjustSheet(
@@ -2281,6 +2446,69 @@ fun OverlayAdjustSheet(
 
     BackHandler { onCancel() }
 
+    val bDisplay = (brightness * 100f).roundToInt()
+    val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
+    val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
+    val clDisplay = (clarity * 50f).roundToInt()
+    val uhdDisplay = (uhd * 100f).roundToInt()
+
+    val sliderSpecs = listOf(
+        OverlayAdjustSliderSpec(
+            label = "Opacity",
+            normalizedValue = opacity,
+            valueText = "${(opacity * 100f).roundToInt()}%",
+            onNormalizedChange = {
+                opacity = it
+                notifyChange()
+            }
+        ),
+        OverlayAdjustSliderSpec(
+            label = "Brightness",
+            normalizedValue = brightness + 0.5f,
+            valueText = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
+            onNormalizedChange = { norm ->
+                brightness = norm - 0.5f
+                notifyChange()
+            }
+        ),
+        OverlayAdjustSliderSpec(
+            label = "Contrast",
+            normalizedValue = (contrast - 0.5f) / 1.3f,
+            valueText = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
+            onNormalizedChange = { norm ->
+                contrast = 0.5f + norm * 1.3f
+                notifyChange()
+            }
+        ),
+        OverlayAdjustSliderSpec(
+            label = "Saturation",
+            normalizedValue = saturation / 2.0f,
+            valueText = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
+            onNormalizedChange = { norm ->
+                saturation = norm * 2.0f
+                notifyChange()
+            }
+        ),
+        OverlayAdjustSliderSpec(
+            label = "Clarity",
+            normalizedValue = (clarity + 1.0f) * 0.5f,
+            valueText = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
+            onNormalizedChange = { norm ->
+                clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
+                notifyChange()
+            }
+        ),
+        OverlayAdjustSliderSpec(
+            label = "UHD",
+            normalizedValue = uhd,
+            valueText = "$uhdDisplay%",
+            onNormalizedChange = { norm ->
+                uhd = norm.coerceIn(0.0f, 1.0f)
+                notifyChange()
+            }
+        )
+    )
+
     EditorBottomSheet(
         size = sheetSize,
         onDismiss = onCancel,
@@ -2290,7 +2518,7 @@ fun OverlayAdjustSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
                 .padding(
                     start = EditorBottomSheetTokens.HorizontalPadding,
                     end = EditorBottomSheetTokens.HorizontalPadding,
@@ -2299,101 +2527,36 @@ fun OverlayAdjustSheet(
                 ),
             verticalArrangement = Arrangement.spacedBy(OverlayAdjustSheetUiSpec.CONTROL_SPACING)
         ) {
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(OverlayAdjustSheetUiSpec.CONTROL_SPACING)
+                    .weight(1f)
             ) {
-                // 1. Opacity Slider (0.0f..1.0f)
-                EditorSheetSliderRow(
-                    label = "Opacity",
-                    value = opacity,
-                    onValueChange = {
-                        opacity = it
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = "${(opacity * 100f).roundToInt()}%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-
-                // 2. Brightness Slider (-0.5f..0.5f, norm 0f..1f)
-                val bDisplay = (brightness * 100f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "Brightness",
-                    value = brightness + 0.5f,
-                    onValueChange = { norm ->
-                        brightness = norm - 0.5f
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = if (bDisplay > 0) "+$bDisplay%" else "$bDisplay%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-
-                // 3. Contrast Slider (0.5f..1.8f, norm 0f..1f)
-                val cDisplay = ((contrast - 1.0f) * 100f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "Contrast",
-                    value = (contrast - 0.5f) / 1.3f,
-                    onValueChange = { norm ->
-                        contrast = 0.5f + norm * 1.3f
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = if (cDisplay > 0) "+$cDisplay%" else "$cDisplay%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-
-                // 4. Saturation Slider (0.0f..2.0f, norm 0f..1f)
-                val sDisplay = ((saturation - 1.0f) * 100f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "Saturation",
-                    value = saturation / 2.0f,
-                    onValueChange = { norm ->
-                        saturation = norm * 2.0f
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = if (sDisplay > 0) "+$sDisplay%" else "$sDisplay%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-
-                // 5. Clarity Slider (-1.0f..1.0f, display -50..+50)
-                val clDisplay = (clarity * 50f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "Clarity",
-                    value = (clarity + 1.0f) * 0.5f,
-                    onValueChange = { norm ->
-                        clarity = (norm * 2.0f - 1.0f).coerceIn(-1.0f, 1.0f)
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = if (clDisplay > 0) "+$clDisplay" else "$clDisplay",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
-
-                // 6. UHD Slider (0.0f..1.0f, display 0..100)
-                val uhdDisplay = (uhd * 100f).roundToInt()
-                EditorSheetSliderRow(
-                    label = "UHD",
-                    value = uhd,
-                    onValueChange = { norm ->
-                        uhd = norm.coerceIn(0.0f, 1.0f)
-                        notifyChange()
-                    },
-                    valueRange = 0f..1f,
-                    valueText = "$uhdDisplay%",
-                    labelWidth = 78.dp,
-                    valueWidth = 46.dp
-                )
+                val useEvenDistribution = maxHeight >= OverlayAdjustSheetUiSpec.EVEN_DISTRIBUTION_MIN_HEIGHT_DP.dp
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (useEvenDistribution) Modifier.heightIn(min = maxHeight) else Modifier)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = if (useEvenDistribution) {
+                        Arrangement.SpaceBetween
+                    } else {
+                        Arrangement.spacedBy(OverlayAdjustSheetUiSpec.CONTROL_SPACING)
+                    }
+                ) {
+                    sliderSpecs.forEach { spec ->
+                        EditorSheetSliderRow(
+                            label = spec.label,
+                            value = spec.normalizedValue,
+                            onValueChange = spec.onNormalizedChange,
+                            valueRange = 0f..1f,
+                            valueText = spec.valueText,
+                            labelWidth = OverlayAdjustSheetUiSpec.LABEL_WIDTH,
+                            valueWidth = OverlayAdjustSheetUiSpec.VALUE_WIDTH,
+                            accentValueText = true
+                        )
+                    }
+                }
             }
 
             EditorSheetBottomBar(
@@ -2489,6 +2652,17 @@ private fun formatCuePreviewTimestamp(timeUs: Long): String {
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+internal object CaptionSheetUiSpec {
+    val SHEET_SIZE = EditorSheetSize.LARGE
+    const val WRAP_CONTENT_HEIGHT = false
+    const val ENABLE_OUTER_SCROLL = false
+    val TOP_PADDING = 8.dp
+    val BOTTOM_PADDING = EditorBottomSheetTokens.BottomPadding
+    val SECTION_SPACING = 6.dp
+    val UTILITY_BUTTON_HEIGHT = 38.dp
+    val PRIMARY_BUTTON_HEIGHT = 40.dp
 }
 
 /**
@@ -2661,9 +2835,12 @@ fun AutoCaptionsSheet(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EditorBottomSheet(
-            size = EditorSheetSize.LARGE,
+            size = CaptionSheetUiSpec.SHEET_SIZE,
             onDismiss = handleDismiss,
             modifier = modifier,
+            wrapContentHeight = CaptionSheetUiSpec.WRAP_CONTENT_HEIGHT,
+            scrollContent = CaptionSheetUiSpec.ENABLE_OUTER_SCROLL,
+            fitContent = true,
             applyImePadding = true
         ) {
             Column(
@@ -2672,68 +2849,67 @@ fun AutoCaptionsSheet(
                     .padding(
                         start = EditorBottomSheetTokens.HorizontalPadding,
                         end = EditorBottomSheetTokens.HorizontalPadding,
-                        top = EditorBottomSheetTokens.TopPadding,
-                        bottom = EditorBottomSheetTokens.BottomPadding
+                        top = CaptionSheetUiSpec.TOP_PADDING,
+                        bottom = CaptionSheetUiSpec.BOTTOM_PADDING
                     ),
-                verticalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.SectionSpacing)
+                verticalArrangement = Arrangement.spacedBy(CaptionSheetUiSpec.SECTION_SPACING)
             ) {
-                Column(
+                Text(
+                    text = when {
+                        isImportingFile -> "Reading and validating subtitle file..."
+                        activeImported != null -> {
+                            val countLabel = if (activeImported.truncatedByLimit) "${detectedCount}+" else "$detectedCount"
+                            "SRT file ready ($countLabel timed cues detected):"
+                        }
+                        manualIsSrt -> "SRT/VTT timestamps detected ($detectedCount timed cues will be placed accurately):"
+                        else -> "Import an .srt/.vtt file or paste your script (word-weighted timing across video):"
+                    },
+                    color = if (isSrtMode) colors.accent else colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (importErrorMessage != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(FlowCutShapes.Control)
+                            .background(colors.danger.copy(alpha = 0.14f))
+                            .border(1.dp, colors.danger.copy(alpha = 0.65f), FlowCutShapes.Control)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Error",
+                            tint = colors.danger,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = importErrorMessage.orEmpty(),
+                            color = colors.textPrimary,
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
                 ) {
-                    Text(
-                        text = when {
-                            isImportingFile -> "Reading and validating subtitle file..."
-                            activeImported != null -> {
-                                val countLabel = if (activeImported.truncatedByLimit) "${detectedCount}+" else "$detectedCount"
-                                "SRT file ready ($countLabel timed cues detected):"
-                            }
-                            manualIsSrt -> "SRT/VTT timestamps detected ($detectedCount timed cues will be placed accurately):"
-                            else -> "Import an .srt/.vtt file or paste your script (word-weighted timing across video):"
-                        },
-                        color = if (isSrtMode) colors.accent else colors.textSecondary,
-                        fontSize = 12.sp
-                    )
-
-                    if (importErrorMessage != null) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(FlowCutShapes.Control)
-                                .background(colors.danger.copy(alpha = 0.14f))
-                                .border(1.dp, colors.danger.copy(alpha = 0.65f), FlowCutShapes.Control)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "Error",
-                                tint = colors.danger,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = importErrorMessage.orEmpty(),
-                                color = colors.textPrimary,
-                                fontSize = 12.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
                     when {
                         isImportingFile -> {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(152.dp)
+                                    .fillMaxSize()
                                     .clip(FlowCutShapes.Control)
                                     .background(colors.surface2)
                                     .border(1.dp, colors.border, FlowCutShapes.Control),
@@ -2743,107 +2919,115 @@ fun AutoCaptionsSheet(
                                     CircularProgressIndicator(
                                         color = colors.accent,
                                         strokeWidth = 2.5.dp,
-                                        modifier = Modifier.size(28.dp)
+                                        modifier = Modifier.size(26.dp)
                                     )
-                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Spacer(modifier = Modifier.height(8.dp))
                                     Text(
                                         text = "Loading subtitle file...",
                                         color = colors.textPrimary.copy(alpha = 0.85f),
-                                        fontSize = 12.5.sp
+                                        fontSize = 12.sp
                                     )
                                 }
                             }
                         }
 
                         activeImported != null -> {
-                            Column(
+                            BoxWithConstraints(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 152.dp)
+                                    .fillMaxSize()
                                     .clip(FlowCutShapes.Control)
                                     .background(colors.surface2)
                                     .border(1.dp, colors.accent.copy(alpha = 0.5f), FlowCutShapes.Control)
-                                    .padding(12.dp)
+                                    .padding(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Subtitles,
-                                        contentDescription = "SRT File",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = activeImported.fileName,
-                                            color = colors.textPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val detailParts = buildList {
-                                            val cueCountText = if (activeImported.truncatedByLimit) {
-                                                "${activeImported.cues.size}+ cues"
-                                            } else {
-                                                "${activeImported.cues.size} cues"
-                                            }
-                                            add(cueCountText)
-                                            if (activeImported.skippedMalformedBlocks > 0) {
-                                                add("${activeImported.skippedMalformedBlocks} invalid skipped")
-                                            }
-                                        }
-                                        Text(
-                                            text = detailParts.joinToString(" • "),
-                                            color = colors.textSecondary,
-                                            fontSize = 11.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            importedSrt = null
-                                            importErrorMessage = null
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = "Clear",
-                                            color = colors.accent,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
+                                val maxPreviewCues = when {
+                                    maxHeight >= 132.dp -> 3
+                                    maxHeight >= 96.dp -> 2
+                                    else -> 1
                                 }
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                activeImported.cues.take(3).forEach { cue ->
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 2.dp),
+                                        modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = formatCuePreviewTimestamp(cue.startUs),
-                                            color = colors.accent,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium
+                                        Icon(
+                                            imageVector = Icons.Default.Subtitles,
+                                            contentDescription = "SRT File",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = cue.text.replace('\n', ' '),
-                                            color = colors.textPrimary.copy(alpha = 0.85f),
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = activeImported.fileName,
+                                                color = colors.textPrimary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val detailParts = buildList {
+                                                val cueCountText = if (activeImported.truncatedByLimit) {
+                                                    "${activeImported.cues.size}+ cues"
+                                                } else {
+                                                    "${activeImported.cues.size} cues"
+                                                }
+                                                add(cueCountText)
+                                                if (activeImported.skippedMalformedBlocks > 0) {
+                                                    add("${activeImported.skippedMalformedBlocks} invalid skipped")
+                                                }
+                                            }
+                                            Text(
+                                                text = detailParts.joinToString(" • "),
+                                                color = colors.textSecondary,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                importedSrt = null
+                                                importErrorMessage = null
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(28.dp)
+                                        ) {
+                                            Text(
+                                                text = "Clear",
+                                                color = colors.accent,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+
+                                    activeImported.cues.take(maxPreviewCues).forEach { cue ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 1.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = formatCuePreviewTimestamp(cue.startUs),
+                                                color = colors.accent,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = cue.text.replace('\n', ' '),
+                                                color = colors.textPrimary.copy(alpha = 0.85f),
+                                                fontSize = 11.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2861,19 +3045,19 @@ fun AutoCaptionsSheet(
                                         next
                                     }
                                 },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(152.dp),
+                                modifier = Modifier.fillMaxSize(),
                                 placeholder = {
                                     Text(
                                         text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
                                         color = colors.textMuted,
-                                        fontSize = 12.5.sp
+                                        fontSize = 12.sp,
+                                        lineHeight = 15.sp
                                     )
                                 },
                                 textStyle = TextStyle(
                                     color = colors.textPrimary,
-                                    fontSize = 13.5.sp
+                                    fontSize = 13.sp,
+                                    lineHeight = 17.sp
                                 ),
                                 colors = TextFieldDefaults.colors(
                                     focusedContainerColor = colors.surface2,
@@ -2886,170 +3070,168 @@ fun AutoCaptionsSheet(
                             )
                         }
                     }
+                }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Utility actions: Import .SRT file + Smart Auto-Split paragraph
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Utility actions: Import .SRT file + Smart Auto-Split paragraph
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                srtPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
+                            } catch (_: Exception) {
+                                val msg = "No file picker available"
+                                importErrorMessage = msg
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = !isImportingFile && !isProcessingAction,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(CaptionSheetUiSpec.UTILITY_BUTTON_HEIGHT),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        shape = FlowCutShapes.Control,
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.bgAccent
+                        )
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                try {
-                                    srtPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
-                                } catch (_: Exception) {
-                                    val msg = "No file picker available"
-                                    importErrorMessage = msg
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            enabled = !isImportingFile && !isProcessingAction,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp),
-                            shape = FlowCutShapes.Control,
-                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = colors.bgAccent
-                            )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.UploadFile,
-                                contentDescription = "Import SRT",
-                                tint = colors.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (activeImported != null) "Change .SRT" else "Import .SRT",
-                                color = colors.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                if (!canAutoSplit) return@OutlinedButton
-                                val sourceText = scriptText
-                                isProcessingAction = true
-                                coroutineScope.launch {
-                                    try {
-                                        val split = withContext(Dispatchers.Default) {
-                                            CaptionParser.splitScriptIntoLines(sourceText)
-                                        }
-                                        if (split.isNotEmpty()) {
-                                            scriptText = split.joinToString("\n")
-                                        }
-                                    } finally {
-                                        isProcessingAction = false
-                                    }
-                                }
-                            },
-                            enabled = canAutoSplit,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(42.dp),
-                            shape = FlowCutShapes.Control,
-                            border = BorderStroke(
-                                1.dp,
-                                if (canAutoSplit) colors.borderStrong else colors.border
-                            ),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = colors.surface2
-                            )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Subtitles,
-                                contentDescription = "Split Script",
-                                tint = if (canAutoSplit) colors.textPrimary else colors.textMuted,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Auto-Split Lines",
-                                color = if (canAutoSplit) colors.textPrimary else colors.textMuted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.UploadFile,
+                            contentDescription = "Import SRT",
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (activeImported != null) "Change .SRT" else "Import .SRT",
+                            color = colors.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (!canAutoSplit) return@OutlinedButton
+                            val sourceText = scriptText
+                            isProcessingAction = true
+                            coroutineScope.launch {
+                                try {
+                                    val split = withContext(Dispatchers.Default) {
+                                        CaptionParser.splitScriptIntoLines(sourceText)
+                                    }
+                                    if (split.isNotEmpty()) {
+                                        scriptText = split.joinToString("\n")
+                                    }
+                                } finally {
+                                    isProcessingAction = false
+                                }
+                            }
+                        },
+                        enabled = canAutoSplit,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(CaptionSheetUiSpec.UTILITY_BUTTON_HEIGHT),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        shape = FlowCutShapes.Control,
+                        border = BorderStroke(
+                            1.dp,
+                            if (canAutoSplit) colors.borderStrong else colors.border
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.surface2
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Subtitles,
+                            contentDescription = "Split Script",
+                            tint = if (canAutoSplit) colors.textPrimary else colors.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Auto-Split Lines",
+                            color = if (canAutoSplit) colors.textPrimary else colors.textMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
 
-                    val applyCaptionsAction: () -> Unit = {
-                        if (canGenerate) {
-                            if (activeImported != null && onImportTimedCues != null) {
-                                onImportTimedCues(activeImported.cues, true)
-                                handleDismiss()
-                            } else if (activeImported != null && onGenerateFromText != null) {
-                                onGenerateCaptions(activeImported.cues.map { it.text })
-                                handleDismiss()
-                            } else {
-                                val raw = scriptText
-                                isProcessingAction = true
-                                coroutineScope.launch {
-                                    try {
-                                        if (onImportTimedCues != null) {
-                                            val parsedCues = withContext(Dispatchers.Default) {
-                                                val effStart = timelineSpanStartUs.coerceAtLeast(0L)
-                                                val effEnd = if (timelineSpanEndUs > effStart) timelineSpanEndUs else effStart + 1_000_000L
-                                                CaptionParser.parseInputToTimedCues(
-                                                    input = raw,
-                                                    startUs = effStart,
-                                                    endUs = effEnd,
-                                                    minDurationUs = OverlayItem.MIN_DURATION_US,
-                                                    maxCues = CaptionParser.DEFAULT_MAX_PARSED_CUES
-                                                )
-                                            }
-                                            if (parsedCues.isNotEmpty()) {
-                                                onImportTimedCues(parsedCues, false)
-                                                handleDismiss()
-                                            } else {
-                                                importErrorMessage = "No valid captions found."
-                                            }
-                                        } else if (onGenerateFromText != null) {
-                                            onGenerateFromText(raw)
+                val applyCaptionsAction: () -> Unit = {
+                    if (canGenerate) {
+                        if (activeImported != null && onImportTimedCues != null) {
+                            onImportTimedCues(activeImported.cues, true)
+                            handleDismiss()
+                        } else if (activeImported != null && onGenerateFromText != null) {
+                            onGenerateCaptions(activeImported.cues.map { it.text })
+                            handleDismiss()
+                        } else {
+                            val raw = scriptText
+                            isProcessingAction = true
+                            coroutineScope.launch {
+                                try {
+                                    if (onImportTimedCues != null) {
+                                        val parsedCues = withContext(Dispatchers.Default) {
+                                            val effStart = timelineSpanStartUs.coerceAtLeast(0L)
+                                            val effEnd = if (timelineSpanEndUs > effStart) timelineSpanEndUs else effStart + 1_000_000L
+                                            CaptionParser.parseInputToTimedCues(
+                                                input = raw,
+                                                startUs = effStart,
+                                                endUs = effEnd,
+                                                minDurationUs = OverlayItem.MIN_DURATION_US,
+                                                maxCues = CaptionParser.DEFAULT_MAX_PARSED_CUES
+                                            )
+                                        }
+                                        if (parsedCues.isNotEmpty()) {
+                                            onImportTimedCues(parsedCues, false)
                                             handleDismiss()
                                         } else {
-                                            val phrases = withContext(Dispatchers.Default) {
-                                                raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                                            }
-                                            onGenerateCaptions(phrases)
-                                            handleDismiss()
+                                            importErrorMessage = "No valid captions found."
                                         }
-                                    } finally {
-                                        isProcessingAction = false
+                                    } else if (onGenerateFromText != null) {
+                                        onGenerateFromText(raw)
+                                        handleDismiss()
+                                    } else {
+                                        val phrases = withContext(Dispatchers.Default) {
+                                            raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                                        }
+                                        onGenerateCaptions(phrases)
+                                        handleDismiss()
                                     }
+                                } finally {
+                                    isProcessingAction = false
                                 }
                             }
                         }
                     }
+                }
 
-                    FlowCutGradientButton(
-                        onClick = applyCaptionsAction,
-                        enabled = canGenerate,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp),
-                        shape = FlowCutShapes.Control
-                    ) {
-                        Text(
-                            text = when {
-                                isImportingFile -> "Loading SRT..."
-                                isProcessingAction -> "Applying Captions..."
-                                !canGenerate -> "Add Captions"
-                                isSrtMode -> "Import $detectedCount Timed Cues"
-                                else -> "Add $detectedCount Captions"
-                            },
-                            color = if (canGenerate) Color.White else Color.White.copy(alpha = 0.45f),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                FlowCutGradientButton(
+                    onClick = applyCaptionsAction,
+                    enabled = canGenerate,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(CaptionSheetUiSpec.PRIMARY_BUTTON_HEIGHT),
+                    shape = FlowCutShapes.Control
+                ) {
+                    Text(
+                        text = when {
+                            isImportingFile -> "Loading SRT..."
+                            isProcessingAction -> "Applying Captions..."
+                            !canGenerate -> "Add Captions"
+                            isSrtMode -> "Import $detectedCount Timed Cues"
+                            else -> "Add $detectedCount Captions"
+                        },
+                        color = if (canGenerate) Color.White else Color.White.copy(alpha = 0.45f),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
                 EditorSheetBottomBar(
@@ -3100,29 +3282,15 @@ fun MosaicSheet(
         onDismiss()
     }
 
-    PresetGridBottomSheet(
-        title = "Mosaic",
-        columns = MosaicSheetUiSpec.GRID_COLUMNS,
-        wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
+    MosaicGridBottomSheet(
+        selectedStyle = style,
+        onSelectPreset = { preset ->
+            style = preset.id
+            onLiveUpdate(preset.id, preservedIntensity, preservedFeather)
+        },
         onDismiss = handleCancel,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleConfirm
-    ) {
-        items(
-            items = MOSAIC_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            MosaicSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == style,
-                onClick = {
-                    style = preset.id
-                    onLiveUpdate(preset.id, preservedIntensity, preservedFeather)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**

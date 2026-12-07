@@ -2,20 +2,26 @@ package com.flowcut.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -30,6 +36,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CropSquare
@@ -38,6 +46,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Grain
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -556,23 +565,138 @@ internal fun PresetGridBottomSheet(
 /**
  * Uniform 1:1 square Filter card used across the 5-column Filter grid.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun FilterSquareGridCard(
     preset: FilterPresetInfo,
     isSelected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isBookmarked: Boolean = false,
+    onLongClick: (() -> Unit)? = null
+) {
+    val cardModifier = if (onLongClick != null && preset.id != 0) {
+        modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    } else {
+        modifier
+    }
+    val colors = FlowCutTheme.colors
+    Box(modifier = cardModifier) {
+        ToolPresetSquareTile(
+            name = preset.name,
+            gradient = preset.gradient,
+            isSelected = isSelected,
+            onClick = onClick,
+            icon = if (preset.id == 0) Icons.Default.Block else null,
+            iconTint = colors.textSecondary
+        )
+        if (isBookmarked) {
+            Icon(
+                imageVector = Icons.Default.Bookmark,
+                contentDescription = "Bookmarked",
+                tint = colors.accent,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .size(12.dp)
+            )
+        }
+    }
+}
+
+private fun filterColorPresets(
+    category: String,
+    showBookmarkedOnly: Boolean,
+    bookmarkedIds: Set<Int>
+): List<FilterPresetInfo> {
+    val nonePreset = FILTER_PRESETS.firstOrNull { it.id == 0 }
+    val styles = FILTER_PRESETS.filterNot { it.id == 0 }
+    val categoryStyles = when (category) {
+        "Warm" -> styles.filter { it.id in setOf(2, 5, 9, 11) }
+        "Cinematic" -> styles.filter { it.id in setOf(4, 6, 7, 10) }
+        "Vivid" -> styles.filter { it.id in setOf(1, 3, 8) }
+        else -> styles
+    }
+    val finalStyles = if (showBookmarkedOnly) {
+        categoryStyles.filter { it.id in bookmarkedIds }
+    } else {
+        categoryStyles
+    }
+    return if (nonePreset != null) listOf(nonePreset) + finalStyles else finalStyles
+}
+
+private fun filterCategoryForPreset(presetId: Int): String? = when (presetId) {
+    2, 5, 9, 11 -> "Warm"
+    4, 6, 7, 10 -> "Cinematic"
+    1, 3, 8 -> "Vivid"
+    else -> null
+}
+
+/**
+ * Shared Filter Bottom Sheet with an Animation-style top Menu Bar
+ * (`[Bookmark] | [All] [Warm] [Cinematic] [Vivid] ... [✓]`) and 4-column Filter grid.
+ */
+@Composable
+internal fun FilterGridBottomSheet(
+    selectedPresetId: Int,
+    onSelectPreset: (FilterPresetInfo) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val colors = FlowCutTheme.colors
-    ToolPresetSquareTile(
-        name = preset.name,
-        gradient = preset.gradient,
-        isSelected = isSelected,
-        onClick = onClick,
-        modifier = modifier,
-        icon = if (preset.id == 0) Icons.Default.Block else null,
-        iconTint = colors.textSecondary
-    )
+    val categories = remember { listOf("All", "Warm", "Cinematic", "Vivid") }
+    var activeCategory by remember { mutableStateOf("All") }
+    var showBookmarkedOnly by remember { mutableStateOf(false) }
+    var bookmarkedIds by remember { mutableStateOf(setOf<Int>()) }
+
+    val displayedPresets = remember(activeCategory, showBookmarkedOnly, bookmarkedIds) {
+        filterColorPresets(
+            category = activeCategory,
+            showBookmarkedOnly = showBookmarkedOnly,
+            bookmarkedIds = bookmarkedIds
+        )
+    }
+
+    ToolCategoryGridBottomSheet(
+        categories = categories,
+        activeCategory = activeCategory,
+        activeSelectionCategory = filterCategoryForPreset(selectedPresetId),
+        showBookmarkedOnly = showBookmarkedOnly,
+        onBookmarkToggle = { showBookmarkedOnly = !showBookmarkedOnly },
+        onCategorySelected = { activeCategory = it },
+        onDismiss = onDismiss,
+        onConfirmClick = onConfirmClick,
+        columns = FilterSheetUiSpec.GRID_COLUMNS,
+        horizontalPadding = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+        bottomPadding = FilterSheetUiSpec.SHEET_BOTTOM_PADDING,
+        gridSpacing = FilterSheetUiSpec.GRID_SPACING,
+        wrapContentHeight = false,
+        bookmarkContentDescription = "Bookmarked Filters",
+        confirmContentDescription = "Apply Filter",
+        modifier = modifier
+    ) {
+        items(
+            items = displayedPresets,
+            key = { it.id }
+        ) { preset ->
+            FilterSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                isBookmarked = preset.id in bookmarkedIds,
+                onLongClick = {
+                    bookmarkedIds = if (preset.id in bookmarkedIds) {
+                        bookmarkedIds - preset.id
+                    } else {
+                        bookmarkedIds + preset.id
+                    }
+                },
+                onClick = { onSelectPreset(preset) }
+            )
+        }
+    }
 }
 
 @Composable
@@ -669,28 +793,16 @@ internal fun FilterPinLayerSheet(
         }
     }
 
-    PresetGridBottomSheet(
-        title = "Filter",
+    FilterGridBottomSheet(
+        selectedPresetId = selectedPresetId,
+        onSelectPreset = { preset ->
+            selectedPresetId = preset.id
+            applyLive(preset.id)
+        },
         onDismiss = handleClose,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
-    ) {
-        items(
-            items = FILTER_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            FilterSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == selectedPresetId,
-                onClick = {
-                    selectedPresetId = preset.id
-                    applyLive(preset.id)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**
@@ -859,22 +971,138 @@ internal fun FilterIntensityAdjustSheet(
 /**
  * Uniform 1:1 square Effect card used across the 5-column Effect grid.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun EffectSquareGridCard(
     preset: EffectPresetInfo,
     isSelected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isBookmarked: Boolean = false,
+    onLongClick: (() -> Unit)? = null
+) {
+    val cardModifier = if (onLongClick != null && preset.id != 0) {
+        modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    } else {
+        modifier
+    }
+    val colors = FlowCutTheme.colors
+    Box(modifier = cardModifier) {
+        ToolPresetSquareTile(
+            name = preset.name,
+            gradient = preset.gradient,
+            isSelected = isSelected,
+            onClick = onClick,
+            icon = preset.icon,
+            iconTint = preset.iconTint
+        )
+        if (isBookmarked) {
+            Icon(
+                imageVector = Icons.Default.Bookmark,
+                contentDescription = "Bookmarked",
+                tint = colors.accent,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .size(12.dp)
+            )
+        }
+    }
+}
+
+private fun filterEffectPresets(
+    category: String,
+    showBookmarkedOnly: Boolean,
+    bookmarkedIds: Set<Int>
+): List<EffectPresetInfo> {
+    val nonePreset = EFFECT_PRESETS.firstOrNull { it.id == 0 }
+    val styles = EFFECT_PRESETS.filterNot { it.id == 0 }
+    val categoryStyles = when (category) {
+        "Glitch" -> styles.filter { it.id in setOf(1, 3, 8) }
+        "Motion" -> styles.filter { it.id in setOf(4, 5) }
+        "Light" -> styles.filter { it.id in setOf(2, 6, 7) }
+        else -> styles
+    }
+    val finalStyles = if (showBookmarkedOnly) {
+        categoryStyles.filter { it.id in bookmarkedIds }
+    } else {
+        categoryStyles
+    }
+    return if (nonePreset != null) listOf(nonePreset) + finalStyles else finalStyles
+}
+
+private fun effectCategoryForPreset(presetId: Int): String? = when (presetId) {
+    1, 3, 8 -> "Glitch"
+    4, 5 -> "Motion"
+    2, 6, 7 -> "Light"
+    else -> null
+}
+
+/**
+ * Shared Effect Bottom Sheet with an Animation-style top Menu Bar
+ * (`[Bookmark] | [All] [Glitch] [Motion] [Light] ... [✓]`) and 4-column Effect grid.
+ */
+@Composable
+internal fun EffectGridBottomSheet(
+    selectedPresetId: Int,
+    onSelectPreset: (EffectPresetInfo) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    ToolPresetSquareTile(
-        name = preset.name,
-        gradient = preset.gradient,
-        isSelected = isSelected,
-        onClick = onClick,
-        modifier = modifier,
-        icon = preset.icon,
-        iconTint = preset.iconTint
-    )
+    val categories = remember { listOf("All", "Glitch", "Motion", "Light") }
+    var activeCategory by remember { mutableStateOf("All") }
+    var showBookmarkedOnly by remember { mutableStateOf(false) }
+    var bookmarkedIds by remember { mutableStateOf(setOf<Int>()) }
+
+    val displayedPresets = remember(activeCategory, showBookmarkedOnly, bookmarkedIds) {
+        filterEffectPresets(
+            category = activeCategory,
+            showBookmarkedOnly = showBookmarkedOnly,
+            bookmarkedIds = bookmarkedIds
+        )
+    }
+
+    ToolCategoryGridBottomSheet(
+        categories = categories,
+        activeCategory = activeCategory,
+        activeSelectionCategory = effectCategoryForPreset(selectedPresetId),
+        showBookmarkedOnly = showBookmarkedOnly,
+        onBookmarkToggle = { showBookmarkedOnly = !showBookmarkedOnly },
+        onCategorySelected = { activeCategory = it },
+        onDismiss = onDismiss,
+        onConfirmClick = onConfirmClick,
+        columns = FilterSheetUiSpec.GRID_COLUMNS,
+        horizontalPadding = FilterSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+        bottomPadding = FilterSheetUiSpec.SHEET_BOTTOM_PADDING,
+        gridSpacing = FilterSheetUiSpec.GRID_SPACING,
+        wrapContentHeight = false,
+        bookmarkContentDescription = "Bookmarked Effects",
+        confirmContentDescription = "Apply Effect",
+        modifier = modifier
+    ) {
+        items(
+            items = displayedPresets,
+            key = { it.id }
+        ) { preset ->
+            EffectSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedPresetId,
+                isBookmarked = preset.id in bookmarkedIds,
+                onLongClick = {
+                    bookmarkedIds = if (preset.id in bookmarkedIds) {
+                        bookmarkedIds - preset.id
+                    } else {
+                        bookmarkedIds + preset.id
+                    }
+                },
+                onClick = { onSelectPreset(preset) }
+            )
+        }
+    }
 }
 
 @Composable
@@ -971,28 +1199,16 @@ internal fun EffectPinLayerSheet(
         }
     }
 
-    PresetGridBottomSheet(
-        title = "Effect",
+    EffectGridBottomSheet(
+        selectedPresetId = selectedPresetId,
+        onSelectPreset = { preset ->
+            selectedPresetId = preset.id
+            applyLive(preset.id)
+        },
         onDismiss = handleClose,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
-    ) {
-        items(
-            items = EFFECT_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            EffectSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == selectedPresetId,
-                onClick = {
-                    selectedPresetId = preset.id
-                    applyLive(preset.id)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**
@@ -1153,19 +1369,31 @@ internal fun EffectIntensityAdjustSheet(
  * Renders "No Mosaic" cleanly without an unnecessary background box when unselected
  * while preserving identical square dimensions, spacing, and accent selection border.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun MosaicSquareGridCard(
     preset: MosaicPresetInfo,
     isSelected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isBookmarked: Boolean = false,
+    onLongClick: (() -> Unit)? = null
 ) {
+    val cardModifier = if (onLongClick != null && !MosaicSheetUiSpec.isNoMosaic(preset.id)) {
+        modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+    } else {
+        modifier
+    }
+
     if (MosaicSheetUiSpec.isNoMosaic(preset.id)) {
         val colors = FlowCutTheme.colors
         EditorSheetSquareTile(
             isSelected = isSelected,
             onClick = onClick,
-            modifier = modifier
+            modifier = cardModifier
         ) {
             Column(
                 modifier = Modifier
@@ -1194,15 +1422,284 @@ internal fun MosaicSquareGridCard(
             }
         }
     } else {
-        ToolPresetSquareTile(
-            name = preset.name,
-            gradient = preset.gradient,
-            isSelected = isSelected,
-            onClick = onClick,
-            modifier = modifier,
-            icon = preset.icon,
-            iconTint = preset.iconTint
+        val colors = FlowCutTheme.colors
+        Box(modifier = cardModifier) {
+            ToolPresetSquareTile(
+                name = preset.name,
+                gradient = preset.gradient,
+                isSelected = isSelected,
+                onClick = onClick,
+                icon = preset.icon,
+                iconTint = preset.iconTint
+            )
+            if (isBookmarked) {
+                Icon(
+                    imageVector = Icons.Default.Bookmark,
+                    contentDescription = "Bookmarked",
+                    tint = colors.accent,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .size(12.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun filterMosaicPresets(
+    category: String,
+    showBookmarkedOnly: Boolean,
+    bookmarkedIds: Set<Int>
+): List<MosaicPresetInfo> {
+    val noMosaic = MOSAIC_PRESETS.firstOrNull { MosaicSheetUiSpec.isNoMosaic(it.id) }
+    val styles = MOSAIC_PRESETS.filterNot { MosaicSheetUiSpec.isNoMosaic(it.id) }
+    val categoryStyles = when (category) {
+        "Mosaic" -> styles.filter { it.id in setOf(0, 2, 4, 6) }
+        "Blur" -> styles.filter { it.id in setOf(1, 5) }
+        "Mask" -> styles.filter { it.id in setOf(3, 7) }
+        else -> styles
+    }
+    val finalStyles = if (showBookmarkedOnly) {
+        categoryStyles.filter { it.id in bookmarkedIds }
+    } else {
+        categoryStyles
+    }
+    return if (noMosaic != null) listOf(noMosaic) + finalStyles else finalStyles
+}
+
+private fun mosaicCategoryForStyle(styleId: Int): String? = when (styleId) {
+    0, 2, 4, 6 -> "Mosaic"
+    1, 5 -> "Blur"
+    3, 7 -> "Mask"
+    else -> null
+}
+
+/**
+ * Shared Bottom Sheet scaffold with an Animation-style top Menu Bar
+ * (`[Bookmark] | [Category Tabs with underline + active dot] ... [✓]`) and preset grid.
+ */
+@Composable
+internal fun ToolCategoryGridBottomSheet(
+    categories: List<String>,
+    activeCategory: String,
+    activeSelectionCategory: String?,
+    showBookmarkedOnly: Boolean,
+    onBookmarkToggle: () -> Unit,
+    onCategorySelected: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmClick: () -> Unit,
+    columns: Int,
+    horizontalPadding: androidx.compose.ui.unit.Dp,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    gridSpacing: androidx.compose.ui.unit.Dp,
+    wrapContentHeight: Boolean,
+    bookmarkContentDescription: String,
+    confirmContentDescription: String,
+    modifier: Modifier = Modifier,
+    gridContent: LazyGridScope.() -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = onDismiss,
+        wrapContentHeight = wrapContentHeight,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    top = 4.dp,
+                    bottom = bottomPadding
+                )
+        ) {
+            // Top Menu Bar matching Animation Bottom Sheet header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditorBottomSheetTokens.ActionBarHeight)
+                    .padding(horizontal = horizontalPadding),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable(onClick = onBookmarkToggle),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (showBookmarkedOnly) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        contentDescription = bookmarkContentDescription,
+                        tint = if (showBookmarkedOnly) colors.accent else colors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(colors.border)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    categories.forEach { category ->
+                        val selected = activeCategory == category
+                        val hasSelectedDot = category != "All" && activeSelectionCategory == category
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clickable { onCategorySelected(category) }
+                                .padding(horizontal = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Text(
+                                    text = category,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                if (hasSelectedDot) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(5.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .width(24.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(1.5.dp))
+                                        .background(colors.accent)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable(onClick = onConfirmClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = confirmContentDescription,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(columns),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    horizontal = horizontalPadding,
+                    vertical = 2.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                verticalArrangement = Arrangement.spacedBy(gridSpacing),
+                content = gridContent
+            )
+        }
+    }
+}
+
+/**
+ * Shared Mosaic Bottom Sheet with an Animation-style top Menu Bar
+ * (`[Bookmark] | [All] [Mosaic] [Blur] [Mask] ... [✓]`) and 5-column Mosaic grid.
+ */
+@Composable
+internal fun MosaicGridBottomSheet(
+    selectedStyle: Int,
+    onSelectPreset: (MosaicPresetInfo) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val categories = remember { listOf("All", "Mosaic", "Blur", "Mask") }
+    var activeCategory by remember { mutableStateOf("All") }
+    var showBookmarkedOnly by remember { mutableStateOf(false) }
+    var bookmarkedIds by remember { mutableStateOf(setOf<Int>()) }
+
+    val displayedPresets = remember(activeCategory, showBookmarkedOnly, bookmarkedIds) {
+        filterMosaicPresets(
+            category = activeCategory,
+            showBookmarkedOnly = showBookmarkedOnly,
+            bookmarkedIds = bookmarkedIds
         )
+    }
+
+    ToolCategoryGridBottomSheet(
+        categories = categories,
+        activeCategory = activeCategory,
+        activeSelectionCategory = mosaicCategoryForStyle(selectedStyle),
+        showBookmarkedOnly = showBookmarkedOnly,
+        onBookmarkToggle = { showBookmarkedOnly = !showBookmarkedOnly },
+        onCategorySelected = { activeCategory = it },
+        onDismiss = onDismiss,
+        onConfirmClick = onConfirmClick,
+        columns = MosaicSheetUiSpec.GRID_COLUMNS,
+        horizontalPadding = MosaicSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+        bottomPadding = MosaicSheetUiSpec.SHEET_BOTTOM_PADDING,
+        gridSpacing = MosaicSheetUiSpec.GRID_SPACING,
+        wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
+        bookmarkContentDescription = "Bookmarked Mosaic Styles",
+        confirmContentDescription = "Apply Mosaic",
+        modifier = modifier
+    ) {
+        items(
+            items = displayedPresets,
+            key = { it.id }
+        ) { preset ->
+            MosaicSquareGridCard(
+                preset = preset,
+                isSelected = preset.id == selectedStyle,
+                isBookmarked = preset.id in bookmarkedIds,
+                onLongClick = {
+                    bookmarkedIds = if (preset.id in bookmarkedIds) {
+                        bookmarkedIds - preset.id
+                    } else {
+                        bookmarkedIds + preset.id
+                    }
+                },
+                onClick = { onSelectPreset(preset) }
+            )
+        }
     }
 }
 
@@ -1307,30 +1804,16 @@ internal fun MosaicPinLayerSheet(
         }
     }
 
-    PresetGridBottomSheet(
-        title = "Mosaic",
-        columns = MosaicSheetUiSpec.GRID_COLUMNS,
-        wrapContentHeight = MosaicSheetUiSpec.WRAP_CONTENT_HEIGHT,
+    MosaicGridBottomSheet(
+        selectedStyle = selectedStyle,
+        onSelectPreset = { preset ->
+            selectedStyle = preset.id
+            applyLive(preset.id)
+        },
         onDismiss = handleClose,
-        onAddClick = null,
-        onDeleteClick = null,
         onConfirmClick = handleDone,
         modifier = modifier
-    ) {
-        items(
-            items = MOSAIC_PRESETS,
-            key = { it.id }
-        ) { preset ->
-            MosaicSquareGridCard(
-                preset = preset,
-                isSelected = preset.id == selectedStyle,
-                onClick = {
-                    selectedStyle = preset.id
-                    applyLive(preset.id)
-                }
-            )
-        }
-    }
+    )
 }
 
 /**

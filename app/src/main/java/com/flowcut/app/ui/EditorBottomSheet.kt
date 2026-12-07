@@ -744,7 +744,7 @@ fun EditorSheetCompactSliderColumn(
     val colors = FlowCutTheme.colors
     Column(
         modifier = modifier.alpha(if (enabled) 1f else 0.42f),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        verticalArrangement = Arrangement.spacedBy(0.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -755,6 +755,7 @@ fun EditorSheetCompactSliderColumn(
                 text = label,
                 color = colors.textPrimary.copy(alpha = 0.88f),
                 fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                lineHeight = 14.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -765,6 +766,7 @@ fun EditorSheetCompactSliderColumn(
                 text = valueText,
                 color = colors.accent,
                 fontSize = EditorBottomSheetTokens.CompactLabelFontSize,
+                lineHeight = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 softWrap = false
