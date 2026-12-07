@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -751,59 +752,61 @@ fun TimelineCanvas(
     val isOverlayTrimPanning = remember { mutableStateOf(false) }
 
     // Unified Main-Track ThumbnailService Plan for PIP Layers (max 3 for largest PIP, 1–2 for smaller PIPs,
-    // 1 for IMAGE PIPs). Deterministic & zoom-independent so thumbnails are generated once and reused across
-    // all PIP layers and shared Main Clip Layer assets via the bounded RGB_565 RAM + 4–5 MB WebP disk cache.
-    val pipThumbnailPlan = remember(overlayItems) {
-        var maxPipDurUs = 0L
-        var pipItemCount = 0
-        for (i in overlayItems.indices) {
-            val item = overlayItems[i]
-            if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
-                pipItemCount++
-                val durUs = (item.endUs - item.startUs).coerceAtLeast(0L)
-                if (durUs > maxPipDurUs) maxPipDurUs = durUs
-            }
-        }
-        if (pipItemCount == 0) {
-            emptyList<ThumbnailService.TileRequest>()
-        } else {
-            val pipItems = ArrayList<OverlayItem>(pipItemCount)
+    // 1 for IMAGE PIPs). Uses derivedStateOf because overlayItems is backed by a SnapshotStateList mutated
+    // in place — plain remember(overlayItems) keeps the same list reference and would never recompute on add/trim/split.
+    val pipThumbnailPlan by remember(overlayItems) {
+        derivedStateOf {
+            var maxPipDurUs = 0L
+            var pipItemCount = 0
             for (i in overlayItems.indices) {
                 val item = overlayItems[i]
                 if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
-                    pipItems.add(item)
+                    pipItemCount++
+                    val durUs = (item.endUs - item.startUs).coerceAtLeast(0L)
+                    if (durUs > maxPipDurUs) maxPipDurUs = durUs
                 }
             }
-            // Prioritize longest PIP layers first; enqueue slot 0 of every PIP first so each bar gets
-            // an immediate crisp thumbnail before filling secondary keyframes (slots 1..2).
-            pipItems.sortByDescending { (it.endUs - it.startUs).coerceAtLeast(0L) }
-            val perItemTimestamps = ArrayList<LongArray>(pipItems.size)
-            for (i in pipItems.indices) {
-                val item = pipItems[i]
-                perItemTimestamps.add(
-                    com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
-                        pipDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L),
-                        maxPipDurationUs = maxPipDurUs,
-                        sourceInUs = item.sourceInUs,
-                        naturalDurationUs = item.naturalDurationUs,
-                        speed = item.speed,
-                        isImage = (item.type == LayerType.IMAGE)
-                    )
-                )
-            }
-            val planned = ArrayList<ThumbnailService.TileRequest>(pipItems.size * 2)
-            val seenPipKeys = HashSet<String>(pipItems.size * 4)
-            for (slotIdx in 0 until com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.MAX_PIP_THUMBNAILS) {
-                for (i in pipItems.indices) {
-                    val tsArr = perItemTimestamps[i]
-                    if (slotIdx >= tsArr.size) continue
-                    val req = ThumbnailService.TileRequest.exact(pipItems[i].mediaPath, tsArr[slotIdx])
-                    if (seenPipKeys.add(req.key)) {
-                        planned.add(req)
+            if (pipItemCount == 0) {
+                emptyList<ThumbnailService.TileRequest>()
+            } else {
+                val pipItems = ArrayList<OverlayItem>(pipItemCount)
+                for (i in overlayItems.indices) {
+                    val item = overlayItems[i]
+                    if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
+                        pipItems.add(item)
                     }
                 }
+                // Prioritize longest PIP layers first; enqueue slot 0 of every PIP first so each bar gets
+                // an immediate crisp thumbnail before filling secondary keyframes (slots 1..2).
+                pipItems.sortByDescending { (it.endUs - it.startUs).coerceAtLeast(0L) }
+                val perItemTimestamps = ArrayList<LongArray>(pipItems.size)
+                for (i in pipItems.indices) {
+                    val item = pipItems[i]
+                    perItemTimestamps.add(
+                        com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
+                            pipDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L),
+                            maxPipDurationUs = maxPipDurUs,
+                            sourceInUs = item.sourceInUs,
+                            naturalDurationUs = item.naturalDurationUs,
+                            speed = item.speed,
+                            isImage = (item.type == LayerType.IMAGE)
+                        )
+                    )
+                }
+                val planned = ArrayList<ThumbnailService.TileRequest>(pipItems.size * 2)
+                val seenPipKeys = HashSet<String>(pipItems.size * 4)
+                for (slotIdx in 0 until com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.MAX_PIP_THUMBNAILS) {
+                    for (i in pipItems.indices) {
+                        val tsArr = perItemTimestamps[i]
+                        if (slotIdx >= tsArr.size) continue
+                        val req = ThumbnailService.TileRequest.exact(pipItems[i].mediaPath, tsArr[slotIdx])
+                        if (seenPipKeys.add(req.key)) {
+                            planned.add(req)
+                        }
+                    }
+                }
+                planned
             }
-            planned
         }
     }
     val currentPipThumbnailPlan by rememberUpdatedState(pipThumbnailPlan)
@@ -854,17 +857,19 @@ fun TimelineCanvas(
     }
 
     // Waveform collection for all media paths (Clips + Audio Overlays + Video Overlays)
-    val allWaveformPaths = remember(holder.current.project.clips, overlayItems) {
-        val paths = mutableListOf<String>()
-        for (c in holder.current.project.clips) {
-            if (c.path.isNotEmpty()) paths.add(c.path)
-        }
-        for (o in overlayItems) {
-            if ((o.type == LayerType.AUDIO || o.type == LayerType.VIDEO) && o.mediaPath.isNotEmpty()) {
-                paths.add(o.mediaPath)
+    val allWaveformPaths by remember(holder.current.project.clips, overlayItems) {
+        derivedStateOf {
+            val paths = mutableListOf<String>()
+            for (c in holder.current.project.clips) {
+                if (c.path.isNotEmpty()) paths.add(c.path)
             }
+            for (o in overlayItems) {
+                if ((o.type == LayerType.AUDIO || o.type == LayerType.VIDEO) && o.mediaPath.isNotEmpty()) {
+                    paths.add(o.mediaPath)
+                }
+            }
+            paths.distinct()
         }
-        paths.distinct()
     }
 
     LaunchedEffect(allWaveformPaths) {
@@ -883,7 +888,7 @@ fun TimelineCanvas(
         var lastWidthBucket = -1
         var lastZoomBucket = Int.MIN_VALUE
         var lastPipExpanded = false
-        var lastPipPlanSize = -1
+        var lastPipPlan: List<ThumbnailService.TileRequest>? = null
         var lastDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
         var lastMode = playhead.mode
         var lastSampleTimeMs = android.os.SystemClock.uptimeMillis()
@@ -946,7 +951,7 @@ fun TimelineCanvas(
 
             val focusNow = currentFocusMode
             val pipExpandedNow = focusNow is TimelineFocusState.S1_PIP_GROUP || focusNow is TimelineFocusState.S2_PIP_ITEM
-            val pipPlanSizeNow = currentPipThumbnailPlan.size
+            val pipPlanNow = currentPipThumbnailPlan
             val isActivelyMoving = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING)
             val justSettled = (lastMode == PlayMode.SCRUBBING || lastMode == PlayMode.FLINGING || lastMode == PlayMode.PLAYING) &&
                 mode == PlayMode.PAUSED
@@ -955,7 +960,7 @@ fun TimelineCanvas(
                 widthBucket != lastWidthBucket ||
                 zoomBucket != lastZoomBucket ||
                 pipExpandedNow != lastPipExpanded ||
-                pipPlanSizeNow != lastPipPlanSize
+                pipPlanNow !== lastPipPlan
 
             if (stateChanged || justSettled) {
                 val snapshotChanged = (snap.version != lastSnapVersion)
@@ -964,7 +969,7 @@ fun TimelineCanvas(
                 lastWidthBucket = widthBucket
                 lastZoomBucket = zoomBucket
                 lastPipExpanded = pipExpandedNow
-                lastPipPlanSize = pipPlanSizeNow
+                lastPipPlan = pipPlanNow
 
                 val nClips = snap.main.n
                 if (nClips > 0) {
@@ -1107,16 +1112,12 @@ fun TimelineCanvas(
 
                     // Protect active PIP layer media paths from Tier-1 LRU eviction and ensure any
                     // RAM-evicted PIP tiles hydrate cleanly from the shared WebP disk cache.
-                    val pipOverlaySnapshot = currentOverlayItems
-                    for (oIdx in pipOverlaySnapshot.indices) {
-                        val ovl = pipOverlaySnapshot[oIdx]
-                        if ((ovl.type == LayerType.VIDEO || ovl.type == LayerType.IMAGE) && ovl.mediaPath.isNotEmpty()) {
-                            activeClipPaths.add(ovl.mediaPath)
+                    // Uses immutable pipPlanNow snapshot (never iterates mutable SnapshotStateList off-thread).
+                    for (pIdx in pipPlanNow.indices) {
+                        val pipReq = pipPlanNow[pIdx]
+                        if (pipReq.path.isNotEmpty()) {
+                            activeClipPaths.add(pipReq.path)
                         }
-                    }
-                    val pipPlanSnapshot = currentPipThumbnailPlan
-                    for (pIdx in pipPlanSnapshot.indices) {
-                        val pipReq = pipPlanSnapshot[pIdx]
                         if (seenKeys.add(pipReq.key)) {
                             if (pipExpandedNow) {
                                 // Keep expanded PIP thumbnails inside activeVisibleKeys so main-track
@@ -3575,9 +3576,13 @@ fun TimelineCanvas(
                                     isImage = isImagePip
                                 )
                             }
-                            val thumb = if (genIdx == 0) thumb0 else thumbnailService.peekExact(item.mediaPath, sampleUs)
+                            val exactThumb = if (genIdx == 0) thumb0 else thumbnailService.peekExact(item.mediaPath, sampleUs)
+                            // Reuse already-decoded slot-0 thumbnail as instant zero-decode fallback while
+                            // secondary slots (1..2) finish loading so PIP bars never show blank gaps.
+                            val thumb = exactThumb ?: thumb0
+                            val revealSampleUs = if (exactThumb != null) sampleUs else sample0Us
                             val revealAlpha = if (thumb != null) {
-                                thumbnailService.peekRevealAlpha(item.mediaPath, sampleUs, pipNowRevealUptimeMs)
+                                thumbnailService.peekRevealAlpha(item.mediaPath, revealSampleUs, pipNowRevealUptimeMs)
                             } else {
                                 0f
                             }
