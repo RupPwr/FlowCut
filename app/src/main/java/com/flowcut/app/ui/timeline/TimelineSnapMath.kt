@@ -21,6 +21,8 @@ import kotlin.math.roundToLong
 object TimelineSnapMath {
 
     const val DEFAULT_SNAP_THRESHOLD_DP: Float = 7.5f
+    const val LIVE_SNAP_ENTER_THRESHOLD_DP: Float = 5.5f
+    const val LIVE_SNAP_EXIT_MULTIPLIER: Float = 1.45f
     const val MIN_SNAP_THRESHOLD_US: Long = 25_000L
     const val MAX_SNAP_THRESHOLD_US: Long = 220_000L
 
@@ -69,7 +71,11 @@ object TimelineSnapMath {
     ): LongArray {
         val totalUs = msToUs(snapshot.totalMs).coerceAtLeast(0L)
         val clipCount = snapshot.main.n
-        val maxEntries = 3 + (clipCount * 2) + (overlayItems.size * 2)
+        var laneItemCount = 0
+        for (l in snapshot.lanes.indices) {
+            laneItemCount += snapshot.lanes[l].n
+        }
+        val maxEntries = 3 + (clipCount * 2) + (overlayItems.size * 2) + (laneItemCount * 2)
         val raw = LongArray(maxEntries)
         var count = 0
 
@@ -104,6 +110,14 @@ object TimelineSnapMath {
             if (excludeOverlayId != null && item.id == excludeOverlayId) continue
             addTarget(item.startUs)
             addTarget(item.endUs)
+        }
+
+        for (l in snapshot.lanes.indices) {
+            val lane = snapshot.lanes[l]
+            for (idx in 0 until lane.n) {
+                addTarget(msToUs(lane.startMs[idx]))
+                addTarget(msToUs(lane.endMs[idx]))
+            }
         }
 
         return if (count == raw.size) raw else raw.copyOf(count)
@@ -210,6 +224,143 @@ object TimelineSnapMath {
                 snapped = false,
                 guideUs = Long.MIN_VALUE
             )
+        }
+    }
+
+    /**
+     * Hysteresis-stabilized magnetic edge snap:
+     * captures gently within [enterThresholdUs], holds cleanly against micro-tremors up to
+     * `enterThresholdUs * LIVE_SNAP_EXIT_MULTIPLIER`, and detaches smoothly when dragged past it.
+     */
+    fun snapEdgeWithHysteresis(
+        candidateUs: Long,
+        targets: LongArray,
+        enterThresholdUs: Long,
+        previousGuideUs: Long = Long.MIN_VALUE,
+        minUs: Long = 0L,
+        maxUs: Long = Long.MAX_VALUE
+    ): EdgeSnapResult {
+        val clamped = candidateUs.coerceIn(minUs, maxUs)
+        if (enterThresholdUs <= 0L || targets.isEmpty()) {
+            return EdgeSnapResult(clamped, snapped = false, guideUs = Long.MIN_VALUE)
+        }
+
+        val exitThresholdUs = (enterThresholdUs * LIVE_SNAP_EXIT_MULTIPLIER)
+            .roundToLong()
+            .coerceAtLeast(enterThresholdUs)
+
+        var bestEnterTarget = Long.MIN_VALUE
+        var bestEnterDist = Long.MAX_VALUE
+        for (i in targets.indices) {
+            val t = targets[i]
+            if (t < minUs || t > maxUs) continue
+            val d = abs(clamped - t)
+            if (d <= enterThresholdUs && d < bestEnterDist) {
+                bestEnterDist = d
+                bestEnterTarget = t
+            }
+        }
+
+        if (previousGuideUs != Long.MIN_VALUE && previousGuideUs in minUs..maxUs) {
+            val prevDist = abs(clamped - previousGuideUs)
+            if (bestEnterTarget != Long.MIN_VALUE && bestEnterTarget != previousGuideUs && bestEnterDist < prevDist) {
+                return EdgeSnapResult(timeUs = bestEnterTarget, snapped = true, guideUs = bestEnterTarget)
+            }
+            if (prevDist <= exitThresholdUs) {
+                return EdgeSnapResult(timeUs = previousGuideUs, snapped = true, guideUs = previousGuideUs)
+            }
+        }
+
+        return if (bestEnterTarget != Long.MIN_VALUE) {
+            EdgeSnapResult(timeUs = bestEnterTarget, snapped = true, guideUs = bestEnterTarget)
+        } else {
+            EdgeSnapResult(timeUs = clamped, snapped = false, guideUs = Long.MIN_VALUE)
+        }
+    }
+
+    /**
+     * Hysteresis-stabilized magnetic span snap evaluating both start and end edges cleanly.
+     */
+    fun snapSpanWithHysteresis(
+        candidateStartUs: Long,
+        durationUs: Long,
+        minStartUs: Long,
+        maxStartUs: Long,
+        targets: LongArray,
+        enterThresholdUs: Long,
+        previousGuideUs: Long = Long.MIN_VALUE
+    ): SpanSnapResult {
+        val clampedMin = minStartUs.coerceAtLeast(0L)
+        val clampedMax = maxStartUs.coerceAtLeast(clampedMin)
+        val clampedStart = candidateStartUs.coerceIn(clampedMin, clampedMax)
+        val safeDur = durationUs.coerceAtLeast(0L)
+
+        if (enterThresholdUs <= 0L || targets.isEmpty()) {
+            return SpanSnapResult(clampedStart, clampedStart + safeDur, snapped = false, guideUs = Long.MIN_VALUE)
+        }
+
+        val exitThresholdUs = (enterThresholdUs * LIVE_SNAP_EXIT_MULTIPLIER)
+            .roundToLong()
+            .coerceAtLeast(enterThresholdUs)
+        val candidateEndUs = clampedStart + safeDur
+
+        var bestEnterStart = clampedStart
+        var bestEnterGuide = Long.MIN_VALUE
+        var bestEnterDist = Long.MAX_VALUE
+        for (i in targets.indices) {
+            val t = targets[i]
+            if (t in clampedMin..clampedMax) {
+                val dStart = abs(clampedStart - t)
+                if (dStart <= enterThresholdUs && dStart < bestEnterDist) {
+                    bestEnterDist = dStart
+                    bestEnterStart = t
+                    bestEnterGuide = t
+                }
+            }
+            val startForEndSnap = t - safeDur
+            if (startForEndSnap in clampedMin..clampedMax) {
+                val dEnd = abs(candidateEndUs - t)
+                if (dEnd <= enterThresholdUs && dEnd < bestEnterDist) {
+                    bestEnterDist = dEnd
+                    bestEnterStart = startForEndSnap
+                    bestEnterGuide = t
+                }
+            }
+        }
+
+        if (previousGuideUs != Long.MIN_VALUE) {
+            var lockedStart = Long.MIN_VALUE
+            var prevDist = Long.MAX_VALUE
+            if (previousGuideUs in clampedMin..clampedMax) {
+                val dStart = abs(clampedStart - previousGuideUs)
+                if (dStart < prevDist) {
+                    prevDist = dStart
+                    lockedStart = previousGuideUs
+                }
+            }
+            val startForEndSnap = previousGuideUs - safeDur
+            if (startForEndSnap in clampedMin..clampedMax) {
+                val dEnd = abs(candidateEndUs - previousGuideUs)
+                if (dEnd < prevDist) {
+                    prevDist = dEnd
+                    lockedStart = startForEndSnap
+                }
+            }
+
+            if (lockedStart != Long.MIN_VALUE) {
+                if (bestEnterGuide != Long.MIN_VALUE && bestEnterGuide != previousGuideUs && bestEnterDist < prevDist) {
+                    return SpanSnapResult(bestEnterStart, bestEnterStart + safeDur, snapped = true, guideUs = bestEnterGuide)
+                }
+                if (prevDist <= exitThresholdUs) {
+                    return SpanSnapResult(lockedStart, lockedStart + safeDur, snapped = true, guideUs = previousGuideUs)
+                }
+            }
+        }
+
+        return if (bestEnterGuide != Long.MIN_VALUE) {
+            SpanSnapResult(bestEnterStart, bestEnterStart + safeDur, snapped = true, guideUs = bestEnterGuide)
+        } else {
+            SpanSnapResult(clampedStart, clampedStart + safeDur, snapped = false, guideUs = Long.MIN_VALUE)
         }
     }
 }

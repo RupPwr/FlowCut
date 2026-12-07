@@ -125,4 +125,90 @@ class TimelineSnapMathTest {
         assertEquals(TimelineSnapMath.MAX_SNAP_THRESHOLD_US, zoomedOut)
         assertEquals(TimelineSnapMath.MIN_SNAP_THRESHOLD_US, zoomedIn)
     }
+
+    @Test
+    fun snapEdgeWithHysteresisPreventsBoundaryJitterAndDetachesSmoothly() {
+        val targets = longArrayOf(0L, 4_000_000L, 8_000_000L)
+        val enterThreshold = 100_000L // exit threshold = 145_000L
+
+        // Enter within 100ms -> locks to 4s
+        val entered = TimelineSnapMath.snapEdgeWithHysteresis(
+            candidateUs = 4_090_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = Long.MIN_VALUE
+        )
+        assertTrue(entered.snapped)
+        assertEquals(4_000_000L, entered.timeUs)
+
+        // Finger trembles slightly past enter radius (115ms) while locked -> holds without flicker
+        val held = TimelineSnapMath.snapEdgeWithHysteresis(
+            candidateUs = 4_115_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = entered.guideUs
+        )
+        assertTrue(held.snapped)
+        assertEquals(4_000_000L, held.timeUs)
+
+        // Finger drags beyond exit radius (160ms) -> breaks free smoothly
+        val released = TimelineSnapMath.snapEdgeWithHysteresis(
+            candidateUs = 4_160_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = held.guideUs
+        )
+        assertFalse(released.snapped)
+        assertEquals(4_160_000L, released.timeUs)
+        assertEquals(Long.MIN_VALUE, released.guideUs)
+    }
+
+    @Test
+    fun snapSpanWithHysteresisAlignsEitherEdgeAndBreaksAwayCleanly() {
+        val targets = longArrayOf(0L, 3_000_000L, 7_000_000L)
+        val enterThreshold = 100_000L
+        val dur = 2_000_000L
+
+        // End edge near 7s (start ~4.93s -> end ~6.93s) locks to 7s
+        val entered = TimelineSnapMath.snapSpanWithHysteresis(
+            candidateStartUs = 4_930_000L,
+            durationUs = dur,
+            minStartUs = 0L,
+            maxStartUs = 8_000_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = Long.MIN_VALUE
+        )
+        assertTrue(entered.snapped)
+        assertEquals(5_000_000L, entered.startUs)
+        assertEquals(7_000_000L, entered.endUs)
+        assertEquals(7_000_000L, entered.guideUs)
+
+        // Small pull inside exit hysteresis (4.87s -> -130ms) remains smoothly aligned
+        val held = TimelineSnapMath.snapSpanWithHysteresis(
+            candidateStartUs = 4_870_000L,
+            durationUs = dur,
+            minStartUs = 0L,
+            maxStartUs = 8_000_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = entered.guideUs
+        )
+        assertTrue(held.snapped)
+        assertEquals(5_000_000L, held.startUs)
+
+        // Continuing past exit radius (4.82s -> -180ms) releases cleanly
+        val released = TimelineSnapMath.snapSpanWithHysteresis(
+            candidateStartUs = 4_820_000L,
+            durationUs = dur,
+            minStartUs = 0L,
+            maxStartUs = 8_000_000L,
+            targets = targets,
+            enterThresholdUs = enterThreshold,
+            previousGuideUs = held.guideUs
+        )
+        assertFalse(released.snapped)
+        assertEquals(4_820_000L, released.startUs)
+        assertEquals(Long.MIN_VALUE, released.guideUs)
+    }
 }

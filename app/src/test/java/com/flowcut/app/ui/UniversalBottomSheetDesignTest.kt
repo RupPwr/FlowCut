@@ -306,9 +306,10 @@ class UniversalBottomSheetDesignTest {
         assertFalse(LayerAnimationSheetUiSpec.SHOW_BOTTOM_PLAY_PAUSE_BUTTON)
         assertFalse(OverlayAdjustSheetUiSpec.WRAP_CONTENT_HEIGHT)
 
-        // 5. Caption Bottom Sheet extends flush up to Control Bar without outer scrolling
+        // 5. Caption Bottom Sheet extends flush up to Control Bar without outer scrolling or unnecessary boxes
         assertEquals(EditorSheetSize.LARGE, CaptionSheetUiSpec.SHEET_SIZE)
         assertFalse(CaptionSheetUiSpec.WRAP_CONTENT_HEIGHT)
         assertFalse(CaptionSheetUiSpec.ENABLE_OUTER_SCROLL)
+        assertFalse(CaptionSheetUiSpec.SHOW_UNNECESSARY_BACKGROUND_BOXES)
     }
 }

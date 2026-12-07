@@ -2658,10 +2658,11 @@ internal object CaptionSheetUiSpec {
     val SHEET_SIZE = EditorSheetSize.LARGE
     const val WRAP_CONTENT_HEIGHT = false
     const val ENABLE_OUTER_SCROLL = false
+    const val SHOW_UNNECESSARY_BACKGROUND_BOXES = false
     val TOP_PADDING = 8.dp
     val BOTTOM_PADDING = EditorBottomSheetTokens.BottomPadding
     val SECTION_SPACING = 6.dp
-    val UTILITY_BUTTON_HEIGHT = 38.dp
+    val UTILITY_BUTTON_HEIGHT = 36.dp
     val PRIMARY_BUTTON_HEIGHT = 40.dp
 }
 
@@ -2829,31 +2830,34 @@ fun AutoCaptionsSheet(
     }
 
     val colors = FlowCutTheme.colors
+    var isScriptFocused by remember { mutableStateOf(false) }
+    val scriptScrollState = rememberScrollState()
+    val scriptFocusRequester = remember { FocusRequester() }
+    val scriptTapInteraction = remember { MutableInteractionSource() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
-    Dialog(
-        onDismissRequest = handleDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    BackHandler(onBack = handleDismiss)
+
+    EditorBottomSheet(
+        size = CaptionSheetUiSpec.SHEET_SIZE,
+        onDismiss = handleDismiss,
+        modifier = modifier,
+        wrapContentHeight = CaptionSheetUiSpec.WRAP_CONTENT_HEIGHT,
+        scrollContent = CaptionSheetUiSpec.ENABLE_OUTER_SCROLL,
+        fitContent = true,
+        applyImePadding = true
     ) {
-        EditorBottomSheet(
-            size = CaptionSheetUiSpec.SHEET_SIZE,
-            onDismiss = handleDismiss,
-            modifier = modifier,
-            wrapContentHeight = CaptionSheetUiSpec.WRAP_CONTENT_HEIGHT,
-            scrollContent = CaptionSheetUiSpec.ENABLE_OUTER_SCROLL,
-            fitContent = true,
-            applyImePadding = true
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = CaptionSheetUiSpec.TOP_PADDING,
+                    bottom = CaptionSheetUiSpec.BOTTOM_PADDING
+                ),
+            verticalArrangement = Arrangement.spacedBy(CaptionSheetUiSpec.SECTION_SPACING)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(
-                        start = EditorBottomSheetTokens.HorizontalPadding,
-                        end = EditorBottomSheetTokens.HorizontalPadding,
-                        top = CaptionSheetUiSpec.TOP_PADDING,
-                        bottom = CaptionSheetUiSpec.BOTTOM_PADDING
-                    ),
-                verticalArrangement = Arrangement.spacedBy(CaptionSheetUiSpec.SECTION_SPACING)
-            ) {
                 Text(
                     text = when {
                         isImportingFile -> "Reading and validating subtitle file..."
@@ -2875,22 +2879,19 @@ fun AutoCaptionsSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(FlowCutShapes.Control)
-                            .background(colors.danger.copy(alpha = 0.14f))
-                            .border(1.dp, colors.danger.copy(alpha = 0.65f), FlowCutShapes.Control)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Default.Warning,
                             contentDescription = "Error",
                             tint = colors.danger,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = importErrorMessage.orEmpty(),
-                            color = colors.textPrimary,
+                            color = colors.danger,
                             fontSize = 11.5.sp,
                             lineHeight = 14.sp,
                             maxLines = 2,
@@ -2907,244 +2908,257 @@ fun AutoCaptionsSheet(
                 ) {
                     when {
                         isImportingFile -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(FlowCutShapes.Control)
-                                    .background(colors.surface2)
-                                    .border(1.dp, colors.border, FlowCutShapes.Control),
-                                contentAlignment = Alignment.Center
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator(
-                                        color = colors.accent,
-                                        strokeWidth = 2.5.dp,
-                                        modifier = Modifier.size(26.dp)
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Text(
-                                        text = "Loading subtitle file...",
-                                        color = colors.textPrimary.copy(alpha = 0.85f),
-                                        fontSize = 12.sp
-                                    )
-                                }
+                                CircularProgressIndicator(
+                                    color = colors.accent,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Loading subtitle file...",
+                                    color = colors.textPrimary.copy(alpha = 0.85f),
+                                    fontSize = 12.sp
+                                )
                             }
                         }
 
                         activeImported != null -> {
-                            BoxWithConstraints(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(FlowCutShapes.Control)
-                                    .background(colors.surface2)
-                                    .border(1.dp, colors.accent.copy(alpha = 0.5f), FlowCutShapes.Control)
-                                    .padding(10.dp)
-                            ) {
+                            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                                 val maxPreviewCues = when {
-                                    maxHeight >= 132.dp -> 3
-                                    maxHeight >= 96.dp -> 2
+                                    maxHeight >= 120.dp -> 3
+                                    maxHeight >= 88.dp -> 2
                                     else -> 1
                                 }
-                                Column(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Subtitles,
-                                            contentDescription = "SRT File",
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = activeImported.fileName,
-                                                color = colors.textPrimary,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            val detailParts = buildList {
-                                                val cueCountText = if (activeImported.truncatedByLimit) {
-                                                    "${activeImported.cues.size}+ cues"
-                                                } else {
-                                                    "${activeImported.cues.size} cues"
-                                                }
-                                                add(cueCountText)
-                                                if (activeImported.skippedMalformedBlocks > 0) {
-                                                    add("${activeImported.skippedMalformedBlocks} invalid skipped")
-                                                }
-                                            }
-                                            Text(
-                                                text = detailParts.joinToString(" • "),
-                                                color = colors.textSecondary,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                importedSrt = null
-                                                importErrorMessage = null
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.height(28.dp)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Subtitles,
+                                                contentDescription = "SRT File",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = activeImported.fileName,
+                                                    color = colors.textPrimary,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val detailParts = buildList {
+                                                    val cueCountText = if (activeImported.truncatedByLimit) {
+                                                        "${activeImported.cues.size}+ cues"
+                                                    } else {
+                                                        "${activeImported.cues.size} cues"
+                                                    }
+                                                    add(cueCountText)
+                                                    if (activeImported.skippedMalformedBlocks > 0) {
+                                                        add("${activeImported.skippedMalformedBlocks} invalid skipped")
+                                                    }
+                                                }
+                                                Text(
+                                                    text = detailParts.joinToString(" • "),
+                                                    color = colors.textSecondary,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                             Text(
                                                 text = "Clear",
                                                 color = colors.accent,
                                                 fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .clip(FlowCutShapes.Control)
+                                                    .clickable {
+                                                        importedSrt = null
+                                                        importErrorMessage = null
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
                                             )
                                         }
-                                    }
 
-                                    activeImported.cues.take(maxPreviewCues).forEach { cue ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 1.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = formatCuePreviewTimestamp(cue.startUs),
-                                                color = colors.accent,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = cue.text.replace('\n', ' '),
-                                                color = colors.textPrimary.copy(alpha = 0.85f),
-                                                fontSize = 11.5.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
+                                        activeImported.cues.take(maxPreviewCues).forEach { cue ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 1.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = formatCuePreviewTimestamp(cue.startUs),
+                                                    color = colors.accent,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = cue.text.replace('\n', ' '),
+                                                    color = colors.textPrimary.copy(alpha = 0.85f),
+                                                    fontSize = 11.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
                                         }
                                     }
+                                    HorizontalDivider(thickness = 1.dp, color = colors.border)
                                 }
                             }
                         }
 
                         else -> {
-                            // Script / SRT Input TextField (bounded length to prevent MultiParagraph UI freeze on huge pastes)
-                            OutlinedTextField(
-                                value = scriptText,
-                                onValueChange = { next ->
-                                    importErrorMessage = null
-                                    scriptText = if (next.length > CaptionParser.MAX_MANUAL_SCRIPT_CHARS) {
-                                        next.substring(0, CaptionParser.MAX_MANUAL_SCRIPT_CHARS)
-                                    } else {
-                                        next
-                                    }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                                placeholder = {
-                                    Text(
-                                        text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
-                                        color = colors.textMuted,
-                                        fontSize = 12.sp,
-                                        lineHeight = 15.sp
+                            // Script / SRT Input directly on sheet surface (zero unnecessary container boxes)
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
+                                        .clickable(
+                                            interactionSource = scriptTapInteraction,
+                                            indication = null
+                                        ) {
+                                            try {
+                                                scriptFocusRequester.requestFocus()
+                                            } catch (_: Throwable) {}
+                                            keyboardController?.show()
+                                        }
+                                        .verticalScroll(scriptScrollState)
+                                        .padding(vertical = 4.dp)
+                                ) {
+                                    BasicTextField(
+                                        value = scriptText,
+                                        onValueChange = { next ->
+                                            importErrorMessage = null
+                                            scriptText = if (next.length > CaptionParser.MAX_MANUAL_SCRIPT_CHARS) {
+                                                next.substring(0, CaptionParser.MAX_MANUAL_SCRIPT_CHARS)
+                                            } else {
+                                                next
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(scriptFocusRequester)
+                                            .onFocusChanged { isScriptFocused = it.isFocused },
+                                        textStyle = TextStyle(
+                                            color = colors.textPrimary,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 18.sp
+                                        ),
+                                        cursorBrush = SolidColor(colors.accent),
+                                        decorationBox = { innerTextField ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (scriptText.isEmpty()) {
+                                                    Text(
+                                                        text = "Paste script lines or SRT timestamps...\nExample:\n00:00:00,000 --> 00:00:02,500\nWelcome back everyone!",
+                                                        color = colors.textMuted,
+                                                        fontSize = 12.sp,
+                                                        lineHeight = 15.5.sp
+                                                    )
+                                                }
+                                                innerTextField()
+                                            }
+                                        }
                                     )
-                                },
-                                textStyle = TextStyle(
-                                    color = colors.textPrimary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 17.sp
-                                ),
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = colors.surface2,
-                                    unfocusedContainerColor = colors.surface2,
-                                    focusedIndicatorColor = colors.accent,
-                                    unfocusedIndicatorColor = colors.border,
-                                    cursorColor = colors.accent
-                                ),
-                                shape = FlowCutShapes.Control
-                            )
+                                }
+                                HorizontalDivider(
+                                    thickness = if (isScriptFocused) 1.5.dp else 1.dp,
+                                    color = if (isScriptFocused) colors.accent else colors.border
+                                )
+                            }
                         }
                     }
                 }
 
-                // Utility actions: Import .SRT file + Smart Auto-Split paragraph
+                // Utility actions: Import .SRT + Auto-Split Lines (clean borderless controls, zero background boxes)
+                val importEnabled = !isImportingFile && !isProcessingAction
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(EditorBottomSheetTokens.GridSpacing)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(CaptionSheetUiSpec.UTILITY_BUTTON_HEIGHT),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            try {
-                                srtPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
-                            } catch (_: Exception) {
-                                val msg = "No file picker available"
-                                importErrorMessage = msg
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        enabled = !isImportingFile && !isProcessingAction,
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(CaptionSheetUiSpec.UTILITY_BUTTON_HEIGHT),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        shape = FlowCutShapes.Control,
-                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.6f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = colors.bgAccent
-                        )
+                            .fillMaxHeight()
+                            .clip(FlowCutShapes.Control)
+                            .clickable(enabled = importEnabled) {
+                                try {
+                                    srtPickerLauncher.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
+                                } catch (_: Exception) {
+                                    val msg = "No file picker available"
+                                    importErrorMessage = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.UploadFile,
                             contentDescription = "Import SRT",
-                            tint = colors.accent,
+                            tint = if (importEnabled) colors.accent else colors.textMuted,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (activeImported != null) "Change .SRT" else "Import .SRT",
-                            color = colors.accent,
-                            fontSize = 12.sp,
+                            color = if (importEnabled) colors.accent else colors.textMuted,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = {
-                            if (!canAutoSplit) return@OutlinedButton
-                            val sourceText = scriptText
-                            isProcessingAction = true
-                            coroutineScope.launch {
-                                try {
-                                    val split = withContext(Dispatchers.Default) {
-                                        CaptionParser.splitScriptIntoLines(sourceText)
-                                    }
-                                    if (split.isNotEmpty()) {
-                                        scriptText = split.joinToString("\n")
-                                    }
-                                } finally {
-                                    isProcessingAction = false
-                                }
-                            }
-                        },
-                        enabled = canAutoSplit,
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(colors.border)
+                    )
+
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(CaptionSheetUiSpec.UTILITY_BUTTON_HEIGHT),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        shape = FlowCutShapes.Control,
-                        border = BorderStroke(
-                            1.dp,
-                            if (canAutoSplit) colors.borderStrong else colors.border
-                        ),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = colors.surface2
-                        )
+                            .fillMaxHeight()
+                            .clip(FlowCutShapes.Control)
+                            .clickable(enabled = canAutoSplit) {
+                                val sourceText = scriptText
+                                isProcessingAction = true
+                                coroutineScope.launch {
+                                    try {
+                                        val split = withContext(Dispatchers.Default) {
+                                            CaptionParser.splitScriptIntoLines(sourceText)
+                                        }
+                                        if (split.isNotEmpty()) {
+                                            scriptText = split.joinToString("\n")
+                                        }
+                                    } finally {
+                                        isProcessingAction = false
+                                    }
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.Subtitles,
@@ -3156,7 +3170,7 @@ fun AutoCaptionsSheet(
                         Text(
                             text = "Auto-Split Lines",
                             color = if (canAutoSplit) colors.textPrimary else colors.textMuted,
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
                         )
@@ -3234,14 +3248,13 @@ fun AutoCaptionsSheet(
                     )
                 }
 
-                EditorSheetBottomBar(
-                    title = "Captions & SRT",
-                    badgeText = if (detectedCount > 0) "$detectedCount" else null,
-                    onLeadingClick = handleDismiss,
-                    onConfirm = handleDismiss,
-                    confirmContentDescription = "Close"
-                )
-            }
+            EditorSheetBottomBar(
+                title = "Captions & SRT",
+                badgeText = if (detectedCount > 0) "$detectedCount" else null,
+                onLeadingClick = handleDismiss,
+                onConfirm = handleDismiss,
+                confirmContentDescription = "Close"
+            )
         }
     }
 }
