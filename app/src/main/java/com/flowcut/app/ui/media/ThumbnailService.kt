@@ -3,6 +3,8 @@ package com.flowcut.app.ui.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Process
@@ -10,6 +12,7 @@ import android.os.SystemClock
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.flowcut.app.engine.perf.Level
+import com.flowcut.app.storage.StillClipMediaDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1207,6 +1210,22 @@ class ThumbnailService(
         onChanged: () -> Unit
     ) {
         if (requests.isEmpty() || poolCleared) return
+        val existingActivePaths = activeProjectPaths
+        var needsActiveMerge = false
+        for (req in requests) {
+            if (req.path.isNotEmpty() && !existingActivePaths.contains(req.path)) {
+                needsActiveMerge = true
+                break
+            }
+        }
+        if (needsActiveMerge) {
+            val merged = HashSet<String>(existingActivePaths.size + requests.size)
+            merged.addAll(existingActivePaths)
+            for (req in requests) {
+                if (req.path.isNotEmpty()) merged.add(req.path)
+            }
+            activeProjectPaths = merged
+        }
         var anyQueued = false
         synchronized(queueLock) {
             var orderCounter = 0
@@ -2095,7 +2114,12 @@ class ThumbnailService(
             return img?.let { DecodedFrame(it, isAccurate = true) }
         }
 
-        val slot = checkoutRetrieverSlot(path) ?: return null
+        val slot = checkoutRetrieverSlot(path)
+        if (slot == null) {
+            // Safe fallback for extensionless or non-standard image files imported into PIP layers
+            val fallbackImg = decodeStaticImageTile(path, maxDim, maxDim)
+            return fallbackImg?.let { DecodedFrame(it, isAccurate = true) }
+        }
         var broken = false
 
         return try {
@@ -2263,6 +2287,15 @@ class ThumbnailService(
 
     private fun decodeStaticImageTile(path: String, targetW: Int, targetH: Int): Bitmap? {
         return try {
+            if (StillClipMediaDecoder.isColorPresetPath(path)) {
+                val colorBmp = StillClipMediaDecoder.decodePreviewBitmap(
+                    path = path,
+                    maxW = targetW,
+                    maxH = targetH,
+                    preferredConfig = Bitmap.Config.RGB_565
+                ) ?: return null
+                return normalizeVideoTileBitmap(colorBmp, targetW, targetH)
+            }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             val srcW = bounds.outWidth
@@ -2277,9 +2310,47 @@ class ThumbnailService(
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
             val raw = BitmapFactory.decodeFile(path, opts) ?: return null
-            normalizeVideoTileBitmap(raw, targetW, targetH)
+            val oriented = applyExifOrientationIfNeeded(path, raw)
+            normalizeVideoTileBitmap(oriented, targetW, targetH)
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun applyExifOrientationIfNeeded(path: String, bmp: Bitmap): Bitmap {
+        val orientation = try {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Throwable) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bmp
+        }
+        return try {
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (rotated !== bmp) {
+                bmp.recycle()
+            }
+            rotated
+        } catch (_: Throwable) {
+            bmp
         }
     }
 
@@ -2839,11 +2910,7 @@ class ThumbnailService(
         }
 
         internal fun isStaticImagePath(path: String): Boolean {
-            val dot = path.lastIndexOf('.')
-            if (dot < 0 || dot >= path.length - 1) return false
-            val ext = path.substring(dot + 1).lowercase()
-            return ext == "jpg" || ext == "jpeg" || ext == "png" ||
-                ext == "webp" || ext == "bmp" || ext == "heic" || ext == "heif"
+            return StillClipMediaDecoder.isDirectStillClipPath(path)
         }
 
         /**
