@@ -146,4 +146,108 @@ class ThumbnailServiceTest {
         assertEquals(1f, ThumbnailService.computeRevealAlpha(readyAt, 1_180L), 0.001f)
         assertEquals(1f, ThumbnailService.computeRevealAlpha(readyAt, 2_000L), 0.001f)
     }
+
+    @Test
+    fun testImportSchedulesAll90TenSecondSegmentsAndDemotesOffscreenInsteadOfDropping() {
+        val tempDir = java.nio.file.Files.createTempDirectory("thumb_test_batch").toFile()
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
+        )
+        try {
+            val service = ThumbnailService(diskDir = tempDir, scope = scope)
+            // Keep workers paused in DISK_ONLY so we can inspect queue invariants deterministically
+            service.throttleMode = { ThumbnailService.ThrottleMode.DISK_ONLY }
+
+            val clipPath = "/nonexistent/clip_15min.mp4"
+            val spec = ThumbnailService.ClipSegmentSpec(
+                path = clipPath,
+                durationUs = 900_000_000L, // 15 minutes = 90 segments
+                sourceInUs = 0L,
+                sourceOutUs = 900_000_000L,
+                timelineStartUs = 0L
+            )
+            service.scheduleImportBatchGeneration(listOf(spec), priorityPlayheadUs = 0L)
+
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (service.pendingTaskCountForTest() < 90 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(15L)
+            }
+            assertEquals("All 90 ten-second segments must be enqueued", 90, service.pendingTaskCountForTest())
+            assertEquals(ThumbnailService.PRIORITY_PLAYHEAD_NEAR, service.pendingPriorityForTest(clipPath, 0L))
+            assertEquals(ThumbnailService.PRIORITY_BACKGROUND_BATCH, service.pendingPriorityForTest(clipPath, 500_000_000L))
+
+            // Scroll viewport to 400s..410s without passing backgroundBatchRequests (simulating scrub):
+            // previously foreground 0s..30s tiles MUST be demoted to PRIORITY_BACKGROUND_BATCH, NOT dropped!
+            val newVisible = listOf(
+                ThumbnailService.TileRequest.exact(clipPath, 400_000_000L),
+                ThumbnailService.TileRequest.exact(clipPath, 410_000_000L)
+            )
+            service.updateViewportAndBackgroundBatches(
+                visibleRequests = newVisible,
+                playheadNearRequests = emptyList(),
+                backgroundBatchRequests = emptyList(),
+                onChanged = {}
+            )
+
+            assertEquals("No uncompleted segments may be dropped on viewport move", 90, service.pendingTaskCountForTest())
+            assertEquals(ThumbnailService.PRIORITY_VISIBLE, service.pendingPriorityForTest(clipPath, 400_000_000L))
+            assertEquals(ThumbnailService.PRIORITY_BACKGROUND_BATCH, service.pendingPriorityForTest(clipPath, 0L))
+
+            // Pruning removed clips removes old clip queue cleanly
+            service.prunePendingForPathsNotIn(setOf("/other/active_clip.mp4"))
+            assertEquals(0, service.pendingTaskCountForTest())
+            service.clearMemory()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testAutoResumptionWatcherDrainsStrandedQueueAfterDeferralClears() {
+        val tempDir = java.nio.file.Files.createTempDirectory("thumb_test_resume").toFile()
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
+        )
+        try {
+            val deferred = java.util.concurrent.atomic.AtomicBoolean(true)
+            val service = ThumbnailService(diskDir = tempDir, scope = scope)
+            service.throttleMode = {
+                if (deferred.get()) ThumbnailService.ThrottleMode.DISK_ONLY else ThumbnailService.ThrottleMode.FULL
+            }
+
+            val clipPath = "/nonexistent/clip_resume.mp4"
+            val spec = ThumbnailService.ClipSegmentSpec(
+                path = clipPath,
+                durationUs = 60_000_000L, // 1 min = 6 segments
+                sourceInUs = 0L,
+                sourceOutUs = 60_000_000L
+            )
+            service.scheduleImportBatchGeneration(listOf(spec), priorityPlayheadUs = 0L)
+
+            val enqueueDeadline = System.currentTimeMillis() + 3_000L
+            while (service.pendingTaskCountForTest() < 6 && System.currentTimeMillis() < enqueueDeadline) {
+                Thread.sleep(15L)
+            }
+            assertEquals(6, service.pendingTaskCountForTest())
+
+            // Flip deferral off WITHOUT calling notifyThrottleStateChanged():
+            // simulates BackgroundWorkGate 250ms settle cooldown expiring silently.
+            deferred.set(false)
+
+            val drainDeadline = System.currentTimeMillis() + 3_000L
+            while (service.pendingTaskCountForTest() > 0 && System.currentTimeMillis() < drainDeadline) {
+                Thread.sleep(25L)
+            }
+            assertEquals(
+                "Resumption watcher must automatically wake decode workers once deferral clears",
+                0,
+                service.pendingTaskCountForTest()
+            )
+            service.clearMemory()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
 }

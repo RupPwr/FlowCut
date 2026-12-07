@@ -89,7 +89,8 @@ class ClipImporter(private val context: Context) {
         currentTotalMs: Long,
         onProgress: (current: Int, total: Int) -> Unit,
         onError: (message: String) -> Unit,
-        onProgressFraction: (Float) -> Unit = {}
+        onProgressFraction: (Float) -> Unit = {},
+        onClipReady: ((Clip, TimeMap?) -> Unit)? = null
     ): List<Clip> = withContext(Dispatchers.IO) {
         val importedClips = mutableListOf<Clip>()
         var runningTotalMs = currentTotalMs
@@ -111,6 +112,7 @@ class ClipImporter(private val context: Context) {
                 is ImportValidationResult.Success -> {
                     importedClips.add(res.clip)
                     runningTotalMs += res.clip.durationMs
+                    onClipReady?.invoke(res.clip, null)
                 }
                 is ImportValidationResult.Error -> {
                     withContext(Dispatchers.Main) {
@@ -132,7 +134,8 @@ class ClipImporter(private val context: Context) {
         currentTotalMs: Long,
         onProgress: (current: Int, total: Int) -> Unit,
         onError: (message: String) -> Unit,
-        onProgressFraction: (Float) -> Unit = {}
+        onProgressFraction: (Float) -> Unit = {},
+        onClipReady: ((Clip, TimeMap?) -> Unit)? = null
     ): List<Clip> = withContext(Dispatchers.IO) {
         val importedClips = mutableListOf<Clip>()
         var runningTotalMs = currentTotalMs
@@ -154,6 +157,7 @@ class ClipImporter(private val context: Context) {
                 is ImportValidationResult.Success -> {
                     importedClips.add(res.clip)
                     runningTotalMs += res.clip.durationMs
+                    onClipReady?.invoke(res.clip, null)
                 }
                 is ImportValidationResult.Error -> {
                     withContext(Dispatchers.Main) {
@@ -520,7 +524,8 @@ class ClipImporter(private val context: Context) {
         segments: List<ConfirmedImportSegment>,
         onProgress: (current: Int, total: Int) -> Unit,
         onError: (message: String) -> Unit,
-        onProgressFraction: (Float) -> Unit = {}
+        onProgressFraction: (Float) -> Unit = {},
+        onClipReady: ((Clip, TimeMap?) -> Unit)? = null
     ): List<ImportedSegmentResult> = withContext(Dispatchers.IO) {
         val imported = mutableListOf<ImportedSegmentResult>()
         val total = segments.size
@@ -537,6 +542,7 @@ class ClipImporter(private val context: Context) {
             )
             if (res != null) {
                 imported.add(res)
+                onClipReady?.invoke(res.clip, res.timeMap)
             } else {
                 withContext(Dispatchers.Main) {
                     onError("Failed to import ${seg.candidate.displayName}")

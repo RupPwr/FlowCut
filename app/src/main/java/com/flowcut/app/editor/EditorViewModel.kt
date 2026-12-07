@@ -5551,6 +5551,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             engine.timeline = ProgramTimeline(sanitizedLoaded)
             engine.seekTo(0L)
         }
+        if (sanitizedLoaded.clips.isNotEmpty()) {
+            val activePaths = sanitizedLoaded.clips.mapTo(HashSet(sanitizedLoaded.clips.size)) { it.path }
+            ThumbnailService.activeInstance?.prunePendingForPathsNotIn(activePaths)
+            scheduleBackgroundThumbnailsForClips(
+                clips = sanitizedLoaded.clips,
+                timelineStartOffsetUs = 0L,
+                priorityPlayheadUs = 0L
+            )
+        }
     }
 
     private fun clearInMemoryProjectState() {
@@ -6092,6 +6101,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun scheduleSingleImportedClipThumbnails(
+        clip: Clip,
+        timeMap: TimeMap?,
+        timelineStartOffsetUs: Long = 0L,
+        priorityPlayheadUs: Long = timelineStartOffsetUs
+    ) {
+        val durUs = msToUs(clip.durationMs).coerceAtLeast(0L)
+        if (clip.path.isEmpty() || durUs <= 0L) return
+        val inUs = timeMap?.inUs ?: 0L
+        val outUs = timeMap?.outUs ?: durUs
+        val speedNum = timeMap?.speedNum ?: if (clip.isStill) 0 else 100
+        val speedDen = timeMap?.speedDen ?: 100
+        val spec = ThumbnailService.ClipSegmentSpec(
+            path = clip.path,
+            durationUs = durUs,
+            sourceInUs = inUs,
+            sourceOutUs = outUs,
+            speedNum = speedNum,
+            speedDen = speedDen,
+            isStill = clip.isStill,
+            timelineStartUs = timelineStartOffsetUs.coerceAtLeast(0L)
+        )
+        ThumbnailService.getOrCreateShared(getApplication(), viewModelScope)
+            .scheduleImportBatchGeneration(
+                clips = listOf(spec),
+                priorityPlayheadUs = priorityPlayheadUs
+            )
+    }
+
     private suspend fun commitNewImportedProject(clampedClips: List<Clip>) {
         val existingSummaries = withContext(Dispatchers.IO) {
             projectStore.listDrafts()
@@ -6107,6 +6145,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
         PreviewRenderer.setCanvasAspectRatio(effective)
         updateProject(newProject, recordUndo = false)
+        val activePaths = clampedClips.mapTo(HashSet(clampedClips.size)) { it.path }
+        ThumbnailService.activeInstance?.prunePendingForPathsNotIn(activePaths)
         scheduleBackgroundThumbnailsForClips(clampedClips, timelineStartOffsetUs = 0L, priorityPlayheadUs = 0L)
 
         // Atomically dismiss the blocking import dialog and navigate into EditorScreen
@@ -6214,6 +6254,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                var importThumbCursorUs = 0L
                 val imported = clipImporter.importProbedCandidates(
                     candidates = candidates,
                     currentTotalMs = 0L,
@@ -6227,6 +6268,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.16f, 0.96f, frac))
                         }
+                    },
+                    onClipReady = { clip, tm ->
+                        scheduleSingleImportedClipThumbnails(
+                            clip = clip,
+                            timeMap = tm,
+                            timelineStartOffsetUs = importThumbCursorUs,
+                            priorityPlayheadUs = 0L
+                        )
+                        importThumbCursorUs += msToUs(clip.durationMs).coerceAtLeast(0L)
                     }
                 )
 
@@ -6331,6 +6381,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
+                var appendThumbCursorUs = msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+                val appendPriorityUs = msToUs(_uiState.value.currentMs)
                 val imported = clipImporter.importProbedCandidates(
                     candidates = candidates,
                     currentTotalMs = timeline.total,
@@ -6344,6 +6396,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.16f, 0.96f, frac))
                         }
+                    },
+                    onClipReady = { clip, tm ->
+                        scheduleSingleImportedClipThumbnails(
+                            clip = clip,
+                            timeMap = tm,
+                            timelineStartOffsetUs = appendThumbCursorUs,
+                            priorityPlayheadUs = appendPriorityUs
+                        )
+                        appendThumbCursorUs += msToUs(clip.durationMs).coerceAtLeast(0L)
                     }
                 )
 
@@ -6547,6 +6608,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                             )
                                         )
                                     }
+                                },
+                                onClipReady = { clip, tm ->
+                                    val offsetUs = msToUs(runningTotalMs)
+                                    scheduleSingleImportedClipThumbnails(
+                                        clip = clip,
+                                        timeMap = tm,
+                                        timelineStartOffsetUs = offsetUs,
+                                        priorityPlayheadUs = if (mode == GalleryMode.NEW_PROJECT) 0L else msToUs(_uiState.value.currentMs)
+                                    )
                                 }
                             )
                             if (imported.isNotEmpty()) {
@@ -6706,6 +6776,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     } catch (_: Throwable) {}
                 }
 
+                var preEditThumbCursorUs = if (session.mode == PreEditImportMode.NEW_PROJECT) {
+                    0L
+                } else {
+                    msToUs(_uiState.value.project.clips.sumOf { it.durationMs })
+                }
+                val preEditPriorityUs = if (session.mode == PreEditImportMode.NEW_PROJECT) {
+                    0L
+                } else {
+                    msToUs(_uiState.value.currentMs)
+                }
                 val importedResults = clipImporter.importConfirmedSegments(
                     segments = segments,
                     onProgress = { cur, tot ->
@@ -6718,6 +6798,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update {
                             it.copy(importProgressFraction = ImportProgressMath.stageProgress(0.05f, 0.96f, frac))
                         }
+                    },
+                    onClipReady = { clip, tm ->
+                        scheduleSingleImportedClipThumbnails(
+                            clip = clip,
+                            timeMap = tm,
+                            timelineStartOffsetUs = preEditThumbCursorUs,
+                            priorityPlayheadUs = preEditPriorityUs
+                        )
+                        preEditThumbCursorUs += msToUs(clip.durationMs).coerceAtLeast(0L)
                     }
                 )
 

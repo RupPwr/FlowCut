@@ -255,6 +255,7 @@ class ThumbnailService(
     private val pendingQueue = LinkedHashMap<String, PendingTask>()
     private val activeKeys = HashSet<String>()
     private var diskWorkerJob: Job? = null
+    private var resumptionWatcherJob: Job? = null
     private val decodeWorkerJobs = arrayOfNulls<Job>(MAX_DECODE_WORKERS)
 
     // Bounded async disk writer queue (decouples WebP compression from decode workers)
@@ -361,6 +362,11 @@ class ThumbnailService(
         val mode = currentThrottleMode()
         if (mode == ThrottleMode.DISK_ONLY) {
             scheduleIdleRelease(customDelayMs = 400L)
+            val hasWork = synchronized(queueLock) { pendingQueue.isNotEmpty() } ||
+                synchronized(diskWriteLock) { diskWriteQueue.isNotEmpty() }
+            if (hasWork) {
+                synchronized(queueLock) { ensureResumptionWatcherLocked() }
+            }
             return
         }
         synchronized(queueLock) {
@@ -402,6 +408,8 @@ class ThumbnailService(
         }
         scope.launch(Dispatchers.IO) {
             try {
+                val keyPrefix = "$clipId:"
+                knownDiskTileKeys.removeIf { it.startsWith(keyPrefix) }
                 val clipFolder = File(diskDir, clipDirName(clipId))
                 if (clipFolder.exists() && clipFolder.isDirectory) {
                     clipFolder.listFiles()?.forEach { f ->
@@ -934,7 +942,7 @@ class ThumbnailService(
                         orderCounter++
                         continue
                     }
-                    val prio = if (distUs <= PLAYHEAD_NEAR_WINDOW_US) {
+                    val prio = if (distUs <= PLAYHEAD_NEAR_WINDOW_US || orderCounter < IMPORT_PRIORITY_HEAD_COUNT) {
                         PRIORITY_PLAYHEAD_NEAR
                     } else {
                         PRIORITY_BACKGROUND_BATCH
@@ -950,6 +958,9 @@ class ThumbnailService(
                     val existing = pendingQueue[key]
                     if (existing != null) {
                         if (prio < existing.priority || (prio == existing.priority && orderCounter < existing.order)) {
+                            if (prio < PRIORITY_BACKGROUND_BATCH && existing.priority >= PRIORITY_BACKGROUND_BATCH) {
+                                existing.diskChecked = false
+                            }
                             existing.priority = prio
                             existing.order = orderCounter
                         }
@@ -1002,12 +1013,18 @@ class ThumbnailService(
         activeVisibleKeys = visibleKeys
 
         synchronized(queueLock) {
-            // Demote or drop stale visible/near tasks that scrolled off screen while preserving background batches
+            // Demote off-screen uncompleted foreground tasks to background batch instead of dropping
+            // them, so every 10-second segment of imported clips finishes generating and caching.
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
-                if (entry.value.priority < PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
-                    iter.remove()
+                val task = entry.value
+                if (task.priority < PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
+                    if (diskIndexReady && isKnownOnDisk(task.path, task.bucketUs)) {
+                        iter.remove()
+                    } else {
+                        task.priority = PRIORITY_BACKGROUND_BATCH
+                    }
                 }
             }
 
@@ -1039,6 +1056,9 @@ class ThumbnailService(
                     val existing = pendingQueue[key]
                     if (existing != null) {
                         if (priority < existing.priority || (priority == existing.priority && order < existing.order)) {
+                            if (priority < PRIORITY_BACKGROUND_BATCH) {
+                                existing.diskChecked = false
+                            }
                             existing.priority = priority
                             existing.order = order
                             existing.isRefinement = false
@@ -1062,6 +1082,17 @@ class ThumbnailService(
             enqueueBand(visibleRequests, PRIORITY_VISIBLE)
             enqueueBand(playheadNearRequests, PRIORITY_PLAYHEAD_NEAR)
             enqueueBand(backgroundBatchRequests, PRIORITY_BACKGROUND_BATCH)
+
+            // Guard against unbounded queue growth across repeated project switches
+            if (pendingQueue.size > MAX_PENDING_QUEUE_SIZE) {
+                val pruneIter = pendingQueue.entries.iterator()
+                while (pendingQueue.size > MAX_PENDING_QUEUE_SIZE && pruneIter.hasNext()) {
+                    val entry = pruneIter.next()
+                    if (entry.value.priority >= PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
+                        pruneIter.remove()
+                    }
+                }
+            }
 
             ensureWorkersLocked()
         }
@@ -1180,19 +1211,48 @@ class ThumbnailService(
     }
 
     /**
-     * Cancels queued visible/near tasks that scrolled out of view while preserving background batches.
+     * Demotes off-screen foreground tasks to background batch (preserving full-clip generation)
+     * or clears stale foreground tasks when no visible keys are active.
      */
     fun cancelStaleRequests(activeVisibleKeys: Set<String>) {
         synchronized(queueLock) {
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
-                if (entry.value.priority < PRIORITY_BACKGROUND_BATCH && !activeVisibleKeys.contains(entry.key)) {
+                val task = entry.value
+                if (task.priority < PRIORITY_BACKGROUND_BATCH && !activeVisibleKeys.contains(entry.key)) {
+                    if (activeVisibleKeys.isEmpty() || (diskIndexReady && isKnownOnDisk(task.path, task.bucketUs))) {
+                        iter.remove()
+                    } else {
+                        task.priority = PRIORITY_BACKGROUND_BATCH
+                    }
+                }
+            }
+        }
+        checkGeneratingState()
+    }
+
+    /**
+     * Purges queued tasks belonging to clips that are no longer part of the active project
+     * (e.g., when switching drafts or creating a new project), preventing wasted decodes.
+     */
+    fun prunePendingForPathsNotIn(activePaths: Set<String>) {
+        synchronized(queueLock) {
+            val iter = pendingQueue.entries.iterator()
+            while (iter.hasNext()) {
+                if (!activePaths.contains(iter.next().value.path)) {
                     iter.remove()
                 }
             }
         }
         checkGeneratingState()
+    }
+
+    internal fun pendingTaskCountForTest(): Int = synchronized(queueLock) { pendingQueue.size }
+
+    internal fun pendingPriorityForTest(path: String, bucketUs: Long): Int? {
+        val key = tileKey(path, canonicalExactUs(path, bucketUs))
+        return synchronized(queueLock) { pendingQueue[key]?.priority }
     }
 
     /**
@@ -1214,6 +1274,8 @@ class ThumbnailService(
             activeKeys.clear()
             diskWorkerJob?.cancel()
             diskWorkerJob = null
+            resumptionWatcherJob?.cancel()
+            resumptionWatcherJob = null
             for (i in decodeWorkerJobs.indices) {
                 decodeWorkerJobs[i]?.cancel()
                 decodeWorkerJobs[i] = null
@@ -1313,18 +1375,99 @@ class ThumbnailService(
         } catch (_: Throwable) {}
     }
 
+    private fun ensureResumptionWatcherLocked() {
+        if (poolCleared) return
+        if (resumptionWatcherJob?.isActive == true) return
+        resumptionWatcherJob = scope.launch(Dispatchers.Default) { runResumptionWatcher() }
+    }
+
+    /**
+     * Lightweight auto-resume watcher that guarantees queued 10-second batch thumbnails NEVER
+     * remain stranded after temporary `BackgroundWorkGate` first-frame latches, 250ms scroll/scrub
+     * settle cooldowns, or playback pauses. Exits with zero overhead as soon as all work is active
+     * or drained.
+     */
+    private suspend fun runResumptionWatcher() {
+        try {
+            while (!poolCleared) {
+                coroutineContext.ensureActive()
+                val hasPendingDecode = synchronized(queueLock) { pendingQueue.isNotEmpty() }
+                val hasPendingDiskWrite = synchronized(diskWriteLock) { diskWriteQueue.isNotEmpty() }
+                if (!hasPendingDecode && !hasPendingDiskWrite) {
+                    return
+                }
+
+                val mode = currentThrottleMode()
+                val deferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+
+                if (hasPendingDecode && mode != ThrottleMode.DISK_ONLY) {
+                    val hasBgTasks: Boolean
+                    val canRunAny: Boolean
+                    synchronized(queueLock) {
+                        hasBgTasks = pendingQueue.values.any { it.priority >= PRIORITY_BACKGROUND_BATCH }
+                        canRunAny = mode == ThrottleMode.FULL ||
+                            pendingQueue.values.any { it.priority < PRIORITY_BACKGROUND_BATCH }
+                        if (canRunAny && pendingQueue.isNotEmpty()) {
+                            ensureWorkersLocked()
+                        }
+                    }
+                    if (mode == ThrottleMode.FULL && (!hasPendingDiskWrite || !deferred)) {
+                        // All decode tiers unblocked; check disk writer too before exiting watcher
+                        if (hasPendingDiskWrite && !deferred) {
+                            synchronized(diskWriteLock) {
+                                if (diskWriteQueue.isNotEmpty() && (diskWriterJob == null || diskWriterJob?.isActive != true)) {
+                                    diskWriterJob = scope.launch(Dispatchers.IO) { runDiskWriter() }
+                                }
+                            }
+                        }
+                        return
+                    }
+                    if (!hasBgTasks && !hasPendingDiskWrite) {
+                        return
+                    }
+                }
+
+                if (hasPendingDiskWrite && mode != ThrottleMode.DISK_ONLY && !deferred) {
+                    synchronized(diskWriteLock) {
+                        if (diskWriteQueue.isNotEmpty() && (diskWriterJob == null || diskWriterJob?.isActive != true)) {
+                            diskWriterJob = scope.launch(Dispatchers.IO) { runDiskWriter() }
+                        }
+                    }
+                    if (!hasPendingDecode) {
+                        return
+                    }
+                }
+
+                val waitMs = if (pauseReasons.isNotEmpty() || com.flowcut.app.shared.BackgroundWorkGate.isAppBackgrounded()) {
+                    RESUMPTION_WATCH_PAUSED_MS
+                } else {
+                    RESUMPTION_WATCH_ACTIVE_MS
+                }
+                delay(waitMs)
+            }
+        } finally {
+            synchronized(queueLock) {
+                if (resumptionWatcherJob === coroutineContext[Job]) {
+                    resumptionWatcherJob = null
+                }
+            }
+        }
+    }
+
     private fun ensureWorkersLocked() {
         if (poolCleared || pendingQueue.isEmpty()) return
 
         var hasUncheckedDiskCandidate = false
+        var hasBackgroundBatchTask = false
         for (task in pendingQueue.values) {
-            if (!task.diskChecked &&
-                task.priority < PRIORITY_BACKGROUND_BATCH &&
+            if (task.priority >= PRIORITY_BACKGROUND_BATCH) {
+                hasBackgroundBatchTask = true
+            } else if (!task.diskChecked &&
                 (!diskIndexReady || isKnownOnDisk(task.path, task.bucketUs))
             ) {
                 hasUncheckedDiskCandidate = true
-                break
             }
+            if (hasUncheckedDiskCandidate && hasBackgroundBatchTask) break
         }
         if (hasUncheckedDiskCandidate && (diskWorkerJob == null || diskWorkerJob?.isActive != true)) {
             diskWorkerJob = scope.launch(Dispatchers.IO) { runDiskWorker() }
@@ -1342,6 +1485,11 @@ class ThumbnailService(
                 val workerIdx = i
                 decodeWorkerJobs[i] = scope.launch(Dispatchers.IO) { runDecodeWorker(workerIdx) }
             }
+        }
+        // If decode work is currently gated (e.g. 250ms settle cooldown, first-frame latch, or playback
+        // skipping background batch tiles), arm the watcher so workers wake automatically once settled.
+        if (desiredWorkers == 0 || (mode != ThrottleMode.FULL && hasBackgroundBatchTask)) {
+            ensureResumptionWatcherLocked()
         }
     }
 
@@ -1386,6 +1534,7 @@ class ThumbnailService(
             val diskFile = File(diskDir, relPath)
             if (!diskFile.exists() || diskFile.length() <= 0L) {
                 knownDiskRelPaths.remove(relPath)
+                knownDiskTileKeys.remove(clipTimestampIndexKey(clipId, candidate.bucketUs))
                 continue
             }
 
@@ -1414,6 +1563,7 @@ class ThumbnailService(
                     notifyChangeThrottled(candidate.onChanged, triggerRevealAnim = true)
                 } else {
                     knownDiskRelPaths.remove(relPath)
+                    knownDiskTileKeys.remove(clipTimestampIndexKey(clipId, candidate.bucketUs))
                     try { diskFile.delete() } catch (_: Throwable) {}
                     synchronized(queueLock) {
                         if (!poolCleared && !readyTileAccuracy.containsKey(candidate.key)) {
@@ -1479,7 +1629,12 @@ class ThumbnailService(
                 if (mode == ThrottleMode.DISK_ONLY && workerIndex == 0) {
                     scheduleIdleRelease(customDelayMs = 400L)
                 }
-                synchronized(queueLock) { decodeWorkerJobs[workerIndex] = null }
+                synchronized(queueLock) {
+                    decodeWorkerJobs[workerIndex] = null
+                    if (pendingQueue.isNotEmpty()) {
+                        ensureResumptionWatcherLocked()
+                    }
+                }
                 checkGeneratingState()
                 return
             }
@@ -1518,10 +1673,13 @@ class ThumbnailService(
                     }
                 }
                 if (bestPriority == Int.MAX_VALUE) {
-                    if (diskWorkerActive && pendingQueue.isNotEmpty()) {
+                    if (diskWorkerActive && pendingQueue.values.any { it.priority < PRIORITY_BACKGROUND_BATCH }) {
                         null
                     } else {
                         decodeWorkerJobs[workerIndex] = null
+                        if (pendingQueue.isNotEmpty()) {
+                            ensureResumptionWatcherLocked()
+                        }
                         return
                     }
                 } else {
@@ -1612,10 +1770,15 @@ class ThumbnailService(
                     failureCounts.remove(task.key)
                     val bitmap = decoded.bitmap
                     val byteSize = bitmap.allocationByteCount.toLong().coerceAtLeast(1024L)
-                    val isOffscreenBatch = task.priority >= PRIORITY_BACKGROUND_BATCH
+                    // Check visibility AT COMPLETION TIME so background batch tiles that scrolled
+                    // into view while decoding are published to RAM and revealed immediately.
+                    val isCurrentlyForeground = task.priority < PRIORITY_BACKGROUND_BATCH ||
+                        activeVisibleKeys.contains(task.key)
+                    val canPersist = shouldPersistToDisk(decoded.isAccurate, currentProfile.allowAccurateRefinement) ||
+                        latencyTracker.isCoolingDown(task.path)
 
-                    if (isOffscreenBatch) {
-                        // Persist straight to WebP disk cache; only retain in RAM if bounded LRU has headroom!
+                    if (!isCurrentlyForeground) {
+                        // Persist straight to WebP disk cache; retain in RAM if bounded LRU has headroom
                         val storedInRam = publishIfHeadroomAvailable(
                             key = task.key,
                             path = task.path,
@@ -1624,7 +1787,7 @@ class ThumbnailService(
                             byteSize = byteSize,
                             isAccurate = decoded.isAccurate
                         )
-                        if (shouldPersistToDisk(decoded.isAccurate, currentProfile.allowAccurateRefinement)) {
+                        if (canPersist) {
                             persistTileToDisk(
                                 key = task.key,
                                 clipId = clipId,
@@ -1634,11 +1797,21 @@ class ThumbnailService(
                                 quality = currentProfile.webpQuality
                             )
                         }
-                        if (!storedInRam && !bitmap.isRecycled) {
+                        if (!storedInRam && activeVisibleKeys.contains(task.key)) {
+                            // Tile became visible during WebP disk write: publish immediately!
+                            publish(
+                                key = task.key,
+                                path = task.path,
+                                bucketUs = task.bucketUs,
+                                img = bitmap.asImageBitmap(),
+                                byteSize = byteSize,
+                                isAccurate = decoded.isAccurate
+                            )
+                            notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
+                        } else if (storedInRam) {
+                            notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
+                        } else if (!bitmap.isRecycled) {
                             try { bitmap.recycle() } catch (_: Throwable) {}
-                        }
-                        if (storedInRam) {
-                            notifyChangeThrottled(task.onChanged, triggerRevealAnim = false)
                         }
                     } else {
                         publish(
@@ -1650,7 +1823,7 @@ class ThumbnailService(
                             isAccurate = decoded.isAccurate
                         )
                         notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
-                        if (shouldPersistToDisk(decoded.isAccurate, currentProfile.allowAccurateRefinement)) {
+                        if (canPersist) {
                             enqueueDiskWrite(
                                 key = task.key,
                                 clipId = clipId,
@@ -1681,7 +1854,7 @@ class ThumbnailService(
                 checkGeneratingState()
             }
 
-            // Cooperative CPU pacing: low-priority yield during playback, batch pause between off-screen batches
+            // Cooperative CPU pacing: low-priority yield during playback, adaptive batch pause between off-screen batches
             val hasMore = synchronized(queueLock) { pendingQueue.isNotEmpty() }
             if (hasMore) {
                 val yieldMs = when {
@@ -1689,7 +1862,11 @@ class ThumbnailService(
                     task.priority >= PRIORITY_BACKGROUND_BATCH &&
                         batchTilesProcessed >= currentProfile.backgroundBatchSize.coerceAtLeast(2) -> {
                         batchTilesProcessed = 0
-                        maxOf(currentProfile.interTileYieldMs * 3L, BATCH_PAUSE_MIN_MS)
+                        if (currentProfile.tier == ThumbnailTier.ULTRA_LOW || currentProfile.tier == ThumbnailTier.LOW) {
+                            maxOf(currentProfile.interTileYieldMs * 2L, BATCH_PAUSE_MIN_MS)
+                        } else {
+                            maxOf(currentProfile.interTileYieldMs, BATCH_PAUSE_FAST_MS)
+                        }
                     }
                     else -> currentProfile.interTileYieldMs
                 }
@@ -1757,7 +1934,11 @@ class ThumbnailService(
             coroutineContext.ensureActive()
             val targetUs = bucketUs.coerceAtLeast(0L)
             val isStartKeyframe = targetUs == 0L
-            val useAccurate = !isStartKeyframe && preferAccurate
+            // Use exact frame-accurate seeks by default; adaptively fall back to fast keyframe
+            // seeks on heavy/4K/HEVC clips when latencyTracker detects sustained slow decodes.
+            val useAccurate = !isStartKeyframe &&
+                preferAccurate &&
+                latencyTracker.shouldUseAccurateSeek(path, currentProfile)
             var frameIsAccurate = false
 
             val rawBmp: Bitmap? = if (useAccurate) {
@@ -1972,7 +2153,13 @@ class ThumbnailService(
             if (currentThrottleMode() == ThrottleMode.DISK_ONLY ||
                 com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
             ) {
-                synchronized(diskWriteLock) { diskWriterJob = null }
+                val hasWrites = synchronized(diskWriteLock) {
+                    diskWriterJob = null
+                    diskWriteQueue.isNotEmpty()
+                }
+                if (hasWrites) {
+                    synchronized(queueLock) { ensureResumptionWatcherLocked() }
+                }
                 return
             }
             val item = synchronized(diskWriteLock) {
@@ -2174,6 +2361,16 @@ class ThumbnailService(
                 val len = f.length()
                 if (f.delete()) {
                     knownDiskRelPaths.remove(relPath)
+                    val slashIdx = relPath.indexOf('/')
+                    if (slashIdx > 0) {
+                        val dirName = relPath.substring(0, slashIdx)
+                        val fileName = relPath.substring(slashIdx + 1)
+                        val clipId = dirName.removePrefix(CLIP_DIR_PREFIX)
+                        val parsedTs = parseV3TimestampUs(fileName.removeSuffix(DISK_CACHE_EXT))
+                        if (parsedTs != null) {
+                            knownDiskTileKeys.remove(clipTimestampIndexKey(clipId, parsedTs))
+                        }
+                    }
                     totalBytes -= len
                     if (totalBytes <= targetAfterPrune) break
                 }
@@ -2191,17 +2388,22 @@ class ThumbnailService(
         private const val MAX_DECODE_WORKERS = 3
         private const val MAX_RETRIEVER_SLOTS = 3
         private const val MAX_BATCH_REQUESTS_CEILING = 128
+        private const val MAX_PENDING_QUEUE_SIZE = 512
         private const val HIGH_PRIORITY_VISIBLE_COUNT = 16
+        private const val IMPORT_PRIORITY_HEAD_COUNT = 8
         private const val MAX_PENDING_DISK_WRITES = 24
         private const val MAX_FAILURES_PER_TILE = 2
         private const val DISK_PRUNE_INTERVAL = 12
         private const val DISK_LANE_HANDOFF_MS = 16L
+        private const val RESUMPTION_WATCH_ACTIVE_MS = 80L
+        private const val RESUMPTION_WATCH_PAUSED_MS = 320L
         private const val DISK_TOUCH_INTERVAL_MS = 300_000L
         private const val FINGERPRINT_TTL_MS = 2_000L
         private const val LEGACY_FALLBACK_DELTA_US = 1_500_000L
         private const val MIN_KEEP_ENTRIES = 8
         private const val MIN_DISK_CACHE_BYTES = 2L * 1024L * 1024L
         private const val BATCH_PAUSE_MIN_MS = 18L
+        private const val BATCH_PAUSE_FAST_MS = 8L
         private const val TILE_KEY_CACHE_LIMIT = 4096
         private const val CLIP_DIR_PREFIX = "clip_"
         internal const val DISK_CACHE_VERSION_PREFIX = "v3_"

@@ -846,6 +846,8 @@ fun TimelineCanvas(
         var lastSnapVersion = Long.MIN_VALUE
         var lastPlayheadBucket = Long.MIN_VALUE
         var lastWidthBucket = -1
+        var lastZoomBucket = Int.MIN_VALUE
+        var lastDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
         var lastMode = playhead.mode
         var lastSampleTimeMs = android.os.SystemClock.uptimeMillis()
         var lastSampleTUs = playhead.timeUs
@@ -862,9 +864,11 @@ fun TimelineCanvas(
 
         while (isActive) {
             val mode = playhead.mode
-            if (mode != lastMode) {
+            val deferredNow = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+            if (mode != lastMode || (lastDeferred && !deferredNow)) {
                 thumbnailService.notifyThrottleStateChanged()
             }
+            lastDeferred = deferredNow
             if (lastMode == PlayMode.FLINGING && mode != PlayMode.FLINGING) {
                 withContext(Dispatchers.Main) {
                     currentOnScrollingStateChanged(false)
@@ -896,6 +900,7 @@ fun TimelineCanvas(
 
             val widthPx = viewportWidthRef[0]
             val widthBucket = (widthPx / 32f).toInt()
+            val zoomBucket = (kotlin.math.ln(zoomState.dpPerSecond.coerceAtLeast(0.1)) * 8.0).toInt()
             val playheadBucket = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computePlayheadScrollBucket(
                 playheadUs = tUs,
                 cellStepUs = segmentStepUs
@@ -906,13 +911,15 @@ fun TimelineCanvas(
                 mode == PlayMode.PAUSED
             val stateChanged = snap.version != lastSnapVersion ||
                 playheadBucket != lastPlayheadBucket ||
-                widthBucket != lastWidthBucket
+                widthBucket != lastWidthBucket ||
+                zoomBucket != lastZoomBucket
 
             if (stateChanged || justSettled) {
                 val snapshotChanged = (snap.version != lastSnapVersion)
                 lastSnapVersion = snap.version
                 lastPlayheadBucket = playheadBucket
                 lastWidthBucket = widthBucket
+                lastZoomBucket = zoomBucket
 
                 val nClips = snap.main.n
                 if (nClips > 0) {
@@ -991,13 +998,17 @@ fun TimelineCanvas(
                     nearBand.sortBy { it.sortKey }
                     backgroundBand.sortBy { it.sortKey }
 
-                    val visReqs = ArrayList<ThumbnailService.TileRequest>(visibleBand.size)
-                    for (i in visibleBand.indices) visReqs.add(visibleBand[i].req)
+                    val visibleCap = ThumbnailService.activeProfile.maxMemEntries.coerceAtLeast(12)
+                    val visCount = minOf(visibleBand.size, visibleCap)
+                    val visReqs = ArrayList<ThumbnailService.TileRequest>(visCount)
+                    for (i in 0 until visCount) visReqs.add(visibleBand[i].req)
 
                     val nearReqs = ArrayList<ThumbnailService.TileRequest>(nearBand.size)
                     for (i in nearBand.indices) nearReqs.add(nearBand[i].req)
 
-                    val bgReqs = ArrayList<ThumbnailService.TileRequest>(backgroundBand.size)
+                    val overflowCount = (visibleBand.size - visCount).coerceAtLeast(0)
+                    val bgReqs = ArrayList<ThumbnailService.TileRequest>(backgroundBand.size + overflowCount)
+                    for (i in visCount until visibleBand.size) bgReqs.add(visibleBand[i].req)
                     for (i in backgroundBand.indices) bgReqs.add(backgroundBand[i].req)
 
                     thumbnailService.updateViewportAndBackgroundBatches(
