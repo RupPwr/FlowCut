@@ -1197,6 +1197,65 @@ class ThumbnailService(
     }
 
     /**
+     * Non-destructive supplemental tile request for secondary filmstrips (such as Trim Bottom Sheet):
+     * - Reuses already-cached RAM/disk thumbnails with zero duplicate generation.
+     * - Enqueues ONLY genuinely missing canonical tiles (already prioritized by caller).
+     * - NEVER overwrites `activeVisibleKeys` or cancels Main Clip Layer's pending queue.
+     */
+    fun requestSupplementTiles(
+        requests: List<TileRequest>,
+        onChanged: () -> Unit
+    ) {
+        if (requests.isEmpty() || poolCleared) return
+        var anyQueued = false
+        synchronized(queueLock) {
+            var orderCounter = 0
+            for (req in requests) {
+                if (req.path.isEmpty()) continue
+                val key = req.key
+                if (readyTileAccuracy[key] == true || activeKeys.contains(key)) {
+                    orderCounter++
+                    continue
+                }
+                if ((failureCounts[key] ?: 0) >= MAX_FAILURES_PER_TILE) {
+                    orderCounter++
+                    continue
+                }
+                val existing = pendingQueue[key]
+                if (existing != null) {
+                    if (PRIORITY_VISIBLE < existing.priority ||
+                        (PRIORITY_VISIBLE == existing.priority && orderCounter < existing.order)
+                    ) {
+                        existing.diskChecked = false
+                        existing.priority = PRIORITY_VISIBLE
+                        existing.order = orderCounter
+                        existing.isRefinement = false
+                    }
+                    existing.onChanged = onChanged
+                } else {
+                    pendingQueue[key] = PendingTask(
+                        key = key,
+                        path = req.path,
+                        bucketUs = req.bucketUs,
+                        priority = PRIORITY_VISIBLE,
+                        order = orderCounter,
+                        onChanged = onChanged,
+                        isRefinement = false
+                    )
+                }
+                anyQueued = true
+                orderCounter++
+            }
+            if (anyQueued) {
+                ensureWorkersLocked()
+            }
+        }
+        if (anyQueued) {
+            checkGeneratingState()
+        }
+    }
+
+    /**
      * Maps legacy anchor prewarm requests directly onto the canonical 10-second segment cadence
      * so no duplicate non-10s frames are ever generated.
      */

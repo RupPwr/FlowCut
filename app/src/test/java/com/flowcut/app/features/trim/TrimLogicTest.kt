@@ -355,20 +355,32 @@ class TrimLogicTest {
     }
 
     @Test
-    fun `buildFilmstripSlots distributes samples evenly across single clip`() {
-        val slots = TrimLogic.buildFilmstripSlots(
-            slotCount = 4,
+    fun `buildFilmstripSlots aligns single clip onto canonical 10-second segments and reuses cache`() {
+        // Short 8s clip has only 1 canonical 10s segment (0s) -> all visual slots reuse 0s (zero duplicate decodes!)
+        val shortSlots = TrimLogic.buildFilmstripSlots(
+            slotCount = 6,
             maxSourceUs = 8_000_000L,
             isGlobal = false,
             isFreezeClip = false,
-            singleClipPath = "/tmp/a.mp4"
+            singleClipPath = "/tmp/short.mp4"
         )
-        assertEquals(4, slots.size)
-        assertEquals(1_000_000L, slots[0].sourceTimeUs)
-        assertEquals(3_000_000L, slots[1].sourceTimeUs)
-        assertEquals(5_000_000L, slots[2].sourceTimeUs)
-        assertEquals(7_000_000L, slots[3].sourceTimeUs)
-        assertTrue(slots.all { it.path == "/tmp/a.mp4" })
+        assertEquals(6, shortSlots.size)
+        assertTrue(shortSlots.all { it.path == "/tmp/short.mp4" && it.sourceTimeUs == 0L })
+        assertEquals(1, TrimLogic.planUniqueThumbnailRequests(shortSlots).size)
+
+        // 60s clip with 6 slots maps directly to canonical 10s timestamps: 0s, 10s, 20s, 30s, 40s, 50s
+        val minuteSlots = TrimLogic.buildFilmstripSlots(
+            slotCount = 6,
+            maxSourceUs = 60_000_000L,
+            isGlobal = false,
+            isFreezeClip = false,
+            singleClipPath = "/tmp/min.mp4"
+        )
+        assertEquals(
+            listOf(0L, 10_000_000L, 20_000_000L, 30_000_000L, 40_000_000L, 50_000_000L),
+            minuteSlots.map { it.sourceTimeUs }
+        )
+        assertEquals(6, TrimLogic.planUniqueThumbnailRequests(minuteSlots).size)
     }
 
     @Test
@@ -383,39 +395,125 @@ class TrimLogicTest {
         )
         assertEquals(3, slots.size)
         assertTrue(slots.all { it.path == "/tmp/freeze.mp4" && it.sourceTimeUs == 4_250_000L })
+        assertEquals(1, TrimLogic.planUniqueThumbnailRequests(slots).size)
     }
 
     @Test
-    fun `buildFilmstripSlots maps global timeline slots across multi-clip speeds`() {
+    fun `buildFilmstripSlots distributes global slots proportionally by duration on canonical 10s timestamps`() {
+        // Clip 1: 60s (75% of 80s total), Clip 2: 20s at 2x speed (25% of 80s total)
         val globalClips = listOf(
             GlobalFilmstripClip(
                 path = "/tmp/c1.mp4",
                 startUs = 0L,
-                endUs = 2_000_000L,
-                map = TimeMap(inUs = 1_000_000L, outUs = 3_000_000L, speedNum = 1, speedDen = 1)
+                endUs = 60_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 60_000_000L, speedNum = 100, speedDen = 100)
             ),
             GlobalFilmstripClip(
                 path = "/tmp/c2.mp4",
-                startUs = 2_000_000L,
-                endUs = 4_000_000L,
-                map = TimeMap(inUs = 0L, outUs = 4_000_000L, speedNum = 200, speedDen = 100)
+                startUs = 60_000_000L,
+                endUs = 80_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 40_000_000L, speedNum = 200, speedDen = 100)
             )
         )
         val slots = TrimLogic.buildFilmstripSlots(
-            slotCount = 2,
-            maxSourceUs = 4_000_000L,
+            slotCount = 8,
+            maxSourceUs = 80_000_000L,
             isGlobal = true,
             isFreezeClip = false,
             singleClipPath = "",
             globalClips = globalClips
         )
-        assertEquals(2, slots.size)
-        // Slot 0 midpoint = 1.0s timeline -> clip 1 local 1.0s -> source 2.0s
-        assertEquals("/tmp/c1.mp4", slots[0].path)
-        assertEquals(2_000_000L, slots[0].sourceTimeUs)
-        // Slot 1 midpoint = 3.0s timeline -> clip 2 local 1.0s at 2x -> source 2.0s
-        assertEquals("/tmp/c2.mp4", slots[1].path)
-        assertEquals(2_000_000L, slots[1].sourceTimeUs)
+        assertEquals(8, slots.size)
+        // 75% clip gets 6 slots, 25% clip gets 2 slots
+        assertEquals(6, slots.count { it.path == "/tmp/c1.mp4" })
+        assertEquals(2, slots.count { it.path == "/tmp/c2.mp4" })
+        // First slot of Clip 2 hits segment 0 (0s), second slot hits segment 1 at 2x speed (20s source)
+        val c2Slots = slots.filter { it.path == "/tmp/c2.mp4" }
+        assertEquals(0L, c2Slots[0].sourceTimeUs)
+        assertEquals(20_000_000L, c2Slots[1].sourceTimeUs)
+
+        // Unique requests prioritize longer clip first
+        val planned = TrimLogic.planUniqueThumbnailRequests(slots)
+        assertEquals("/tmp/c1.mp4", planned.first().path)
+    }
+
+    @Test
+    fun `buildFilmstripSlots skips short clips and prioritizes long clips when clip count is high`() {
+        // 20 tiny 1s clips at the start [0..20s] + 2 long 90s clips [20s..200s] (22 clips total > 8 slots)
+        val clips = mutableListOf<GlobalFilmstripClip>()
+        for (i in 0 until 20) {
+            val s = i.toLong() * 1_000_000L
+            val e = s + 1_000_000L
+            clips.add(
+                GlobalFilmstripClip(
+                    path = "/tmp/short_$i.mp4",
+                    startUs = s,
+                    endUs = e,
+                    map = TimeMap(inUs = 0L, outUs = 1_000_000L, speedNum = 100, speedDen = 100)
+                )
+            )
+        }
+        clips.add(
+            GlobalFilmstripClip(
+                path = "/tmp/long_A.mp4",
+                startUs = 20_000_000L,
+                endUs = 110_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 90_000_000L, speedNum = 100, speedDen = 100)
+            )
+        )
+        clips.add(
+            GlobalFilmstripClip(
+                path = "/tmp/long_B.mp4",
+                startUs = 110_000_000L,
+                endUs = 200_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 90_000_000L, speedNum = 100, speedDen = 100)
+            )
+        )
+
+        val slots = TrimLogic.buildFilmstripSlots(
+            slotCount = 8,
+            maxSourceUs = 200_000_000L,
+            isGlobal = true,
+            isFreezeClip = false,
+            singleClipPath = "",
+            globalClips = clips
+        )
+        assertEquals(8, slots.size)
+        // Every single slot overlaps long_A or long_B (slot 0 spans 0..25s -> overlaps long_A by 5s > any 1s short clip!)
+        assertTrue("Short clips must be skipped in favor of long clips", slots.all { it.path == "/tmp/long_A.mp4" || it.path == "/tmp/long_B.mp4" })
+
+        // Even when a timeline is made of 30 tiny 1s clips + 1 long 10s clip (40s total):
+        // short clips (< 2.5s threshold) must have allowDecodeIfMissing == false so no wasted decodes occur.
+        val tinyPlusOneLong = mutableListOf<GlobalFilmstripClip>()
+        for (i in 0 until 30) {
+            val s = i.toLong() * 1_000_000L
+            tinyPlusOneLong.add(
+                GlobalFilmstripClip(
+                    path = "/tmp/tiny_$i.mp4",
+                    startUs = s,
+                    endUs = s + 1_000_000L,
+                    map = TimeMap(inUs = 0L, outUs = 1_000_000L, speedNum = 100, speedDen = 100)
+                )
+            )
+        }
+        tinyPlusOneLong.add(
+            GlobalFilmstripClip(
+                path = "/tmp/long_only.mp4",
+                startUs = 30_000_000L,
+                endUs = 40_000_000L,
+                map = TimeMap(inUs = 0L, outUs = 10_000_000L, speedNum = 100, speedDen = 100)
+            )
+        )
+        val mixedSlots = TrimLogic.buildFilmstripSlots(
+            slotCount = 8,
+            maxSourceUs = 40_000_000L,
+            isGlobal = true,
+            isFreezeClip = false,
+            singleClipPath = "",
+            globalClips = tinyPlusOneLong
+        )
+        val requests = TrimLogic.planUniqueThumbnailRequests(mixedSlots)
+        assertTrue("Only the long clip should trigger new decoding when short clips flood the timeline", requests.all { it.path == "/tmp/long_only.mp4" })
     }
 
     @Test

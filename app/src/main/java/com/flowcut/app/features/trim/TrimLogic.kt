@@ -12,6 +12,7 @@ import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.shared.SharedConstants
+import com.flowcut.app.ui.media.ThumbnailCapabilityPolicy
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -51,12 +52,15 @@ data class GlobalFilmstripClip(
     val path: String,
     val startUs: Long,
     val endUs: Long,
-    val map: TimeMap
+    val map: TimeMap,
+    val isStill: Boolean = false
 )
 
 data class FilmstripSlot(
     val path: String,
-    val sourceTimeUs: Long
+    val sourceTimeUs: Long,
+    val clipDurationUs: Long = 0L,
+    val allowDecodeIfMissing: Boolean = true
 )
 
 /**
@@ -367,8 +371,23 @@ object TrimLogic {
     }
 
     /**
-     * Computes evenly distributed filmstrip thumbnail sample slots for the trim track across
-     * single-clip, freeze-frame, and multi-clip global timeline modes.
+     * Resolves a compact, resource-efficient visual slot budget (`6..8`) for the Trim Bottom Sheet
+     * based on the device's active thumbnail profile.
+     */
+    fun resolveFilmstripSlotCount(devicePreferredCount: Int): Int =
+        devicePreferredCount.coerceIn(6, 8)
+
+    /**
+     * Computes duration-proportional filmstrip thumbnail slots aligned strictly with the Main Clip
+     * Layer's canonical 10-second segment cadence (`ThumbnailCapabilityPolicy.computeSegmentSampleUs`)
+     * so Trim Bottom Sheet reuses already-cached RAM/disk thumbnails with zero duplicate decoding.
+     *
+     * Multi-clip Global Trim behavior:
+     * - Allocates visual slots proportionally to clip duration across `[0, maxSourceUs]`.
+     * - Within each slot window, picks the clip with the largest overlap (favoring longer clips).
+     * - When clip count exceeds the compact slot budget, short clips below the significance
+     *   threshold are skipped in favor of longer clips (`allowDecodeIfMissing = false` so already
+     *   cached tiles still display at zero cost while no new decodes are wasted on tiny clips).
      */
     fun buildFilmstripSlots(
         slotCount: Int,
@@ -377,43 +396,217 @@ object TrimLogic {
         isFreezeClip: Boolean,
         singleClipPath: String,
         singleClipFreezeUs: Long = 0L,
-        globalClips: List<GlobalFilmstripClip> = emptyList()
+        globalClips: List<GlobalFilmstripClip> = emptyList(),
+        singleClipInUs: Long = 0L,
+        singleClipOutUs: Long = maxSourceUs,
+        singleClipSpeedNum: Int = 100,
+        singleClipSpeedDen: Int = 100,
+        singleClipIsStill: Boolean = false
     ): List<FilmstripSlot> {
         if (slotCount <= 0 || maxSourceUs <= 0L) return emptyList()
+        val segmentStepUs = ThumbnailCapabilityPolicy.SEGMENT_DURATION_US
+
         if (!isGlobal) {
             if (singleClipPath.isEmpty()) return emptyList()
+            if (singleClipIsStill) {
+                return List(slotCount) {
+                    FilmstripSlot(
+                        path = singleClipPath,
+                        sourceTimeUs = 0L,
+                        clipDurationUs = maxSourceUs,
+                        allowDecodeIfMissing = true
+                    )
+                }
+            }
             if (isFreezeClip) {
                 val safeFreezeUs = singleClipFreezeUs.coerceAtLeast(0L)
-                return List(slotCount) { FilmstripSlot(singleClipPath, safeFreezeUs) }
+                return List(slotCount) {
+                    FilmstripSlot(
+                        path = singleClipPath,
+                        sourceTimeUs = safeFreezeUs,
+                        clipDurationUs = maxSourceUs,
+                        allowDecodeIfMissing = true
+                    )
+                }
             }
+            val safeSpeedNum = if (singleClipSpeedNum > 0) singleClipSpeedNum else 100
+            val safeSpeedDen = if (singleClipSpeedDen > 0) singleClipSpeedDen else 100
+            val activeInUs = singleClipInUs.coerceIn(0L, maxSourceUs)
+            val activeOutUs = singleClipOutUs.coerceIn(activeInUs, maxSourceUs)
+            val activeTimelineDurUs = timelineDurationUsForRange(activeInUs, activeOutUs, safeSpeedNum, safeSpeedDen)
+            val activeSegCount = ThumbnailCapabilityPolicy.computeSegmentCount(
+                durationUs = activeTimelineDurUs,
+                isStill = false,
+                speedNum = safeSpeedNum
+            )
+            val sourceSegCount = ThumbnailCapabilityPolicy.computeSegmentCount(
+                durationUs = maxSourceUs,
+                isStill = false,
+                speedNum = 100
+            )
             return List(slotCount) { idx ->
-                val fraction = (idx + 0.5) / slotCount.toDouble()
-                val sampleUs = (fraction * maxSourceUs.toDouble()).toLong().coerceIn(0L, maxSourceUs)
-                FilmstripSlot(singleClipPath, sampleUs)
+                val slotSourceUs = ((idx.toLong() * maxSourceUs) / slotCount.toLong())
+                    .coerceIn(0L, maxSourceUs)
+                val sampleUs = if (activeOutUs > activeInUs &&
+                    activeSegCount > 0 &&
+                    slotSourceUs in activeInUs..activeOutUs
+                ) {
+                    // Align directly onto Main Clip Layer's cached 10-second segment cadence
+                    val localTimelineUs = timelineDurationUsForRange(
+                        inUs = activeInUs,
+                        outUs = slotSourceUs,
+                        speedNum = safeSpeedNum,
+                        speedDen = safeSpeedDen
+                    )
+                    val segIdx = (localTimelineUs / segmentStepUs).toInt().coerceIn(0, activeSegCount - 1)
+                    ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                        segmentIndex = segIdx,
+                        clipInUs = activeInUs,
+                        clipOutUs = activeOutUs,
+                        speedNum = safeSpeedNum,
+                        speedDen = safeSpeedDen,
+                        isStill = false
+                    )
+                } else {
+                    // Trimmed-off source tail: snap to canonical 10-second source grid for cache reuse
+                    val segIdx = (slotSourceUs / segmentStepUs).toInt().coerceIn(0, (sourceSegCount - 1).coerceAtLeast(0))
+                    ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                        segmentIndex = segIdx,
+                        clipInUs = 0L,
+                        clipOutUs = maxSourceUs,
+                        speedNum = 100,
+                        speedDen = 100,
+                        isStill = false
+                    )
+                }
+                FilmstripSlot(
+                    path = singleClipPath,
+                    sourceTimeUs = sampleUs,
+                    clipDurationUs = maxSourceUs,
+                    allowDecodeIfMissing = true
+                )
             }
         }
 
-        if (globalClips.isEmpty()) return emptyList()
-        return List(slotCount) { idx ->
-            val fraction = (idx + 0.5) / slotCount.toDouble()
-            val timelineUs = (fraction * maxSourceUs.toDouble()).toLong().coerceIn(0L, maxSourceUs)
-            val clip = globalClips.firstOrNull { timelineUs >= it.startUs && timelineUs < it.endUs }
-                ?: globalClips.minByOrNull { c ->
+        val validClips = globalClips.filter { it.path.isNotEmpty() && it.endUs > it.startUs }
+        if (validClips.isEmpty()) return emptyList()
+
+        val manyClips = validClips.size > slotCount
+        // When clip count exceeds the compact slot budget, treat clips shorter than half a slot
+        // width (minimum 1s) as low-priority short clips to skip new generation in favor of long clips.
+        val minSignificantDurUs = maxOf(maxSourceUs / (slotCount.toLong() * 2L), 1_000_000L)
+
+        // Pass 1: Assign each proportional slot window to its dominant (longest-overlap / longest) clip
+        val slotOwners = arrayOfNulls<GlobalFilmstripClip>(slotCount)
+        val slotCentersUs = LongArray(slotCount)
+        val firstSlotForClip = HashMap<GlobalFilmstripClip, Int>(slotCount * 2)
+
+        for (idx in 0 until slotCount) {
+            val slotStartUs = (idx.toLong() * maxSourceUs) / slotCount.toLong()
+            val slotEndUs = (((idx + 1L) * maxSourceUs) / slotCount.toLong()).coerceAtLeast(slotStartUs + 1L)
+            val slotMidUs = slotStartUs + (slotEndUs - slotStartUs) / 2L
+            slotCentersUs[idx] = slotMidUs
+
+            var bestSignificant: GlobalFilmstripClip? = null
+            var bestSigOverlap = -1L
+            var bestSigDur = -1L
+
+            var bestAny: GlobalFilmstripClip? = null
+            var bestAnyOverlap = -1L
+            var bestAnyDur = -1L
+
+            for (clip in validClips) {
+                val overlapStart = maxOf(clip.startUs, slotStartUs)
+                val overlapEnd = minOf(clip.endUs, slotEndUs)
+                val overlapUs = overlapEnd - overlapStart
+                if (overlapUs <= 0L) continue
+
+                val clipDurUs = clip.endUs - clip.startUs
+                if (overlapUs > bestAnyOverlap || (overlapUs == bestAnyOverlap && clipDurUs > bestAnyDur)) {
+                    bestAnyOverlap = overlapUs
+                    bestAnyDur = clipDurUs
+                    bestAny = clip
+                }
+                if (clipDurUs >= minSignificantDurUs) {
+                    if (overlapUs > bestSigOverlap || (overlapUs == bestSigOverlap && clipDurUs > bestSigDur)) {
+                        bestSigOverlap = overlapUs
+                        bestSigDur = clipDurUs
+                        bestSignificant = clip
+                    }
+                }
+            }
+
+            val chosen = bestSignificant
+                ?: bestAny
+                ?: validClips.minByOrNull { c ->
                     when {
-                        timelineUs < c.startUs -> c.startUs - timelineUs
-                        timelineUs > c.endUs -> timelineUs - c.endUs
+                        slotMidUs < c.startUs -> c.startUs - slotMidUs
+                        slotMidUs > c.endUs -> slotMidUs - c.endUs
                         else -> 0L
                     }
                 }
-                ?: globalClips.first()
-            val sourceUs = if (clip.map.speedNum == 0) {
-                clip.map.inUs.coerceAtLeast(0L)
-            } else {
-                val localUs = (timelineUs - clip.startUs).coerceAtLeast(0L)
-                clip.map.sourceUs(localUs).coerceIn(clip.map.inUs, clip.map.outUs)
+                ?: validClips.first()
+
+            slotOwners[idx] = chosen
+            if (!firstSlotForClip.containsKey(chosen)) {
+                firstSlotForClip[chosen] = idx
             }
-            FilmstripSlot(clip.path, sourceUs)
         }
+
+        // Pass 2: Map each assigned slot onto the owning clip's canonical 10-second segment timestamp
+        return List(slotCount) { idx ->
+            val clip = slotOwners[idx] ?: validClips.first()
+            val clipDurUs = (clip.endUs - clip.startUs).coerceAtLeast(1L)
+            val isStill = clip.isStill
+            val segCount = ThumbnailCapabilityPolicy.computeSegmentCount(
+                durationUs = clipDurUs,
+                isStill = isStill,
+                speedNum = clip.map.speedNum
+            )
+            val segIdx = if (segCount <= 1 || isStill || clip.map.speedNum <= 0 || firstSlotForClip[clip] == idx) {
+                // First slot for each clip always reuses segment 0 (clipInUs), guaranteed cached first
+                0
+            } else {
+                val localUs = (slotCentersUs[idx] - clip.startUs).coerceIn(0L, (clipDurUs - 1L).coerceAtLeast(0L))
+                (localUs / segmentStepUs).toInt().coerceIn(0, segCount - 1)
+            }
+            val sampleUs = ThumbnailCapabilityPolicy.computeSegmentSampleUs(
+                segmentIndex = segIdx,
+                clipInUs = clip.map.inUs,
+                clipOutUs = clip.map.outUs,
+                speedNum = clip.map.speedNum,
+                speedDen = clip.map.speedDen,
+                isStill = isStill
+            )
+            val allowDecode = !manyClips || clipDurUs >= minSignificantDurUs
+            FilmstripSlot(
+                path = clip.path,
+                sourceTimeUs = sampleUs,
+                clipDurationUs = clipDurUs,
+                allowDecodeIfMissing = allowDecode
+            )
+        }
+    }
+
+    /**
+     * Produces a deduplicated, long-clip-prioritized list of unique canonical thumbnail slots that
+     * are eligible for background decoding if not already present in the shared cache.
+     * Short skipped clips (`allowDecodeIfMissing == false`) are excluded from new generation.
+     */
+    fun planUniqueThumbnailRequests(slots: List<FilmstripSlot>): List<FilmstripSlot> {
+        if (slots.isEmpty()) return emptyList()
+        val seen = HashSet<String>(slots.size * 2)
+        val unique = ArrayList<FilmstripSlot>(slots.size)
+        for (slot in slots) {
+            if (slot.path.isEmpty() || !slot.allowDecodeIfMissing) continue
+            val dedupKey = "${slot.path}:${slot.sourceTimeUs}"
+            if (seen.add(dedupKey)) {
+                unique.add(slot)
+            }
+        }
+        // Prioritize longer clips first so they decode before shorter clips if anything is uncached
+        unique.sortByDescending { it.clipDurationUs }
+        return unique
     }
 
     /**

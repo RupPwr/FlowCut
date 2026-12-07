@@ -66,8 +66,6 @@ import com.flowcut.app.ui.media.ThumbnailService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private const val TRIM_FILMSTRIP_SLOT_COUNT = 10
-
 @Composable
 fun TrimSheetUi(
     clipIndex: Int = -1,
@@ -188,37 +186,54 @@ fun TrimSheetUi(
     var lastAppliedInUs by remember(clipIndex) { mutableLongStateOf(Long.MIN_VALUE) }
     var lastAppliedOutUs by remember(clipIndex) { mutableLongStateOf(Long.MIN_VALUE) }
 
-    // Filmstrip thumbnail slots + background decoding via ThumbnailService.activeInstance (BUG-04)
-    val filmstripSlots = remember(originalSnapshot, isGlobal, isSingleFrameClip, isStillClip, clip, initialMap, maxSourceUs) {
+    // Main-Clip-Layer-aligned canonical 10s filmstrip slots (adaptive 6..8 slots, duration-proportional,
+    // short clips skipped under high clip count, zero duplicate decoding across shared ThumbnailService)
+    val filmstripSlotCount = remember {
+        TrimLogic.resolveFilmstripSlotCount(ThumbnailService.activeProfile.preEditFilmstripCount)
+    }
+    val filmstripSlots = remember(originalSnapshot, isGlobal, isSingleFrameClip, isStillClip, clip, initialMap, maxSourceUs, filmstripSlotCount) {
         val globalClips = if (isGlobal) {
             originalSnapshot.project.clips.mapIndexed { idx, c ->
                 GlobalFilmstripClip(
                     path = c.path,
                     startUs = msToUs(originalSnapshot.main.startMs.getOrElse(idx) { 0L }),
                     endUs = msToUs(originalSnapshot.main.endMs.getOrElse(idx) { 0L }),
-                    map = c.map()
+                    map = c.map(),
+                    isStill = c.isStill
                 )
             }
         } else emptyList()
         TrimLogic.buildFilmstripSlots(
-            slotCount = TRIM_FILMSTRIP_SLOT_COUNT,
+            slotCount = filmstripSlotCount,
             maxSourceUs = maxSourceUs,
             isGlobal = isGlobal,
             isFreezeClip = isSingleFrameClip,
             singleClipPath = clip?.path.orEmpty(),
             singleClipFreezeUs = if (isStillClip) 0L else (initialMap?.inUs ?: 0L),
-            globalClips = globalClips
+            globalClips = globalClips,
+            singleClipInUs = initialMap?.inUs ?: 0L,
+            singleClipOutUs = initialMap?.outUs ?: maxSourceUs,
+            singleClipSpeedNum = initialMap?.speedNum ?: 100,
+            singleClipSpeedDen = initialMap?.speedDen ?: 100,
+            singleClipIsStill = isStillClip
         )
     }
 
     var thumbVersion by remember { mutableIntStateOf(0) }
     LaunchedEffect(filmstripSlots) {
-        val service = ThumbnailService.activeInstance
-        if (service != null && filmstripSlots.isNotEmpty()) {
-            val requests = filmstripSlots.map { slot ->
-                ThumbnailService.TileRequest(slot.path, slot.sourceTimeUs)
+        val service = ThumbnailService.activeInstance ?: return@LaunchedEffect
+        if (filmstripSlots.isEmpty()) return@LaunchedEffect
+        val eligible = TrimLogic.planUniqueThumbnailRequests(filmstripSlots)
+        if (eligible.isEmpty()) return@LaunchedEffect
+        val missingRequests = ArrayList<ThumbnailService.TileRequest>(eligible.size)
+        for (slot in eligible) {
+            val req = ThumbnailService.TileRequest.exact(slot.path, slot.sourceTimeUs)
+            if (!service.hasExactInMemory(req.key)) {
+                missingRequests.add(req)
             }
-            service.requestTiles(requests) {
+        }
+        if (missingRequests.isNotEmpty()) {
+            service.requestSupplementTiles(missingRequests) {
                 thumbVersion++
             }
         }
@@ -543,7 +558,7 @@ fun TrimSheetUi(
                 filmstripSlots = filmstripSlots,
                 thumbnailVersion = thumbVersion,
                 resolveThumbnail = { path, timeUs ->
-                    ThumbnailService.activeInstance?.peek(path, timeUs)
+                    ThumbnailService.activeInstance?.peekExact(path, timeUs)
                 },
                 previewPlayheadUsProvider = { previewPlayheadTrackUsState.longValue.takeIf { it >= 0L } },
                 trackMarginDp = trackMarginDp
