@@ -184,12 +184,15 @@ class ThumbnailCapabilityPolicyTest {
         assertTrue(pFlag.tileWidthPx <= 160)
         assertTrue(pFlag.tileHeightPx <= 90)
 
-        // Disk cache tightly targets 4-5 MB for 90 WebP thumbnails across all tiers
+        // Disk cache tightly targets 4-5 MB for 90 WebP thumbnails across all tiers,
+        // while compact RGB_565 RAM budgets comfortably retain a full 90-tile clip across
+        // scrolling and playhead moves without unbounded growth.
         for (p in listOf(pUltra, pLow, pMid, pHigh, pFlag)) {
             assertTrue("Disk cap must stay within 4..5 MB, got ${p.maxDiskBytes}", p.maxDiskBytes in (4L * 1024L * 1024L)..(5L * 1024L * 1024L))
-            // Bounded LRU RAM must NEVER hold all 90 thumbnails simultaneously in decoded RAM
-            assertTrue("Decoded RAM LRU cap must stay well below 90 entries, got ${p.maxMemEntries}", p.maxMemEntries in 12..48)
-            assertTrue("Decoded RAM byte cap must stay <= 2 MB, got ${p.maxMemBytes}", p.maxMemBytes <= 2L * 1024L * 1024L)
+            val ninetyTileRgb565Bytes = 90L * p.tileWidthPx.toLong() * p.tileHeightPx.toLong() * 2L
+            assertTrue("Decoded RAM LRU cap must fit a full 90-tile clip while staying bounded, got ${p.maxMemEntries}", p.maxMemEntries in 100..320)
+            assertTrue("Decoded RAM byte cap (${p.maxMemBytes}) must fit 90 RGB_565 tiles ($ninetyTileRgb565Bytes)", p.maxMemBytes >= ninetyTileRgb565Bytes)
+            assertTrue("Decoded RAM byte cap must stay <= 10 MB, got ${p.maxMemBytes}", p.maxMemBytes <= 10L * 1024L * 1024L)
         }
 
         // Adaptive batch sizes scale monotonically with device tier
@@ -235,7 +238,8 @@ class ThumbnailCapabilityPolicyTest {
 
         assertEquals(1, minimalFlagship.maxDecodeWorkers)
         assertFalse(minimalFlagship.allowAccurateRefinement)
-        assertTrue(minimalFlagship.maxMemEntries <= 12)
+        assertTrue(minimalFlagship.maxMemEntries <= 32)
+        assertTrue(minimalFlagship.maxMemBytes <= 768L * 1024L)
         assertEquals(500L, minimalFlagship.idleRetrieverReleaseMs)
     }
 
@@ -387,12 +391,13 @@ class ThumbnailCapabilityPolicyTest {
         val pWeakGpu = ThumbnailCapabilityPolicy.resolve(weakGpuMid)
         assertTrue(pWeakGpu.notifyThrottleMs >= 56L)
         assertTrue(pWeakGpu.interTileYieldMs >= 8L)
-        assertTrue(pWeakGpu.maxGpuTextureBytes <= 768L * 1024L)
+        assertTrue(pWeakGpu.maxGpuTextureBytes <= 2_048L * 1024L)
+        assertTrue(pWeakGpu.maxMemEntries >= 90)
         assertFalse(pWeakGpu.allowLiveSingleLaneWhileScrub)
         assertFalse(pWeakGpu.allowLiveSingleLaneWhilePlaying)
 
         val smallHeapHigh = highDevice.copy(memoryClassMb = 64)
         val pSmallHeap = ThumbnailCapabilityPolicy.resolve(smallHeapHigh)
-        assertTrue(pSmallHeap.maxMemBytes <= 1024L * 1024L)
+        assertTrue(pSmallHeap.maxMemBytes <= 2_048L * 1024L)
     }
 }

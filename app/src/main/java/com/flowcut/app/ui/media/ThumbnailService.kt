@@ -276,6 +276,10 @@ class ThumbnailService(
     @Volatile
     private var activeVisibleKeys: Set<String> = emptySet()
 
+    // Clip media paths currently present on the active project timeline; protected over inactive clips
+    @Volatile
+    private var activeProjectPaths: Set<String> = emptySet()
+
     // Composable explicit pause reasons (e.g., "export", "background", "memory_pressure")
     private val pauseReasons = ConcurrentHashMap.newKeySet<String>()
 
@@ -905,6 +909,12 @@ class ThumbnailService(
         onChanged: (() -> Unit)? = null
     ) {
         if (clips.isEmpty() || poolCleared) return
+        val mergedPaths = HashSet<String>(activeProjectPaths.size + clips.size + 4)
+        mergedPaths.addAll(activeProjectPaths)
+        for (clip in clips) {
+            if (clip.path.isNotEmpty()) mergedPaths.add(clip.path)
+        }
+        activeProjectPaths = mergedPaths
         scope.launch(Dispatchers.Default) {
             val planned = ArrayList<Pair<Long, TileRequest>>(96)
             val seen = HashSet<String>(128)
@@ -947,14 +957,8 @@ class ThumbnailService(
                     } else {
                         PRIORITY_BACKGROUND_BATCH
                     }
-                    // Skip background batch tasks already persisted on disk (no duplicate decoding!)
-                    if (prio == PRIORITY_BACKGROUND_BATCH &&
-                        diskIndexReady &&
-                        isKnownOnDisk(req.path, req.bucketUs)
-                    ) {
-                        orderCounter++
-                        continue
-                    }
+                    // Keep disk-cached segments queued as well when not yet resident in RAM so
+                    // runDiskWorker hydrates the entire clip timeline smoothly without re-decoding video.
                     val existing = pendingQueue[key]
                     if (existing != null) {
                         if (prio < existing.priority || (prio == existing.priority && orderCounter < existing.order)) {
@@ -987,44 +991,56 @@ class ThumbnailService(
      * Unified viewport + playhead + background-batch scheduler for `TimelineCanvas`:
      * 1. Visible segments -> `PRIORITY_VISIBLE` (playhead-nearest first, protected from LRU eviction).
      * 2. Playhead-adjacent segments -> `PRIORITY_PLAYHEAD_NEAR`.
-     * 3. Remaining project segments -> `PRIORITY_BACKGROUND_BATCH` (skips already-cached disk tiles).
+     * 3. Remaining project segments -> `PRIORITY_BACKGROUND_BATCH` (hydrated from disk cache or
+     *    generated in background batches so every segment across the entire clip stays loaded).
      */
     fun updateViewportAndBackgroundBatches(
         visibleRequests: List<TileRequest>,
         playheadNearRequests: List<TileRequest>,
         backgroundBatchRequests: List<TileRequest>,
+        activeClipPaths: Set<String> = emptySet(),
         onChanged: () -> Unit
     ) {
         if (poolCleared) return
         val visibleKeys = HashSet<String>(visibleRequests.size * 2 + 4)
         val foregroundKeys = HashSet<String>((visibleRequests.size + playheadNearRequests.size) * 2 + 4)
+        val updatedActivePaths = HashSet<String>(activeClipPaths.size + 8)
+        if (activeClipPaths.isNotEmpty()) {
+            updatedActivePaths.addAll(activeClipPaths)
+        }
 
         for (req in visibleRequests) {
             if (req.path.isNotEmpty()) {
                 visibleKeys.add(req.key)
                 foregroundKeys.add(req.key)
+                updatedActivePaths.add(req.path)
             }
         }
         for (req in playheadNearRequests) {
             if (req.path.isNotEmpty()) {
                 foregroundKeys.add(req.key)
+                updatedActivePaths.add(req.path)
+            }
+        }
+        for (req in backgroundBatchRequests) {
+            if (req.path.isNotEmpty()) {
+                updatedActivePaths.add(req.path)
             }
         }
         activeVisibleKeys = visibleKeys
+        if (updatedActivePaths.isNotEmpty()) {
+            activeProjectPaths = updatedActivePaths
+        }
 
         synchronized(queueLock) {
             // Demote off-screen uncompleted foreground tasks to background batch instead of dropping
-            // them, so every 10-second segment of imported clips finishes generating and caching.
+            // them, so every 10-second segment of active clips finishes generating/hydrating into RAM.
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
                 val task = entry.value
                 if (task.priority < PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
-                    if (diskIndexReady && isKnownOnDisk(task.path, task.bucketUs)) {
-                        iter.remove()
-                    } else {
-                        task.priority = PRIORITY_BACKGROUND_BATCH
-                    }
+                    task.priority = PRIORITY_BACKGROUND_BATCH
                 }
             }
 
@@ -1042,14 +1058,6 @@ class ThumbnailService(
                         continue
                     }
                     if (readyTileAccuracy[key] == true) {
-                        order++
-                        continue
-                    }
-                    // Off-screen background batch tiles already persisted on disk need zero re-decoding!
-                    if (priority == PRIORITY_BACKGROUND_BATCH &&
-                        diskIndexReady &&
-                        isKnownOnDisk(req.path, req.bucketUs)
-                    ) {
                         order++
                         continue
                     }
@@ -1237,6 +1245,7 @@ class ThumbnailService(
      * (e.g., when switching drafts or creating a new project), preventing wasted decodes.
      */
     fun prunePendingForPathsNotIn(activePaths: Set<String>) {
+        activeProjectPaths = HashSet(activePaths)
         synchronized(queueLock) {
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
@@ -1253,6 +1262,14 @@ class ThumbnailService(
     internal fun pendingPriorityForTest(path: String, bucketUs: Long): Int? {
         val key = tileKey(path, canonicalExactUs(path, bucketUs))
         return synchronized(queueLock) { pendingQueue[key]?.priority }
+    }
+
+    internal fun ramEntryCountForTest(): Int = synchronized(cacheLock) { memLru.size }
+
+    internal fun markKnownOnDiskForTest(path: String, bucketUs: Long) {
+        val canonicalUs = canonicalExactUs(path, bucketUs)
+        diskIndexReady = true
+        knownDiskTileKeys.add(clipTimestampIndexKey(clipIdentity(path), canonicalUs))
     }
 
     /**
@@ -1334,14 +1351,26 @@ class ThumbnailService(
                 return
             }
             val protectedKeys = activeVisibleKeys
+            val activePaths = activeProjectPaths
             while (memLru.size > target) {
                 var victimKey: String? = null
                 var victimSize = 0L
+                // Tier 1: evict tiles from inactive/removed clips first
                 for (entry in memLru.entries) {
-                    if (!protectedKeys.contains(entry.key)) {
+                    if (!protectedKeys.contains(entry.key) && !activePaths.contains(entry.value.path)) {
                         victimKey = entry.key
                         victimSize = entry.value.byteSize
                         break
+                    }
+                }
+                // Tier 2: evict oldest non-visible tiles
+                if (victimKey == null) {
+                    for (entry in memLru.entries) {
+                        if (!protectedKeys.contains(entry.key)) {
+                            victimKey = entry.key
+                            victimSize = entry.value.byteSize
+                            break
+                        }
                     }
                 }
                 if (victimKey == null) {
@@ -1462,7 +1491,8 @@ class ThumbnailService(
         for (task in pendingQueue.values) {
             if (task.priority >= PRIORITY_BACKGROUND_BATCH) {
                 hasBackgroundBatchTask = true
-            } else if (!task.diskChecked &&
+            }
+            if (!task.diskChecked &&
                 (!diskIndexReady || isKnownOnDisk(task.path, task.bucketUs))
             ) {
                 hasUncheckedDiskCandidate = true
@@ -1495,7 +1525,9 @@ class ThumbnailService(
 
     /**
      * Fast Disk-Cache Lane: serves cached accurate WebP tiles (<1ms into RGB_565) continuously
-     * even during rapid scrolling, flinging, or playback without ever acquiring a HW video decoder.
+     * across both visible viewport slots AND full-clip background hydration without ever acquiring
+     * a HW video decoder. Foreground slots always preempt background hydration and run with zero
+     * delay; background hydration cooperatively yields so scrolling & playback remain silky smooth.
      */
     private suspend fun runDiskWorker() {
         try {
@@ -1507,7 +1539,7 @@ class ThumbnailService(
             val candidate: PendingTask = synchronized(queueLock) {
                 var best: PendingTask? = null
                 for (task in pendingQueue.values) {
-                    if (task.diskChecked || task.priority >= PRIORITY_BACKGROUND_BATCH) continue
+                    if (task.diskChecked) continue
                     if (best == null || compareTasks(task, best) < 0) {
                         best = task
                     }
@@ -1538,6 +1570,19 @@ class ThumbnailService(
                 continue
             }
 
+            val isBackgroundHydration = candidate.priority >= PRIORITY_BACKGROUND_BATCH &&
+                !activeVisibleKeys.contains(candidate.key)
+            // If RAM is already completely filled with active project clips (e.g., ultra-long multi-clip
+            // timeline), skip pre-hydrating distant off-screen disk tiles to avoid evicting active tiles;
+            // they remain safely on disk and load in <1ms when scrolled near the viewport.
+            if (isBackgroundHydration && !hasRamHeadroomForBackground(candidate.path)) {
+                synchronized(queueLock) {
+                    pendingQueue.remove(candidate.key)
+                }
+                checkGeneratingState()
+                continue
+            }
+
             val claimed = synchronized(queueLock) {
                 if (pendingQueue.remove(candidate.key) != null) {
                     activeKeys.add(candidate.key)
@@ -1552,15 +1597,36 @@ class ThumbnailService(
                 val cachedBmp = decodeDiskCacheBitmap(diskFile)
                 if (cachedBmp != null) {
                     failureCounts.remove(candidate.key)
-                    publish(
-                        key = candidate.key,
-                        path = candidate.path,
-                        bucketUs = candidate.bucketUs,
-                        img = cachedBmp.asImageBitmap(),
-                        byteSize = cachedBmp.allocationByteCount.toLong().coerceAtLeast(1024L),
-                        isAccurate = true
-                    )
-                    notifyChangeThrottled(candidate.onChanged, triggerRevealAnim = true)
+                    val byteSize = cachedBmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+                    val isCurrentlyVisible = activeVisibleKeys.contains(candidate.key)
+                    val isForeground = candidate.priority < PRIORITY_BACKGROUND_BATCH || isCurrentlyVisible
+                    if (isForeground) {
+                        publish(
+                            key = candidate.key,
+                            path = candidate.path,
+                            bucketUs = candidate.bucketUs,
+                            img = cachedBmp.asImageBitmap(),
+                            byteSize = byteSize,
+                            isAccurate = true,
+                            immediateVisible = !isCurrentlyVisible
+                        )
+                        notifyChangeThrottled(candidate.onChanged, triggerRevealAnim = isCurrentlyVisible)
+                    } else {
+                        val stored = publishIfHeadroomAvailable(
+                            key = candidate.key,
+                            path = candidate.path,
+                            bucketUs = candidate.bucketUs,
+                            img = cachedBmp.asImageBitmap(),
+                            byteSize = byteSize,
+                            isAccurate = true,
+                            immediateVisible = true
+                        )
+                        if (stored) {
+                            notifyChangeThrottled(candidate.onChanged, triggerRevealAnim = false)
+                        } else if (!cachedBmp.isRecycled) {
+                            try { cachedBmp.recycle() } catch (_: Throwable) {}
+                        }
+                    }
                 } else {
                     knownDiskRelPaths.remove(relPath)
                     knownDiskTileKeys.remove(clipTimestampIndexKey(clipId, candidate.bucketUs))
@@ -1581,6 +1647,11 @@ class ThumbnailService(
                     activeKeys.remove(candidate.key)
                 }
                 checkGeneratingState()
+            }
+
+            if (isBackgroundHydration) {
+                val yieldMs = if (currentThrottleMode() == ThrottleMode.FULL) 2L else 12L
+                delay(yieldMs)
             }
         }
     }
@@ -1661,7 +1732,6 @@ class ThumbnailService(
                         continue
                     }
                     if (diskWorkerActive &&
-                        candidate.priority < PRIORITY_BACKGROUND_BATCH &&
                         !candidate.diskChecked &&
                         diskIndexReady &&
                         isKnownOnDisk(candidate.path, candidate.bucketUs)
@@ -1673,7 +1743,7 @@ class ThumbnailService(
                     }
                 }
                 if (bestPriority == Int.MAX_VALUE) {
-                    if (diskWorkerActive && pendingQueue.values.any { it.priority < PRIORITY_BACKGROUND_BATCH }) {
+                    if (diskWorkerActive && pendingQueue.values.any { !it.diskChecked }) {
                         null
                     } else {
                         decodeWorkerJobs[workerIndex] = null
@@ -1690,7 +1760,6 @@ class ThumbnailService(
                     for (candidate in pendingQueue.values) {
                         if (candidate.priority != bestPriority) continue
                         if (diskWorkerActive &&
-                            candidate.priority < PRIORITY_BACKGROUND_BATCH &&
                             !candidate.diskChecked &&
                             diskIndexReady &&
                             isKnownOnDisk(candidate.path, candidate.bucketUs)
@@ -1745,12 +1814,48 @@ class ThumbnailService(
                 val fp = fileFingerprintFor(task.path)
                 val relPath = diskRelativePath(clipId, task.bucketUs, fp)
 
-                // Off-screen background batch: if already cached on disk for current source fingerprint, skip!
+                // Off-screen background batch: if already cached on disk for current source fingerprint,
+                // hydrate straight from the compact WebP file into RAM (zero HW video decoding!) when
+                // RAM headroom is available, so the entire clip stays loaded across scroll/playhead moves.
                 if (task.priority == PRIORITY_BACKGROUND_BATCH) {
                     val diskFile = File(diskDir, relPath)
                     if (diskFile.exists() && diskFile.length() > 0L) {
                         knownDiskRelPaths.add(relPath)
                         knownDiskTileKeys.add(clipTimestampIndexKey(clipId, task.bucketUs))
+                        if (hasRamHeadroomForBackground(task.path) || activeVisibleKeys.contains(task.key)) {
+                            val cachedBmp = decodeDiskCacheBitmap(diskFile)
+                            if (cachedBmp != null) {
+                                val byteSize = cachedBmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+                                val isVis = activeVisibleKeys.contains(task.key)
+                                val stored = if (isVis) {
+                                    publish(
+                                        key = task.key,
+                                        path = task.path,
+                                        bucketUs = task.bucketUs,
+                                        img = cachedBmp.asImageBitmap(),
+                                        byteSize = byteSize,
+                                        isAccurate = true,
+                                        immediateVisible = false
+                                    )
+                                    true
+                                } else {
+                                    publishIfHeadroomAvailable(
+                                        key = task.key,
+                                        path = task.path,
+                                        bucketUs = task.bucketUs,
+                                        img = cachedBmp.asImageBitmap(),
+                                        byteSize = byteSize,
+                                        isAccurate = true,
+                                        immediateVisible = true
+                                    )
+                                }
+                                if (stored) {
+                                    notifyChangeThrottled(task.onChanged, triggerRevealAnim = isVis)
+                                } else if (!cachedBmp.isRecycled) {
+                                    try { cachedBmp.recycle() } catch (_: Throwable) {}
+                                }
+                            }
+                        }
                         continue
                     }
                 }
@@ -1772,20 +1877,22 @@ class ThumbnailService(
                     val byteSize = bitmap.allocationByteCount.toLong().coerceAtLeast(1024L)
                     // Check visibility AT COMPLETION TIME so background batch tiles that scrolled
                     // into view while decoding are published to RAM and revealed immediately.
-                    val isCurrentlyForeground = task.priority < PRIORITY_BACKGROUND_BATCH ||
-                        activeVisibleKeys.contains(task.key)
+                    val isCurrentlyVisible = activeVisibleKeys.contains(task.key)
+                    val isCurrentlyForeground = task.priority < PRIORITY_BACKGROUND_BATCH || isCurrentlyVisible
                     val canPersist = shouldPersistToDisk(decoded.isAccurate, currentProfile.allowAccurateRefinement) ||
                         latencyTracker.isCoolingDown(task.path)
 
                     if (!isCurrentlyForeground) {
-                        // Persist straight to WebP disk cache; retain in RAM if bounded LRU has headroom
+                        // Persist to WebP disk cache AND keep resident in RAM up to the tier budget
+                        // (evicting inactive clips first) so thumbnails across the entire clip stay loaded.
                         val storedInRam = publishIfHeadroomAvailable(
                             key = task.key,
                             path = task.path,
                             bucketUs = task.bucketUs,
                             img = bitmap.asImageBitmap(),
                             byteSize = byteSize,
-                            isAccurate = decoded.isAccurate
+                            isAccurate = decoded.isAccurate,
+                            immediateVisible = true
                         )
                         if (canPersist) {
                             persistTileToDisk(
@@ -1805,11 +1912,12 @@ class ThumbnailService(
                                 bucketUs = task.bucketUs,
                                 img = bitmap.asImageBitmap(),
                                 byteSize = byteSize,
-                                isAccurate = decoded.isAccurate
+                                isAccurate = decoded.isAccurate,
+                                immediateVisible = false
                             )
                             notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
                         } else if (storedInRam) {
-                            notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
+                            notifyChangeThrottled(task.onChanged, triggerRevealAnim = false)
                         } else if (!bitmap.isRecycled) {
                             try { bitmap.recycle() } catch (_: Throwable) {}
                         }
@@ -1820,9 +1928,10 @@ class ThumbnailService(
                             bucketUs = task.bucketUs,
                             img = bitmap.asImageBitmap(),
                             byteSize = byteSize,
-                            isAccurate = decoded.isAccurate
+                            isAccurate = decoded.isAccurate,
+                            immediateVisible = !isCurrentlyVisible
                         )
-                        notifyChangeThrottled(task.onChanged, triggerRevealAnim = true)
+                        notifyChangeThrottled(task.onChanged, triggerRevealAnim = isCurrentlyVisible)
                         if (canPersist) {
                             enqueueDiskWrite(
                                 key = task.key,
@@ -2235,8 +2344,32 @@ class ThumbnailService(
     }
 
     /**
-     * Inserts a background-batch tile into RAM ONLY if the bounded LRU cache still has headroom
-     * (never evicts visible/recent tiles and never grows RAM past the per-tier cap).
+     * Checks whether a background-batch tile for [path] can be stored in RAM without evicting
+     * any tile belonging to currently active project clips (evicting inactive/removed clips is allowed).
+     */
+    private fun hasRamHeadroomForBackground(path: String): Boolean {
+        synchronized(cacheLock) {
+            val byteLimit = minOf(maxMemBytes, profile.maxGpuTextureBytes)
+            if (memLru.size < maxMemEntries && totalMemBytes < byteLimit) {
+                return true
+            }
+            val activePaths = activeProjectPaths
+            if (activePaths.isEmpty() || !activePaths.contains(path)) {
+                return false
+            }
+            val protectedKeys = activeVisibleKeys
+            for (entry in memLru.entries) {
+                if (!protectedKeys.contains(entry.key) && !activePaths.contains(entry.value.path)) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /**
+     * Inserts a background-batch tile into RAM if the bounded LRU cache has headroom OR can reclaim
+     * space from inactive/removed clips (never evicts tiles belonging to active project clips!).
      */
     private fun publishIfHeadroomAvailable(
         key: String,
@@ -2244,15 +2377,56 @@ class ThumbnailService(
         bucketUs: Long,
         img: ImageBitmap,
         byteSize: Long,
-        isAccurate: Boolean
+        isAccurate: Boolean,
+        immediateVisible: Boolean = true
     ): Boolean {
         synchronized(cacheLock) {
             val byteLimit = minOf(maxMemBytes, profile.maxGpuTextureBytes)
+            val activePaths = activeProjectPaths
+            val protectedKeys = activeVisibleKeys
+            // Reclaim inactive-clip entries first so active clip timelines keep all their tiles resident
+            if ((memLru.size >= maxMemEntries || (totalMemBytes + byteSize) > byteLimit) &&
+                activePaths.contains(path)
+            ) {
+                var evictedPaths: HashSet<String>? = null
+                val iter = memLru.entries.iterator()
+                while ((memLru.size >= maxMemEntries || (totalMemBytes + byteSize) > byteLimit) && iter.hasNext()) {
+                    val entry = iter.next()
+                    if (!protectedKeys.contains(entry.key) && !activePaths.contains(entry.value.path)) {
+                        val vTile = entry.value
+                        iter.remove()
+                        readyTileAccuracy.remove(entry.key)
+                        totalMemBytes = (totalMemBytes - vTile.byteSize).coerceAtLeast(0L)
+                        if (evictedPaths == null) evictedPaths = HashSet(2)
+                        evictedPaths.add(vTile.path)
+                    }
+                }
+                if (evictedPaths != null) {
+                    val nextByPath = HashMap(readyByPath)
+                    for (ep in evictedPaths) {
+                        val epTable = buildPathTableLocked(ep)
+                        if (epTable != null) {
+                            nextByPath[ep] = epTable
+                        } else {
+                            nextByPath.remove(ep)
+                        }
+                    }
+                    readyByPath = nextByPath
+                }
+            }
             if (memLru.size >= maxMemEntries || (totalMemBytes + byteSize) > byteLimit) {
                 return false
             }
         }
-        publish(key, path, bucketUs, img, byteSize, isAccurate)
+        publish(
+            key = key,
+            path = path,
+            bucketUs = bucketUs,
+            img = img,
+            byteSize = byteSize,
+            isAccurate = isAccurate,
+            immediateVisible = immediateVisible
+        )
         return true
     }
 
@@ -2262,9 +2436,10 @@ class ThumbnailService(
         bucketUs: Long,
         img: ImageBitmap,
         byteSize: Long,
-        isAccurate: Boolean
+        isAccurate: Boolean,
+        immediateVisible: Boolean = false
     ) {
-        val nowUptime = safeUptimeMillis()
+        val nowUptime = if (immediateVisible) 0L else safeUptimeMillis()
         synchronized(cacheLock) {
             val prevExisting = memLru[key]
             if (prevExisting != null && prevExisting.isAccurate && !isAccurate) {
@@ -2282,15 +2457,30 @@ class ThumbnailService(
             var evictedPaths: HashSet<String>? = null
             var pathHadEviction = false
             val protectedKeys = activeVisibleKeys
+            val activePaths = activeProjectPaths
             val byteLimit = minOf(maxMemBytes, profile.maxGpuTextureBytes)
             while (memLru.size > maxMemEntries || (totalMemBytes > byteLimit && memLru.size > MIN_KEEP_ENTRIES)) {
                 var victimKey: String? = null
                 var victimTile: CachedTile? = null
+                // Tier 1: always evict tiles from inactive/removed clips first
                 for (entry in memLru.entries) {
-                    if (entry.key != key && !protectedKeys.contains(entry.key)) {
+                    if (entry.key != key &&
+                        !protectedKeys.contains(entry.key) &&
+                        !activePaths.contains(entry.value.path)
+                    ) {
                         victimKey = entry.key
                         victimTile = entry.value
                         break
+                    }
+                }
+                // Tier 2: evict oldest LRU off-screen tile if all cached tiles belong to active clips
+                if (victimKey == null) {
+                    for (entry in memLru.entries) {
+                        if (entry.key != key && !protectedKeys.contains(entry.key)) {
+                            victimKey = entry.key
+                            victimTile = entry.value
+                            break
+                        }
                     }
                 }
                 if (victimKey == null) {

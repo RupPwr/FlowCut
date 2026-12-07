@@ -861,6 +861,7 @@ fun TimelineCanvas(
         val nearBand = ArrayList<PrioritizedReq>(32)
         val backgroundBand = ArrayList<PrioritizedReq>(96)
         val seenKeys = HashSet<String>(128)
+        val activeClipPaths = HashSet<String>(16)
 
         while (isActive) {
             val mode = playhead.mode
@@ -934,12 +935,13 @@ fun TimelineCanvas(
                     val nearRightPx = if (scrollDir >= 0) effectiveWidthPx * 2.5f else effectiveWidthPx * 1.75f
 
                     val isActivelyTrimming = activeTrimPlayheadUs.longValue != Long.MIN_VALUE || liveTrimOverlayId.value != null
-                    val includeBackgroundBatches = !isActivelyTrimming && (mode == PlayMode.PAUSED || snapshotChanged)
+                    val includeBackgroundBatches = !isActivelyTrimming && (mode == PlayMode.PAUSED || snapshotChanged || justSettled)
 
                     visibleBand.clear()
                     nearBand.clear()
                     backgroundBand.clear()
                     seenKeys.clear()
+                    activeClipPaths.clear()
 
                     for (k in 0 until nClips) {
                         val clipStartUs = msToUs(snap.main.startMs[k])
@@ -949,6 +951,7 @@ fun TimelineCanvas(
 
                         val clipObj = snap.project.clips.getOrNull(k) ?: continue
                         if (clipObj.path.isEmpty()) continue
+                        activeClipPaths.add(clipObj.path)
                         val clipMap = clipObj.map()
 
                         val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSegmentCount(
@@ -1081,7 +1084,8 @@ fun TimelineCanvas(
                     thumbnailService.updateViewportAndBackgroundBatches(
                         visibleRequests = visReqs,
                         playheadNearRequests = nearReqs,
-                        backgroundBatchRequests = bgReqs
+                        backgroundBatchRequests = bgReqs,
+                        activeClipPaths = HashSet(activeClipPaths)
                     ) {
                         thumbDrawTick.longValue++
                     }

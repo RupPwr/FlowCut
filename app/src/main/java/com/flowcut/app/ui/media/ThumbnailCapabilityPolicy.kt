@@ -81,8 +81,8 @@ data class ThumbnailProfile(
             tileHeightPx = 72,
             maxDecodeWorkers = 2,
             maxRetrieverSlots = 2,
-            maxMemEntries = 32,
-            maxMemBytes = 1024L * 1024L, // 1 MB bounded LRU (never holds all 90 tiles in RAM)
+            maxMemEntries = 180,
+            maxMemBytes = 3_840L * 1024L, // ~3.75 MB RGB_565 (~18 KB/tile -> holds full clips cleanly)
             maxDiskBytes = TARGET_DISK_CACHE_BYTES_MID,
             jpegQuality = 75,
             accurateDecodeBudgetMs = 220L,
@@ -94,8 +94,8 @@ data class ThumbnailProfile(
             slowScrubMaxPxPerSec = 850f,
             idleRetrieverReleaseMs = 2_400L,
             maxAnchorsPerClip = 90,
-            maxTotalAnchors = 96,
-            maxBatchRequests = 96,
+            maxTotalAnchors = 180,
+            maxBatchRequests = 128,
             galleryDecodeParallelism = 3,
             galleryThumbSizePx = 224,
             pipThumbMaxEntries = 128,
@@ -107,7 +107,7 @@ data class ThumbnailProfile(
             gpuTier = GpuTier.MID,
             notifyThrottleMs = 36L,
             interTileYieldMs = 4L,
-            maxGpuTextureBytes = 1024L * 1024L,
+            maxGpuTextureBytes = 3_840L * 1024L,
             backgroundBatchSize = 8,
             playbackDecodeYieldMs = 56L,
             webpQuality = 75
@@ -122,9 +122,12 @@ data class ThumbnailProfile(
  * Guarantees:
  * - Strict 10-second segment frequency: 1 min = 6, 7m30s = 45, 15 min = 90 unique thumbnails,
  *   including any final partial segment.
- * - Low-resolution yet crisp aspect-preserving dimensions (`96x54` .. `160x90`) compressed as
- *   Android 11+ `WEBP_LOSSY` with a tight 4–5 MB disk cache budget and a strictly bounded LRU
- *   RAM cache (`18..48` entries, `<= 2 MB`) so all 90 thumbnails are never resident in RAM at once.
+ * - Low-resolution yet crisp aspect-preserving RGB_565 dimensions (`96x54` .. `160x90`, ~10–28 KB
+ *   per tile in RAM) compressed as Android 11+ `WEBP_LOSSY` with a tight 4–5 MB disk cache budget.
+ * - Tier-adapted LRU RAM budgets (`100..320` entries, `1.5–9.5 MB`) keep every loaded thumbnail
+ *   of active timeline clips resident across scrolling and playhead movement without evicting
+ *   clip tiles around the playhead, while still bounding RAM cleanly and shrinking under OS
+ *   low-memory emergencies.
  * - Always reserves at least 2 hardware AVC decoder slots for PreviewRenderer / ExportEngine
  *   so background thumbnail extraction never causes MediaCodec exhaustion.
  * - Adapts batch size, worker parallelism, memory usage, and playback throttling smoothly across
@@ -192,8 +195,8 @@ object ThumbnailCapabilityPolicy {
                 tileHeightPx = 54,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = 18,
-                maxMemBytes = 512L * 1024L,
+                maxMemEntries = 100, // 96x54 RGB_565 ~= 10.1 KB/tile -> 90 tiles ~= 0.91 MB
+                maxMemBytes = 1_536L * 1024L, // 1.5 MB
                 maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_LOW,
                 jpegQuality = 68,
                 accurateDecodeBudgetMs = 180L,
@@ -205,8 +208,8 @@ object ThumbnailCapabilityPolicy {
                 slowScrubMaxPxPerSec = 0f,
                 idleRetrieverReleaseMs = 1_000L,
                 maxAnchorsPerClip = 90,
-                maxTotalAnchors = 96,
-                maxBatchRequests = 48,
+                maxTotalAnchors = 100,
+                maxBatchRequests = 64,
                 galleryDecodeParallelism = 2,
                 galleryThumbSizePx = 180,
                 pipThumbMaxEntries = 64,
@@ -218,7 +221,7 @@ object ThumbnailCapabilityPolicy {
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 72L,
                 interTileYieldMs = 16L,
-                maxGpuTextureBytes = 512L * 1024L,
+                maxGpuTextureBytes = 1_536L * 1024L,
                 backgroundBatchSize = 4,
                 playbackDecodeYieldMs = 120L,
                 webpQuality = 68
@@ -230,8 +233,8 @@ object ThumbnailCapabilityPolicy {
                 tileHeightPx = 63,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = 24,
-                maxMemBytes = 768L * 1024L,
+                maxMemEntries = 128, // 112x63 RGB_565 ~= 13.8 KB/tile -> 90 tiles ~= 1.24 MB
+                maxMemBytes = 2_304L * 1024L, // 2.25 MB
                 maxDiskBytes = 4_404_019L, // ~4.2 MB
                 jpegQuality = 72,
                 accurateDecodeBudgetMs = 200L,
@@ -243,8 +246,8 @@ object ThumbnailCapabilityPolicy {
                 slowScrubMaxPxPerSec = 450f,
                 idleRetrieverReleaseMs = 1_400L,
                 maxAnchorsPerClip = 90,
-                maxTotalAnchors = 96,
-                maxBatchRequests = 64,
+                maxTotalAnchors = 128,
+                maxBatchRequests = 96,
                 galleryDecodeParallelism = 2,
                 galleryThumbSizePx = 200,
                 pipThumbMaxEntries = 96,
@@ -256,7 +259,7 @@ object ThumbnailCapabilityPolicy {
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 48L,
                 interTileYieldMs = 8L,
-                maxGpuTextureBytes = 768L * 1024L,
+                maxGpuTextureBytes = 2_304L * 1024L,
                 backgroundBatchSize = 6,
                 playbackDecodeYieldMs = 96L,
                 webpQuality = 72
@@ -268,8 +271,8 @@ object ThumbnailCapabilityPolicy {
                 tileHeightPx = 72,
                 maxDecodeWorkers = minOf(2, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(2, safeCodecHeadroom),
-                maxMemEntries = 32,
-                maxMemBytes = 1024L * 1024L, // 1.0 MB
+                maxMemEntries = 180, // 128x72 RGB_565 ~= 18.0 KB/tile -> 90 tiles ~= 1.62 MB
+                maxMemBytes = 3_840L * 1024L, // 3.75 MB
                 maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_MID, // 4.5 MB
                 jpegQuality = 75,
                 accurateDecodeBudgetMs = 240L,
@@ -281,8 +284,8 @@ object ThumbnailCapabilityPolicy {
                 slowScrubMaxPxPerSec = 850f,
                 idleRetrieverReleaseMs = 2_400L,
                 maxAnchorsPerClip = 90,
-                maxTotalAnchors = 96,
-                maxBatchRequests = 96,
+                maxTotalAnchors = 180,
+                maxBatchRequests = 128,
                 galleryDecodeParallelism = 3,
                 galleryThumbSizePx = 224,
                 pipThumbMaxEntries = 128,
@@ -294,7 +297,7 @@ object ThumbnailCapabilityPolicy {
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 36L,
                 interTileYieldMs = 4L,
-                maxGpuTextureBytes = 1024L * 1024L,
+                maxGpuTextureBytes = 3_840L * 1024L,
                 backgroundBatchSize = 8,
                 playbackDecodeYieldMs = 64L,
                 webpQuality = 75
@@ -306,8 +309,8 @@ object ThumbnailCapabilityPolicy {
                 tileHeightPx = 81,
                 maxDecodeWorkers = minOf(2, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(2, safeCodecHeadroom),
-                maxMemEntries = 40,
-                maxMemBytes = 1536L * 1024L, // 1.5 MB
+                maxMemEntries = 240, // 144x81 RGB_565 ~= 22.8 KB/tile -> 90 tiles ~= 2.05 MB
+                maxMemBytes = 6_144L * 1024L, // 6.0 MB
                 maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_HIGH, // 5.0 MB
                 jpegQuality = 78,
                 accurateDecodeBudgetMs = 280L,
@@ -319,8 +322,8 @@ object ThumbnailCapabilityPolicy {
                 slowScrubMaxPxPerSec = 1_150f,
                 idleRetrieverReleaseMs = 3_200L,
                 maxAnchorsPerClip = 90,
-                maxTotalAnchors = 112,
-                maxBatchRequests = 112,
+                maxTotalAnchors = 240,
+                maxBatchRequests = 128,
                 galleryDecodeParallelism = 4,
                 galleryThumbSizePx = 256,
                 pipThumbMaxEntries = 160,
@@ -332,7 +335,7 @@ object ThumbnailCapabilityPolicy {
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 28L,
                 interTileYieldMs = 2L,
-                maxGpuTextureBytes = 1536L * 1024L,
+                maxGpuTextureBytes = 6_144L * 1024L,
                 backgroundBatchSize = 12,
                 playbackDecodeYieldMs = 48L,
                 webpQuality = 78
@@ -344,8 +347,8 @@ object ThumbnailCapabilityPolicy {
                 tileHeightPx = 90,
                 maxDecodeWorkers = minOf(3, safeCodecHeadroom),
                 maxRetrieverSlots = minOf(3, safeCodecHeadroom),
-                maxMemEntries = 48,
-                maxMemBytes = 2048L * 1024L, // 2.0 MB
+                maxMemEntries = 320, // 160x90 RGB_565 ~= 28.1 KB/tile -> 90 tiles ~= 2.53 MB
+                maxMemBytes = 9_728L * 1024L, // 9.5 MB
                 maxDiskBytes = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_HIGH, // 5.0 MB
                 jpegQuality = 80,
                 accurateDecodeBudgetMs = 320L,
@@ -357,7 +360,7 @@ object ThumbnailCapabilityPolicy {
                 slowScrubMaxPxPerSec = 1_450f,
                 idleRetrieverReleaseMs = 4_000L,
                 maxAnchorsPerClip = 90,
-                maxTotalAnchors = 128,
+                maxTotalAnchors = 320,
                 maxBatchRequests = 128,
                 galleryDecodeParallelism = 4,
                 galleryThumbSizePx = 280,
@@ -370,27 +373,29 @@ object ThumbnailCapabilityPolicy {
                 gpuTier = device.gpuTier,
                 notifyThrottleMs = 24L,
                 interTileYieldMs = 0L,
-                maxGpuTextureBytes = 2048L * 1024L,
+                maxGpuTextureBytes = 9_728L * 1024L,
                 backgroundBatchSize = 16,
                 playbackDecodeYieldMs = 36L,
                 webpQuality = 80
             )
         }
 
-        // Adapt RAM/GPU budgets to Dalvik heap class & weak-GPU texture upload limits
-        val heapSafeBytes = (device.memoryClassMb.toLong().coerceAtLeast(64L) * 1024L * 1024L) / 64L
+        // Adapt RAM/GPU budgets to Dalvik heap class (~3.1% of heap) & weak-GPU upload throttling
+        val heapSafeBytes = (device.memoryClassMb.toLong().coerceAtLeast(64L) * 1024L * 1024L) / 32L
         var adapted = base.copy(
-            maxMemBytes = minOf(base.maxMemBytes, heapSafeBytes).coerceAtLeast(384L * 1024L),
-            maxGpuTextureBytes = minOf(base.maxGpuTextureBytes, heapSafeBytes).coerceAtLeast(384L * 1024L)
+            maxMemBytes = minOf(base.maxMemBytes, heapSafeBytes).coerceAtLeast(1_536L * 1024L),
+            maxGpuTextureBytes = minOf(base.maxGpuTextureBytes, heapSafeBytes).coerceAtLeast(1_536L * 1024L)
         )
         if (device.gpuTier == GpuTier.LOW && tier != ThumbnailTier.ULTRA_LOW) {
-            // Weak GPU paired with mid/high RAM: batch UI invalidations and cap HWUI texture footprint
+            // Weak GPU paired with mid/high RAM: batch UI invalidations and throttle GPU upload rate
+            // while still retaining a full 90-tile RGB_565 clip in RAM (~1.6-2.0 MB) so scrolling
+            // never flashes blank placeholders.
             adapted = adapted.copy(
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 56L),
                 interTileYieldMs = maxOf(adapted.interTileYieldMs, 8L),
-                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 768L * 1024L),
-                maxMemBytes = minOf(adapted.maxMemBytes, 768L * 1024L),
-                maxMemEntries = minOf(adapted.maxMemEntries, 24),
+                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 2_048L * 1024L),
+                maxMemBytes = minOf(adapted.maxMemBytes, 2_048L * 1024L),
+                maxMemEntries = minOf(adapted.maxMemEntries, 112),
                 backgroundBatchSize = minOf(adapted.backgroundBatchSize, 6),
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false
@@ -413,9 +418,9 @@ object ThumbnailCapabilityPolicy {
                 governorLevel = Level.REDUCED,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = (adapted.maxMemEntries * 65 / 100).coerceAtLeast(14),
-                maxMemBytes = (adapted.maxMemBytes * 65L / 100L).coerceAtLeast(384L * 1024L),
-                maxGpuTextureBytes = (adapted.maxGpuTextureBytes * 65L / 100L).coerceAtLeast(384L * 1024L),
+                maxMemEntries = (adapted.maxMemEntries * 75 / 100).coerceAtLeast(90),
+                maxMemBytes = (adapted.maxMemBytes * 75L / 100L).coerceAtLeast(1_536L * 1024L),
+                maxGpuTextureBytes = (adapted.maxGpuTextureBytes * 75L / 100L).coerceAtLeast(1_536L * 1024L),
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 48L),
                 interTileYieldMs = maxOf(adapted.interTileYieldMs, 10L),
                 backgroundBatchSize = minOf(adapted.backgroundBatchSize, 4),
@@ -429,9 +434,9 @@ object ThumbnailCapabilityPolicy {
                 governorLevel = Level.MINIMAL,
                 maxDecodeWorkers = 1,
                 maxRetrieverSlots = 1,
-                maxMemEntries = minOf(adapted.maxMemEntries, 12),
-                maxMemBytes = minOf(adapted.maxMemBytes, 384L * 1024L),
-                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 384L * 1024L),
+                maxMemEntries = minOf(adapted.maxMemEntries, 32),
+                maxMemBytes = minOf(adapted.maxMemBytes, 768L * 1024L),
+                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 768L * 1024L),
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 80L),
                 interTileYieldMs = maxOf(adapted.interTileYieldMs, 18L),
                 backgroundBatchSize = 2,

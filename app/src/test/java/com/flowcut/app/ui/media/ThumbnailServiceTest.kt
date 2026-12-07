@@ -250,4 +250,72 @@ class ThumbnailServiceTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun testDiskCachedSegmentsAcrossFullClipRemainQueuedForRamHydrationOnScrollAndImport() {
+        val tempDir = java.nio.file.Files.createTempDirectory("thumb_test_full_clip_hydrate").toFile()
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default
+        )
+        try {
+            val service = ThumbnailService(diskDir = tempDir, scope = scope)
+            service.throttleMode = { ThumbnailService.ThrottleMode.DISK_ONLY }
+
+            val clipPath = "/nonexistent/clip_cached_15min.mp4"
+            // Simulate all 90 ten-second segments already persisted on disk (e.g., reopened draft)
+            for (segIdx in 0 until 90) {
+                service.markKnownOnDiskForTest(clipPath, segIdx.toLong() * 10_000_000L)
+            }
+
+            // Viewport is at 0s..20s, remaining 88 segments are off-screen background batches.
+            // None of the disk-cached segments may be skipped while still absent from RAM!
+            val visible = listOf(
+                ThumbnailService.TileRequest.exact(clipPath, 0L),
+                ThumbnailService.TileRequest.exact(clipPath, 10_000_000L)
+            )
+            val background = (2 until 90).map { segIdx ->
+                ThumbnailService.TileRequest.exact(clipPath, segIdx.toLong() * 10_000_000L)
+            }
+            service.updateViewportAndBackgroundBatches(
+                visibleRequests = visible,
+                playheadNearRequests = emptyList(),
+                backgroundBatchRequests = background,
+                activeClipPaths = setOf(clipPath),
+                onChanged = {}
+            )
+
+            assertEquals(
+                "All 90 disk-cached segments must stay queued for RAM hydration across the full clip",
+                90,
+                service.pendingTaskCountForTest()
+            )
+            assertEquals(ThumbnailService.PRIORITY_VISIBLE, service.pendingPriorityForTest(clipPath, 0L))
+            assertEquals(ThumbnailService.PRIORITY_BACKGROUND_BATCH, service.pendingPriorityForTest(clipPath, 890_000_000L))
+
+            // Scroll playhead far away to 700s..710s: previously visible 0s..10s tiles (even though
+            // known on disk) MUST be demoted to background hydration, NEVER dropped!
+            service.updateViewportAndBackgroundBatches(
+                visibleRequests = listOf(
+                    ThumbnailService.TileRequest.exact(clipPath, 700_000_000L),
+                    ThumbnailService.TileRequest.exact(clipPath, 710_000_000L)
+                ),
+                playheadNearRequests = emptyList(),
+                backgroundBatchRequests = emptyList(),
+                activeClipPaths = setOf(clipPath),
+                onChanged = {}
+            )
+            assertEquals(
+                "Scrolling away must not drop unhydrated disk-cached clip segments",
+                90,
+                service.pendingTaskCountForTest()
+            )
+            assertEquals(ThumbnailService.PRIORITY_BACKGROUND_BATCH, service.pendingPriorityForTest(clipPath, 0L))
+            assertEquals(ThumbnailService.PRIORITY_VISIBLE, service.pendingPriorityForTest(clipPath, 700_000_000L))
+            assertEquals(1f, ThumbnailService.computeRevealAlpha(0L, 5_000L), 0.001f)
+            service.clearMemory()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
 }
