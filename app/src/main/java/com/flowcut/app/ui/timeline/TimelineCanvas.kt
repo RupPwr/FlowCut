@@ -564,13 +564,12 @@ fun TimelineCanvas(
     val colorPipAmberGold = remember { Color(0xFFC8B84A) }
     val colorPipExpandedBg = remember { Color(0xFF1E232A) }
     val colorYellowHandle = remember { Color(0xFFEAB308) }
-    val pipHandleWidthPx = remember(density) { 10f * density }
+    val pipHandleWidthPx = remember(density) { TimelineHitTester.PIP_HANDLE_WIDTH_DP * density }
     val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val pipGripColor = remember { Color(0xFF141414) }
     val colorPinkAddBtn = remember { Color(0xFF297CE8) }
     val colorCoverCardBg = remember { Color(0xFF1E1E24) }
     val colorSoundBarBg = remember { Color(0xFF1F1F24) }
-    val pipVolumeBadgeLabels = remember { Array(201) { pct -> if (pct == 0) "🔇" else "🔊 $pct%" } }
     val pinScratchIndices = remember { IntArray(256) }
     val pinScratchAnchors = remember { FloatArray(256) }
     val reusablePainterCtx = remember(zoomState, textMeasurer, textLayoutCache) {
@@ -605,7 +604,6 @@ fun TimelineCanvas(
     val rowBChevronStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
     val coverLabelStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium) }
     val soundLabelStyle = remember { TextStyle(fontSize = 12.sp, color = Color(0xAAFFFFFF), fontWeight = FontWeight.Medium) }
-    val pipVolStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color.White, fontWeight = FontWeight.Bold) }
 
     val timeStringCache = remember { TimeStringCache(maxEntries = 200) }
     val clipTitleCache = remember { ClipTitleCache(maxClips = 100) }
@@ -1221,8 +1219,38 @@ fun TimelineCanvas(
 
                     val isUpperPinSelOnDown = TimelineHitTester.isUpperPinLayerSelected(focus)
                     val rowCTopDpOnDown = TimelineHitTester.rowCTopDp(isUpperPinSelOnDown)
+                    val rowCTopPxOnDown = rowCTopDpOnDown * density
+                    val mainTrackHeightPxOnDown = TimelineHitTester.MAIN_TRACK_HEIGHT_DP * density
+                    val isReservedRowCControl = !currentIsLoaderActive && (
+                        TimelineHitTester.hitTestAddClipButton(
+                            tapX = down.position.x,
+                            tapY = down.position.y,
+                            canvasWidthPx = size.width.toFloat(),
+                            density = density,
+                            rowCTopPx = rowCTopPxOnDown,
+                            mainTrackHeightPx = mainTrackHeightPxOnDown
+                        ) || TimelineHitTester.hitTestTrackMuteButton(
+                            tapX = down.position.x,
+                            tapY = down.position.y,
+                            playheadUs = playhead.timeUs,
+                            halfWidthPx = halfWidthPxOnDown,
+                            density = density,
+                            zoomState = zoomState,
+                            rowCTopPx = rowCTopPxOnDown,
+                            mainTrackHeightPx = mainTrackHeightPxOnDown
+                        ) || TimelineHitTester.hitTestCoverButton(
+                            tapX = down.position.x,
+                            tapY = down.position.y,
+                            playheadUs = playhead.timeUs,
+                            halfWidthPx = halfWidthPxOnDown,
+                            density = density,
+                            zoomState = zoomState,
+                            rowCTopPx = rowCTopPxOnDown,
+                            mainTrackHeightPx = mainTrackHeightPxOnDown
+                        )
+                    )
 
-                    val trimHandleHit = if (!currentIsLoaderActive && selectedClipIndex in 0 until snapshotOnDown.main.n) {
+                    val trimHandleHit = if (!currentIsLoaderActive && !isReservedRowCControl && selectedClipIndex in 0 until snapshotOnDown.main.n) {
                         TimelineHitTester.hitTestTrimHandle(
                             tapX = down.position.x,
                             tapY = down.position.y,
@@ -1242,7 +1270,7 @@ fun TimelineCanvas(
                     val isTrimCandidate = trimHandleHit != TimelineHitTester.TrimHandleType.NONE
                     val isLeftHandle = trimHandleHit == TimelineHitTester.TrimHandleType.LEFT
 
-                    val keyframeHitOnDown = if (!currentIsLoaderActive && !isTrimCandidate && selectedOverlayId != null) {
+                    val keyframeHitOnDown = if (!currentIsLoaderActive && !isReservedRowCControl && !isTrimCandidate && selectedOverlayId != null) {
                         TimelineHitTester.hitTestOverlayKeyframe(
                             tapX = down.position.x,
                             tapY = down.position.y,
@@ -1256,7 +1284,7 @@ fun TimelineCanvas(
                         )
                     } else null
 
-                    val overlayTrimHitRaw = if (!currentIsLoaderActive && !isTrimCandidate && selectedOverlayId != null) {
+                    val overlayTrimHitRaw = if (!currentIsLoaderActive && !isReservedRowCControl && !isTrimCandidate && selectedOverlayId != null) {
                         TimelineHitTester.hitTestOverlayTrimHandle(
                             tapX = down.position.x,
                             tapY = down.position.y,
@@ -3642,37 +3670,13 @@ fun TimelineCanvas(
                     drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionInnerStroke)
                 }
 
-                // Volume badge: VIDEO PIP only (hidden for IMAGE PIP), reflecting live volume/mute state (M4, Rule R10)
-                val showVolBadge = selPipItem.type == LayerType.VIDEO && (eX - sX > 56f * density)
-                if (showVolBadge) {
-                    val volPct = (selPipItem.volume * 100f).let { kotlin.math.round(it).toInt() }.coerceIn(0, 200)
-                    val volLabel = pipVolumeBadgeLabels[volPct]
-                    val volW = if (volPct == 0) 26f * density else 54f * density
-                    val volH = 15f * density
-                    val volLeft = sX + (6f * density)
-                    val volTop = laneTop + (lowerRowHeightPx - volH) / 2f
-                    drawRoundRect(
-                        color = Color(0x99000000),
-                        topLeft = Offset(volLeft, volTop),
-                        size = Size(volW, volH),
-                        cornerRadius = CornerRadius(3f * density, 3f * density)
-                    )
-                    drawTextSafe(
-                        textMeasurer = textMeasurer,
-                        text = volLabel,
-                        x = volLeft + (3f * density),
-                        y = volTop + (1.5f * density),
-                        style = pipVolStyle
-                    )
-                }
-
                 // Duration badge on right
                 val durBadgeStr = durationBadgeCache.get((selPipEndUs - selPipStartUs).coerceAtLeast(0L))
                 val badgeW = 42f * density
                 val badgeH = 15f * density
                 val badgeLeft = eX - badgeW - (6f * density)
                 val badgeTop = laneTop + (lowerRowHeightPx - badgeH) / 2f
-                val minBadgeLeft = sX + (if (showVolBadge) 66f else 6f) * density
+                val minBadgeLeft = sX + (6f * density)
                 if (badgeLeft > minBadgeLeft) {
                     drawRoundRect(
                         color = Color(0x99000000),

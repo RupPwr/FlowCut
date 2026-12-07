@@ -250,6 +250,12 @@ object TimelineHitTester {
     const val TRIM_HANDLE_WIDTH_DP = 15f
     const val TRIM_HANDLE_HEIGHT_DP = 42f
     const val TRIM_HANDLE_TOUCH_TARGET_DP = 28f
+    const val PIP_HANDLE_WIDTH_DP = 10f
+    const val PIP_HANDLE_OUTER_SLOP_DP = 18f
+    const val PIP_HANDLE_INNER_SLOP_DP = 12f
+    const val PIP_HANDLE_VERT_TOP_SLOP_LANE0_DP = 5.5f
+    const val PIP_HANDLE_VERT_TOP_SLOP_DP = 8f
+    const val PIP_HANDLE_VERT_BOTTOM_SLOP_DP = 8f
     const val LANE_HEIGHT_DP = 40f
     const val LANES_PADDING_TOP_DP = 8f
 
@@ -354,6 +360,7 @@ object TimelineHitTester {
         val rowBBottomDp = ROW_B_BOTTOM_DP
         val rowDTopDp = rowDTopDp(isUpperPinSel)
 
+        var pipLaneIndex = 0
         if (isUpperPin) {
             if (!isUpperPinSel) return OverlayTrimEdge.NONE
             // Row B bounds: 60..84.dp when open
@@ -367,24 +374,37 @@ object TimelineHitTester {
             if (isPipTrack && !isPipExpanded) return OverlayTrimEdge.NONE
             if (isAudioTrack && !isAudioExpanded) return OverlayTrimEdge.NONE
             // Lower 4-Row Area (Row D PIP or Audio): 106..218.dp
-            val lane = item.laneIndex.coerceIn(0, 3)
-            val laneTopDp = rowDTopDp + (lane * LOWER_ROW_STEP_DP)
+            pipLaneIndex = item.laneIndex.coerceIn(0, 3)
+            val laneTopDp = rowDTopDp + (pipLaneIndex * LOWER_ROW_STEP_DP)
             itemTopPx = laneTopDp * density
             itemBottomPx = itemTopPx + (LOWER_ROW_HEIGHT_DP * density)
         }
 
-        val vertMarginPx = 4f * density
-        if (tapY < itemTopPx - vertMarginPx || tapY > itemBottomPx + vertMarginPx) {
+        val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
+        val vertTopMarginPx = if (isPip) {
+            (if (pipLaneIndex == 0) PIP_HANDLE_VERT_TOP_SLOP_LANE0_DP else PIP_HANDLE_VERT_TOP_SLOP_DP) * density
+        } else {
+            4f * density
+        }
+        val vertBottomMarginPx = if (isPip) {
+            PIP_HANDLE_VERT_BOTTOM_SLOP_DP * density
+        } else {
+            4f * density
+        }
+        if (tapY < itemTopPx - vertTopMarginPx || tapY > itemBottomPx + vertBottomMarginPx) {
             return OverlayTrimEdge.NONE
         }
 
         val leftX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
         val rightX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
-        val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
-        val effectiveHandleWidthPx = (if (isPip) 10f else handleWidthDp) * density
+        val effectiveHandleWidthPx = (if (isPip) PIP_HANDLE_WIDTH_DP else handleWidthDp) * density
 
-        val outerSlopPx = 10f * density
-        val innerSlopPx = minOf(4f * density, (rightX - leftX) / 3f).coerceAtLeast(0f)
+        val outerSlopPx = if (isPip) PIP_HANDLE_OUTER_SLOP_DP * density else 10f * density
+        val innerSlopPx = if (isPip) {
+            minOf(PIP_HANDLE_INNER_SLOP_DP * density, (rightX - leftX) * 0.35f).coerceAtLeast(0f)
+        } else {
+            minOf(4f * density, (rightX - leftX) / 3f).coerceAtLeast(0f)
+        }
         val leftHitMin = leftX - effectiveHandleWidthPx - outerSlopPx
         val leftHitMax = leftX + innerSlopPx
         val rightHitMin = rightX - innerSlopPx
@@ -504,7 +524,7 @@ object TimelineHitTester {
         val rightX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
         val kfX = zoomState.timeUsToX(item.startUs + keyframeHit.offsetUs, playheadUs, halfWidthPx, density)
         val isPip = item.type == LayerType.IMAGE || item.type == LayerType.VIDEO
-        val effectiveHandleWidthPx = (if (isPip) 10f else handleWidthDp) * density
+        val effectiveHandleWidthPx = (if (isPip) PIP_HANDLE_WIDTH_DP else handleWidthDp) * density
         val handleCenterX = when (overlayTrimEdge) {
             OverlayTrimEdge.LEFT -> leftX - (effectiveHandleWidthPx / 2f)
             OverlayTrimEdge.RIGHT -> rightX + (effectiveHandleWidthPx / 2f)

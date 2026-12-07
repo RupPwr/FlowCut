@@ -4,6 +4,8 @@ import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.Project
 import com.flowcut.app.core.model.Transition
 import com.flowcut.app.core.timeline.TimelineSnapshot
+import com.flowcut.app.engine.LayerType
+import com.flowcut.app.engine.OverlayItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -162,5 +164,120 @@ class TimelineHitTesterJunctionCollisionTest {
             selection = TimelineSelection.None
         )
         assertEquals(TimelineSelection.TransitionClicked(0), resultWhenNoneSelected)
+    }
+
+    @Test
+    fun pipTrimHandleUsesExpandedInvisibleTouchTargetWithoutCollidingRowCOrCenter() {
+        val pipId = "pip_1"
+        val pipItem = OverlayItem(
+            id = pipId,
+            type = LayerType.VIDEO,
+            startUs = 2_000_000L,
+            endUs = 6_000_000L,
+            laneIndex = 0,
+            zIndex = 1
+        )
+        val zoom = TimelineZoomState(initialDpPerSecond = 20.0) // 4s = 80px wide at density 1f
+        val playheadUs = 4_000_000L
+        val halfWidthPx = 400f
+        val density = 1f
+        val focus = TimelineFocusState.S2_PIP_ITEM(pipId)
+
+        val leftX = zoom.timeUsToX(pipItem.startUs, playheadUs, halfWidthPx, density)
+        val rightX = zoom.timeUsToX(pipItem.endUs, playheadUs, halfWidthPx, density)
+        val lane0Top = TimelineHitTester.rowDTopDp(false)
+        val lane0CenterY = lane0Top + TimelineHitTester.LOWER_ROW_HEIGHT_DP / 2f
+
+        // Outer extended touch area: 10dp handle + 16dp extra slop -> hits cleanly!
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.LEFT,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = leftX - 24f,
+                tapY = lane0CenterY,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.RIGHT,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = rightX + 24f,
+                tapY = lane0CenterY,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
+
+        // Slight inner edge offset (10dp inside) also hits handle cleanly
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.LEFT,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = leftX + 10f,
+                tapY = lane0CenterY,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
+
+        // Middle of bar stays free for tap / long-press drag
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.NONE,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = (leftX + rightX) / 2f,
+                tapY = lane0CenterY,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
+
+        // Slightly below lane 0 still catches handle; inside Row C Main Track above does NOT collide!
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.LEFT,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = leftX - 12f,
+                tapY = lane0Top + TimelineHitTester.LOWER_ROW_HEIGHT_DP + 6f,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
+        assertEquals(
+            TimelineHitTester.OverlayTrimEdge.NONE,
+            TimelineHitTester.hitTestOverlayTrimHandle(
+                tapX = leftX - 12f,
+                tapY = TimelineHitTester.ROW_C_BOTTOM_STATE_A_DP - 1f,
+                selectedOverlayId = pipId,
+                overlayItems = listOf(pipItem),
+                playheadUs = playheadUs,
+                halfWidthPx = halfWidthPx,
+                density = density,
+                zoomState = zoom,
+                focusMode = focus
+            )
+        )
     }
 }
