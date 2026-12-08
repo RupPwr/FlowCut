@@ -271,6 +271,36 @@ fun EditorScreen(
     val hapticFeedback = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
+    remember(context) {
+        com.flowcut.app.engine.nativeengine.NativeEngineConfig.initialize(context)
+        true
+    }
+    val useNativePreviewEngine by com.flowcut.app.engine.nativeengine.NativeEngineConfig
+        .nativeEngineEnabledFlow
+        .collectAsState()
+    val useNativePreviewEngineState = rememberUpdatedState(useNativePreviewEngine)
+    var nativeFirstFrameLatched by remember(useNativePreviewEngine) { mutableStateOf(false) }
+    val nativePreviewController = remember(useNativePreviewEngine, context) {
+        if (useNativePreviewEngine) {
+            com.flowcut.app.engine.nativeengine.NativePreviewController(
+                context = context,
+                onFirstFrameLatched = { nativeFirstFrameLatched = true }
+            )
+        } else {
+            null
+        }
+    }
+    val nativePreviewControllerState = rememberUpdatedState(nativePreviewController)
+    DisposableEffect(nativePreviewController) {
+        onDispose { nativePreviewController?.release() }
+    }
+    LaunchedEffect(useNativePreviewEngine) {
+        android.util.Log.d(
+            "FlowCutNativeDiag",
+            "Engine mode active: ${if (useNativePreviewEngine) "NATIVE (legacy AudioEngine & decoders suspended)" else "LEGACY"}"
+        )
+    }
+
     val hasClips = timeline.n > 0
     val selectedTransitionName = selectedJunctionIndex?.let { j ->
         val t = timeline.project.transitions.getOrNull(j)?.type
@@ -316,6 +346,9 @@ fun EditorScreen(
             }
             seekEventListener = object : PlaybackController.SeekEventListener {
                 override fun onSeekEvent(source: String, targetUs: Long, playheadUs: Long, coalesced: Boolean) {
+                    if (useNativePreviewEngineState.value) {
+                        nativePreviewControllerState.value?.seekToMs(usToMs(targetUs))
+                    }
                     com.flowcut.app.engine.perf.PreviewEventLog.log(
                         eventType = com.flowcut.app.engine.perf.PreviewEventType.SEEK_ENTER,
                         arg0 = targetUs,
@@ -360,8 +393,10 @@ fun EditorScreen(
             featureRegistry = featureRegistry
         ).apply {
             onRenderRequested = {
-                stateDirtyCounter.incrementAndGet()
-                this.glSurfaceView?.requestRender()
+                if (!useNativePreviewEngineState.value) {
+                    stateDirtyCounter.incrementAndGet()
+                    this.glSurfaceView?.requestRender()
+                }
             }
         }
     }
@@ -380,6 +415,22 @@ fun EditorScreen(
             controller = playbackController,
             frameTick = frameTick,
             onRequestRender = {
+                if (useNativePreviewEngineState.value) {
+                    val tUs = playbackController.playhead.timeUs
+                    val tMs = usToMs(tUs)
+                    val mode = playbackController.playhead.mode
+                    if (!isPlayingState.value) {
+                        displayedMs.longValue = tMs
+                        if (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING) {
+                            nativePreviewControllerState.value?.seekToMs(tMs)
+                        } else if (lastReportedMode == PlayMode.SCRUBBING || lastReportedMode == PlayMode.FLINGING) {
+                            nativePreviewControllerState.value?.seekToMs(tMs)
+                            onPlayheadUpdateState.value.invoke(tMs)
+                        }
+                        lastReportedMode = mode
+                    }
+                    return@FrameDriver
+                }
                 val tUs = playbackController.playhead.timeUs
                 val tMs = usToMs(tUs)
                 val curSec = tMs / 1000L
@@ -511,7 +562,7 @@ fun EditorScreen(
             }
         )
     }
-    frameDriver.keepAlive = { previewRenderer.owesFrame }
+    frameDriver.keepAlive = { !useNativePreviewEngineState.value && previewRenderer.owesFrame }
 
     val postScrubPrepState = remember {
         object {
@@ -688,7 +739,30 @@ fun EditorScreen(
     }
 
     val handlePlayPauseRequest: () -> Unit = {
-        if (!USE_NEW_CORE) {
+        if (useNativePreviewEngineState.value) {
+            cancelPostScrubPrep()
+            val controller = nativePreviewControllerState.value
+            if (isPlayingState.value) {
+                controller?.setPlaying(false)
+                val pausedMs = controller?.currentMasterClockMs() ?: displayedMs.longValue
+                displayedMs.longValue = pausedMs
+                playbackController.syncExternalClockUs(msToUs(pausedMs))
+                onPlayheadUpdateState.value.invoke(pausedMs)
+                onPlaybackStateChange(false)
+            } else {
+                val totalMs = snapshotHolder.current.totalMs
+                var startMs = usToMs(playbackController.playhead.timeUs)
+                if (totalMs > 0L && startMs >= totalMs) {
+                    startMs = 0L
+                    playbackController.syncExternalClockUs(0L)
+                    displayedMs.longValue = 0L
+                    onPlayheadUpdateState.value.invoke(0L)
+                }
+                controller?.seekToMs(startMs)
+                controller?.setPlaying(true)
+                onPlaybackStateChange(true)
+            }
+        } else if (!USE_NEW_CORE) {
             onPlayPauseClick()
         } else if (playbackController.playhead.mode == PlayMode.PLAYING) {
             cancelPostScrubPrep()
@@ -878,7 +952,9 @@ fun EditorScreen(
         coroutineScope = coroutineScope,
         onPlaybackStateChangeState = onPlaybackStateChangeState,
         onPlayheadUpdateState = onPlayheadUpdateState,
-        onCancelPlayPrep = cancelPostScrubPrep
+        onCancelPlayPrep = cancelPostScrubPrep,
+        useNativePreviewEngine = useNativePreviewEngine,
+        nativePreviewController = nativePreviewController
     )
 
     var isStickerReplaceMode by remember { mutableStateOf(false) }
@@ -1164,8 +1240,8 @@ fun EditorScreen(
 
     // Silently prewarm audio decoders at current playhead when project clips load while paused,
     // so tapping Play starts instantaneously with zero unnecessary loading or buffering delay.
-    LaunchedEffect(clips.size, clips.firstOrNull()?.id) {
-        if (clips.isNotEmpty() && playbackController.playhead.mode == PlayMode.PAUSED) {
+    LaunchedEffect(useNativePreviewEngine, clips.size, clips.firstOrNull()?.id) {
+        if (!useNativePreviewEngine && clips.isNotEmpty() && playbackController.playhead.mode == PlayMode.PAUSED) {
             audioContributor.prewarmForScrubEnd(playbackController.playhead.timeUs.coerceAtLeast(0L))
         }
     }
@@ -1353,11 +1429,13 @@ fun EditorScreen(
                 }
 
                 LaunchedEffect(
+                    useNativePreviewEngine,
                     targetCanvasAspect,
                     currentAspectRatioMode,
                     timeline.project.clips.firstOrNull()?.id,
                     hasVideoPipsInTimeline
                 ) {
+                    if (useNativePreviewEngine) return@LaunchedEffect
                     val firstClip = timeline.project.clips.firstOrNull()
                     previewRenderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
                     if (firstClip != null) {
@@ -1389,13 +1467,14 @@ fun EditorScreen(
                 // Prevents Android 15/16 Adaptive Refresh Rate (ARR) from hunting between
                 // 60Hz/90Hz/120Hz mid-playback on high-refresh devices (e.g. OPPO K14x 5G),
                 // while leaving Android 11-14 60Hz/90Hz devices (e.g. Xiaomi Note 11T 5G) untouched.
-                LaunchedEffect(isPlaying) {
+                LaunchedEffect(isPlaying, useNativePreviewEngine) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        val activeSurface = (if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
-                            previewRenderer.glSurfaceView
-                        } else {
-                            glSurfaceView
-                        }) as? android.view.SurfaceView
+                        val activeSurface = (nativePreviewController?.glSurfaceView
+                            ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
+                                previewRenderer.glSurfaceView
+                            } else {
+                                glSurfaceView
+                            }) as? android.view.SurfaceView
                         val surface = activeSurface?.holder?.surface
                         if (surface != null && surface.isValid) {
                             val profile = com.flowcut.app.engine.OverlayTextureCache.defaultDeviceProfile
@@ -1474,22 +1553,6 @@ fun EditorScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 2. Preview box: weight 1f, minimum 200 dp (claims maximum usable vertical area)
-                val useNativePreviewEngine by com.flowcut.app.engine.nativeengine.NativeEngineConfig
-                    .nativeEngineEnabledFlow
-                    .collectAsState()
-                LaunchedEffect(context) {
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.initialize(context)
-                }
-                val nativePreviewController = remember(useNativePreviewEngine, context) {
-                    if (useNativePreviewEngine) {
-                        com.flowcut.app.engine.nativeengine.NativePreviewController(context)
-                    } else {
-                        null
-                    }
-                }
-                DisposableEffect(nativePreviewController) {
-                    onDispose { nativePreviewController?.release() }
-                }
                 LaunchedEffect(nativePreviewController, timeline.project.clips, currentLayerItems, targetCanvasAspect) {
                     nativePreviewController?.syncTimeline(
                         clips = timeline.project.clips,
@@ -1497,11 +1560,29 @@ fun EditorScreen(
                         aspectRatio = targetCanvasAspect
                     )
                 }
-                LaunchedEffect(nativePreviewController, isPlaying) {
-                    nativePreviewController?.setPlaying(isPlaying)
+                LaunchedEffect(useNativePreviewEngine, nativePreviewController, isPlaying, timeline.total) {
+                    val controller = nativePreviewController ?: return@LaunchedEffect
+                    controller.setPlaying(isPlaying)
+                    if (useNativePreviewEngine && isPlaying) {
+                        val totalMs = timeline.total.coerceAtLeast(0L)
+                        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                            val clockMs = controller.currentMasterClockMs().coerceAtLeast(0L)
+                            val clampedMs = if (totalMs > 0L) clockMs.coerceAtMost(totalMs) else clockMs
+                            displayedMs.longValue = clampedMs
+                            playbackController.syncExternalClockUs(msToUs(clampedMs))
+                            frameTick.longValue = frameTick.longValue + 1L
+                            if (totalMs > 0L && clockMs >= totalMs) {
+                                controller.setPlaying(false)
+                                onPlayheadUpdateState.value.invoke(totalMs)
+                                onPlaybackStateChangeState.value.invoke(false)
+                                break
+                            }
+                            delay(16L)
+                        }
+                    }
                 }
-                LaunchedEffect(nativePreviewController, currentMs, isPlaying) {
-                    if (!isPlaying) {
+                LaunchedEffect(useNativePreviewEngine, nativePreviewController, currentMs, isPlaying) {
+                    if (useNativePreviewEngine && !isPlaying) {
                         nativePreviewController?.seekToMs(currentMs)
                     }
                 }
@@ -1517,6 +1598,7 @@ fun EditorScreen(
                     selectedTransitionName = selectedTransitionName,
                     onAddClipsClick = onAddClipsClick,
                     glSurfaceView = activePreviewSurfaceView,
+                    isFirstFrameLatchedOverride = if (useNativePreviewEngine) nativeFirstFrameLatched else null,
                     targetCanvasAspect = targetCanvasAspect,
                     currentRatioLabel = currentRatioLabel,
                     openAspectRatioSheet = openAspectRatioSheet,
@@ -2840,13 +2922,39 @@ private fun EditorEngineSideEffects(
     coroutineScope: kotlinx.coroutines.CoroutineScope,
     onPlaybackStateChangeState: androidx.compose.runtime.State<(Boolean) -> Unit>,
     onPlayheadUpdateState: androidx.compose.runtime.State<(Long) -> Unit>,
-    onCancelPlayPrep: () -> Unit = {}
+    onCancelPlayPrep: () -> Unit = {},
+    useNativePreviewEngine: Boolean = false,
+    nativePreviewController: com.flowcut.app.engine.nativeengine.NativePreviewController? = null
 ) {
-    LaunchedEffect(coreProject) {
+    var hadSuspendedLegacyForNative by remember { mutableStateOf(false) }
+
+    LaunchedEffect(useNativePreviewEngine) {
+        if (useNativePreviewEngine) {
+            hadSuspendedLegacyForNative = true
+            onCancelPlayPrep()
+            playbackController.pause()
+            audioEngine.clock.stop()
+            audioContributor.onPlaybackStopped()
+            frameDriver.stop()
+            previewRenderer.suspendForLifecycle()
+            try { previewRenderer.glSurfaceView?.onPause() } catch (_: Throwable) {}
+        } else if (hadSuspendedLegacyForNative) {
+            hadSuspendedLegacyForNative = false
+            try { previewRenderer.glSurfaceView?.onResume() } catch (_: Throwable) {}
+            previewRenderer.startPrefetch(coroutineScope)
+            previewRenderer.resumeFromLifecycle()
+            previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
+            frameDriver.wake()
+        }
+    }
+
+    LaunchedEffect(coreProject, useNativePreviewEngine) {
         com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.SEEK_ENTER, reason = "coreProject_edit")
         snapshotHolder.current = TimelineSnapshot(System.nanoTime(), coreProject)
-        previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
-        frameDriver.wake()
+        if (!useNativePreviewEngine) {
+            previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
+            frameDriver.wake()
+        }
     }
 
     EditorLifecycleEffect(
@@ -2861,7 +2969,9 @@ private fun EditorEngineSideEffects(
         coroutineScope = coroutineScope,
         onPlaybackStateChangeState = onPlaybackStateChangeState,
         onPlayheadUpdateState = onPlayheadUpdateState,
-        onCancelPlayPrep = onCancelPlayPrep
+        onCancelPlayPrep = onCancelPlayPrep,
+        useNativePreviewEngine = useNativePreviewEngine,
+        nativePreviewController = nativePreviewController
     )
 
     DisposableEffect(frameDriver, previewRenderer, audioEngine, audioContributor, playbackController) {
@@ -2879,7 +2989,9 @@ private fun EditorEngineSideEffects(
                 mainHandler.post(pauseAction)
             }
         }
-        previewRenderer.startPrefetch(coroutineScope)
+        if (!useNativePreviewEngine) {
+            previewRenderer.startPrefetch(coroutineScope)
+        }
         onDispose {
             onCancelPlayPrep()
             com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
@@ -2891,7 +3003,8 @@ private fun EditorEngineSideEffects(
         }
     }
 
-    LaunchedEffect(previewRenderer) {
+    LaunchedEffect(previewRenderer, useNativePreviewEngine) {
+        if (useNativePreviewEngine) return@LaunchedEffect
         if (snapshotHolder.current.project.clips.isNotEmpty() && !previewRenderer.isFirstFrameLatched) {
             com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(true)
             try {
@@ -2914,7 +3027,8 @@ private fun EditorEngineSideEffects(
         }
     }
 
-    LaunchedEffect(isPlaying) {
+    LaunchedEffect(isPlaying, useNativePreviewEngine) {
+        if (useNativePreviewEngine) return@LaunchedEffect
         if (isPlaying) {
             if (playbackController.playhead.mode != PlayMode.PLAYING) {
                 playbackController.play()
@@ -3475,7 +3589,8 @@ private fun EditorPreviewSection(
     onDeleteOverlayFromPreview: () -> Unit,
     onEditTextOverlayFromPreview: (String) -> Unit,
     onDuplicateOverlayFromPreview: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isFirstFrameLatchedOverride: Boolean? = null
 ) {
     Box(
         modifier = modifier.background(Color(0xFF0E0F13))
@@ -3493,7 +3608,7 @@ private fun EditorPreviewSection(
 
         // Instant thumbnail placeholder ONLY on initial cold launch before first GL frame ever latches
         FirstClipThumbnailOverlay(
-            isFirstFrameLatched = previewRenderer.hasEverLatchedPreviewFrame || previewRenderer.isFirstFrameLatched,
+            isFirstFrameLatched = isFirstFrameLatchedOverride ?: (previewRenderer.hasEverLatchedPreviewFrame || previewRenderer.isFirstFrameLatched),
             clips = clips,
             targetCanvasAspect = targetCanvasAspect
         )

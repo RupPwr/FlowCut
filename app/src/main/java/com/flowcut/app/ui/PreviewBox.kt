@@ -88,22 +88,24 @@ fun PreviewBox(
                     contentAlignment = Alignment.Center
                 ) {
                     if (glSurfaceView != null) {
-                        AndroidView(
-                            factory = {
-                                com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "factory")
-                                glSurfaceView
-                            },
-                            update = { view ->
-                                com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "update")
-                                if (view.width == 0 || view.height == 0) {
-                                    view.requestLayout()
-                                }
-                            },
-                            onRelease = {
-                                com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "release")
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        androidx.compose.runtime.key(glSurfaceView) {
+                            AndroidView(
+                                factory = {
+                                    com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "factory")
+                                    glSurfaceView
+                                },
+                                update = { view ->
+                                    com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "update")
+                                    if (view.width == 0 || view.height == 0) {
+                                        view.requestLayout()
+                                    }
+                                },
+                                onRelease = {
+                                    com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.ANDROID_VIEW_LIFECYCLE, reason = "release")
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }

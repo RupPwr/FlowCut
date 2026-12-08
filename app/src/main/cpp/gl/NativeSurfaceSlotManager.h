@@ -4,6 +4,7 @@
 #include <android/surface_texture.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -17,9 +18,9 @@ namespace flowcut {
  * Owns 5 GL_TEXTURE_EXTERNAL_OES texture slots and their bound NDK ASurfaceTexture* handles
  * (slot 0 = Main, slots 1..4 = visible PiP overlays).
  *
- * On each GL render tick, updates NativeDecoderPool's visible window from NativeMasterClock,
- * latches the latest decoded frame via ASurfaceTexture_updateTexImage() + getTransformMatrix(),
- * and invokes NativeGlCompositor::onDrawFrame().
+ * Tracks per-slot frame availability via markSlotFrameAvailable() + ASurfaceTexture timestamps,
+ * updates NativeDecoderPool's visible window from NativeMasterClock, latches OES frames on the
+ * GL thread, invokes NativeGlCompositor::onDrawFrame(), and emits a 2s throttled heartbeat log.
  */
 class NativeSurfaceSlotManager {
 public:
@@ -42,6 +43,14 @@ public:
 
     void detachSurfaceTexture(int32_t slotIndex);
 
+    /** Lock-free notification from Java SurfaceTexture.OnFrameAvailableListener. */
+    void markSlotFrameAvailable(int32_t slotIndex) noexcept;
+
+    /** True once slot 0 (Main) has latched at least one decoded video frame. */
+    bool hasFirstMainFrame() const noexcept {
+        return firstMainFrameLatched_.load(std::memory_order_acquire);
+    }
+
     /** Runs on the GL render thread: syncs window, updates OES textures, and executes single-pass draw. */
     void renderFrame(
         const NativeMasterClock& masterClock,
@@ -60,6 +69,12 @@ private:
     std::array<GLuint, kMaxSlots> oesTexIds_{{0, 0, 0, 0, 0}};
     std::array<ASurfaceTexture*, kMaxSlots> surfaceTextures_{{nullptr, nullptr, nullptr, nullptr, nullptr}};
     std::array<std::array<float, 16>, kMaxSlots> stMatrices_{};
+    std::array<bool, kMaxSlots> slotHasFrame_{{false, false, false, false, false}};
+    std::array<std::atomic<bool>, kMaxSlots> slotDirty_{};
+
+    std::atomic<int64_t> framesDrawn_{0};
+    std::atomic<bool> firstMainFrameLatched_{false};
+    int64_t lastHeartbeatMonoMs_ = 0;
 };
 
 } // namespace flowcut

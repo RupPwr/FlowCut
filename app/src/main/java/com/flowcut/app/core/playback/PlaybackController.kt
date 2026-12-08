@@ -86,6 +86,16 @@ class PlaybackController(
         }
     }
 
+    /**
+     * Syncs playhead position from an external authoritative clock (e.g. C++ NativeMasterClock)
+     * without starting the legacy Kotlin clock or emitting a user seek event.
+     */
+    fun syncExternalClockUs(us: Long) {
+        val currentTotal = totalUs
+        state.timeUs = if (currentTotal > 0L) us.coerceIn(0L, currentTotal) else us.coerceAtLeast(0L)
+        state.generation++
+    }
+
     fun beginScrub() {
         if (state.mode == PlayMode.PLAYING) {
             clock.stop()

@@ -31,7 +31,7 @@ extern "C" {
 namespace flowcut {
 namespace {
 
-constexpr const char* kLogTag = "FlowCutVideoDec";
+constexpr const char* kLogTag = "FlowCutNativeDiag";
 constexpr int64_t kDequeueTimeoutUs = 8000;
 constexpr int kMaxDrainPerTick = 8;
 
@@ -39,7 +39,12 @@ int64_t resolveFileLength(int fd, int64_t requested) {
     if (requested > 0) return requested;
     struct stat st {};
     if (::fstat(fd, &st) == 0 && st.st_size > 0) return static_cast<int64_t>(st.st_size);
-    return std::numeric_limits<int64_t>::max();
+    const off_t endPos = ::lseek(fd, 0, SEEK_END);
+    if (endPos > 0) {
+        ::lseek(fd, 0, SEEK_SET);
+        return static_cast<int64_t>(endPos);
+    }
+    return 0x7fffffffLL;
 }
 
 int64_t monotonicNowMs() noexcept {
@@ -348,8 +353,16 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
         return false;
     }
 
-    const media_status_t cfgStatus = AMediaCodec_configure(dec, videoFmt, window_, nullptr, 0);
+    media_status_t cfgStatus = AMediaCodec_configure(dec, videoFmt, window_, nullptr, 0);
     AMediaFormat_delete(videoFmt);
+    if (cfgStatus != AMEDIA_OK && !spec_.disableOperatingRateKey) {
+        // Retry once with clean format (no operating-rate key) for OEM codecs rejecting float key.
+        AMediaFormat* cleanFmt = AMediaExtractor_getTrackFormat(ext, static_cast<size_t>(videoTrack));
+        if (cleanFmt != nullptr) {
+            cfgStatus = AMediaCodec_configure(dec, cleanFmt, window_, nullptr, 0);
+            AMediaFormat_delete(cleanFmt);
+        }
+    }
     if (cfgStatus != AMEDIA_OK) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
                             "HW AMediaCodec_configure failed (layer=%d mime=%s status=%d); switching to SW",
@@ -373,6 +386,10 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
     codec_ = dec;
     inputEos_ = false;
     outputEos_ = false;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "Layer open: layerId=%d isMain=%d fdValid=%d length=%lld decoderMode=HW_MEDIACODEC mime=%s",
+                        spec_.layerId, spec_.isMain ? 1 : 0, dupFd_ >= 0 ? 1 : 0,
+                        static_cast<long long>(resolvedLength_), mime.c_str());
     lastProgressMonoMs_ = monotonicNowMs();
     isStalled_.store(false, std::memory_order_release);
     activeMode_.store(static_cast<int32_t>(NativeDecodeMode::HW_MEDIACODEC), std::memory_order_release);
@@ -649,7 +666,13 @@ bool NativeVideoTrackDecoder::stepMediaCodec(int64_t targetSourceUs, bool playin
                 });
             }
             AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), true);
-            renderedFrames_.fetch_add(1, std::memory_order_relaxed);
+            const int64_t count = renderedFrames_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1) {
+                __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                    "First frame rendered: layerId=%d isMain=%d firstFrameRendered=1 ptsUs=%lld mode=%d",
+                                    spec_.layerId, spec_.isMain ? 1 : 0, static_cast<long long>(ptsUs),
+                                    static_cast<int>(activeMode()));
+            }
             lastPtsUs_.store(ptsUs, std::memory_order_relaxed);
             lastRenderedSourceUs_ = ptsUs;
             lastRenderedMonoMs_ = monotonicNowMs();
@@ -661,7 +684,13 @@ bool NativeVideoTrackDecoder::stepMediaCodec(int64_t targetSourceUs, bool playin
                 continue;
             }
             AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), true);
-            renderedFrames_.fetch_add(1, std::memory_order_relaxed);
+            const int64_t count = renderedFrames_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count == 1) {
+                __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                    "First frame rendered (paused): layerId=%d isMain=%d firstFrameRendered=1 ptsUs=%lld mode=%d",
+                                    spec_.layerId, spec_.isMain ? 1 : 0, static_cast<long long>(ptsUs),
+                                    static_cast<int>(activeMode()));
+            }
             lastPtsUs_.store(ptsUs, std::memory_order_relaxed);
             lastRenderedSourceUs_ = ptsUs;
             lastRenderedMonoMs_ = monotonicNowMs();

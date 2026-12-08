@@ -507,4 +507,27 @@ Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeReleaseGl
     engine->releaseGl();
 }
 
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeMarkSlotFrameAvailable(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jint slotIndex
+) {
+    if (handle == 0L) return;
+    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    engine->markSlotFrameAvailable(static_cast<int32_t>(slotIndex));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeHasFirstMainFrame(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    if (handle == 0L) return JNI_FALSE;
+    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    return engine->hasFirstMainFrame() ? JNI_TRUE : JNI_FALSE;
+}
+
 } // extern "C"

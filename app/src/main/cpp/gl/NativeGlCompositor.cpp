@@ -10,7 +10,7 @@
 namespace flowcut {
 namespace {
 
-constexpr const char* kLogTag = "FlowCutGlComp";
+constexpr const char* kDiagTag = "FlowCutNativeDiag";
 
 constexpr const char* kVertexShaderEssl3 = R"(#version 300 es
 layout(location = 0) in vec2 aPos;
@@ -45,14 +45,12 @@ bool computeLayerUv(int idx, out vec2 stUv) {
     if (meta.w < 0.5 || meta.z <= 0.001) return false;
     vec4 rect = uLayerRect[idx];
     vec2 d = vUv - rect.xy;
-    // Rotate by -theta using precomputed (cos, sin)
     vec2 r = vec2(d.x * meta.x + d.y * meta.y, -d.x * meta.y + d.y * meta.x);
     vec2 local = r / max(rect.zw, vec2(0.0001)) + vec2(0.5);
     vec4 crop = uLayerCrop[idx];
     if (local.x < crop.x || local.x > crop.z || local.y < crop.y || local.y > crop.w) {
         return false;
     }
-    // Map SurfaceTexture vertical orientation cleanly through its ST matrix
     vec4 transformed = uStMatrix[idx] * vec4(local.x, 1.0 - local.y, 0.0, 1.0);
     stUv = transformed.xy;
     return true;
@@ -87,7 +85,18 @@ void main() {
 }
 )";
 
-// Fallback ESSL 1.00 shader for OEM drivers missing GL_OES_EGL_image_external_essl3
+constexpr const char* kDisplayFragmentShaderEssl3 = R"(#version 300 es
+precision mediump float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uFboTex;
+void main() {
+    // Flip V back to match FBO top-to-bottom orientation written by pass 1.
+    fragColor = texture(uFboTex, vec2(vUv.x, 1.0 - vUv.y));
+}
+)";
+
+// Fallback ESSL 1.00 shaders for OEM drivers missing GL_OES_EGL_image_external_essl3
 constexpr const char* kVertexShaderEssl1 = R"(#version 100
 attribute vec2 aPos;
 attribute vec2 aUv;
@@ -160,6 +169,15 @@ void main() {
 }
 )";
 
+constexpr const char* kDisplayFragmentShaderEssl1 = R"(#version 100
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uFboTex;
+void main() {
+    gl_FragColor = texture2D(uFboTex, vec2(vUv.x, 1.0 - vUv.y));
+}
+)";
+
 constexpr float kFullscreenQuad[16] = {
     // pos.x, pos.y, uv.x, uv.y (top-left uv = 0,0; bottom-right = 1,1)
     -1.0f, -1.0f, 0.0f, 1.0f,
@@ -168,7 +186,7 @@ constexpr float kFullscreenQuad[16] = {
      1.0f,  1.0f, 1.0f, 0.0f,
 };
 
-GLuint compileShader(GLenum type, const char* src) {
+GLuint compileShader(GLenum type, const char* src, const char* label) {
     GLuint shader = glCreateShader(type);
     if (shader == 0) return 0;
     glShaderSource(shader, 1, &src, nullptr);
@@ -180,15 +198,16 @@ GLuint compileShader(GLenum type, const char* src) {
     char logBuf[512];
     GLsizei len = 0;
     glGetShaderInfoLog(shader, sizeof(logBuf), &len, logBuf);
-    __android_log_print(ANDROID_LOG_WARN, kLogTag, "Shader compile failed (type=%u): %s", type, logBuf);
+    __android_log_print(ANDROID_LOG_WARN, kDiagTag,
+                        "GL shader compile failed (%s type=%u): %s", label, type, logBuf);
     glDeleteShader(shader);
     return 0;
 }
 
-GLuint linkProgram(const char* vsSrc, const char* fsSrc, bool bindAttribLocations) {
-    GLuint vs = compileShader(GL_VERTEX_SHADER, vsSrc);
+GLuint linkProgram(const char* vsSrc, const char* fsSrc, bool bindAttribLocations, const char* label) {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, vsSrc, label);
     if (vs == 0) return 0;
-    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsSrc);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsSrc, label);
     if (fs == 0) {
         glDeleteShader(vs);
         return 0;
@@ -216,7 +235,8 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc, bool bindAttribLocation
     char logBuf[512];
     GLsizei len = 0;
     glGetProgramInfoLog(prog, sizeof(logBuf), &len, logBuf);
-    __android_log_print(ANDROID_LOG_WARN, kLogTag, "Program link failed: %s", logBuf);
+    __android_log_print(ANDROID_LOG_WARN, kDiagTag,
+                        "GL program link failed (%s): %s", label, logBuf);
     glDeleteProgram(prog);
     return 0;
 }
@@ -225,10 +245,18 @@ int32_t alignEven(int32_t v) noexcept {
     return std::max<int32_t>(2, (v + 1) & ~1);
 }
 
+void logGlErrorIfAny(const char* stage) {
+    const GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        __android_log_print(ANDROID_LOG_WARN, kDiagTag, "GL error at %s: 0x%x", stage, err);
+    }
+}
+
 } // namespace
 
 NativeGlCompositor::NativeGlCompositor() {
     stagedTransforms_[0].visible = 1.0f;
+    stagedTransforms_[0].opacity = 1.0f;
 }
 
 NativeGlCompositor::~NativeGlCompositor() {
@@ -260,7 +288,8 @@ void NativeGlCompositor::computeCappedFboSize(
 
 bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
     // Handle EGL context loss/re-init cleanly without deleting stale foreign handles.
-    program_ = 0;
+    compositeProgram_ = 0;
+    displayProgram_ = 0;
     vao_ = 0;
     vbo_ = 0;
     fbo_ = 0;
@@ -269,7 +298,11 @@ bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
     fboHeight_ = 0;
     shortSideCapPx_ = std::clamp<int32_t>(shortSideCapPx, 240, 1080);
 
-    if (!buildProgram()) {
+    const bool ok = buildPrograms();
+    if (!ok) {
+        __android_log_print(ANDROID_LOG_ERROR, kDiagTag,
+                            "GL init failed: compositeProg=%u displayProg=%u",
+                            compositeProgram_, displayProgram_);
         return false;
     }
 
@@ -284,33 +317,47 @@ bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(2 * sizeof(float)));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    logGlErrorIfAny("onSurfaceCreated");
 
     return true;
 }
 
-bool NativeGlCompositor::buildProgram() {
-    program_ = linkProgram(kVertexShaderEssl3, kFragmentShaderEssl3, false);
-    if (program_ == 0) {
-        program_ = linkProgram(kVertexShaderEssl1, kFragmentShaderEssl1, true);
+bool NativeGlCompositor::buildPrograms() {
+    compositeProgram_ = linkProgram(kVertexShaderEssl3, kFragmentShaderEssl3, false, "composite_essl3");
+    if (compositeProgram_ == 0) {
+        compositeProgram_ = linkProgram(kVertexShaderEssl1, kFragmentShaderEssl1, true, "composite_essl1");
     }
-    if (program_ == 0) return false;
+    displayProgram_ = linkProgram(kVertexShaderEssl3, kDisplayFragmentShaderEssl3, false, "display_essl3");
+    if (displayProgram_ == 0) {
+        displayProgram_ = linkProgram(kVertexShaderEssl1, kDisplayFragmentShaderEssl1, true, "display_essl1");
+    }
+    if (compositeProgram_ == 0 || displayProgram_ == 0) {
+        destroyProgramsAndGeometry();
+        return false;
+    }
 
     // Cache all uniform locations once at link time (zero lookups in draw hot-path).
-    uTexLoc_[0] = glGetUniformLocation(program_, "uMainTex");
-    uTexLoc_[1] = glGetUniformLocation(program_, "uPipTex0");
-    uTexLoc_[2] = glGetUniformLocation(program_, "uPipTex1");
-    uTexLoc_[3] = glGetUniformLocation(program_, "uPipTex2");
-    uTexLoc_[4] = glGetUniformLocation(program_, "uPipTex3");
-    uStMatrixLoc_ = glGetUniformLocation(program_, "uStMatrix");
-    uLayerRectLoc_ = glGetUniformLocation(program_, "uLayerRect");
-    uLayerCropLoc_ = glGetUniformLocation(program_, "uLayerCrop");
-    uLayerMetaLoc_ = glGetUniformLocation(program_, "uLayerMeta");
+    uTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uMainTex");
+    uTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uPipTex0");
+    uTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uPipTex1");
+    uTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uPipTex2");
+    uTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uPipTex3");
+    uStMatrixLoc_ = glGetUniformLocation(compositeProgram_, "uStMatrix");
+    uLayerRectLoc_ = glGetUniformLocation(compositeProgram_, "uLayerRect");
+    uLayerCropLoc_ = glGetUniformLocation(compositeProgram_, "uLayerCrop");
+    uLayerMetaLoc_ = glGetUniformLocation(compositeProgram_, "uLayerMeta");
 
-    glUseProgram(program_);
+    glUseProgram(compositeProgram_);
     for (int i = 0; i < kMaxSlots; ++i) {
         if (uTexLoc_[i] >= 0) {
             glUniform1i(uTexLoc_[i], i);
         }
+    }
+
+    uDisplayTexLoc_ = glGetUniformLocation(displayProgram_, "uFboTex");
+    glUseProgram(displayProgram_);
+    if (uDisplayTexLoc_ >= 0) {
+        glUniform1i(uDisplayTexLoc_, 0);
     }
     glUseProgram(0);
     return true;
@@ -323,6 +370,12 @@ void NativeGlCompositor::onSurfaceChanged(int32_t viewWidth, int32_t viewHeight,
         shortSideCapPx_ = std::clamp<int32_t>(shortSideCapPx, 240, 1080);
     }
     ensurePreviewFbo();
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kDiagTag,
+        "GL resize: displaySize=%dx%d fboSize=%dx%d cap=%d",
+        viewWidth_, viewHeight_, fboWidth_, fboHeight_, shortSideCapPx_
+    );
 }
 
 void NativeGlCompositor::ensurePreviewFbo() {
@@ -354,7 +407,7 @@ void NativeGlCompositor::ensurePreviewFbo() {
     glBindTexture(GL_TEXTURE_2D, 0);
 
     if (status != GL_FRAMEBUFFER_COMPLETE) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+        __android_log_print(ANDROID_LOG_WARN, kDiagTag,
                             "Preview FBO incomplete (status=0x%x); falling back to direct viewport draw", status);
         destroyPreviewFbo();
         return;
@@ -362,6 +415,7 @@ void NativeGlCompositor::ensurePreviewFbo() {
 
     fboWidth_ = desiredW;
     fboHeight_ = desiredH;
+    logGlErrorIfAny("ensurePreviewFbo");
 }
 
 void NativeGlCompositor::destroyPreviewFbo() {
@@ -377,7 +431,7 @@ void NativeGlCompositor::destroyPreviewFbo() {
     fboHeight_ = 0;
 }
 
-void NativeGlCompositor::destroyProgramAndGeometry() {
+void NativeGlCompositor::destroyProgramsAndGeometry() {
     if (vao_ != 0) {
         glDeleteVertexArrays(1, &vao_);
         vao_ = 0;
@@ -386,9 +440,13 @@ void NativeGlCompositor::destroyProgramAndGeometry() {
         glDeleteBuffers(1, &vbo_);
         vbo_ = 0;
     }
-    if (program_ != 0) {
-        glDeleteProgram(program_);
-        program_ = 0;
+    if (compositeProgram_ != 0) {
+        glDeleteProgram(compositeProgram_);
+        compositeProgram_ = 0;
+    }
+    if (displayProgram_ != 0) {
+        glDeleteProgram(displayProgram_);
+        displayProgram_ = 0;
     }
 }
 
@@ -421,9 +479,10 @@ void NativeGlCompositor::updateLayerTransforms(const float* packedTransforms, in
 void NativeGlCompositor::onDrawFrame(
     const std::array<GLuint, kMaxSlots>& oesTexIds,
     const std::array<std::array<float, 16>, kMaxSlots>& stMatrices,
-    uint32_t attachedMask
+    uint32_t readyMask
 ) {
-    if (program_ == 0 || vao_ == 0 || viewWidth_ <= 0 || viewHeight_ <= 0) {
+    if (compositeProgram_ == 0 || displayProgram_ == 0 || vao_ == 0 ||
+        viewWidth_ <= 0 || viewHeight_ <= 0) {
         return;
     }
 
@@ -447,14 +506,15 @@ void NativeGlCompositor::onDrawFrame(
         flatCrops_[base + 2] = t.cropR;
         flatCrops_[base + 3] = t.cropB;
 
-        const bool slotAttached = ((attachedMask & (1u << i)) != 0u) && (oesTexIds[i] != 0u);
+        const bool slotReady = ((readyMask & (1u << i)) != 0u) && (oesTexIds[i] != 0u);
         flatMeta_[base + 0] = std::cos(t.rotationRad);
         flatMeta_[base + 1] = std::sin(t.rotationRad);
         flatMeta_[base + 2] = std::clamp(t.opacity, 0.0f, 1.0f);
-        flatMeta_[base + 3] = (slotAttached && t.visible > 0.5f) ? 1.0f : 0.0f;
+        flatMeta_[base + 3] = (slotReady && t.visible > 0.5f) ? 1.0f : 0.0f;
     }
 
-    const bool useCappedFbo = (fbo_ != 0 && fboWidth_ > 0 && fboHeight_ > 0);
+    // Pass 1: Single-pass 5-OES composite into capped 540p/720p FBO (or direct if FBO unavailable)
+    const bool useCappedFbo = (fbo_ != 0 && fboColorTex_ != 0 && fboWidth_ > 0 && fboHeight_ > 0);
     if (useCappedFbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
         glViewport(0, 0, fboWidth_, fboHeight_);
@@ -465,8 +525,11 @@ void NativeGlCompositor::onDrawFrame(
 
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
-    glUseProgram(program_);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
 
+    glUseProgram(compositeProgram_);
     for (int i = 0; i < kMaxSlots; ++i) {
         glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexIds[i]);
@@ -487,28 +550,29 @@ void NativeGlCompositor::onDrawFrame(
 
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
 
-    // Blit capped preview FBO to display GLSurfaceView framebuffer in a single HW blit
+    // Pass 2: Fullscreen 2D textured quad to display framebuffer (replaces glBlitFramebuffer)
     if (useCappedFbo) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(
-            0, 0, fboWidth_, fboHeight_,
-            0, 0, viewWidth_, viewHeight_,
-            GL_COLOR_BUFFER_BIT,
-            GL_LINEAR
-        );
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, viewWidth_, viewHeight_);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        glUseProgram(displayProgram_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, fboColorTex_);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindTexture(GL_TEXTURE_2D, 0);
     }
 
+    glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE0);
     glUseProgram(0);
 }
 
 void NativeGlCompositor::release() {
     destroyPreviewFbo();
-    destroyProgramAndGeometry();
+    destroyProgramsAndGeometry();
     viewWidth_ = 0;
     viewHeight_ = 0;
 }

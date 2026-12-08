@@ -58,6 +58,8 @@ public:
     bool initGl(int32_t shortSideCapPx, int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]);
     void resizeGl(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
     bool attachSlotSurfaceTexture(int32_t slotIndex, ASurfaceTexture* surfaceTexture);
+    void markSlotFrameAvailable(int32_t slotIndex) noexcept;
+    bool hasFirstMainFrame() const noexcept;
     void updateLayerTransforms(const float* packedTransforms, int32_t slotCount);
     void renderFrame();
     void releaseGl();

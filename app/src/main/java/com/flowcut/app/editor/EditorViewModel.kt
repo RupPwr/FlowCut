@@ -6225,7 +6225,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playPause() {
-        val engine = previewEngine
+        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
         if (engine != null) {
             if (engine.isPlaying) {
                 engine.pause()
@@ -6238,7 +6238,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun pause() {
-        val engine = previewEngine
+        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
         if (engine != null) {
             if (engine.isPlaying) {
                 engine.pause()
@@ -6251,7 +6251,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var preciseSeekJob: Job? = null
 
     fun scrubTo(ms: Long) {
-        val engine = previewEngine
+        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
         if (engine != null) {
             if (engine.isPlaying) {
                 engine.pause()
@@ -6271,7 +6271,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun seekTo(ms: Long) {
-        val engine = previewEngine
+        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
         if (engine != null) {
             if (engine.isPlaying) {
                 engine.pause()

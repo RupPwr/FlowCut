@@ -10,7 +10,16 @@
 namespace flowcut {
 namespace {
 
-constexpr const char* kLogTag = "FlowCutDecoderPool";
+constexpr const char* kLogTag = "FlowCutNativeDiag";
+
+const char* modeShortName(NativeDecodeMode mode) noexcept {
+    switch (mode) {
+        case NativeDecodeMode::HW_MEDIACODEC: return "HW";
+        case NativeDecodeMode::SW_FFMPEG: return "SW_FF";
+        case NativeDecodeMode::SW_MEDIACODEC: return "SW_MC";
+        default: return "NONE";
+    }
+}
 
 bool overlapsVisibleWindow(const NativeVideoLayerSpec& spec, int64_t windowStartUs, int64_t windowEndUs) {
     return spec.timelineEndUs >= windowStartUs && spec.timelineStartUs <= windowEndUs;
@@ -120,6 +129,29 @@ NativeLayerStats NativeDecoderPool::getLayerStats(int32_t layerId) const {
         return NativeLayerStats{};
     }
     return it->second->getStats();
+}
+
+std::string NativeDecoderPool::formatHeartbeatSummary() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    int64_t mainPtsUs = -1;
+    int64_t totalDropped = 0;
+    std::string modes;
+    for (const auto& kv : activeDecoders_) {
+        if (!kv.second) continue;
+        const NativeLayerStats s = kv.second->getStats();
+        totalDropped += s.droppedFrames;
+        const auto regIt = registeredLayers_.find(kv.first);
+        const bool isMain = (regIt != registeredLayers_.end() && regIt->second.spec.isMain);
+        if (isMain) {
+            mainPtsUs = s.lastPtsUs;
+        }
+        if (!modes.empty()) modes += ",";
+        modes += (isMain ? "M:" : "P:");
+        modes += modeShortName(s.activeMode);
+    }
+    if (modes.empty()) modes = "none";
+    return "slot0Pts=" + std::to_string(mainPtsUs) +
+           " modes=[" + modes + "] dropped=" + std::to_string(totalDropped);
 }
 
 void NativeDecoderPool::releaseAll() {

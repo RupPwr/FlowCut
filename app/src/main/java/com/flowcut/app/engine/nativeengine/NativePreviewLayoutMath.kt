@@ -82,6 +82,20 @@ object NativePreviewLayoutMath {
     }
 
     /**
+     * Computes normalized `(scaleX, scaleY)` inside `[0, 1]` canvas space to aspect-fit media
+     * without stretching (letterbox/pillarbox cleanly inside the single-pass shader).
+     */
+    fun computeAspectFitScale(mediaAspect: Float, canvasAspect: Float): Pair<Float, Float> {
+        val m = if (mediaAspect.isFinite() && mediaAspect > 0.05f) mediaAspect else return 1.0f to 1.0f
+        val c = if (canvasAspect.isFinite() && canvasAspect > 0.05f) canvasAspect else return 1.0f to 1.0f
+        return if (m >= c) {
+            1.0f to (c / m).coerceIn(0.1f, 1.0f)
+        } else {
+            (m / c).coerceIn(0.1f, 1.0f) to 1.0f
+        }
+    }
+
+    /**
      * Zero-allocation transform/crop/opacity packing for up to 5 slots into [outBuffer] (size >= 55).
      */
     fun packLayerTransforms(layers: List<NativeSlotTransform>, outBuffer: FloatArray) {
@@ -171,6 +185,18 @@ object NativePreviewLayoutMath {
         try { nativeReleaseGl(handle) } catch (_: Throwable) {}
     }
 
+    fun markSlotFrameAvailable(slotIndex: Int) {
+        val handle = NativeEngineBridge.currentSessionHandle()
+        if (handle == 0L) return
+        try { nativeMarkSlotFrameAvailable(handle, slotIndex) } catch (_: Throwable) {}
+    }
+
+    fun hasFirstMainFrame(): Boolean {
+        val handle = NativeEngineBridge.currentSessionHandle()
+        if (handle == 0L) return false
+        return try { nativeHasFirstMainFrame(handle) } catch (_: Throwable) { false }
+    }
+
     private external fun nativeInitGl(handle: Long, shortSideCapPx: Int, outOesTexIds: IntArray): Boolean
     private external fun nativeResizeGl(handle: Long, viewWidth: Int, viewHeight: Int, shortSideCapPx: Int)
     private external fun nativeAttachSlotSurfaceTexture(
@@ -181,4 +207,6 @@ object NativePreviewLayoutMath {
     private external fun nativeUpdateLayerTransforms(handle: Long, packedTransforms: FloatArray, slotCount: Int)
     private external fun nativeRenderFrame(handle: Long)
     private external fun nativeReleaseGl(handle: Long)
+    private external fun nativeMarkSlotFrameAvailable(handle: Long, slotIndex: Int)
+    private external fun nativeHasFirstMainFrame(handle: Long): Boolean
 }

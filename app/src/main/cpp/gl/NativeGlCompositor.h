@@ -29,10 +29,12 @@ struct NativeLayerTransform {
 /**
  * Zero-GC single-pass OpenGL ES 3.0 multi-OES compositor.
  *
- * Binds up to 5 GL_TEXTURE_EXTERNAL_OES textures simultaneously (slot 0 = Main, slots 1..4 = PiPs),
- * samples each with its own ASurfaceTexture 4x4 ST matrix, applies per-layer transform/crop/opacity
- * in z-order inside a single fragment pass into an internal preview FBO capped at 540p or 720p,
- * and blits cleanly to the display GLSurfaceView framebuffer.
+ * Pass 1: Binds up to 5 GL_TEXTURE_EXTERNAL_OES textures simultaneously (slot 0 = Main,
+ *         slots 1..4 = PiPs), samples each with its own ASurfaceTexture 4x4 ST matrix, and
+ *         composites into an internal RGBA8 preview FBO capped at 540p or 720p.
+ * Pass 2: Draws the capped FBO color texture onto the default display framebuffer using a
+ *         dedicated fullscreen 2D textured quad shader (avoiding glBlitFramebuffer format
+ *         mismatches on Mali/PowerVR/Adreno GPUs).
  */
 class NativeGlCompositor {
 public:
@@ -52,19 +54,21 @@ public:
     void updateLayerTransforms(const float* packedTransforms, int32_t slotCount);
 
     /**
-     * GL-thread zero-GC single-pass composite into the capped preview FBO followed by hardware
-     * glBlitFramebuffer to the default display framebuffer.
+     * GL-thread zero-GC single-pass composite into the capped preview FBO followed by a
+     * rock-solid fullscreen 2D textured quad draw to the default display framebuffer.
      */
     void onDrawFrame(
         const std::array<GLuint, kMaxSlots>& oesTexIds,
         const std::array<std::array<float, 16>, kMaxSlots>& stMatrices,
-        uint32_t attachedMask
+        uint32_t readyMask
     );
 
     void release();
 
     int32_t fboWidth() const noexcept { return fboWidth_; }
     int32_t fboHeight() const noexcept { return fboHeight_; }
+    int32_t viewWidth() const noexcept { return viewWidth_; }
+    int32_t viewHeight() const noexcept { return viewHeight_; }
 
     static void computeCappedFboSize(
         int32_t viewW,
@@ -75,12 +79,13 @@ public:
     ) noexcept;
 
 private:
-    bool buildProgram();
+    bool buildPrograms();
     void ensurePreviewFbo();
     void destroyPreviewFbo();
-    void destroyProgramAndGeometry();
+    void destroyProgramsAndGeometry();
 
-    GLuint program_ = 0;
+    GLuint compositeProgram_ = 0;
+    GLuint displayProgram_ = 0;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
     GLuint fbo_ = 0;
@@ -98,6 +103,7 @@ private:
     GLint uLayerRectLoc_ = -1;
     GLint uLayerCropLoc_ = -1;
     GLint uLayerMetaLoc_ = -1;
+    GLint uDisplayTexLoc_ = -1;
 
     // Thread-safe staging for layer transforms
     std::mutex transformMutex_;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 #include "audio/NativeMasterClock.h"
@@ -50,6 +51,7 @@ public:
     void notifySeek();
 
     NativeLayerStats getLayerStats(int32_t layerId) const;
+    std::string formatHeartbeatSummary() const;
     void releaseAll();
 
 private:

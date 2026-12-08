@@ -134,7 +134,9 @@ internal fun EditorLifecycleEffect(
     coroutineScope: CoroutineScope,
     onPlaybackStateChangeState: State<(Boolean) -> Unit>,
     onPlayheadUpdateState: State<(Long) -> Unit>,
-    onCancelPlayPrep: () -> Unit = {}
+    onCancelPlayPrep: () -> Unit = {},
+    useNativePreviewEngine: Boolean = false,
+    nativePreviewController: com.flowcut.app.engine.nativeengine.NativePreviewController? = null
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var savedLifecyclePlayheadUs by rememberSaveable { mutableLongStateOf(-1L) }
@@ -142,9 +144,29 @@ internal fun EditorLifecycleEffect(
     var glPausedByLifecycle by remember { mutableStateOf(false) }
     val currentVmPlayheadMs by rememberUpdatedState(vmPlayheadMs)
     val currentOnCancelPlayPrep by rememberUpdatedState(onCancelPlayPrep)
+    val currentUseNative by rememberUpdatedState(useNativePreviewEngine)
+    val currentNativeController by rememberUpdatedState(nativePreviewController)
 
     DisposableEffect(lifecycleOwner, playbackController, audioEngine, frameDriver, previewRenderer) {
         val observer = LifecycleEventObserver { _, event ->
+            if (currentUseNative) {
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                        currentNativeController?.onHostPause()
+                        onPlaybackStateChangeState.value.invoke(false)
+                        audioEngine.clock.stop()
+                        frameDriver.stop()
+                        BackgroundWorkGate.setInteractiveActive(false)
+                        BackgroundWorkGate.setAppBackgrounded(true)
+                    }
+                    Lifecycle.Event.ON_RESUME -> {
+                        BackgroundWorkGate.setAppBackgrounded(false)
+                        currentNativeController?.onHostResume()
+                    }
+                    else -> Unit
+                }
+                return@LifecycleEventObserver
+            }
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     currentOnCancelPlayPrep()

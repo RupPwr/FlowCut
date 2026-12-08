@@ -37,7 +37,12 @@ int64_t resolveLength(int fd, int64_t requested) {
     if (requested > 0) return requested;
     struct stat st {};
     if (::fstat(fd, &st) == 0 && st.st_size > 0) return static_cast<int64_t>(st.st_size);
-    return std::numeric_limits<int64_t>::max();
+    const off_t endPos = ::lseek(fd, 0, SEEK_END);
+    if (endPos > 0) {
+        ::lseek(fd, 0, SEEK_SET);
+        return static_cast<int64_t>(endPos);
+    }
+    return 0x7fffffffLL;
 }
 
 } // namespace

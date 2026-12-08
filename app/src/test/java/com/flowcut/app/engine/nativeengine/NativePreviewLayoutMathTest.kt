@@ -148,9 +148,47 @@ class NativePreviewLayoutMathTest {
         assertFalse(NativePreviewLayoutMath.initGl(720, texIds))
         NativePreviewLayoutMath.resizeGl(1080, 1920, 720)
         assertFalse(NativePreviewLayoutMath.attachSlotSurfaceTexture(0, null))
+        NativePreviewLayoutMath.markSlotFrameAvailable(0)
+        assertFalse(NativePreviewLayoutMath.hasFirstMainFrame())
         NativePreviewLayoutMath.updateLayerTransforms(FloatArray(NativePreviewLayoutMath.PACKED_BUFFER_SIZE))
         NativePreviewLayoutMath.renderFrame()
         NativePreviewLayoutMath.releaseGl()
         assertTrue(texIds.all { it == 0 })
+    }
+
+    @Test
+    fun `computes aspect-fit scale cleanly for matching, letterboxed, pillarboxed, and invalid aspects`() {
+        val (sameX, sameY) = NativePreviewLayoutMath.computeAspectFitScale(16f / 9f, 16f / 9f)
+        assertEquals(1.0f, sameX, 1e-5f)
+        assertEquals(1.0f, sameY, 1e-5f)
+
+        // Landscape media inside portrait canvas -> full width, letterboxed height
+        val (wideX, wideY) = NativePreviewLayoutMath.computeAspectFitScale(16f / 9f, 9f / 16f)
+        assertEquals(1.0f, wideX, 1e-5f)
+        assertEquals((9f / 16f) / (16f / 9f), wideY, 1e-4f)
+
+        // Portrait media inside landscape canvas -> pillarboxed width, full height
+        val (tallX, tallY) = NativePreviewLayoutMath.computeAspectFitScale(9f / 16f, 16f / 9f)
+        assertEquals((9f / 16f) / (16f / 9f), tallX, 1e-4f)
+        assertEquals(1.0f, tallY, 1e-5f)
+
+        // Invalid inputs safely fall back to (1, 1)
+        assertEquals(1.0f to 1.0f, NativePreviewLayoutMath.computeAspectFitScale(0f, 16f / 9f))
+        assertEquals(1.0f to 1.0f, NativePreviewLayoutMath.computeAspectFitScale(Float.NaN, 1f))
+    }
+
+    @Test
+    fun `syncExternalClockUs updates playhead without firing seekEventListener or starting clock`() {
+        val controller = com.flowcut.app.core.playback.PlaybackController()
+        var seekEvents = 0
+        controller.seekEventListener = object : com.flowcut.app.core.playback.PlaybackController.SeekEventListener {
+            override fun onSeekEvent(source: String, targetUs: Long, playheadUs: Long, coalesced: Boolean) {
+                seekEvents++
+            }
+        }
+        controller.syncExternalClockUs(1_250_000L)
+        assertEquals(1_250_000L, controller.playhead.timeUs)
+        assertEquals(com.flowcut.app.core.playback.PlayMode.PAUSED, controller.playhead.mode)
+        assertEquals(0, seekEvents)
     }
 }

@@ -154,6 +154,14 @@ bool NativeEngine::attachSlotSurfaceTexture(int32_t slotIndex, ASurfaceTexture* 
     return surfaceSlots_->attachSurfaceTexture(slotIndex, surfaceTexture);
 }
 
+void NativeEngine::markSlotFrameAvailable(int32_t slotIndex) noexcept {
+    if (surfaceSlots_) surfaceSlots_->markSlotFrameAvailable(slotIndex);
+}
+
+bool NativeEngine::hasFirstMainFrame() const noexcept {
+    return surfaceSlots_ && surfaceSlots_->hasFirstMainFrame();
+}
+
 void NativeEngine::updateLayerTransforms(const float* packedTransforms, int32_t slotCount) {
     if (glCompositor_) glCompositor_->updateLayerTransforms(packedTransforms, slotCount);
 }
