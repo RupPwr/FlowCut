@@ -1102,6 +1102,26 @@ class ClipAudioContributor(
     }
 
     /**
+     * Zero-allocation count of active audible overlay tracks (AUDIO tracks + audible PIP videos)
+     * at [timelineUs], used to distinguish lightweight single-clip playback from heavy multi-layer play.
+     */
+    fun countActiveAudibleOverlaysAt(timelineUs: Long): Int {
+        if (isReleased) return 0
+        val safeUs = timelineUs.coerceAtLeast(0L)
+        val overlays = if (hasSyncedAudioOverlays) activeAudioOverlays else PreviewRenderer.currentLayerPlan.items
+        var count = 0
+        for (i in overlays.indices) {
+            val item = overlays[i]
+            if (item.type != LayerType.AUDIO && item.type != LayerType.VIDEO) continue
+            if (item.volume <= 0.001f || item.mediaPath.isEmpty()) continue
+            if (safeUs >= item.startUs && safeUs < item.endUs) {
+                count++
+            }
+        }
+        return count
+    }
+
+    /**
      * Fast, thread-safe readiness check callable from Main thread before starting AudioClock.
      * Returns true when Main Clip(s) and all audible active PIP/Audio overlays at [timelineUs]
      * have at least [minBufferedMs] of 48kHz stereo PCM buffered (or have no audio track).

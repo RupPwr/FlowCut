@@ -5507,9 +5507,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     lastImporting = importing
                     lastImportText = text
                     loadingManager.setLoading(
-                        LoadingSources.IMPORTING,
-                        importing,
-                        text
+                        source = LoadingSources.IMPORTING,
+                        isLoading = importing,
+                        message = text,
+                        immediate = true
                     )
                 }
             }
@@ -8089,7 +8090,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setProcessingEdit(processing: Boolean) {
         _uiState.update { it.copy(isProcessingEdit = processing) }
-        loadingManager.setLoading(LoadingSources.HEAVY_PROCESSING, processing, "Processing...")
+        loadingManager.setLoading(
+            source = LoadingSources.HEAVY_PROCESSING,
+            isLoading = processing,
+            message = "Processing...",
+            immediate = true
+        )
     }
 
     fun showToast(message: String) {

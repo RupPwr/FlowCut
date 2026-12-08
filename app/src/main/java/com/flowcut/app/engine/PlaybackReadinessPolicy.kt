@@ -88,7 +88,16 @@ object PlaybackReadinessPolicy {
 
     /**
      * Decides whether tapping Play can start immediately (0ms, zero loader flash)
-     * or must show the existing loader while Main Video, Active PIPs, and Audio finish preparing.
+     * or must show the compact progress indicator while genuine heavy initialization /
+     * multi-layer buffering finishes.
+     *
+     * Rules:
+     * - Normal lightweight playback ([isHeavyMultiLayer] = false) where Main Video is ready
+     *   and the user is not interrupting an active fast-scrub/fling starts IMMEDIATELY (0ms)
+     *   with zero unnecessary processing or progress bar.
+     * - Heavy multi-layer playback (active PIPs or parallel audio overlays), unready Main Video,
+     *   or immediate Play during active fast-scrubbing only waits when real decoder/buffer work
+     *   is actually pending.
      */
     fun decidePlayStart(
         hasMainClips: Boolean,
@@ -96,15 +105,27 @@ object PlaybackReadinessPolicy {
         didWrapToStart: Boolean,
         isMainVideoReady: Boolean,
         areActivePipsReady: Boolean,
-        isAudioReady: Boolean
+        isAudioReady: Boolean,
+        isHeavyMultiLayer: Boolean = true
     ): PlayStartDecision {
+        val mainOk = !hasMainClips || isMainVideoReady
         if (!hasMainClips && areActivePipsReady && isAudioReady) {
             return PlayStartDecision.START_IMMEDIATELY
+        }
+        if (!isHeavyMultiLayer) {
+            // Single-stream normal playback: never block Play or show a loader when main video is ready
+            // unless actively interrupting fast-scrub/fling where main decoder needs an exact frame seek.
+            if (!wasScrubbingOrFlinging && mainOk) {
+                return PlayStartDecision.START_IMMEDIATELY
+            }
+            if (wasScrubbingOrFlinging && mainOk && isAudioReady) {
+                return PlayStartDecision.START_IMMEDIATELY
+            }
+            return PlayStartDecision.SHOW_LOADER_AND_PREPARE
         }
         if (wasScrubbingOrFlinging || didWrapToStart) {
             return PlayStartDecision.SHOW_LOADER_AND_PREPARE
         }
-        val mainOk = !hasMainClips || isMainVideoReady
         return if (mainOk && areActivePipsReady && isAudioReady) {
             PlayStartDecision.START_IMMEDIATELY
         } else {

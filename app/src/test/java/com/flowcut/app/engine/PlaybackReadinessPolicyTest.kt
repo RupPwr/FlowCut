@@ -112,6 +112,52 @@ class PlaybackReadinessPolicyTest {
     }
 
     @Test
+    fun decidePlayStart_normalLightweightPlaybackStartsImmediatelyWithoutUnnecessaryLoader() {
+        // Normal single-clip Play (no active PIPs / audio overlays): even if cold audio isn't buffered yet,
+        // ready Main Video starts immediately with zero unnecessary processing or loading indicator.
+        assertEquals(
+            PlayStartDecision.START_IMMEDIATELY,
+            PlaybackReadinessPolicy.decidePlayStart(
+                hasMainClips = true,
+                wasScrubbingOrFlinging = false,
+                didWrapToStart = false,
+                isMainVideoReady = true,
+                areActivePipsReady = true,
+                isAudioReady = false,
+                isHeavyMultiLayer = false
+            )
+        )
+
+        // Normal replay from start on single ready clip starts immediately without flashing a loader
+        assertEquals(
+            PlayStartDecision.START_IMMEDIATELY,
+            PlaybackReadinessPolicy.decidePlayStart(
+                hasMainClips = true,
+                wasScrubbingOrFlinging = false,
+                didWrapToStart = true,
+                isMainVideoReady = true,
+                areActivePipsReady = true,
+                isAudioReady = false,
+                isHeavyMultiLayer = false
+            )
+        )
+
+        // Only when Main Video itself is genuinely unready (cold init / unlatched frame) does single-clip show indicator
+        assertEquals(
+            PlayStartDecision.SHOW_LOADER_AND_PREPARE,
+            PlaybackReadinessPolicy.decidePlayStart(
+                hasMainClips = true,
+                wasScrubbingOrFlinging = false,
+                didWrapToStart = false,
+                isMainVideoReady = false,
+                areActivePipsReady = true,
+                isAudioReady = true,
+                isHeavyMultiLayer = false
+            )
+        )
+    }
+
+    @Test
     fun shouldKeepWaiting_stopsWhenAllReadyOrAtBudgetCap() {
         assertFalse(
             PlaybackReadinessPolicy.shouldKeepWaiting(
