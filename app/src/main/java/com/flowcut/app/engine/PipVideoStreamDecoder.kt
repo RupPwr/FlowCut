@@ -483,11 +483,14 @@ internal class PipVideoStreamDecoder(
     }
 
     /**
-     * Unfreezes a paused PIP decoder and wakes it lockstep at [startSourceUs] when playback starts.
+     * Unfreezes a paused PIP decoder and resumes lockstep at [startSourceUs] when playback starts.
+     * When the decoder is ALREADY synced on the exact frame at [startSourceUs] (from scrubbing or
+     * pause), clears pause flags without redundantly waking the worker until playback advances.
      */
     fun resumePlayback(startSourceUs: Long) {
         if (released.get() || isFailed) return
         val safeUs = startSourceUs.coerceAtLeast(0L)
+        val alreadySyncedAtStart = isReadyForPlaybackAt(safeUs)
         isScrubbing = false
         isPaused = false
         isFrozenAtPausedTarget = false
@@ -495,6 +498,10 @@ internal class PipVideoStreamDecoder(
         noForwardSeekUntilUs = -1L
         pauseGeneration.incrementAndGet()
         requestedTargetUs.set(safeUs)
+        if (alreadySyncedAtStart) {
+            lastRenderWasScrubKeyframeOnly = false
+            return
+        }
         workerParked.set(false)
         LockSupport.unpark(workerThread)
     }
@@ -502,16 +509,32 @@ internal class PipVideoStreamDecoder(
     /**
      * Cancels any stale scrub-mode work and immediately wakes the worker to decode
      * an exact frame at [targetSourceUs] for smooth synchronized playback start.
+     *
+     * Idempotent & non-disruptive:
+     * - Returns immediately without waking the worker if [targetSourceUs] is already decoded.
+     * - Does not interrupt an in-flight post-scrub decode pass already targeting [targetSourceUs].
      */
     fun prepareForPlayback(targetSourceUs: Long) {
         if (released.get() || isFailed) return
         val safeUs = targetSourceUs.coerceAtLeast(0L)
+        val wasScrubbing = isScrubbing
         isScrubbing = false
-        if (!lastRenderWasScrubKeyframeOnly && isReadyForPlaybackAt(safeUs)) {
+        if (isReadyForPlaybackAt(safeUs)) {
+            lastRenderWasScrubKeyframeOnly = false
             requestedTargetUs.set(safeUs)
             if (isPaused) {
                 pausedTargetUs = safeUs
                 isFrozenAtPausedTarget = true
+            }
+            return
+        }
+        val prevTargetUs = requestedTargetUs.get()
+        if (!wasScrubbing && !isFrozenAtPausedTarget && prevTargetUs >= 0L && abs(prevTargetUs - safeUs) <= 15_000L) {
+            // Post-scrub decode for this exact target is already in flight: do not interrupt it.
+            requestedTargetUs.set(safeUs)
+            if (workerParked.get()) {
+                workerParked.set(false)
+                LockSupport.unpark(workerThread)
             }
             return
         }
@@ -539,9 +562,10 @@ internal class PipVideoStreamDecoder(
     }
 
     /**
-     * Lock-free readiness query: returns true when this PIP stream has decoded an exact
-     * (non-scrub-keyframe) frame matching [targetSourceUs], or when this single layer is
-     * permanently failed/fault-isolated so it NEVER blocks Main Clip + sibling PIP playback.
+     * Lock-free readiness query: returns true when this PIP stream has decoded a frame
+     * accurately matching [targetSourceUs] (including exact scrub keyframes / all-intra proxies),
+     * or when this single layer is permanently failed/fault-isolated so it NEVER blocks
+     * Main Clip + sibling PIP playback.
      */
     fun isReadyForPlaybackAt(targetSourceUs: Long): Boolean {
         if (released.get() || isFailed) return true
@@ -553,11 +577,21 @@ internal class PipVideoStreamDecoder(
         ) {
             return true
         }
-        if (!codecInitialized || lastRenderedPtsUs < 0L || lastRenderWasScrubKeyframeOnly) return false
+        if (!codecInitialized || lastRenderedPtsUs < 0L) return false
+        val safeUs = targetSourceUs.coerceAtLeast(0L)
+        val effFrameDurUs = computeEffectiveFrameDurationUs()
+        if (lastRenderWasScrubKeyframeOnly) {
+            // A fast-scrub keyframe is already exact if it landed right on target (e.g. all-intra
+            // proxy or keyframe boundary) or at confirmed EOS tail.
+            val exactKeyframeTolUs = maxOf(effFrameDurUs, 40_000L)
+            val exactHit = abs(lastRenderedPtsUs - safeUs) <= exactKeyframeTolUs ||
+                (outputEos && safeUs >= lastRenderedPtsUs - effFrameDurUs)
+            if (!exactHit) return false
+        }
         return PlaybackReadinessPolicy.isPipFrameReadyForPlayback(
             renderedOrBlittedPtsUs = lastRenderedPtsUs,
-            targetSourceUs = targetSourceUs.coerceAtLeast(0L),
-            frameDurationUs = computeEffectiveFrameDurationUs(),
+            targetSourceUs = safeUs,
+            frameDurationUs = effFrameDurUs,
             outputEos = outputEos,
             mediaDurationUs = mediaDurationUs
         )
@@ -1278,7 +1312,9 @@ internal class PipVideoStreamDecoder(
                     } else {
                         dec.releaseOutputBuffer(outIdx, true)
                         lastRenderedPtsUs = ptsUs
-                        lastRenderWasScrubKeyframeOnly = true
+                        val liveTarget = requestedTargetUs.get()
+                        val exactHit = liveTarget >= 0L && abs(ptsUs - liveTarget) <= computeEffectiveFrameDurationUs()
+                        lastRenderWasScrubKeyframeOnly = !exactHit
                     }
                     return
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

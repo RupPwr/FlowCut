@@ -31,10 +31,25 @@ enum class PlayStartDecision {
 }
 
 /**
+ * Exact minimal set of subsystems that actually need preparation when starting playback.
+ * Already-prepared/synced streams from scrubbing or paused playback are reused untouched.
+ */
+data class PlayPrepWork(
+    val needMainSeek: Boolean,
+    val needPipPrep: Boolean,
+    val needAudioPrep: Boolean
+) {
+    val anyWorkNeeded: Boolean
+        get() = needMainSeek || needPipPrep || needAudioPrep
+}
+
+/**
  * Pure-Kotlin adaptive policy coordinating Fast Scrubbing -> Synchronized Play readiness
  * across Low-End, Mid-Range, and High-End Android 11+ devices with Main Clip + up to 4 PIP layers.
  */
 object PlaybackReadinessPolicy {
+
+    const val SETTLED_POSITION_REUSE_TOLERANCE_US = 20_000L
 
     /**
      * Resolves adaptive Play-startup readiness thresholds based on device tier,
@@ -131,6 +146,48 @@ object PlaybackReadinessPolicy {
         } else {
             PlayStartDecision.SHOW_LOADER_AND_PREPARE
         }
+    }
+
+    /**
+     * Determines the minimal missing preparation work required before playback starts so
+     * already-initialized, synced, and buffered resources from scrubbing or pause are reused
+     * without duplicate seeking, flushing, or decoding.
+     */
+    fun computeMissingPlayPrepWork(
+        hasMainClips: Boolean,
+        wasScrubbingOrFlinging: Boolean,
+        didWrapToStart: Boolean,
+        isMainVideoReady: Boolean,
+        activePipCount: Int,
+        areActivePipsReady: Boolean,
+        isAudioReady: Boolean
+    ): PlayPrepWork {
+        val needMainSeek = hasMainClips && (didWrapToStart || wasScrubbingOrFlinging || !isMainVideoReady)
+        val needPipPrep = activePipCount > 0 && (didWrapToStart || !areActivePipsReady)
+        val needAudioPrep = didWrapToStart || !isAudioReady
+        return PlayPrepWork(
+            needMainSeek = needMainSeek,
+            needPipPrep = needPipPrep,
+            needAudioPrep = needAudioPrep
+        )
+    }
+
+    /**
+     * Returns true when post-scrub/settled preparation has ALREADY been dispatched for the same
+     * timeline position, project snapshot version, and compiled layer plan identity — preventing
+     * duplicate scrub-end seeks/prewarms and letting Play reuse the settled cache directly.
+     */
+    fun isSettledPositionReusable(
+        targetUs: Long,
+        lastPreparedUs: Long,
+        currentSnapshotVersion: Long,
+        lastPreparedSnapshotVersion: Long,
+        sameLayerPlan: Boolean
+    ): Boolean {
+        if (targetUs < 0L || lastPreparedUs < 0L) return false
+        if (currentSnapshotVersion != lastPreparedSnapshotVersion) return false
+        if (!sameLayerPlan) return false
+        return abs(targetUs - lastPreparedUs) <= SETTLED_POSITION_REUSE_TOLERANCE_US
     }
 
     /**

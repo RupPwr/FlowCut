@@ -1312,7 +1312,11 @@ class FrameSource(
         val endTolUs = maxOf(250_000L, frameDurationUs * 15)
         val isNearClipEnd = clipDurationUs > 0L && localUs >= clipDurationUs - endTolUs
         if (!isExport && isPrepared && lastRenderedPtsUs != -1L && !fastKeyframeOnly) {
-            val inTargetWindow = lastRenderedPtsUs >= localUs - 25_000L && lastRenderedPtsUs <= localUs + 45_000L
+            val inTargetWindow = PreviewLoadingCoordinator.isFramePtsNearTarget(
+                lastRenderedPtsUs = lastRenderedPtsUs,
+                targetUs = localUs,
+                frameDurationUs = frameDurationUs
+            )
             val nearEnd = (outputEos || lastRenderedPtsUs >= clipDurationUs - endTolUs) &&
                 localUs >= clipDurationUs - 500_000L
             if (inTargetWindow || nearEnd) {

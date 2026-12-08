@@ -936,8 +936,8 @@ class OverlayTextureCache(
 
     /**
      * Thread-safe preparation trigger called when Fast Scrubbing ends or Play is pressed:
-     * cancels stale scrub-mode work on all active PIP decoders and wakes them immediately
-     * to decode exact frames at [timelineUs] in parallel.
+     * prepares ONLY active PIP decoders that are missing or stale at [timelineUs], reusing
+     * already-decoded & GPU-latched PIP frames without waking their worker threads.
      */
     fun prepareActivePipsForPlayback(timelineUs: Long, plan: CompiledLayerPlan) {
         if (isReleased) return
@@ -950,7 +950,19 @@ class OverlayTextureCache(
             ) {
                 val dec = activeStreamDecoders[item.id]
                 if (dec != null && !dec.isFailed) {
-                    dec.prepareForPlayback(computePipSourceTargetUs(item, timelineUs))
+                    val targetSourceUs = computePipSourceTargetUs(item, timelineUs)
+                    val blittedPts = dec.lastBlittedPtsUs
+                    val alreadyReadyAndLatched = dec.isReadyForPlaybackAt(targetSourceUs) &&
+                        blittedPts >= 0L &&
+                        (blittedPts == dec.lastRenderedPtsUs ||
+                            PlaybackReadinessPolicy.isPipFrameReadyForPlayback(
+                                renderedOrBlittedPtsUs = blittedPts,
+                                targetSourceUs = targetSourceUs,
+                                frameDurationUs = dec.effectiveFrameDurationUs
+                            ))
+                    if (!alreadyReadyAndLatched) {
+                        dec.prepareForPlayback(targetSourceUs)
+                    }
                 }
             }
             i++

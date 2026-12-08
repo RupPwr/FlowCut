@@ -38,9 +38,12 @@ import java.util.concurrent.locks.ReentrantLock
  *   synchronous and exact sample-accurate on original media.
  * - Bounded memory (~1.1 MB ring buffer per streaming instance) preventing OOM.
  */
-class ClipAudioDecoder(val filePath: String) {
+class ClipAudioDecoder(
+    val filePath: String,
+    private val initialTargetFrame: Long = 0L
+) {
 
-    constructor(clip: Clip) : this(clip.path)
+    constructor(clip: Clip, initialTargetFrame: Long = 0L) : this(clip.path, initialTargetFrame)
 
     companion object {
         const val TARGET_SAMPLE_RATE = 48000
@@ -52,6 +55,9 @@ class ClipAudioDecoder(val filePath: String) {
         const val PREFILL_FRAMES = 48000 // 1.0 second lookahead
         const val REFILL_LOW_WATER_FRAMES = 36000 // Trigger async refill below 0.75 s lookahead
         const val SEEK_JUMP_THRESHOLD_FRAMES = 48000L // Forward gap > 1.0 s triggers async seek
+        // Tolerance (50 ms at 48kHz) for AAC/Opus packet-boundary or edit-list offsets where
+        // MediaExtractor SEEK_TO_PREVIOUS_SYNC + MediaCodec first decoded PTS lands slightly after targetFrame.
+        const val AUDIO_START_ALIGNMENT_TOL_FRAMES = 2400L
         private const val SEEK_LEAD_IN_FRAMES = 960L // Keep 20 ms lead-in before target frame
         private const val STAGING_FRAMES = 2048 // ~42 ms off-lock decode staging chunk
         private const val DECODE_TIMEOUT_US = 0L
@@ -76,6 +82,71 @@ class ClipAudioDecoder(val filePath: String) {
         }
 
         fun framesToUs(frames: Long): Long = Math.floorDiv(frames * US_PER_MS, AUDIO_FRAMES_PER_MS)
+
+        /**
+         * Returns true when [targetFrame] is at or past [curStart], OR sits within the bounded
+         * AAC/Opus packet-alignment tolerance of an already-completed seek anchored at [anchoredTargetFrame].
+         */
+        fun isWithinAlignedStart(
+            targetFrame: Long,
+            curStart: Long,
+            anchoredTargetFrame: Long
+        ): Boolean {
+            val clamped = maxOf(0L, targetFrame)
+            if (clamped >= curStart) return true
+            val startGap = curStart - clamped
+            return startGap <= AUDIO_START_ALIGNMENT_TOL_FRAMES &&
+                anchoredTargetFrame >= 0L &&
+                kotlin.math.abs(anchoredTargetFrame - clamped) <= AUDIO_START_ALIGNMENT_TOL_FRAMES
+        }
+
+        /**
+         * Pure range-coverage predicate used by both readiness queries and seek-reuse checks so
+         * packet-aligned buffers prepared during scrubbing are reused cleanly without flush loops.
+         */
+        fun isRangeCoveringTarget(
+            targetFrame: Long,
+            curStart: Long,
+            curEnd: Long,
+            minBufferedFrames: Long,
+            outputEos: Boolean,
+            anchoredTargetFrame: Long = -1L
+        ): Boolean {
+            val clamped = maxOf(0L, targetFrame)
+            val safeMin = maxOf(0L, minBufferedFrames)
+            if (clamped >= curStart) {
+                if (curEnd >= clamped + safeMin) return true
+                if (outputEos && clamped <= curEnd && curEnd >= curStart) return true
+                return false
+            }
+            if (isWithinAlignedStart(clamped, curStart, anchoredTargetFrame)) {
+                if (curEnd >= curStart + safeMin) return true
+                if (outputEos && curEnd >= curStart) return true
+            }
+            return false
+        }
+
+        /**
+         * Returns true when the ring buffer already holds a full healthy lookahead (~0.9s or EOF)
+         * at [targetFrame], so [seekAndPrefillAsync] can return in O(1) without waking background threads.
+         */
+        fun hasHealthyLookahead(
+            targetFrame: Long,
+            curStart: Long,
+            curEnd: Long,
+            outputEos: Boolean,
+            anchoredTargetFrame: Long = -1L
+        ): Boolean {
+            val minHealthyFrames = (PREFILL_FRAMES - 4800).toLong()
+            return isRangeCoveringTarget(
+                targetFrame = targetFrame,
+                curStart = curStart,
+                curEnd = curEnd,
+                minBufferedFrames = minHealthyFrames,
+                outputEos = outputEos,
+                anchoredTargetFrame = anchoredTargetFrame
+            )
+        }
     }
 
     // codecLock protects MediaExtractor, MediaCodec, and WAV RandomAccessFile (NEVER acquired on FlowCut-Audio).
@@ -134,6 +205,7 @@ class ClipAudioDecoder(val filePath: String) {
 
     private var inputEos: Boolean = false
     @Volatile private var outputEos: Boolean = false
+    @Volatile private var lastSeekAnchoredTargetFrame: Long = -1L
     private var pendingSeekSync: Boolean = false
     private var decodeCursorFrame: Long = 0L
     private var seekKeepFromFrame: Long = 0L
@@ -164,6 +236,7 @@ class ClipAudioDecoder(val filePath: String) {
             val file = File(filePath)
             if (!file.exists()) {
                 hasAudio = false
+                isPrepared = true
                 return
             }
 
@@ -198,6 +271,7 @@ class ClipAudioDecoder(val filePath: String) {
                 if (audioTrack == -1 || audioFormat == null) {
                     ext.release()
                     hasAudio = false
+                    isPrepared = true
                     return
                 }
 
@@ -226,14 +300,15 @@ class ClipAudioDecoder(val filePath: String) {
                 hasAudio = true
                 isPrepared = true
 
-                // Prime the ring buffer from frame 0 with real MediaCodec wait timeout so audio is
-                // ready immediately without 0-timeout Codec2 starvation.
+                // Prime directly at initialTargetFrame in a single pass (avoids decoding frame 0
+                // and immediately flushing when prewarming a mid-timeline scrub/play position).
+                val primeFrame = maxOf(0L, initialTargetFrame)
                 internalSeekToFrame(
-                    targetFrame = 0L,
-                    maxIterations = 80,
-                    targetMinFrames = PREFILL_FRAMES / 2,
+                    targetFrame = primeFrame,
+                    maxIterations = if (primeFrame > 0L) 200 else 80,
+                    targetMinFrames = if (primeFrame > 0L) PREFILL_FRAMES else PREFILL_FRAMES / 2,
                     timeoutUs = BG_DECODE_TIMEOUT_US,
-                    maxWallMs = 70L
+                    maxWallMs = if (primeFrame > 0L) 140L else 70L
                 )
             } catch (_: Throwable) {
                 hasAudio = false
@@ -280,7 +355,12 @@ class ClipAudioDecoder(val filePath: String) {
             ensurePcmBuffer()
             hasAudio = true
             isPrepared = true
-            internalSeekToFrame(0L, maxIterations = 12, targetMinFrames = PREFILL_FRAMES / 2)
+            val primeFrame = maxOf(0L, initialTargetFrame)
+            internalSeekToFrame(
+                targetFrame = primeFrame,
+                maxIterations = if (primeFrame > 0L) 24 else 12,
+                targetMinFrames = if (primeFrame > 0L) PREFILL_FRAMES else PREFILL_FRAMES / 2
+            )
             return true
         } catch (_: Throwable) {
             // Fall back to MediaExtractor if parsing fails
@@ -330,18 +410,37 @@ class ClipAudioDecoder(val filePath: String) {
         if (wavPcmData != null || released || !hasAudio || !isPrepared) return
         val clamped = maxOf(0L, targetFrame)
         val alreadyBufferedAtTarget: Boolean
+        val alreadyWellBuffered: Boolean
+        val anchored = lastSeekAnchoredTargetFrame
         ringLock.lock()
         try {
             val curStart = bufferStartFrame
             val curEnd = curStart + bufferedFrames
-            alreadyBufferedAtTarget = !desiredSeekPending.get() &&
-                clamped >= curStart &&
-                (curEnd >= clamped + 2400L || (outputEos && clamped <= curEnd))
+            val noPendingSeek = !desiredSeekPending.get()
+            alreadyBufferedAtTarget = noPendingSeek && isRangeCoveringTarget(
+                targetFrame = clamped,
+                curStart = curStart,
+                curEnd = curEnd,
+                minBufferedFrames = 2400L,
+                outputEos = outputEos,
+                anchoredTargetFrame = anchored
+            )
+            alreadyWellBuffered = noPendingSeek && hasHealthyLookahead(
+                targetFrame = clamped,
+                curStart = curStart,
+                curEnd = curEnd,
+                outputEos = outputEos,
+                anchoredTargetFrame = anchored
+            )
         } finally {
             ringLock.unlock()
         }
         desiredTargetFrame.set(clamped)
         desiredFillEndFrame.set(clamped + PREFILL_FRAMES)
+        if (alreadyWellBuffered) {
+            // Ring buffer already covers targetFrame with ~1.0s lookahead (or EOF): O(1) reuse!
+            return
+        }
         if (!alreadyBufferedAtTarget) {
             desiredSeekPending.set(true)
         }
@@ -360,14 +459,19 @@ class ClipAudioDecoder(val filePath: String) {
         if (desiredSeekPending.get()) return false
         val clamped = maxOf(0L, targetFrame)
         val safeMin = minBufferedFrames.coerceIn(480, PREFILL_FRAMES).toLong()
+        val anchored = lastSeekAnchoredTargetFrame
         ringLock.lock()
         try {
             val curStart = bufferStartFrame
             val curEnd = curStart + bufferedFrames
-            if (clamped < curStart) return false
-            if (curEnd >= clamped + safeMin) return true
-            if (outputEos && curEnd >= curStart) return true
-            return false
+            return isRangeCoveringTarget(
+                targetFrame = clamped,
+                curStart = curStart,
+                curEnd = curEnd,
+                minBufferedFrames = safeMin,
+                outputEos = outputEos,
+                anchoredTargetFrame = anchored
+            )
         } finally {
             ringLock.unlock()
         }
@@ -410,8 +514,9 @@ class ClipAudioDecoder(val filePath: String) {
                         ringLock.unlock()
                     }
 
+                    val alignedStartOk = isWithinAlignedStart(target, curStart, lastSeekAnchoredTargetFrame)
                     val needsSeek = forceSeek ||
-                        target < curStart ||
+                        !alignedStartOk ||
                         target > curEnd + SEEK_JUMP_THRESHOLD_FRAMES ||
                         (curEnd == curStart && target > 0L)
 
@@ -525,6 +630,7 @@ class ClipAudioDecoder(val filePath: String) {
                 decodeCursorFrame = clampedTargetFrame
                 seekKeepFromFrame = clampedTargetFrame
                 resetRingBufferState(clampedTargetFrame)
+                lastSeekAnchoredTargetFrame = clampedTargetFrame
                 resamplePhase = 0.0
                 prevSrcSampleL = 0f
                 prevSrcSampleR = 0f
@@ -560,6 +666,7 @@ class ClipAudioDecoder(val filePath: String) {
             seekKeepFromFrame = (clampedTargetFrame - SEEK_LEAD_IN_FRAMES).coerceAtLeast(0L)
             awaitingFirstKeptFrame = seekKeepFromFrame > 0L
             resetRingBufferState(clampedTargetFrame)
+            lastSeekAnchoredTargetFrame = clampedTargetFrame
             resamplePhase = 0.0
             prevSrcSampleL = 0f
             prevSrcSampleR = 0f
@@ -671,7 +778,8 @@ class ClipAudioDecoder(val filePath: String) {
                     }
                 }
 
-                if (actualSourceFrame < curStart || actualSourceFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
+                val alignedStartOk = isWithinAlignedStart(actualSourceFrame, curStart, lastSeekAnchoredTargetFrame)
+                if (!alignedStartOk || actualSourceFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
                     needAsyncSeek = true
                     needAsyncFill = true
                 } else if (!outputEos && (curEnd - targetEnd) < REFILL_LOW_WATER_FRAMES) {
@@ -819,7 +927,8 @@ class ClipAudioDecoder(val filePath: String) {
                     }
                 }
 
-                if (actualStartFrame < curStart || actualStartFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
+                val alignedStartOk = isWithinAlignedStart(actualStartFrame, curStart, lastSeekAnchoredTargetFrame)
+                if (!alignedStartOk || actualStartFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
                     needAsyncSeek = true
                     needAsyncFill = true
                 } else if (!outputEos && (curEnd - targetEnd) < scaledLowWater) {
@@ -1422,6 +1531,7 @@ class ClipAudioDecoder(val filePath: String) {
 
         hasAudio = false
         isPrepared = false
+        lastSeekAnchoredTargetFrame = -1L
         pendingSeekSync = false
         awaitingFirstKeptFrame = false
         stagingCount = 0

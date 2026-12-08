@@ -1199,6 +1199,7 @@ class ClipAudioContributor(
         val key = clipDecoderKey(clip)
         val existing = decoders[key]
         if (existing != null && existing.filePath == clip.path && existing.isPrepared) {
+            if (!existing.hasAudio) return
             existing.seekAndPrefillAsync(targetFrame)
             return
         }
@@ -1207,7 +1208,11 @@ class ClipAudioContributor(
                 prewarmExecutor.execute {
                     try {
                         if (isReleased) return@execute
-                        val dec = decoders.computeIfAbsent(key) { ClipAudioDecoder(clip) }
+                        var createdNew = false
+                        val dec = decoders.computeIfAbsent(key) {
+                            createdNew = true
+                            ClipAudioDecoder(clip, initialTargetFrame = targetFrame)
+                        }
                         if (!dec.isPrepared) {
                             dec.prepare()
                         }
@@ -1217,7 +1222,9 @@ class ClipAudioContributor(
                             }
                             return@execute
                         }
-                        if (dec.isPrepared) {
+                        if (dec.isPrepared && dec.hasAudio &&
+                            (!createdNew || !dec.isReadyForPlaybackAt(targetFrame, ClipAudioDecoder.PREFILL_FRAMES / 2))
+                        ) {
                             dec.seekToFrame(targetFrame)
                         }
                     } catch (_: Throwable) {
@@ -1235,6 +1242,7 @@ class ClipAudioContributor(
         if (isReleased || path.isEmpty()) return
         val existing = overlayDecoders[key]
         if (existing != null && existing.filePath == path && existing.isPrepared) {
+            if (!existing.hasAudio) return
             existing.seekAndPrefillAsync(targetFrame)
             return
         }
@@ -1243,19 +1251,15 @@ class ClipAudioContributor(
                 prewarmExecutor.execute {
                     try {
                         if (isReleased) return@execute
-                        val dec = ClipAudioDecoder(path)
-                        dec.prepare()
+                        val dec = ClipAudioDecoder(path, initialTargetFrame = targetFrame)
                         if (isReleased) {
                             try { dec.release() } catch (_: Throwable) {}
                             return@execute
                         }
-                        if (dec.isPrepared) {
-                            try { dec.seekToFrame(targetFrame) } catch (_: Throwable) {}
-                        }
                         val prev = overlayDecoders.putIfAbsent(key, dec)
                         if (prev != null && prev !== dec) {
                             try { dec.release() } catch (_: Throwable) {}
-                            if (prev.isPrepared) {
+                            if (prev.isPrepared && prev.hasAudio) {
                                 prev.seekAndPrefillAsync(targetFrame)
                             }
                         } else {
