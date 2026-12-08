@@ -1,10 +1,12 @@
 package com.flowcut.app.model
 
+import androidx.compose.runtime.Immutable
 import com.flowcut.app.core.model.ClipRenderParams
 import kotlinx.serialization.Serializable
 
 const val CURRENT_PROJECT_SCHEMA = 1
 
+@Immutable
 @Serializable
 data class Project(
     val clips: List<Clip> = emptyList(),
@@ -19,6 +21,7 @@ data class Project(
     }
 }
 
+@Immutable
 @Serializable
 data class Clip(
     val id: String,
@@ -38,6 +41,7 @@ data class Clip(
         get() = if (rotation == 90 || rotation == 270) width else height
 }
 
+@Immutable
 @Serializable
 data class Transition(
     val type: TransitionType = TransitionType.NONE,

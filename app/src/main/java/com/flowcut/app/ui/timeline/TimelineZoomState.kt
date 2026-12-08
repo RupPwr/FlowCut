@@ -1,5 +1,6 @@
 package com.flowcut.app.ui.timeline
 
+import androidx.compose.runtime.Stable
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
@@ -8,6 +9,7 @@ import kotlin.math.roundToLong
  * Manages dpPerSecond clamped to [0.4, 400.0] and provides single-rounding,
  * zero-allocation coordinate conversions between time (us) and Canvas pixels (X).
  */
+@Stable
 class TimelineZoomState(
     initialDpPerSecond: Double = DEFAULT_DP_PER_SECOND
 ) {

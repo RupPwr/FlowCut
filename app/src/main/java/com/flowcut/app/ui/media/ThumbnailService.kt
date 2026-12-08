@@ -658,11 +658,18 @@ class ThumbnailService(
     }
 
     private fun notifyChangeThrottled(onChanged: (() -> Unit)?, triggerRevealAnim: Boolean = true) {
-        if (triggerRevealAnim) {
+        val deferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+        val allowReveal = com.flowcut.app.ui.timeline.TimelineAdaptivePolicy.allowThumbnailRevealAnimation(
+            tier = profile.tier,
+            governorLevel = com.flowcut.app.engine.perf.QualityGovernor.latestLevel,
+            isHeavyWorkDeferred = deferred
+        )
+        if (triggerRevealAnim && allowReveal) {
             scheduleRevealAnimation(onChanged)
         }
         val now = System.currentTimeMillis()
-        val throttleMs = profile.notifyThrottleMs.coerceIn(16L, 120L)
+        val baseThrottleMs = if (deferred) maxOf(profile.notifyThrottleMs, 64L) else profile.notifyThrottleMs
+        val throttleMs = baseThrottleMs.coerceIn(16L, 120L)
         synchronized(notifyLock) {
             if (now - lastNotifyTimeMs >= throttleMs) {
                 lastNotifyTimeMs = now
@@ -1728,7 +1735,19 @@ class ThumbnailService(
             }
 
             if (isBackgroundHydration) {
-                val yieldMs = if (currentThrottleMode() == ThrottleMode.FULL) 2L else 12L
+                val deferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+                val adaptiveYieldMs = com.flowcut.app.ui.timeline.TimelineAdaptivePolicy.diskWorkerInteractiveYieldMs(
+                    tier = profile.tier,
+                    governorLevel = com.flowcut.app.engine.perf.QualityGovernor.latestLevel,
+                    isHeavyWorkDeferred = deferred
+                )
+                val yieldMs = if (adaptiveYieldMs > 0L) {
+                    adaptiveYieldMs
+                } else if (currentThrottleMode() == ThrottleMode.FULL) {
+                    2L
+                } else {
+                    12L
+                }
                 delay(yieldMs)
             }
         }
@@ -2569,7 +2588,12 @@ class ThumbnailService(
         isAccurate: Boolean,
         immediateVisible: Boolean = false
     ) {
-        val nowUptime = if (immediateVisible) 0L else safeUptimeMillis()
+        val snapImmediate = immediateVisible || !com.flowcut.app.ui.timeline.TimelineAdaptivePolicy.allowThumbnailRevealAnimation(
+            tier = profile.tier,
+            governorLevel = com.flowcut.app.engine.perf.QualityGovernor.latestLevel,
+            isHeavyWorkDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork()
+        )
+        val nowUptime = if (snapImmediate) 0L else safeUptimeMillis()
         synchronized(cacheLock) {
             val prevExisting = memLru[key]
             if (prevExisting != null && prevExisting.isAccurate && !isAccurate) {

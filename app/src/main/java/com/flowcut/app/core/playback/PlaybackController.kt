@@ -1,5 +1,6 @@
 package com.flowcut.app.core.playback
 
+import androidx.compose.runtime.Stable
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.timeline.SnapshotHolder
 import kotlin.math.abs
@@ -10,6 +11,7 @@ import kotlin.math.exp
  * All UI requests (play, pause, seek, scrub, fling) post desires.
  * Playhead timeUs is mutated ONLY within tick(frameTimeNanos) once per vsync frame.
  */
+@Stable
 class PlaybackController(
     private val clock: Clock = MasterClock(),
     private val holder: SnapshotHolder = SnapshotHolder()

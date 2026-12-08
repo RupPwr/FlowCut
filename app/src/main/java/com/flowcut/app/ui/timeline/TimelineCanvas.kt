@@ -14,10 +14,13 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,12 +38,14 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asComposePath
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.vector.VectorPainter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -82,6 +87,7 @@ import com.flowcut.app.engine.LayerTrackGroup
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.trackGroup
 import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.perf.QualityGovernor
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.editor.KeyframeOps
 import com.flowcut.app.ui.FlowCutAccentEnd
@@ -253,6 +259,63 @@ private fun buildStackedCapPath(
 }
 
 
+private inline fun DrawScope.clipRectOrPath(
+    useRectClip: Boolean,
+    rectLeft: Float,
+    rectTop: Float,
+    rectRight: Float,
+    rectBottom: Float,
+    path: Path,
+    crossinline block: DrawScope.() -> Unit
+) {
+    if (useRectClip) {
+        clipRect(left = rectLeft, top = rectTop, right = rectRight, bottom = rectBottom) {
+            block()
+        }
+    } else {
+        clipPath(path = path) {
+            block()
+        }
+    }
+}
+
+/**
+ * Draws a crisp inner rounded-rect border strictly inside `[left, top, right, bottom]` without
+ * requiring a GPU `clipPath` stencil pass (Rule R10 zero allocation).
+ */
+private fun DrawScope.drawInsetRoundRectBorder(
+    color: Color,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    cornerRadiusPx: Float,
+    visibleStrokeWidthPx: Float,
+    visibleStroke: Stroke
+) {
+    val w = right - left
+    val h = bottom - top
+    if (w <= 0.5f || h <= 0.5f) return
+    if (w >= visibleStrokeWidthPx && h >= visibleStrokeWidthPx) {
+        val halfInset = visibleStrokeWidthPx * 0.5f
+        val innerR = (cornerRadiusPx - halfInset).coerceAtLeast(0f)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(left + halfInset, top + halfInset),
+            size = Size(w - visibleStrokeWidthPx, h - visibleStrokeWidthPx),
+            cornerRadius = CornerRadius(innerR, innerR),
+            style = visibleStroke
+        )
+    } else {
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(left, top),
+            size = Size(w, h),
+            cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+        )
+    }
+}
+
 /**
  * Safely renders text on Canvas with softWrap and maxLines support (Bug 5).
  */
@@ -344,6 +407,371 @@ private class ReusablePainterCtx(
     }
 }
 
+private object TimelineCanvasPalette {
+    val bgColor = Color(0xFF141414)
+    val rulerMajorTickColor = Color(0xFF8E8E93)
+    val rulerMidTickColor = Color(0xFF555558)
+    val rulerMinorTickColor = Color(0xFF38383A)
+    val clipBgColor = Color(0xFF2C3E50)
+    val clipBorderColor = Color(0xFF34495E)
+    val thumbPlaceholderBgColor = Color(0xFF1F242D)
+    val thumbPlaceholderHighlightColor = Color(0x14FFFFFF)
+    val thumbPlaceholderDividerColor = Color(0x18000000)
+    val junctionBgColor = Color(0xFF297CE8)
+    val junctionNoneColor = Color(0xFF1E1F26)
+    val junctionSelectedColor = Color(0xFF297CE8)
+    val junctionCharcoalBg = Color(0xFF1E1F26)
+    val junctionActivePinkBg = Color(0xFF297CE8)
+    val junctionDisabledBg = Color(0xFF141519)
+    val junctionDisabledBorderColor = Color(0x38FFFFFF)
+    val junctionDisabledIconColor = Color(0x45FFFFFF)
+    val playheadColor = Color(0xFF297CE8)
+    val whiteColor = Color.White
+    val chevronColor = Color(0xFF141414)
+    val junctionBoxBorderColor = Color(0x33000000)
+    val slashColor = Color(0xFF141414)
+
+    val colorTextWarmOrange = Color(0xFFF59E0B)
+    val colorFilterCyan = Color(0xFF06B6D4)
+    val colorEffectPurple = Color(0xFFA855F7)
+    val colorMosaicAmber = Color(0xFFD97706)
+    val colorStickerTeal = Color(0xFF2DD4BF)
+    val colorStickerGreen = Color(0xFF4ADE80)
+    val stackedCapBorderColor = Color(0x66000000)
+    val rowBDividerColor = Color(0xCCFFFFFF)
+    val colorPipAmberGold = Color(0xFFC8B84A)
+    val colorPipExpandedBg = Color(0xFF1E232A)
+    val colorYellowHandle = Color(0xFFEAB308)
+    val pipGripColor = Color(0xFF141414)
+    val colorPinkAddBtn = Color(0xFF297CE8)
+    val colorCoverCardBg = Color(0xFF1E1E24)
+    val colorSoundBarBg = Color(0xFF1F1F24)
+    val rowBBadgeColor = Color(0xCC3E2723)
+
+    val timeTextStyle = TextStyle(fontSize = 9.sp, color = Color(0xFF8E8E93))
+    val clipLabelStyle = TextStyle(fontSize = 9.sp, color = Color(0x99FFFFFF))
+    val durationBadgeStyle = TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold)
+    val rowBTextStyle = TextStyle(fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+    val coverLabelStyle = TextStyle(fontSize = 9.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium)
+    val soundLabelStyle = TextStyle(fontSize = 12.sp, color = Color(0xAAFFFFFF), fontWeight = FontWeight.Medium)
+    val whiteColorFilter = ColorFilter.tint(Color.White)
+    val mutedColorFilter = ColorFilter.tint(Color(0xFF8E8E93))
+    val muteLabelStyle = TextStyle(
+        fontSize = 7.8.sp,
+        color = Color(0xCCFFFFFF),
+        fontWeight = FontWeight.Normal,
+        lineHeight = 9.2.sp,
+        textAlign = TextAlign.Center
+    )
+    val muteBtnCardBg = Color(0xFF1C1D24)
+    val muteBtnBorderColor = Color(0x33FFFFFF)
+
+    val colorAudioCardBg = Color(0xFF8AB4F8)
+    val colorAudioCardSelectedBg = Color(0xFF93C5FD)
+    val colorAudioHandle = Color.White
+    val colorAudioTrackBg = Color(0x14FFFFFF)
+    val colorSoundWaveformTick = Color(0x66FFFFFF)
+    val audioLabelStyle = TextStyle(fontSize = 11.sp, color = Color(0xFF0F172A), fontWeight = FontWeight.Bold)
+
+    val keyframeInactiveFillColor = Color.White
+    val keyframeInactiveStrokeColor = Color(0xCC0F172A)
+    val keyframeActiveFillColor = FlowCutAccentEnd
+    val keyframeActiveStrokeColor = Color.White
+    val snapGuideColor = Color(0xCCFFFFFF)
+}
+
+@Stable
+private class TimelineCanvasStyle(
+    density: Float,
+    textMeasurer: TextMeasurer,
+    val volumeUpPainter: VectorPainter,
+    val volumeOffPainter: VectorPainter,
+    val editPencilPainter: VectorPainter
+) {
+    val draggedGlowStroke = Stroke(width = 2.5f * density)
+
+    val rulerHeightPx = TimelineHitTester.RULER_TOP_HEIGHT_DP * density
+    val rowAPinsHeightPx = TimelineHitTester.ROW_A_PINS_HEIGHT_DP * density
+    val rowATopPx = TimelineHitTester.ROW_A_TOP_DP * density
+    val rowABottomPx = TimelineHitTester.ROW_A_BOTTOM_DP * density
+    val rowABottomClosedPx = rowABottomPx
+    val rowABottomOpenPx = rowABottomPx
+    val pinHeightClosedPx = TimelineHitTester.PIN_HEIGHT_CLOSED_DP * density
+    val pinHeightOpenPx = TimelineHitTester.PIN_HEIGHT_OPEN_DP * density
+
+    val rowBTopPx = TimelineHitTester.ROW_B_TOP_DP * density
+    val rowBBarHeightPx = TimelineHitTester.ROW_B_BAR_HEIGHT_DP * density
+    val rowBBottomPx = TimelineHitTester.ROW_B_BOTTOM_DP * density
+
+    val rowCTopPx = TimelineHitTester.ROW_C_TOP_DP * density
+    val mainTrackHeightPx = TimelineHitTester.MAIN_TRACK_HEIGHT_DP * density
+    val rowCBottomPx = TimelineHitTester.ROW_C_BOTTOM_DP * density
+
+    val rowDTopPx = TimelineHitTester.ROW_D_TOP_DP * density
+    val lowerRowHeightPx = TimelineHitTester.LOWER_ROW_HEIGHT_DP * density
+    val lowerRowStepPx = TimelineHitTester.LOWER_ROW_STEP_DP * density
+    val lower4RowsBottomPx = TimelineHitTester.LOWER_ZONE_BOTTOM_DP * density
+    val pipCollapsedLineHeightPx = TimelineHitTester.ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density
+    val pipCollapsedStepPx = TimelineHitTester.ROW_D_PIP_COLLAPSED_STEP_DP * density
+    val pipExpandedLaneHeightPx = lowerRowHeightPx
+    val pipExpandedLaneStepPx = lowerRowStepPx
+    val pipExpandedTotalHeightPx = TimelineHitTester.ROW_D_PIP_EXPANDED_TOTAL_HEIGHT_DP * density
+    val soundBarHeightPx = TimelineHitTester.ROW_E_SOUND_BAR_HEIGHT_DP * density
+
+    val pinWidthPx = TimelineHitTester.PIN_WIDTH_DP * density
+    val pinBodyHeightPx = 28.5f * density
+    val pinTipHeightPx = 5.5f * density
+    val pinHeightPx = TimelineHitTester.PIN_HEIGHT_DP * density
+    val pinCornerRadiusPx = com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density
+    val pinUnderlineStrokePx = 2.5f * density
+    val connectorTickStroke = Stroke(width = 1.5f * density, cap = StrokeCap.Round)
+    val pinIconStroke = Stroke(width = 1.8f * density, cap = StrokeCap.Round)
+    val pinMosaicStroke = Stroke(width = 1.6f * density, cap = StrokeCap.Round)
+
+    val cornerRadiusPx = com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density
+    val selectionStroke = Stroke(width = 2.5f * density)
+    val unselectedInnerStroke = Stroke(width = 2f * density)
+    val unselectedVisibleBorderWidthPx = 1f * density
+    val unselectedVisibleBorderStroke = Stroke(width = 1f * density)
+    val pinSelectionInnerStroke = Stroke(width = 3f * density)
+    val mainSelectionInnerStroke = Stroke(width = 4f * density)
+    val mainSelVisibleBorderWidthPx = 2f * density
+    val mainSelVisibleBorderStroke = Stroke(width = 2f * density)
+    val pipSelectionInnerStroke = Stroke(width = 3f * density)
+    val pipSelVisibleBorderWidthPx = 1.5f * density
+    val pipSelVisibleBorderStroke = Stroke(width = 1.5f * density)
+    val audioSelectionInnerStroke = Stroke(width = 4f * density)
+    val audioSelVisibleBorderWidthPx = 2f * density
+    val audioSelVisibleBorderStroke = Stroke(width = 2f * density)
+    val mainClipWaveStroke = Stroke(width = 1.2f * density, cap = StrokeCap.Round)
+    val collapsedWaveStroke = Stroke(width = 1.5f * density, cap = StrokeCap.Round)
+    val pipLineCornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+    val soundBarCornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+    val playheadStrokeWidth = 2.5f * density
+
+    val junctionBadgeSizePx = TimelineHitTester.JUNCTION_BOX_SIZE_DP * density
+    val junctionHalfBoxPx = junctionBadgeSizePx / 2f
+    val junctionHandleClearancePx = TimelineHitTester.JUNCTION_HANDLE_CLEARANCE_DP * density
+    val junctionMinSpacingPx = junctionBadgeSizePx + (TimelineHitTester.JUNCTION_MIN_GAP_DP * density)
+    val junctionCornerRadius = CornerRadius(
+        com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density,
+        com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density
+    )
+    val junctionBoxSize = Size(junctionBadgeSizePx, junctionBadgeSizePx)
+    val junctionBoxBorderStroke = Stroke(width = 1f * density)
+    val junctionSelectedBorderStroke = Stroke(width = 2f * density)
+    val slashStrokeWidthPx = 1.6f * density
+    val slashInsetPx = 5f * density
+
+    val chevronStroke = Stroke(width = 2f * density, cap = StrokeCap.Round)
+    val handleCornerRadiusPx = com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density
+    val handleWidthPx = TimelineHitTester.TRIM_HANDLE_WIDTH_DP * density
+    val handleHeightPx = TimelineHitTester.TRIM_HANDLE_HEIGHT_DP * density
+    val chevronHalfWPx = 2.5f * density
+    val chevronHalfHPx = 6f * density
+
+    val pinStickerBorderStroke = Stroke(width = 1.4f * density)
+    val pinSmileStroke = Stroke(width = 1.4f * density, cap = StrokeCap.Round)
+    val pipHandleWidthPx = TimelineHitTester.PIP_HANDLE_WIDTH_DP * density
+    val pipGripStroke = Stroke(width = 1.5f * density, cap = StrokeCap.Round)
+
+    val rulerLabelWidth5Px = textMeasurer.measure(
+        text = "88:88",
+        style = TimelineCanvasPalette.timeTextStyle,
+        constraints = Constraints(maxWidth = 1000),
+        maxLines = 1
+    ).size.width.toFloat()
+    val rulerLabelWidth6Px = textMeasurer.measure(
+        text = "888:88",
+        style = TimelineCanvasPalette.timeTextStyle,
+        constraints = Constraints(maxWidth = 1000),
+        maxLines = 1
+    ).size.width.toFloat()
+    val rulerMinMinorTickSpacingPx = TimeRulerMath.MIN_MINOR_TICK_SPACING_DP * density
+    val rowBChevronStroke = Stroke(width = 1.5f * density, cap = StrokeCap.Round)
+    val muteIconSize = Size(18f * density, 18f * density)
+    val editPencilIconSize = Size(10f * density, 10f * density)
+    val addBtnRadiusPx = 6f * density
+    val addPlusStroke = Stroke(width = 2.2f * density, cap = StrokeCap.Round)
+    val keyframeDiamondStroke = Stroke(width = 1.2f * density)
+    val keyframeGlowStroke = Stroke(width = 2.0f * density)
+    val snapGuideStrokeWidth = 1.2f * density
+    val snapGuideDash = PathEffect.dashPathEffect(floatArrayOf(4f * density, 3f * density), 0f)
+}
+
+@Stable
+private class TimelineCanvasPaths(
+    zoomState: TimelineZoomState,
+    textMeasurer: TextMeasurer
+) {
+    val textLayoutCache = TimelineTextLayoutCache(maxEntriesPerStyle = 96)
+    val clipMapCache = TimelineClipMapCache()
+    val clipNaturalDurationCache = mutableMapOf<String, Long>()
+    val pinScratchIndices = IntArray(256)
+    val pinScratchAnchors = FloatArray(256)
+    val reusablePainterCtx = ReusablePainterCtx(zoomState, textMeasurer, textLayoutCache)
+    val timeStringCache = TimeStringCache(maxEntries = 200)
+    val clipTitleCache = ClipTitleCache(maxClips = 100)
+    val durationBadgeCache = DurationBadgeCache(maxEntries = 300)
+
+    val junctionBowtiePath = Path()
+    val clipPath = Path()
+    val selectionPath = Path()
+    val leftHandlePath = Path()
+    val rightHandlePath = Path()
+    val leftChevronPath = Path()
+    val rightChevronPath = Path()
+    val muteBtnCardPath = Path()
+
+    val pinPath = Path()
+    val pinOutlinePath = Path()
+    val stackedCapPath = Path()
+    val connectorTickPath = Path()
+    val pinSmilePath = Path()
+    val pinTPath = Path()
+
+    val rowBBarPath = Path()
+    val rowBLeftHandlePath = Path()
+    val rowBRightHandlePath = Path()
+    val rowBLeftChevronPath = Path()
+    val rowBRightChevronPath = Path()
+    val rowBBadgePath = Path()
+
+    val coverCardPath = Path()
+    val coverLandscapePath = Path()
+    val addBtnPath = Path()
+    val addPlusPath = Path()
+
+    val pipThinLinePath = Path()
+    val pipLaneCardPath = Path()
+    val pipSelectionPath = Path()
+    val pipLeftHandlePath = Path()
+    val pipRightHandlePath = Path()
+    val pipBadgePath = Path()
+
+    val audioCardPath = Path()
+    val audioFadePath = Path()
+    val audioLeftHandlePath = Path()
+    val audioRightHandlePath = Path()
+
+    val soundBarPath = Path()
+    val waveformScratchPath = Path()
+    val rulerMajorDotAndroidPath = android.graphics.Path()
+    val rulerMajorDotComposePath = rulerMajorDotAndroidPath.asComposePath()
+    val rulerMidDotAndroidPath = android.graphics.Path()
+    val rulerMidDotComposePath = rulerMidDotAndroidPath.asComposePath()
+    val rulerMinorDotAndroidPath = android.graphics.Path()
+    val rulerMinorDotComposePath = rulerMinorDotAndroidPath.asComposePath()
+    val activeAudioWaveScratch = arrayOfNulls<WaveformData>(40)
+    val activeAudioStartUsScratch = LongArray(40)
+    val activeAudioEndUsScratch = LongArray(40)
+    val activeAudioSourceInScratch = LongArray(40)
+    val activeAudioSpeedScratch = DoubleArray(40)
+    val keyframeDiamondPath = Path()
+
+    fun DrawScope.drawTextSafe(
+        textMeasurer: TextMeasurer,
+        text: String,
+        x: Float,
+        y: Float,
+        style: TextStyle,
+        maxLines: Int = 1
+    ) {
+        drawTextSafeImpl(
+            textMeasurer = textMeasurer,
+            text = text,
+            x = x,
+            y = y,
+            style = style,
+            maxLines = maxLines,
+            cache = textLayoutCache
+        )
+    }
+}
+
+@Stable
+private class TimelineLiveDragState {
+    val draggedOverlayId = mutableStateOf<String?>(null)
+    val draggedKeyframeItemId = mutableStateOf<String?>(null)
+    val draggedKeyframeIndex = mutableIntStateOf(-1)
+    val draggedKeyframeOffsetUs = mutableStateOf<Long?>(null)
+    val activeTrimPlayheadUs = mutableLongStateOf(Long.MIN_VALUE)
+    val liveTrimOverlayId = mutableStateOf<String?>(null)
+    val liveTrimOverlayStartUs = mutableLongStateOf(0L)
+    val liveTrimOverlayEndUs = mutableLongStateOf(0L)
+    val liveMoveOverlayId = mutableStateOf<String?>(null)
+    val liveMoveOverlayStartUs = mutableLongStateOf(0L)
+    val liveMoveOverlayEndUs = mutableLongStateOf(0L)
+    val liveMoveOverlayLaneIndex = mutableIntStateOf(0)
+    val isOverlayTrimPanning = mutableStateOf(false)
+    val activeSnapGuideUs = mutableLongStateOf(Long.MIN_VALUE)
+}
+
+private fun DrawScope.drawKeyframeDiamonds(
+    item: OverlayItem,
+    barCenterY: Float,
+    alpha: Float,
+    offsetPx: Long,
+    halfWidthInt: Int,
+    pxPerUs: Double,
+    tUs: Long,
+    canvasWidth: Float,
+    zoomState: TimelineZoomState,
+    density: Float,
+    style: TimelineCanvasStyle,
+    paths: TimelineCanvasPaths,
+    dragState: TimelineLiveDragState,
+    itemStartUs: Long = item.startUs,
+    itemEndUs: Long = item.endUs,
+    playheadUs: Long = tUs
+) {
+    val kfList = item.keyframes
+    if (kfList.isEmpty()) return
+
+    val draggedItemId = dragState.draggedKeyframeItemId.value
+    val draggedIdx = dragState.draggedKeyframeIndex.intValue
+    val draggedOffUs = dragState.draggedKeyframeOffsetUs.value
+    val activeIdx = if (draggedItemId == item.id && draggedOffUs != null) {
+        if (draggedIdx in kfList.indices) draggedIdx
+        else KeyframeOps.findClosestIndex(kfList, draggedOffUs, toleranceUs = Long.MAX_VALUE)
+    } else {
+        KeyframeOps.findClosestIndex(kfList, playheadUs - itemStartUs, EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US)
+    }
+
+    for (k in kfList.indices) {
+        val effectiveOffsetUs = if (draggedItemId == item.id && draggedOffUs != null && k == activeIdx) {
+            draggedOffUs
+        } else {
+            kfList[k].offsetUs
+        }
+        val kfTimeUs = itemStartUs + effectiveOffsetUs
+        if (kfTimeUs < itemStartUs || kfTimeUs > itemEndUs) continue
+        val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
+        if (kfX >= -20f && kfX <= canvasWidth + 20f) {
+            val isActive = (k == activeIdx)
+            val diamondRadius = (if (isActive) 5.0f else 3.8f) * density
+            paths.keyframeDiamondPath.reset()
+            paths.keyframeDiamondPath.moveTo(kfX, barCenterY - diamondRadius)
+            paths.keyframeDiamondPath.lineTo(kfX + diamondRadius, barCenterY)
+            paths.keyframeDiamondPath.lineTo(kfX, barCenterY + diamondRadius)
+            paths.keyframeDiamondPath.lineTo(kfX - diamondRadius, barCenterY)
+            paths.keyframeDiamondPath.close()
+
+            val baseFill = if (isActive) TimelineCanvasPalette.keyframeActiveFillColor else TimelineCanvasPalette.keyframeInactiveFillColor
+            val baseStroke = if (isActive) TimelineCanvasPalette.keyframeActiveStrokeColor else TimelineCanvasPalette.keyframeInactiveStrokeColor
+            val fill = if (alpha < 1f) baseFill.copy(alpha = alpha) else baseFill
+            val stroke = if (alpha < 1f) baseStroke.copy(alpha = alpha) else baseStroke
+
+            drawPath(path = paths.keyframeDiamondPath, color = fill)
+            drawPath(
+                path = paths.keyframeDiamondPath,
+                color = stroke,
+                style = if (isActive) style.keyframeGlowStroke else style.keyframeDiamondStroke
+            )
+        }
+    }
+}
+
 /**
  * TimelineCanvas Composable — VideoGuru / CapCut Reference Architecture:
  * - Row A: Top Pins Row for Text & Stickers
@@ -394,33 +822,32 @@ fun TimelineCanvas(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current.density
+    val fontScale = LocalDensity.current.fontScale
     val textMeasurer = rememberTextMeasurer(cacheSize = 200)
-    val textLayoutCache = remember(textMeasurer) { TimelineTextLayoutCache(maxEntriesPerStyle = 96) }
-
-    fun DrawScope.drawTextSafe(
-        textMeasurer: TextMeasurer,
-        text: String,
-        x: Float,
-        y: Float,
-        style: TextStyle,
-        maxLines: Int = 1
-    ) {
-        drawTextSafeImpl(
+    val volumeUpPainter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeUp)
+    val volumeOffPainter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeOff)
+    val editPencilPainter = rememberVectorPainter(Icons.Default.Edit)
+    val style = remember(density, fontScale, textMeasurer, volumeUpPainter, volumeOffPainter, editPencilPainter) {
+        TimelineCanvasStyle(
+            density = density,
             textMeasurer = textMeasurer,
-            text = text,
-            x = x,
-            y = y,
-            style = style,
-            maxLines = maxLines,
-            cache = textLayoutCache
+            volumeUpPainter = volumeUpPainter,
+            volumeOffPainter = volumeOffPainter,
+            editPencilPainter = editPencilPainter
         )
     }
+    val paths = remember(zoomState, textMeasurer) { TimelineCanvasPaths(zoomState, textMeasurer) }
+    val dragState = remember { TimelineLiveDragState() }
     val coroutineScope = rememberCoroutineScope()
     val hapticFeedback = LocalHapticFeedback.current
 
     val currentSelection by rememberUpdatedState(selection)
     val currentFocusMode by rememberUpdatedState(focusMode)
     val currentOverlayItems by rememberUpdatedState(overlayItems)
+    val overlayIndex by remember(overlayItems) {
+        derivedStateOf { TimelineOverlayIndex.build(overlayItems) }
+    }
+    val currentOverlayIndex by rememberUpdatedState(overlayIndex)
 
     val isUpperPinTarget = TimelineHitTester.isUpperPinLayerSelected(focusMode)
 
@@ -453,364 +880,58 @@ fun TimelineCanvas(
     val currentOnThumbnailGeneratingChanged by rememberUpdatedState(onThumbnailGeneratingChanged)
     val currentOnWaveformGeneratingChanged by rememberUpdatedState(onWaveformGeneratingChanged)
 
-    val clipNaturalDurationCache = remember { mutableMapOf<String, Long>() }
-    val draggedOverlayId = remember { mutableStateOf<String?>(null) }
-    val draggedKeyframeItemId = remember { mutableStateOf<String?>(null) }
-    val draggedKeyframeOffsetUs = remember { mutableStateOf<Long?>(null) }
-    val draggedGlowStroke = remember(density) { Stroke(width = 2.5f * density) }
-
-    // Pre-allocated styling constants (Rule R10)
-    val rulerHeightPx = remember(density) { TimelineHitTester.RULER_TOP_HEIGHT_DP * density }
-    val rowAPinsHeightPx = remember(density) { TimelineHitTester.ROW_A_PINS_HEIGHT_DP * density }
-    val rowATopPx = remember(density) { TimelineHitTester.ROW_A_TOP_DP * density }
-    val rowABottomPx = remember(density) { TimelineHitTester.ROW_A_BOTTOM_DP * density }
-    val rowABottomClosedPx = rowABottomPx
-    val rowABottomOpenPx = rowABottomPx
-    val pinHeightClosedPx = remember(density) { TimelineHitTester.PIN_HEIGHT_CLOSED_DP * density }
-    val pinHeightOpenPx = remember(density) { TimelineHitTester.PIN_HEIGHT_OPEN_DP * density }
-
-    val rowBTopPx = remember(density) { TimelineHitTester.ROW_B_TOP_DP * density }
-    val rowBBarHeightPx = remember(density) { TimelineHitTester.ROW_B_BAR_HEIGHT_DP * density }
-    val rowBBottomPx = remember(density) { TimelineHitTester.ROW_B_BOTTOM_DP * density }
-
-    val rowCTopPx = remember(density) { TimelineHitTester.ROW_C_TOP_DP * density }
-    val mainTrackHeightPx = remember(density) { TimelineHitTester.MAIN_TRACK_HEIGHT_DP * density }
-    val rowCBottomPx = remember(density) { TimelineHitTester.ROW_C_BOTTOM_DP * density }
-
-    val rowDTopPx = remember(density) { TimelineHitTester.ROW_D_TOP_DP * density }
-    val lowerRowHeightPx = remember(density) { TimelineHitTester.LOWER_ROW_HEIGHT_DP * density }
-    val lowerRowStepPx = remember(density) { TimelineHitTester.LOWER_ROW_STEP_DP * density }
-    val lower4RowsBottomPx = remember(density) { TimelineHitTester.LOWER_ZONE_BOTTOM_DP * density }
-    val pipCollapsedLineHeightPx = remember(density) { TimelineHitTester.ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density }
-    val pipCollapsedStepPx = remember(density) { TimelineHitTester.ROW_D_PIP_COLLAPSED_STEP_DP * density }
-    val pipExpandedLaneHeightPx = lowerRowHeightPx
-    val pipExpandedLaneStepPx = lowerRowStepPx
-    val pipExpandedTotalHeightPx = remember(density) { TimelineHitTester.ROW_D_PIP_EXPANDED_TOTAL_HEIGHT_DP * density }
-    val soundBarHeightPx = remember(density) { TimelineHitTester.ROW_E_SOUND_BAR_HEIGHT_DP * density }
-
-    val pinWidthPx = remember(density) { TimelineHitTester.PIN_WIDTH_DP * density }
-    val pinBodyHeightPx = remember(density) { 28.5f * density }
-    val pinTipHeightPx = remember(density) { 5.5f * density }
-    val pinHeightPx = remember(density) { TimelineHitTester.PIN_HEIGHT_DP * density }
-    val pinCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
-    val pinUnderlineStrokePx = remember(density) { 2.5f * density }
-    val connectorTickStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
-    val pinIconStroke = remember(density) { Stroke(width = 1.8f * density, cap = StrokeCap.Round) }
-    val pinMosaicStroke = remember(density) { Stroke(width = 1.6f * density, cap = StrokeCap.Round) }
-
-    val cornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
-    val selectionStroke = remember(density) { Stroke(width = 2.5f * density) }
-    val unselectedInnerStroke = remember(density) { Stroke(width = 2f * density) }
-    val pinSelectionInnerStroke = remember(density) { Stroke(width = 3f * density) }
-    val mainSelectionInnerStroke = remember(density) { Stroke(width = 4f * density) }
-    val pipSelectionInnerStroke = remember(density) { Stroke(width = 3f * density) }
-    val audioSelectionInnerStroke = remember(density) { Stroke(width = 4f * density) }
-    val playheadStrokeWidth = remember(density) { 2.5f * density }
-
-    val junctionBadgeSizePx = remember(density) { TimelineHitTester.JUNCTION_BOX_SIZE_DP * density }
-    val junctionHalfBoxPx = remember(density) { junctionBadgeSizePx / 2f }
-    val junctionHandleClearancePx = remember(density) { TimelineHitTester.JUNCTION_HANDLE_CLEARANCE_DP * density }
-    val junctionMinSpacingPx = remember(density, junctionBadgeSizePx) {
-        junctionBadgeSizePx + (TimelineHitTester.JUNCTION_MIN_GAP_DP * density)
-    }
-    val junctionCornerRadius = remember(density) { CornerRadius(com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density, com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density) }
-    val junctionBoxSize = remember(density) { Size(junctionBadgeSizePx, junctionBadgeSizePx) }
-    val junctionBoxBorderStroke = remember(density) { Stroke(width = 1f * density) }
-    val junctionSelectedBorderStroke = remember(density) { Stroke(width = 2f * density) }
-    val slashStrokeWidthPx = remember(density) { 1.6f * density }
-    val slashInsetPx = remember(density) { 5f * density }
-    val junctionBowtiePath = remember { androidx.compose.ui.graphics.Path() }
-
-    val chevronStroke = remember(density) { Stroke(width = 2f * density, cap = StrokeCap.Round) }
-    val handleCornerRadiusPx = remember(density) { com.flowcut.app.ui.FlowCutCorners.TimelineLayer.value * density }
-    val handleWidthPx = remember(density) { TimelineHitTester.TRIM_HANDLE_WIDTH_DP * density }
-    val handleHeightPx = remember(density) { TimelineHitTester.TRIM_HANDLE_HEIGHT_DP * density }
-    val chevronHalfWPx = remember(density) { 2.5f * density }
-    val chevronHalfHPx = remember(density) { 6f * density }
-
-    // Pre-allocated colors
-    val bgColor = remember { Color(0xFF141414) }
-    val rulerMajorTickColor = remember { Color(0xFF8E8E93) }
-    val rulerMidTickColor = remember { Color(0xFF555558) }
-    val rulerMinorTickColor = remember { Color(0xFF38383A) }
-    val clipBgColor = remember { Color(0xFF2C3E50) }
-    val clipBorderColor = remember { Color(0xFF34495E) }
-    val thumbPlaceholderBgColor = remember { Color(0xFF1F242D) }
-    val thumbPlaceholderHighlightColor = remember { Color(0x14FFFFFF) }
-    val thumbPlaceholderDividerColor = remember { Color(0x18000000) }
-    val junctionBgColor = remember { Color(0xFF297CE8) }
-    val junctionNoneColor = remember { Color(0xFF1E1F26) }
-    val junctionSelectedColor = remember { Color(0xFF297CE8) }
-    val junctionCharcoalBg = remember { Color(0xFF1E1F26) }
-    val junctionActivePinkBg = remember { Color(0xFF297CE8) }
-    val junctionDisabledBg = remember { Color(0xFF141519) }
-    val junctionDisabledBorderColor = remember { Color(0x38FFFFFF) }
-    val junctionDisabledIconColor = remember { Color(0x45FFFFFF) }
-    val playheadColor = remember { Color(0xFF297CE8) }
-    val whiteColor = remember { Color.White }
-    val chevronColor = remember { Color(0xFF141414) }
-    val junctionBoxBorderColor = remember { Color(0x33000000) }
-    val slashColor = remember { Color(0xFF141414) }
-
-    // VideoGuru Pin Colors (Rule R10 pre-allocated)
-    val colorTextWarmOrange = remember { Color(0xFFF59E0B) }
-    val colorFilterCyan = remember { Color(0xFF06B6D4) }
-    val colorEffectPurple = remember { Color(0xFFA855F7) }
-    val colorMosaicAmber = remember { Color(0xFFD97706) }
-    val colorStickerTeal = remember { Color(0xFF2DD4BF) }
-    val colorStickerGreen = remember { Color(0xFF4ADE80) }
-    val stackedCapBorderColor = remember { Color(0x66000000) }
-    val rowBDividerColor = remember { Color(0xCCFFFFFF) }
-    val pinStickerBorderStroke = remember(density) { Stroke(width = 1.4f * density) }
-    val pinSmileStroke = remember(density) { Stroke(width = 1.4f * density, cap = StrokeCap.Round) }
-    val colorPipAmberGold = remember { Color(0xFFC8B84A) }
-    val colorPipExpandedBg = remember { Color(0xFF1E232A) }
-    val colorYellowHandle = remember { Color(0xFFEAB308) }
-    val pipHandleWidthPx = remember(density) { TimelineHitTester.PIP_HANDLE_WIDTH_DP * density }
-    val pipGripStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
-    val pipGripColor = remember { Color(0xFF141414) }
-    val colorPinkAddBtn = remember { Color(0xFF297CE8) }
-    val colorCoverCardBg = remember { Color(0xFF1E1E24) }
-    val colorSoundBarBg = remember { Color(0xFF1F1F24) }
-    val pinScratchIndices = remember { IntArray(256) }
-    val pinScratchAnchors = remember { FloatArray(256) }
-    val reusablePainterCtx = remember(zoomState, textMeasurer, textLayoutCache) {
-        ReusablePainterCtx(zoomState, textMeasurer, textLayoutCache)
-    }
-
-    val fontScale = LocalDensity.current.fontScale
-    val timeTextStyle = remember { TextStyle(fontSize = 9.sp, color = Color(0xFF8E8E93)) }
-    val rulerLabelWidth5Px = remember(density, fontScale, textMeasurer, timeTextStyle) {
-        textMeasurer.measure(
-            text = "88:88",
-            style = timeTextStyle,
-            constraints = Constraints(maxWidth = 1000),
-            maxLines = 1
-        ).size.width.toFloat()
-    }
-    val rulerLabelWidth6Px = remember(density, fontScale, textMeasurer, timeTextStyle) {
-        textMeasurer.measure(
-            text = "888:88",
-            style = timeTextStyle,
-            constraints = Constraints(maxWidth = 1000),
-            maxLines = 1
-        ).size.width.toFloat()
-    }
-    val rulerMinMinorTickSpacingPx = remember(density) {
-        TimeRulerMath.MIN_MINOR_TICK_SPACING_DP * density
-    }
-    val clipLabelStyle = remember { TextStyle(fontSize = 9.sp, color = Color(0x99FFFFFF)) }
-    val durationBadgeStyle = remember { TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
-    val rowBTextStyle = remember { TextStyle(fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.SemiBold) }
-    val rowBBadgeColor = remember { Color(0xCC3E2723) }
-    val rowBChevronStroke = remember(density) { Stroke(width = 1.5f * density, cap = StrokeCap.Round) }
-    val coverLabelStyle = remember { TextStyle(fontSize = 9.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium) }
-    val soundLabelStyle = remember { TextStyle(fontSize = 12.sp, color = Color(0xAAFFFFFF), fontWeight = FontWeight.Medium) }
-
-    val timeStringCache = remember { TimeStringCache(maxEntries = 200) }
-    val clipTitleCache = remember { ClipTitleCache(maxClips = 100) }
-    val durationBadgeCache = remember { DurationBadgeCache(maxEntries = 300) }
-
-    // Official Google Material Icons (Rule R10 pre-allocation)
-    val volumeUpPainter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeUp)
-    val volumeOffPainter = rememberVectorPainter(Icons.AutoMirrored.Filled.VolumeOff)
-    val editPencilPainter = rememberVectorPainter(Icons.Default.Edit)
-    val whiteColorFilter = remember { ColorFilter.tint(Color.White) }
-    val mutedColorFilter = remember { ColorFilter.tint(Color(0xFF8E8E93)) }
-    val muteIconSize = remember(density) { Size(18f * density, 18f * density) }
-    val editPencilIconSize = remember(density) { Size(10f * density, 10f * density) }
-    val muteLabelStyle = remember {
-        TextStyle(
-            fontSize = 7.8.sp,
-            color = Color(0xCCFFFFFF),
-            fontWeight = FontWeight.Normal,
-            lineHeight = 9.2.sp,
-            textAlign = TextAlign.Center
-        )
-    }
-
-    // Track Mute/Unmute constants
-    val muteBtnCardBg = remember { Color(0xFF1C1D24) }
-    val muteBtnBorderColor = remember { Color(0x33FFFFFF) }
-
-    // Reusable paths (Rule R10: zero allocation in onDraw)
-    val clipPath = remember { Path() }
-    val selectionPath = remember { Path() }
-    val leftHandlePath = remember { Path() }
-    val rightHandlePath = remember { Path() }
-    val leftChevronPath = remember { Path() }
-    val rightChevronPath = remember { Path() }
-    val muteBtnCardPath = remember { Path() }
-
-    val pinPath = remember { Path() }
-    val pinOutlinePath = remember { Path() }
-    val stackedCapPath = remember { Path() }
-    val connectorTickPath = remember { Path() }
-    val pinSmilePath = remember { Path() }
-    val pinTPath = remember { Path() }
-
-    val rowBBarPath = remember { Path() }
-    val rowBLeftHandlePath = remember { Path() }
-    val rowBRightHandlePath = remember { Path() }
-    val rowBLeftChevronPath = remember { Path() }
-    val rowBRightChevronPath = remember { Path() }
-    val rowBBadgePath = remember { Path() }
-
-    val coverCardPath = remember { Path() }
-    val coverLandscapePath = remember { Path() }
-    val addBtnPath = remember { Path() }
-    val addPlusPath = remember { Path() }
-    val addBtnRadiusPx = remember(density) { 6f * density }
-    val addPlusStroke = remember(density) { Stroke(width = 2.2f * density, cap = StrokeCap.Round) }
-
-    val pipThinLinePath = remember { Path() }
-    val pipLaneCardPath = remember { Path() }
-    val pipSelectionPath = remember { Path() }
-    val pipLeftHandlePath = remember { Path() }
-    val pipRightHandlePath = remember { Path() }
-    val pipBadgePath = remember { Path() }
-
-    // Audio Row Resources
-    val colorAudioCardBg = remember { Color(0xFF8AB4F8) }
-    val colorAudioCardSelectedBg = remember { Color(0xFF93C5FD) }
-    val colorAudioHandle = remember { Color.White }
-    val colorAudioTrackBg = remember { Color(0x14FFFFFF) }
-    val colorSoundWaveformTick = remember { Color(0x66FFFFFF) }
-    val audioLabelStyle = remember { TextStyle(fontSize = 11.sp, color = Color(0xFF0F172A), fontWeight = FontWeight.Bold) }
-    val audioCardPath = remember { Path() }
-    val audioFadePath = remember { Path() }
-    val audioLeftHandlePath = remember { Path() }
-    val audioRightHandlePath = remember { Path() }
-
-    val soundBarPath = remember { Path() }
-
-    val keyframeDiamondPath = remember { Path() }
-    val keyframeInactiveFillColor = remember { Color.White }
-    val keyframeInactiveStrokeColor = remember { Color(0xCC0F172A) }
-    val keyframeActiveFillColor = FlowCutAccentEnd
-    val keyframeActiveStrokeColor = remember { Color.White }
-    val keyframeDiamondStroke = remember(density) { Stroke(width = 1.2f * density) }
-    val keyframeGlowStroke = remember(density) { Stroke(width = 2.0f * density) }
-    val snapGuideColor = remember { Color(0xCCFFFFFF) }
-    val snapGuideStrokeWidth = remember(density) { 1.2f * density }
-    val snapGuideDash = remember(density) { PathEffect.dashPathEffect(floatArrayOf(4f * density, 3f * density), 0f) }
-
-    fun DrawScope.drawKeyframeDiamonds(
-        item: OverlayItem,
-        barCenterY: Float,
-        alpha: Float,
-        offsetPx: Long,
-        halfWidthInt: Int,
-        pxPerUs: Double,
-        tUs: Long,
-        canvasWidth: Float,
-        itemStartUs: Long = item.startUs,
-        itemEndUs: Long = item.endUs,
-        playheadUs: Long = tUs
-    ) {
-        val kfList = item.keyframes
-        if (kfList.isEmpty()) return
-
-        // Highlight only the actively dragged keyframe or the single closest match within 50ms.
-        val draggedItemId = draggedKeyframeItemId.value
-        val draggedOffUs = draggedKeyframeOffsetUs.value
-        val activeIdx = if (draggedItemId == item.id && draggedOffUs != null) {
-            KeyframeOps.findClosestIndex(kfList, draggedOffUs, toleranceUs = Long.MAX_VALUE)
-        } else {
-            KeyframeOps.findClosestIndex(kfList, playheadUs - item.startUs, EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US)
-        }
-
-        for (k in kfList.indices) {
-            val kfTimeUs = item.startUs + kfList[k].offsetUs
-            if (kfTimeUs < itemStartUs || kfTimeUs > itemEndUs) continue
-            val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
-            if (kfX >= -20f && kfX <= canvasWidth + 20f) {
-                val isActive = (k == activeIdx)
-                val diamondRadius = (if (isActive) 5.0f else 3.8f) * density
-                keyframeDiamondPath.reset()
-                keyframeDiamondPath.moveTo(kfX, barCenterY - diamondRadius)
-                keyframeDiamondPath.lineTo(kfX + diamondRadius, barCenterY)
-                keyframeDiamondPath.lineTo(kfX, barCenterY + diamondRadius)
-                keyframeDiamondPath.lineTo(kfX - diamondRadius, barCenterY)
-                keyframeDiamondPath.close()
-
-                val baseFill = if (isActive) keyframeActiveFillColor else keyframeInactiveFillColor
-                val baseStroke = if (isActive) keyframeActiveStrokeColor else keyframeInactiveStrokeColor
-                val fill = if (alpha < 1f) baseFill.copy(alpha = alpha) else baseFill
-                val stroke = if (alpha < 1f) baseStroke.copy(alpha = alpha) else baseStroke
-
-                drawPath(path = keyframeDiamondPath, color = fill)
-                drawPath(
-                    path = keyframeDiamondPath,
-                    color = stroke,
-                    style = if (isActive) keyframeGlowStroke else keyframeDiamondStroke
-                )
-            }
-        }
-    }
-
-    val activeTrimPlayheadUs = remember { mutableLongStateOf(Long.MIN_VALUE) }
-    val liveTrimOverlayId = remember { mutableStateOf<String?>(null) }
-    val liveTrimOverlayStartUs = remember { mutableLongStateOf(0L) }
-    val liveTrimOverlayEndUs = remember { mutableLongStateOf(0L) }
-    val isOverlayTrimPanning = remember { mutableStateOf(false) }
-    val activeSnapGuideUs = remember { mutableLongStateOf(Long.MIN_VALUE) }
-
     // Unified Main-Track ThumbnailService Plan for PIP Layers (max 3 for largest PIP, 1–2 for smaller PIPs,
-    // 1 for IMAGE PIPs). Uses derivedStateOf because overlayItems is backed by a SnapshotStateList mutated
-    // in place — plain remember(overlayItems) keeps the same list reference and would never recompute on add/trim/split.
+    // 1 for IMAGE PIPs). Uses pre-bucketed overlayIndex.pipItems so unrelated text/effect/sticker mutations are O(1).
     val pipThumbnailPlan by remember(overlayItems) {
         derivedStateOf {
-            var maxPipDurUs = 0L
-            var pipItemCount = 0
-            for (i in overlayItems.indices) {
-                val item = overlayItems[i]
-                if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
-                    pipItemCount++
-                    val durUs = (item.endUs - item.startUs).coerceAtLeast(0L)
-                    if (durUs > maxPipDurUs) maxPipDurUs = durUs
-                }
-            }
-            if (pipItemCount == 0) {
+            val sourcePipItems = overlayIndex.pipItems
+            if (sourcePipItems.isEmpty()) {
                 emptyList<ThumbnailService.TileRequest>()
             } else {
-                val pipItems = ArrayList<OverlayItem>(pipItemCount)
-                for (i in overlayItems.indices) {
-                    val item = overlayItems[i]
-                    if ((item.type == LayerType.IMAGE || item.type == LayerType.VIDEO) && item.mediaPath.isNotEmpty()) {
+                var maxPipDurUs = 0L
+                val pipItems = ArrayList<OverlayItem>(sourcePipItems.size)
+                for (i in sourcePipItems.indices) {
+                    val item = sourcePipItems[i]
+                    if (item.mediaPath.isNotEmpty()) {
                         pipItems.add(item)
+                        val durUs = (item.endUs - item.startUs).coerceAtLeast(0L)
+                        if (durUs > maxPipDurUs) maxPipDurUs = durUs
                     }
                 }
-                // Prioritize longest PIP layers first; enqueue slot 0 of every PIP first so each bar gets
-                // an immediate crisp thumbnail before filling secondary keyframes (slots 1..2).
-                pipItems.sortByDescending { (it.endUs - it.startUs).coerceAtLeast(0L) }
-                val perItemTimestamps = ArrayList<LongArray>(pipItems.size)
-                for (i in pipItems.indices) {
-                    val item = pipItems[i]
-                    perItemTimestamps.add(
-                        com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
-                            pipDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L),
-                            maxPipDurationUs = maxPipDurUs,
-                            sourceInUs = item.sourceInUs,
-                            naturalDurationUs = item.naturalDurationUs,
-                            speed = item.speed,
-                            isImage = (item.type == LayerType.IMAGE)
-                        )
-                    )
-                }
-                val planned = ArrayList<ThumbnailService.TileRequest>(pipItems.size * 2)
-                val seenPipKeys = HashSet<String>(pipItems.size * 4)
-                for (slotIdx in 0 until com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.MAX_PIP_THUMBNAILS) {
+                if (pipItems.isEmpty()) {
+                    emptyList()
+                } else {
+                    // Prioritize longest PIP layers first; enqueue slot 0 of every PIP first so each bar gets
+                    // an immediate crisp thumbnail before filling secondary keyframes (slots 1..2).
+                    pipItems.sortByDescending { (it.endUs - it.startUs).coerceAtLeast(0L) }
+                    val perItemTimestamps = ArrayList<LongArray>(pipItems.size)
                     for (i in pipItems.indices) {
-                        val tsArr = perItemTimestamps[i]
-                        if (slotIdx >= tsArr.size) continue
-                        val req = ThumbnailService.TileRequest.exact(pipItems[i].mediaPath, tsArr[slotIdx])
-                        if (seenPipKeys.add(req.key)) {
-                            planned.add(req)
+                        val item = pipItems[i]
+                        perItemTimestamps.add(
+                            com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.planPipThumbnailTimestampsUs(
+                                pipDurationUs = (item.endUs - item.startUs).coerceAtLeast(0L),
+                                maxPipDurationUs = maxPipDurUs,
+                                sourceInUs = item.sourceInUs,
+                                naturalDurationUs = item.naturalDurationUs,
+                                speed = item.speed,
+                                isImage = (item.type == LayerType.IMAGE)
+                            )
+                        )
+                    }
+                    val planned = ArrayList<ThumbnailService.TileRequest>(pipItems.size * 2)
+                    val seenPipKeys = HashSet<String>(pipItems.size * 4)
+                    for (slotIdx in 0 until com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.MAX_PIP_THUMBNAILS) {
+                        for (i in pipItems.indices) {
+                            val tsArr = perItemTimestamps[i]
+                            if (slotIdx >= tsArr.size) continue
+                            val req = ThumbnailService.TileRequest.exact(pipItems[i].mediaPath, tsArr[slotIdx])
+                            if (seenPipKeys.add(req.key)) {
+                                planned.add(req)
+                            }
                         }
                     }
+                    planned
                 }
-                planned
             }
         }
     }
@@ -868,10 +989,11 @@ fun TimelineCanvas(
             for (c in holder.current.project.clips) {
                 if (c.path.isNotEmpty()) paths.add(c.path)
             }
-            for (o in overlayItems) {
-                if ((o.type == LayerType.AUDIO || o.type == LayerType.VIDEO) && o.mediaPath.isNotEmpty()) {
-                    paths.add(o.mediaPath)
-                }
+            for (a in overlayIndex.audioItems) {
+                if (a.mediaPath.isNotEmpty()) paths.add(a.mediaPath)
+            }
+            for (p in overlayIndex.pipItems) {
+                if (p.type == LayerType.VIDEO && p.mediaPath.isNotEmpty()) paths.add(p.mediaPath)
             }
             paths.distinct()
         }
@@ -900,6 +1022,7 @@ fun TimelineCanvas(
         var lastSampleTUs = playhead.timeUs
         var scrollDir = 0
         var idleCycles = 0
+        var lastRequestBatchMs = 0L
         val msPerSecond = java.util.concurrent.TimeUnit.SECONDS.toMillis(1L).toDouble()
         val segmentStepUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.SEGMENT_DURATION_US
 
@@ -966,8 +1089,22 @@ fun TimelineCanvas(
                 zoomBucket != lastZoomBucket ||
                 pipExpandedNow != lastPipExpanded ||
                 pipPlanNow !== lastPipPlan
+            val isFastFling = scrollSpeedPxPerSecRef[0] >= TimelineAdaptivePolicy.FAST_FLING_PX_PER_SEC
+            val reqDebounceMs = TimelineAdaptivePolicy.thumbnailRequestDebounceMs(
+                tier = com.flowcut.app.ui.media.ThumbnailService.activeProfile.tier,
+                governorLevel = QualityGovernor.latestLevel,
+                playMode = mode,
+                isFastFling = isFastFling
+            )
+            val snapshotChangedNow = (snap.version != lastSnapVersion)
+            val debounceElapsed = reqDebounceMs <= 0L ||
+                snapshotChangedNow ||
+                justSettled ||
+                !isActivelyMoving ||
+                (nowMs - lastRequestBatchMs >= reqDebounceMs)
 
-            if (stateChanged || justSettled) {
+            if ((stateChanged || justSettled) && debounceElapsed) {
+                lastRequestBatchMs = nowMs
                 val snapshotChanged = (snap.version != lastSnapVersion)
                 lastSnapVersion = snap.version
                 lastPlayheadBucket = playheadBucket
@@ -988,7 +1125,7 @@ fun TimelineCanvas(
                     val nearLeftPx = if (scrollDir < 0) -effectiveWidthPx * 1.5f else -effectiveWidthPx * 0.75f
                     val nearRightPx = if (scrollDir >= 0) effectiveWidthPx * 2.5f else effectiveWidthPx * 1.75f
 
-                    val isActivelyTrimming = activeTrimPlayheadUs.longValue != Long.MIN_VALUE || liveTrimOverlayId.value != null
+                    val isActivelyTrimming = dragState.activeTrimPlayheadUs.longValue != Long.MIN_VALUE || dragState.liveTrimOverlayId.value != null
                     val includeBackgroundBatches = !isActivelyTrimming && (mode == PlayMode.PAUSED || snapshotChanged || justSettled)
 
                     visibleBand.clear()
@@ -1171,8 +1308,9 @@ fun TimelineCanvas(
             }
             lastMode = mode
             val pollDelayMs = when {
-                mode == PlayMode.FLINGING || mode == PlayMode.PLAYING -> 120L
-                mode == PlayMode.SCRUBBING -> 64L
+                mode == PlayMode.FLINGING -> maxOf(reqDebounceMs, 96L)
+                mode == PlayMode.PLAYING -> 120L
+                mode == PlayMode.SCRUBBING -> maxOf(reqDebounceMs, 48L)
                 idleCycles < 4 -> 100L
                 idleCycles < 10 -> 250L
                 else -> 500L
@@ -1206,6 +1344,9 @@ fun TimelineCanvas(
         modifier = modifier
             .fillMaxSize()
             .pointerInput(Unit) {
+                with(style) {
+                with(paths) {
+                with(dragState) {
                 awaitEachGesture {
                     var velocityTracker = VelocityTracker()
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
@@ -1306,8 +1447,9 @@ fun TimelineCanvas(
                         TimelineHitTester.OverlayTrimEdge.NONE
                     }
 
+                    val curIndexOnDown = currentOverlayIndex
                     val curKfItem = keyframeHitOnDown?.let { hit ->
-                        currentOverlayItems.firstOrNull { it.id == hit.itemId }
+                        curIndexOnDown.findById(hit.itemId)
                     }
                     val preferKeyframeOverTrim = keyframeHitOnDown != null && curKfItem != null &&
                         TimelineHitTester.isKeyframePreferredOverTrim(
@@ -1348,16 +1490,19 @@ fun TimelineCanvas(
                             zoomState = zoomState,
                             rowATopPx = rowATopPxOnDown,
                             rowABottomPx = rowABottomPxOnDown,
-                            selectedOverlayId = selectedOverlayId
+                            selectedOverlayId = selectedOverlayId,
+                            overlayIndex = curIndexOnDown
                         )
                     } else null
 
                     val isPinCandidate = pinHitOnDown != null
                     val curPinItem = when (pinHitOnDown) {
-                        is TimelineSelection.OverlaySelected -> currentOverlayItems.firstOrNull { it.id == pinHitOnDown.itemId }
+                        is TimelineSelection.OverlaySelected -> curIndexOnDown.findById(pinHitOnDown.itemId)
                         is TimelineSelection.OverlappingPinsClicked -> {
-                            val inCluster = currentOverlayItems.firstOrNull { it.id == selectedOverlayId && it.id in pinHitOnDown.itemIds }
-                            inCluster ?: currentOverlayItems.firstOrNull { it.id == pinHitOnDown.itemIds.firstOrNull() }
+                            val inCluster = if (selectedOverlayId != null && selectedOverlayId in pinHitOnDown.itemIds) {
+                                curIndexOnDown.findById(selectedOverlayId)
+                            } else null
+                            inCluster ?: curIndexOnDown.findById(pinHitOnDown.itemIds.firstOrNull())
                         }
                         else -> null
                     }
@@ -1379,10 +1524,16 @@ fun TimelineCanvas(
                         (isPipGroup || isAudioGroup) && down.position.y in rowDTopPx..lower4RowsBottomPx) {
                         val lane = ((down.position.y - rowDTopPx) / lowerRowStepPx).toInt().coerceIn(0, 3)
                         val downTimeUs = zoomState.xToTimeUs(down.position.x, playhead.timeUs, halfWidthPxOnDown, density)
-                        val groupType = if (isPipGroup) LayerTrackGroup.PIP else LayerTrackGroup.AUDIO
-                        currentOverlayItems.firstOrNull {
-                            it.trackGroup() == groupType && it.laneIndex.coerceIn(0, 3) == lane && downTimeUs in it.startUs..it.endUs
+                        val candidateList = if (isPipGroup) curIndexOnDown.pipLaneItems(lane) else curIndexOnDown.audioItems
+                        var foundBar: OverlayItem? = null
+                        for (idx in candidateList.indices) {
+                            val item = candidateList[idx]
+                            if (item.laneIndex.coerceIn(0, 3) == lane && downTimeUs in item.startUs..item.endUs) {
+                                foundBar = item
+                                break
+                            }
                         }
+                        foundBar
                     } else null
 
                     val isBarCandidate = barCandidateItem != null
@@ -1417,7 +1568,7 @@ fun TimelineCanvas(
                     val initialPlayheadUs = playhead.timeUs
                     val curClip = if (isTrimCandidate) snapshotOnDown.project.clips.getOrNull(selectedClipIndex) else null
                     val curOverlayItem = if (isOverlayTrimCandidate && selectedOverlayId != null) {
-                        currentOverlayItems.firstOrNull { it.id == selectedOverlayId }
+                        curIndexOnDown.findById(selectedOverlayId)
                     } else null
                     val initialMap = curClip?.map() ?: TimeMap(0L, 0L)
                     val initialInUs = initialMap.inUs
@@ -1952,7 +2103,8 @@ fun TimelineCanvas(
                                     selectedOverlayId = selectedOverlayId,
                                     overlayItems = currentOverlayItems,
                                     focusMode = focus,
-                                    selection = currentSel
+                                    selection = currentSel,
+                                    overlayIndex = currentOverlayIndex
                                 )
                                 currentOnLongPress(hit)
                             }
@@ -2221,6 +2373,7 @@ fun TimelineCanvas(
                                         isKeyframeDragging = true
                                         longPressJob?.cancel()
                                         draggedKeyframeItemId.value = curKfItem.id
+                                        draggedKeyframeIndex.intValue = keyframeHitOnDown.keyframeIndex
                                         draggedKeyframeOffsetUs.value = initialKfOffsetUs
                                         try {
                                             hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -2245,6 +2398,7 @@ fun TimelineCanvas(
                                             val newOffsetUs = (snap.timeUs - curKfItem.startUs).coerceIn(0L, kfMaxOffsetUs)
                                             if (newOffsetUs != currentKfOffsetUs) {
                                                 currentKfOffsetUs = newOffsetUs
+                                                draggedKeyframeIndex.intValue = keyframeHitOnDown.keyframeIndex
                                                 draggedKeyframeOffsetUs.value = newOffsetUs
                                                 currentOnLiveMoveKeyframe(curKfItem.id, keyframeHitOnDown.keyframeIndex, newOffsetUs)
                                                 currentOnWakeFrameDriver()
@@ -2284,6 +2438,10 @@ fun TimelineCanvas(
                                             if (snap.startUs != currentPinStartUs) {
                                                 currentPinStartUs = snap.startUs
                                                 currentPinEndUs = snap.endUs
+                                                liveMoveOverlayId.value = curPinItem.id
+                                                liveMoveOverlayStartUs.longValue = snap.startUs
+                                                liveMoveOverlayEndUs.longValue = snap.endUs
+                                                liveMoveOverlayLaneIndex.intValue = initialPinLane
                                                 currentOnLiveOverlayMove(curPinItem.id, initialPinLane, snap.startUs, snap.endUs)
                                                 currentOnWakeFrameDriver()
                                             }
@@ -2332,6 +2490,10 @@ fun TimelineCanvas(
                                             currentBarStartUs = validPos.startUs
                                             currentBarEndUs = validPos.endUs
                                             currentBarLane = validPos.laneIndex
+                                            liveMoveOverlayId.value = barCandidateItem.id
+                                            liveMoveOverlayStartUs.longValue = validPos.startUs
+                                            liveMoveOverlayEndUs.longValue = validPos.endUs
+                                            liveMoveOverlayLaneIndex.intValue = validPos.laneIndex
                                             currentOnLiveOverlayMove(barCandidateItem.id, validPos.laneIndex, validPos.startUs, validPos.endUs)
                                             currentOnWakeFrameDriver()
                                         }
@@ -2389,8 +2551,10 @@ fun TimelineCanvas(
                         activeSnapGuideUs.longValue = Long.MIN_VALUE
                         isOverlayTrimPanning.value = false
                         liveTrimOverlayId.value = null
+                        liveMoveOverlayId.value = null
                         draggedOverlayId.value = null
                         draggedKeyframeItemId.value = null
+                        draggedKeyframeIndex.intValue = -1
                         draggedKeyframeOffsetUs.value = null
                         if (didStartOverlayTrim && !overlayTrimFinishedNormally && !didAbortOverlayTrim) {
                             didStartOverlayTrim = false
@@ -2484,15 +2648,24 @@ fun TimelineCanvas(
                                 selectedOverlayId = selectedOverlayId,
                                 overlayItems = currentOverlayItems,
                                 focusMode = focus,
-                                selection = currentSel
+                                selection = currentSel,
+                                overlayIndex = currentOverlayIndex
                             )
                             currentOnSelect(hit)
                             currentOnWakeFrameDriver()
                         }
                     }
                 }
+                }
+                }
+                }
             }
     ) {
+        val canvasDrawScope = this
+        with(TimelineCanvasPalette) {
+        with(style) {
+        with(paths) {
+        with(dragState) {
         // Enforce Rule R3: Read frameTick, thumbDrawTick, playhead.timeUs, holder.current inside onDraw ONLY
         @Suppress("UNUSED_VARIABLE")
         val tick = frameTick.longValue
@@ -2506,6 +2679,21 @@ fun TimelineCanvas(
         val activeTrimOvlId = liveTrimOverlayId.value
         val activeTrimOvlStartUs = liveTrimOverlayStartUs.longValue
         val activeTrimOvlEndUs = liveTrimOverlayEndUs.longValue
+        val activeMoveOvlId = liveMoveOverlayId.value
+        val activeMoveOvlStartUs = liveMoveOverlayStartUs.longValue
+        val activeMoveOvlEndUs = liveMoveOverlayEndUs.longValue
+        val activeMoveOvlLane = liveMoveOverlayLaneIndex.intValue
+        val ovlIndex = overlayIndex
+        val nowPlayMode = playhead.mode
+        val isFastFlingNow = scrollSpeedPxPerSecRef[0] >= TimelineAdaptivePolicy.FAST_FLING_PX_PER_SEC
+        val currentGovLevel = QualityGovernor.latestLevel
+        val currentThumbTier = com.flowcut.app.ui.media.ThumbnailService.activeProfile.tier
+        val adaptiveWaveStepPx = TimelineAdaptivePolicy.waveformStepDp(
+            tier = currentThumbTier,
+            governorLevel = currentGovLevel,
+            playMode = nowPlayMode,
+            isFastFling = isFastFlingNow
+        ) * density
         val isOvlTrimPanning = isOverlayTrimPanning.value
 
         if (viewportWidthRef[0] != size.width) {
@@ -2528,20 +2716,14 @@ fun TimelineCanvas(
         val isPipExpanded = focus is TimelineFocusState.S1_PIP_GROUP || focus is TimelineFocusState.S2_PIP_ITEM
         val isAudioExpanded = focus is TimelineFocusState.S5_AUDIO_GROUP || focus is TimelineFocusState.S6_AUDIO_ITEM
 
-        // Calculate activePipLaneCount & hasAudioItems without allocations (Rule R10)
-        var activePipLaneCount = 0
-        var hasAudioItems = false
-        for (i in overlayItems.indices) {
-            val item = overlayItems[i]
-            if (item.type == LayerType.VIDEO || item.type == LayerType.IMAGE) {
-                val lane = item.laneIndex.coerceIn(0, 3)
-                if (lane + 1 > activePipLaneCount) {
-                    activePipLaneCount = lane + 1
-                }
-            } else if (item.type == LayerType.AUDIO) {
-                hasAudioItems = true
-            }
+        // Read precomputed activePipLaneCount & hasAudioItems in O(1) without 280-item scan (Rule R10)
+        val movedOvlItem = if (activeMoveOvlId != null) ovlIndex.findById(activeMoveOvlId) else null
+        val activePipLaneCount = if (movedOvlItem != null && (movedOvlItem.type == LayerType.VIDEO || movedOvlItem.type == LayerType.IMAGE)) {
+            maxOf(ovlIndex.activePipLaneCount, activeMoveOvlLane.coerceIn(0, 3) + 1)
+        } else {
+            ovlIndex.activePipLaneCount
         }
+        val hasAudioItems = ovlIndex.hasAudioItems
 
         // Vertical layout coordinates synchronized with TimelineHitTester
         val rowATop = rowATopPx
@@ -2561,8 +2743,6 @@ fun TimelineCanvas(
         val rowCBottom = rowCTop + (TimelineHitTester.MAIN_TRACK_HEIGHT_DP * density)
 
         val rowDTop = (TimelineHitTester.ROW_D_TOP_STATE_A_DP + TimelineHitTester.ROW_C_PUSH_DELTA_DP * currentPush) * density
-        val lowerRowHeightPx = lowerRowHeightPx
-        val lowerRowStepPx = lowerRowStepPx
 
         val thinLinesBottomPx = if (activePipLaneCount > 0) {
             rowDTop + ((activePipLaneCount - 1) * pipCollapsedStepPx + pipCollapsedLineHeightPx)
@@ -2605,6 +2785,12 @@ fun TimelineCanvas(
         val textOffsetXPx = 3f * density
         val textY = 2f * density
 
+        rulerMajorDotAndroidPath.rewind()
+        rulerMidDotAndroidPath.rewind()
+        rulerMinorDotAndroidPath.rewind()
+        val midDotRadius = dotRadius * 0.85f
+        val minorDotRadius = subDotRadius * 0.75f
+
         var majorSec = TimeRulerMath.firstMajorSec(leftSec, labelStepSec)
         while (majorSec <= rightSec) {
             val majorUs = java.util.concurrent.TimeUnit.SECONDS.toMicros(majorSec)
@@ -2621,11 +2807,7 @@ fun TimelineCanvas(
                 )
             }
             if (majorX >= -dotRadius && majorX <= size.width + dotRadius) {
-                drawCircle(
-                    color = rulerMajorTickColor,
-                    radius = dotRadius,
-                    center = Offset(majorX, dotY)
-                )
+                rulerMajorDotAndroidPath.addCircle(majorX, dotY, dotRadius, android.graphics.Path.Direction.CW)
             }
 
             if (subDivisions > 1) {
@@ -2635,14 +2817,11 @@ fun TimelineCanvas(
                     val subUs = majorUs + sub * subStepUs
                     val subX = zoomState.timeUsToX(subUs, offsetPx, halfWidthInt, pxPerUs)
                     if (subX >= 0f && subX <= size.width) {
-                        val isMid = hasMidTick && (sub == midSubIndex)
-                        val r = if (isMid) dotRadius * 0.85f else subDotRadius * 0.75f
-                        val color = if (isMid) rulerMidTickColor else rulerMinorTickColor
-                        drawCircle(
-                            color = color,
-                            radius = r,
-                            center = Offset(subX, dotY)
-                        )
+                        if (hasMidTick && sub == midSubIndex) {
+                            rulerMidDotAndroidPath.addCircle(subX, dotY, midDotRadius, android.graphics.Path.Direction.CW)
+                        } else {
+                            rulerMinorDotAndroidPath.addCircle(subX, dotY, minorDotRadius, android.graphics.Path.Direction.CW)
+                        }
                     }
                 }
             }
@@ -2650,21 +2829,40 @@ fun TimelineCanvas(
             if (majorSec > Long.MAX_VALUE - labelStepSec) break
             majorSec += labelStepSec
         }
+        if (!rulerMinorDotAndroidPath.isEmpty) {
+            drawPath(path = rulerMinorDotComposePath, color = rulerMinorTickColor)
+        }
+        if (!rulerMidDotAndroidPath.isEmpty) {
+            drawPath(path = rulerMidDotComposePath, color = rulerMidTickColor)
+        }
+        if (!rulerMajorDotAndroidPath.isEmpty) {
+            drawPath(path = rulerMajorDotComposePath, color = rulerMajorTickColor)
+        }
 
         // =========================================================================================
         // ROW A: Top Pins Row for Text, Stickers, Filters, Effects, Mosaic (O(N) zero-alloc clustering)
         // =========================================================================================
         val stackDistPx = TimelineHitTester.PIN_STACK_CLUSTER_DP * density
         var visiblePinCount = 0
+        val rowAPins = ovlIndex.rowAPins
+        val ovlCullPadUs = if (pxPerUs > 0.0) (60f * density / pxPerUs).toLong() + 100_000L else 1_000_000L
+        val pinCullLeftUs = leftUs - ovlCullPadUs
+        val pinCullRightUs = rightUs + ovlCullPadUs
 
-        for (idx in overlayItems.indices) {
-            val item = overlayItems[idx]
-            if (item.type != LayerType.TEXT && item.type != LayerType.STICKER &&
-                item.type != LayerType.FILTER && item.type != LayerType.EFFECT &&
-                item.type != LayerType.MOSAIC) continue
+        for (idx in rowAPins.indices) {
+            val item = rowAPins[idx]
+            val itemStartUs = when (item.id) {
+                activeTrimOvlId -> activeTrimOvlStartUs
+                activeMoveOvlId -> activeMoveOvlStartUs
+                else -> item.startUs
+            }
+            val itemEndUs = when (item.id) {
+                activeTrimOvlId -> activeTrimOvlEndUs
+                activeMoveOvlId -> activeMoveOvlEndUs
+                else -> item.endUs
+            }
+            if (itemEndUs < pinCullLeftUs || itemStartUs > pinCullRightUs) continue
 
-            val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
-            val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
             val startX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
             val endX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
 
@@ -2721,10 +2919,10 @@ fun TimelineCanvas(
 
             // Pick frontmost pin in cluster: selected pin wins, else highest zIndex (tie-break highest overlayItems index)
             var frontPos = cStart
-            var frontItem = overlayItems[pinScratchIndices[cStart]]
+            var frontItem = rowAPins[pinScratchIndices[cStart]]
             var frontIsSelected = (frontItem.id == selectedOverlayId)
             for (p in (cStart + 1) until cEnd) {
-                val cand = overlayItems[pinScratchIndices[p]]
+                val cand = rowAPins[pinScratchIndices[p]]
                 val candSelected = (cand.id == selectedOverlayId)
                 if (candSelected) {
                     frontPos = p
@@ -2763,7 +2961,7 @@ fun TimelineCanvas(
                 for (p in cStart until cEnd) {
                     if (p == frontPos) continue
                     if (capSlot <= 0) break
-                    val underItem = overlayItems[pinScratchIndices[p]]
+                    val underItem = rowAPins[pinScratchIndices[p]]
                     val underColor = when (underItem.type) {
                         LayerType.TEXT -> colorTextWarmOrange
                         LayerType.FILTER -> colorFilterCyan
@@ -2894,10 +3092,18 @@ fun TimelineCanvas(
         // ROW B: Dynamic Selected Text / Sticker Bar Above Main Track (Only in S3 or S4)
         // =========================================================================================
         if (isRowBOpen && selectedOverlayId != null) {
-            val selItem = overlayItems.firstOrNull { it.id == selectedOverlayId }
+            val selItem = ovlIndex.findById(selectedOverlayId)
             if (selItem != null) {
-                val selStartUs = if (selItem.id == activeTrimOvlId) activeTrimOvlStartUs else selItem.startUs
-                val selEndUs = if (selItem.id == activeTrimOvlId) activeTrimOvlEndUs else selItem.endUs
+                val selStartUs = when (selItem.id) {
+                    activeTrimOvlId -> activeTrimOvlStartUs
+                    activeMoveOvlId -> activeMoveOvlStartUs
+                    else -> selItem.startUs
+                }
+                val selEndUs = when (selItem.id) {
+                    activeTrimOvlId -> activeTrimOvlEndUs
+                    activeMoveOvlId -> activeMoveOvlEndUs
+                    else -> selItem.endUs
+                }
                 val startX = zoomState.timeUsToX(selStartUs, offsetPx, halfWidthInt, pxPerUs)
                 val endX = zoomState.timeUsToX(selEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val barW = endX - startX
@@ -3024,9 +3230,15 @@ fun TimelineCanvas(
                     val previewSnippet = when (selItem.type) {
                         LayerType.FILTER -> filterPresetName(selItem.filterPresetId)
                         LayerType.EFFECT -> effectPresetName(selItem.effectPresetId)
-                        LayerType.TEXT -> if (selItem.text.isNotBlank()) selItem.text.replace('\n', ' ') else "Your Text"
+                        LayerType.TEXT -> {
+                            val single = ovlIndex.getSingleLineText(selItem)
+                            if (single.isNotBlank()) single else "Your Text"
+                        }
                         LayerType.MOSAIC -> "Mosaic"
-                        LayerType.STICKER -> if (selItem.text.isNotBlank()) selItem.text.replace('\n', ' ') else "Sticker"
+                        LayerType.STICKER -> {
+                            val single = ovlIndex.getSingleLineText(selItem)
+                            if (single.isNotBlank()) single else "Sticker"
+                        }
                         else -> ""
                     }
                     if (barH >= 16f * density && previewSnippet.isNotEmpty()) {
@@ -3061,6 +3273,11 @@ fun TimelineCanvas(
                         pxPerUs = pxPerUs,
                         tUs = tUs,
                         canvasWidth = size.width,
+                        zoomState = zoomState,
+                        density = density,
+                        style = style,
+                        paths = paths,
+                        dragState = dragState,
                         itemStartUs = selStartUs,
                         itemEndUs = selEndUs,
                         playheadUs = actualPlayheadUs
@@ -3108,13 +3325,34 @@ fun TimelineCanvas(
                         dstOffset = IntOffset(coverLeft.toInt(), coverTop.toInt()),
                         dstSize = IntSize(coverW.toInt(), coverH.toInt())
                     )
-                    drawPath(path = coverCardPath, color = Color(0x44FFFFFF), style = unselectedInnerStroke)
                 }
+                drawInsetRoundRectBorder(
+                    color = Color(0x44FFFFFF),
+                    left = coverLeft,
+                    top = coverTop,
+                    right = coverRight,
+                    bottom = coverBottom,
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                    visibleStroke = unselectedVisibleBorderStroke
+                )
             } else {
-                drawPath(path = coverCardPath, color = colorCoverCardBg)
-                clipPath(coverCardPath) {
-                    drawPath(path = coverCardPath, color = Color(0x33FFFFFF), style = unselectedInnerStroke)
-                }
+                drawRoundRect(
+                    color = colorCoverCardBg,
+                    topLeft = Offset(coverLeft, coverTop),
+                    size = Size(coverW, coverH),
+                    cornerRadius = pipLineCornerRadius
+                )
+                drawInsetRoundRectBorder(
+                    color = Color(0x33FFFFFF),
+                    left = coverLeft,
+                    top = coverTop,
+                    right = coverRight,
+                    bottom = coverBottom,
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                    visibleStroke = unselectedVisibleBorderStroke
+                )
 
                 // Vector landscape icon: Sun + Mountains (scaled proportionally to coverW x coverH)
                 drawCircle(
@@ -3171,24 +3409,22 @@ fun TimelineCanvas(
             val muteBtnBottom = muteBtnTop + muteBtnH
             val isMuted = currentIsMainTrackMuted
 
-            buildClipCornerPath(
-                path = muteBtnCardPath,
+            drawRoundRect(
+                color = muteBtnCardBg,
+                topLeft = Offset(muteBtnLeft, muteBtnTop),
+                size = Size(muteBtnW, muteBtnH),
+                cornerRadius = pipLineCornerRadius
+            )
+            drawInsetRoundRectBorder(
+                color = if (isMuted) Color(0x66FF453A) else muteBtnBorderColor,
                 left = muteBtnLeft,
                 top = muteBtnTop,
                 right = muteBtnRight,
                 bottom = muteBtnBottom,
-                roundLeft = true,
-                roundRight = true,
-                radius = cornerRadiusPx
+                cornerRadiusPx = cornerRadiusPx,
+                visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                visibleStroke = unselectedVisibleBorderStroke
             )
-            drawPath(path = muteBtnCardPath, color = muteBtnCardBg)
-            clipPath(muteBtnCardPath) {
-                drawPath(
-                    path = muteBtnCardPath,
-                    color = if (isMuted) Color(0x66FF453A) else muteBtnBorderColor,
-                    style = unselectedInnerStroke
-                )
-            }
 
             // Official Google Material Icons for Mute/Unmute centered cleanly inside Mute card
             val iconX = muteBtnLeft + (muteBtnW - muteIconSize.width) / 2f
@@ -3221,6 +3457,10 @@ fun TimelineCanvas(
             val k1 = minOf(n - 1, snapshot.main.lastStartAtOrBefore(rightMs) + 1)
 
             val nowRevealUptimeMs = android.os.SystemClock.uptimeMillis()
+            val clipMaps = clipMapCache.getMaps(snapshot.project.clips)
+            val canvasW = size.width
+            val showPlaceholderHighlight = !isFastFlingNow &&
+                currentThumbTier > com.flowcut.app.ui.media.ThumbnailTier.LOW
 
             val selectedK = (selection as? TimelineSelection.ClipSelected)?.index ?: -1
             for (k in k0..k1) {
@@ -3233,153 +3473,162 @@ fun TimelineCanvas(
                 val clipWidth = rightX - leftX
                 if (clipWidth <= 0f) continue
 
-                val roundLeft = true
-                val roundRight = true
+                val clipObj = snapshot.project.clips.getOrNull(k)
+                val clipMediaPath = clipObj?.path.orEmpty()
+                val activeClipMap = if (k < clipMaps.size) clipMaps[k] else null
+                val clipDurationUs = (clipEndUs - clipStartUs).coerceAtLeast(0L)
+                val isStillClip = clipObj?.isStill == true
+                val speedNum = activeClipMap?.speedNum ?: 100
+                val speedDen = activeClipMap?.speedDen ?: 100
+                val clipInUs = activeClipMap?.inUs ?: 0L
+                val rawClipOutUs = activeClipMap?.outUs ?: clipDurationUs
+                val clipOutUs = if (rawClipOutUs > clipInUs) rawClipOutUs else clipInUs + clipDurationUs
+                val segCount = if (clipMediaPath.isNotEmpty()) {
+                    com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
+                        clipInUs = clipInUs,
+                        clipOutUs = clipOutUs,
+                        isStill = isStillClip,
+                        speedNum = speedNum
+                    )
+                } else 0
 
-                buildClipCornerPath(
-                    path = clipPath,
-                    left = leftX,
-                    top = mainClipTop,
-                    right = rightX,
-                    bottom = mainClipBottom,
-                    roundLeft = roundLeft,
-                    roundRight = roundRight,
-                    radius = cornerRadiusPx
-                )
+                val useRectClip = (leftX < -cornerRadiusPx && rightX > canvasW + cornerRadiusPx)
+                if (!useRectClip) {
+                    buildClipCornerPath(
+                        path = clipPath,
+                        left = leftX,
+                        top = mainClipTop,
+                        right = rightX,
+                        bottom = mainClipBottom,
+                        roundLeft = true,
+                        roundRight = true,
+                        radius = cornerRadiusPx
+                    )
+                }
 
-                drawPath(path = clipPath, color = clipBgColor)
+                if (clipMediaPath.isEmpty() || segCount <= 0) {
+                    drawRoundRect(
+                        color = clipBgColor,
+                        topLeft = Offset(leftX, mainClipTop),
+                        size = Size(clipWidth, mainClipHeight),
+                        cornerRadius = pipLineCornerRadius
+                    )
+                }
 
-                clipPath(path = clipPath) {
-                    val clipObj = snapshot.project.clips.getOrNull(k)
-                    val clipMediaPath = clipObj?.path.orEmpty()
-
+                clipRectOrPath(
+                    useRectClip = useRectClip,
+                    rectLeft = 0f,
+                    rectTop = mainClipTop,
+                    rectRight = canvasW,
+                    rectBottom = mainClipBottom,
+                    path = clipPath
+                ) {
                     // Fixed-Size, Zoom-Adaptive Filmstrip Thumbnails (Rule R10 zero-allocation).
-                    // Every tile keeps constant dimensions (fixedTileW x mainClipHeight) across all zoom levels.
-                    // When zoomed out, intermediate 10-second segments are automatically skipped so thumbnails
-                    // never shrink, distort, or crowd — and all visible slots across the full clip stay crisp.
-                    if (clipMediaPath.isNotEmpty()) {
-                        val clipDurationUs = (clipEndUs - clipStartUs).coerceAtLeast(0L)
-                        val clipMap = clipObj?.map()
-                        val isStillClip = clipObj?.isStill == true
-                        val speedNum = clipMap?.speedNum ?: 100
-                        val speedDen = clipMap?.speedDen ?: 100
-                        val clipInUs = clipMap?.inUs ?: 0L
-                        val rawClipOutUs = clipMap?.outUs ?: clipDurationUs
-                        val clipOutUs = if (rawClipOutUs > clipInUs) rawClipOutUs else clipInUs + clipDurationUs
-
-                        val segCount = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSegmentCount(
-                            clipInUs = clipInUs,
-                            clipOutUs = clipOutUs,
-                            isStill = isStillClip,
-                            speedNum = speedNum
+                    if (clipMediaPath.isNotEmpty() && segCount > 0) {
+                        val cellHInt = maxOf(1, kotlin.math.ceil(mainClipHeight.toDouble()).toInt() + 1)
+                        val cellTopInt = mainClipTop.toInt()
+                        val fixedTileW = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeFixedTileWidthPx(
+                            mainClipHeight
                         )
-                        if (segCount > 0) {
-                            val cellHInt = maxOf(1, mainClipHeight.toInt())
-                            val cellTopInt = mainClipTop.toInt()
-                            val canvasW = size.width
-                            val fixedTileW = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeFixedTileWidthPx(
-                                mainClipHeight
+                        val tileWInt = maxOf(1, fixedTileW.toInt())
+
+                        val slot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
+                            clipLeftX = leftX,
+                            viewportLeftX = 0f,
+                            tileWidthPx = fixedTileW
+                        )
+                        val slot1 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotEnd(
+                            clipLeftX = leftX,
+                            clipRightX = rightX,
+                            viewportRightX = canvasW,
+                            tileWidthPx = fixedTileW
+                        )
+
+                        for (slotIdx in slot0..slot1) {
+                            val tileLeftX = leftX + slotIdx * fixedTileW
+                            val tileRightX = tileLeftX + fixedTileW
+                            if (tileLeftX >= rightX || tileRightX <= 0f || tileLeftX >= canvasW) continue
+
+                            val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
+                                slotIndex = slotIdx,
+                                tileWidthPx = fixedTileW,
+                                pxPerUs = pxPerUs,
+                                clipInUs = clipInUs,
+                                clipOutUs = clipOutUs,
+                                speedNum = speedNum,
+                                speedDen = speedDen,
+                                isStill = isStillClip
                             )
-                            val tileWInt = maxOf(1, fixedTileW.toInt())
+                            val thumb = thumbnailService.peekExact(clipMediaPath, sampleUs)
+                            val revealAlpha = if (thumb != null) {
+                                thumbnailService.peekRevealAlpha(clipMediaPath, sampleUs, nowRevealUptimeMs)
+                            } else {
+                                0f
+                            }
 
-                            val slot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
-                                clipLeftX = leftX,
-                                viewportLeftX = 0f,
-                                tileWidthPx = fixedTileW
-                            )
-                            val slot1 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotEnd(
-                                clipLeftX = leftX,
-                                clipRightX = rightX,
-                                viewportRightX = canvasW,
-                                tileWidthPx = fixedTileW
-                            )
-
-                            for (slotIdx in slot0..slot1) {
-                                val tileLeftX = leftX + slotIdx * fixedTileW
-                                val tileRightX = tileLeftX + fixedTileW
-                                if (tileLeftX >= rightX || tileRightX <= 0f || tileLeftX >= canvasW) continue
-
-                                val sampleUs = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeSourceAnchoredSlotSampleUs(
-                                    slotIndex = slotIdx,
-                                    tileWidthPx = fixedTileW,
-                                    pxPerUs = pxPerUs,
-                                    clipInUs = clipInUs,
-                                    clipOutUs = clipOutUs,
-                                    speedNum = speedNum,
-                                    speedDen = speedDen,
-                                    isStill = isStillClip
-                                )
-                                val thumb = thumbnailService.peekExact(clipMediaPath, sampleUs)
-                                val revealAlpha = if (thumb != null) {
-                                    thumbnailService.peekRevealAlpha(clipMediaPath, sampleUs, nowRevealUptimeMs)
-                                } else {
-                                    0f
-                                }
-
-                                // Show lightweight uniform placeholder while loading or fading in
-                                if (thumb == null || revealAlpha < 1f) {
-                                    val phLeft = maxOf(tileLeftX, 0f)
-                                    val phRight = minOf(minOf(tileRightX, rightX), canvasW)
-                                    val phW = phRight - phLeft
-                                    if (phW > 0f) {
-                                        drawRect(
-                                            color = thumbPlaceholderBgColor,
-                                            topLeft = Offset(phLeft, mainClipTop),
-                                            size = Size(phW, mainClipHeight)
-                                        )
+                            // Show lightweight uniform placeholder while loading or fading in
+                            if (thumb == null || revealAlpha < 1f) {
+                                val phLeft = maxOf(tileLeftX, 0f)
+                                val phRight = minOf(minOf(tileRightX, rightX), canvasW)
+                                val phW = phRight - phLeft
+                                if (phW > 0f) {
+                                    drawRect(
+                                        color = thumbPlaceholderBgColor,
+                                        topLeft = Offset(phLeft, mainClipTop),
+                                        size = Size(phW, mainClipHeight)
+                                    )
+                                    if (showPlaceholderHighlight) {
                                         drawRect(
                                             color = thumbPlaceholderHighlightColor,
                                             topLeft = Offset(phLeft, mainClipTop),
                                             size = Size(phW, mainClipHeight * 0.38f)
                                         )
-                                        if (tileLeftX >= 0f && tileLeftX <= canvasW) {
-                                            drawLine(
-                                                color = thumbPlaceholderDividerColor,
-                                                start = Offset(tileLeftX, mainClipTop),
-                                                end = Offset(tileLeftX, mainClipBottom),
-                                                strokeWidth = 1f
-                                            )
-                                        }
                                     }
-                                }
-
-                                // Always draw at fixedTileW x cellHInt (center-cropped, zero shrinking/distortion);
-                                // outer clipPath cleanly trims the trailing partial slot at the clip's right edge.
-                                if (thumb != null && revealAlpha > 0.01f) {
-                                    val imgW = thumb.width
-                                    val imgH = thumb.height
-                                    if (imgW > 0 && imgH > 0) {
-                                        val srcW: Int
-                                        val srcH: Int
-                                        val srcX: Int
-                                        val srcY: Int
-                                        if (imgW.toLong() * cellHInt > imgH.toLong() * tileWInt) {
-                                            srcH = imgH
-                                            srcW = ((imgH.toLong() * tileWInt) / cellHInt).toInt().coerceIn(1, imgW)
-                                            srcX = (imgW - srcW) / 2
-                                            srcY = 0
-                                        } else {
-                                            srcW = imgW
-                                            srcH = ((imgW.toLong() * cellHInt) / tileWInt).toInt().coerceIn(1, imgH)
-                                            srcX = 0
-                                            srcY = (imgH - srcH) / 2
-                                        }
-                                        drawImage(
-                                            image = thumb,
-                                            srcOffset = IntOffset(srcX, srcY),
-                                            srcSize = IntSize(srcW, srcH),
-                                            dstOffset = IntOffset(tileLeftX.toInt(), cellTopInt),
-                                            dstSize = IntSize(tileWInt + 1, cellHInt),
-                                            alpha = revealAlpha
+                                    if (tileLeftX >= 0f && tileLeftX <= canvasW) {
+                                        drawLine(
+                                            color = thumbPlaceholderDividerColor,
+                                            start = Offset(tileLeftX, mainClipTop),
+                                            end = Offset(tileLeftX, mainClipBottom),
+                                            strokeWidth = 1f
                                         )
                                     }
+                                }
+                            }
+
+                            if (thumb != null && revealAlpha > 0.01f) {
+                                val imgW = thumb.width
+                                val imgH = thumb.height
+                                if (imgW > 0 && imgH > 0) {
+                                    val srcW: Int
+                                    val srcH: Int
+                                    val srcX: Int
+                                    val srcY: Int
+                                    if (imgW.toLong() * cellHInt > imgH.toLong() * tileWInt) {
+                                        srcH = imgH
+                                        srcW = ((imgH.toLong() * tileWInt) / cellHInt).toInt().coerceIn(1, imgW)
+                                        srcX = (imgW - srcW) / 2
+                                        srcY = 0
+                                    } else {
+                                        srcW = imgW
+                                        srcH = ((imgW.toLong() * cellHInt) / tileWInt).toInt().coerceIn(1, imgH)
+                                        srcX = 0
+                                        srcY = (imgH - srcH) / 2
+                                    }
+                                    drawImage(
+                                        image = thumb,
+                                        srcOffset = IntOffset(srcX, srcY),
+                                        srcSize = IntSize(srcW, srcH),
+                                        dstOffset = IntOffset(tileLeftX.toInt(), cellTopInt),
+                                        dstSize = IntSize(tileWInt + 1, cellHInt),
+                                        alpha = revealAlpha
+                                    )
                                 }
                             }
                         }
                     }
 
                     val clipTitleLeft = leftX + 8f * density
-                    if (clipTitleLeft < rightX - 16f * density && clipTitleLeft > -64f * density && clipTitleLeft < size.width) {
+                    if (clipTitleLeft < rightX - 16f * density && clipTitleLeft > -64f * density && clipTitleLeft < canvasW) {
                         val title = clipTitleCache.get(k)
                         drawTextSafe(
                             textMeasurer = textMeasurer,
@@ -3390,48 +3639,60 @@ fun TimelineCanvas(
                         )
                     }
 
-                    // Audio Waveform overlay on Main Clip (Viewport-clamped O(visible) — P3 / Rule R10)
-                    if (clipMediaPath.isNotEmpty()) {
+                    // Audio Waveform overlay on Main Clip (Batched single Path, linear time stepping, ZERO TimeMap alloc)
+                    if (clipMediaPath.isNotEmpty() && pxPerUs > 0.0) {
                         val clipWave = waveformService.peek(clipMediaPath)
                         if (clipWave != null && clipWave.peaks.isNotEmpty()) {
                             val waveBaseY = mainClipBottom - (2.5f * density)
                             val maxWaveH = 18f * density
-                            val waveStepPx = 3f * density
+                            val waveStepPx = adaptiveWaveStepPx
                             val waveOriginX = leftX + (2f * density)
-                            val waveEndX = minOf(rightX - (2f * density), size.width + waveStepPx)
+                            val waveEndX = minOf(rightX - (2f * density), canvasW + waveStepPx)
                             val minVisX = maxOf(waveOriginX, -waveStepPx)
                             val firstStepIdx = if (minVisX > waveOriginX) {
                                 kotlin.math.ceil(((minVisX - waveOriginX) / waveStepPx).toDouble()).toInt()
                             } else 0
                             var waveX = waveOriginX + firstStepIdx * waveStepPx
-                            while (waveX <= waveEndX) {
-                                val tickTimelineUs = zoomState.xToTimeUs(waveX, offsetPx, halfWidthInt, pxPerUs)
-                                val localUs = (tickTimelineUs - clipStartUs).coerceAtLeast(0L)
-                                val sourceUs = clipObj?.map()?.sourceUs(localUs) ?: localUs
-                                val peakIdx = ((sourceUs * clipWave.samplesPerSec) / 1_000_000L).toInt().coerceIn(0, clipWave.peaks.lastIndex)
-                                val peakVal = clipWave.peaks[peakIdx]
-                                val barH = maxOf(1.5f * density, peakVal * maxWaveH)
-                                drawLine(
+                            if (waveX <= waveEndX) {
+                                waveformScratchPath.rewind()
+                                var waveTimeAcc = zoomState.xToTimeUs(waveX, offsetPx, halfWidthInt, pxPerUs).toDouble()
+                                val waveDtUs = waveStepPx.toDouble() / pxPerUs
+                                val samplesPerSec = clipWave.samplesPerSec
+                                val peaks = clipWave.peaks
+                                val maxPeakIdx = peaks.lastIndex
+                                val minBarH = 1.5f * density
+                                while (waveX <= waveEndX) {
+                                    val localUs = (waveTimeAcc.roundToLong() - clipStartUs).coerceAtLeast(0L)
+                                    val sourceUs = activeClipMap?.sourceUs(localUs) ?: localUs
+                                    val peakIdx = ((sourceUs * samplesPerSec) / 1_000_000L).toInt().coerceIn(0, maxPeakIdx)
+                                    val peakVal = peaks[peakIdx]
+                                    val barH = maxOf(minBarH, peakVal * maxWaveH)
+                                    waveformScratchPath.moveTo(waveX, waveBaseY - barH)
+                                    waveformScratchPath.lineTo(waveX, waveBaseY)
+                                    waveX += waveStepPx
+                                    waveTimeAcc += waveDtUs
+                                }
+                                drawPath(
+                                    path = waveformScratchPath,
                                     color = colorSoundWaveformTick,
-                                    start = Offset(waveX, waveBaseY - barH),
-                                    end = Offset(waveX, waveBaseY),
-                                    strokeWidth = 1.2f * density,
-                                    cap = StrokeCap.Round
+                                    style = mainClipWaveStroke
                                 )
-                                waveX += waveStepPx
                             }
                         }
                     }
                 }
 
                 if (selectedK != k) {
-                    clipPath(path = clipPath) {
-                        drawPath(
-                            path = clipPath,
-                            color = clipBorderColor,
-                            style = unselectedInnerStroke
-                        )
-                    }
+                    drawInsetRoundRectBorder(
+                        color = clipBorderColor,
+                        left = leftX,
+                        top = mainClipTop,
+                        right = rightX,
+                        bottom = mainClipBottom,
+                        cornerRadiusPx = cornerRadiusPx,
+                        visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                        visibleStroke = unselectedVisibleBorderStroke
+                    )
                 }
             }
 
@@ -3443,20 +3704,17 @@ fun TimelineCanvas(
                 val sRightX = zoomState.timeUsToX(selClipEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val sClipWidth = sRightX - sLeftX
 
-                if (sClipWidth > 0f && sRightX >= -handleWidthPx && sLeftX <= size.width + handleWidthPx) {
-                    buildClipCornerPath(
-                        path = selectionPath,
+                if (sClipWidth > 0f && sRightX >= -handleWidthPx && sLeftX <= canvasW + handleWidthPx) {
+                    drawInsetRoundRectBorder(
+                        color = whiteColor,
                         left = sLeftX,
                         top = mainClipTop,
                         right = sRightX,
                         bottom = mainClipBottom,
-                        roundLeft = true,
-                        roundRight = true,
-                        radius = cornerRadiusPx
+                        cornerRadiusPx = cornerRadiusPx,
+                        visibleStrokeWidthPx = mainSelVisibleBorderWidthPx,
+                        visibleStroke = mainSelVisibleBorderStroke
                     )
-                    clipPath(path = selectionPath) {
-                        drawPath(path = selectionPath, color = whiteColor, style = mainSelectionInnerStroke)
-                    }
 
                     val clipCenterY = (mainClipTop + mainClipBottom) / 2f
                     val handleTop = clipCenterY - handleHeightPx / 2f
@@ -3640,26 +3898,30 @@ fun TimelineCanvas(
             val pipNowRevealUptimeMs = android.os.SystemClock.uptimeMillis()
             val pipRowHInt = maxOf(1, kotlin.math.ceil(lowerRowHeightPx.toDouble()).toInt())
             val pipCanvasW = size.width
-
-            var maxPipDurationUs = 0L
-            for (i in overlayItems.indices) {
-                val ovl = overlayItems[i]
-                if ((ovl.type == LayerType.VIDEO || ovl.type == LayerType.IMAGE) && ovl.mediaPath.isNotEmpty()) {
-                    val durUs = (ovl.endUs - ovl.startUs).coerceAtLeast(0L)
-                    if (durUs > maxPipDurationUs) maxPipDurationUs = durUs
-                }
-            }
+            val pipShowPlaceholderHighlight = !isFastFlingNow &&
+                currentThumbTier > com.flowcut.app.ui.media.ThumbnailTier.LOW
+            val maxPipDurationUs = ovlIndex.maxPipDurationUs
+            val pipItems = ovlIndex.pipItems
 
             // PASS 1: Draw all visible PIP bars across lanes 0..3 in a single pass
-            for (itemIdx in overlayItems.indices) {
-                val item = overlayItems[itemIdx]
-                if (item.type != LayerType.VIDEO && item.type != LayerType.IMAGE) continue
-                val lane = item.laneIndex.coerceIn(0, 3)
+            for (itemIdx in pipItems.indices) {
+                val item = pipItems[itemIdx]
+                val lane = (if (item.id == activeMoveOvlId) activeMoveOvlLane else item.laneIndex).coerceIn(0, 3)
                 val laneTop = rowDTop + (lane * lowerRowStepPx)
                 val laneBottom = laneTop + lowerRowHeightPx
 
-                val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
-                val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+                val itemStartUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlStartUs
+                    activeMoveOvlId -> activeMoveOvlStartUs
+                    else -> item.startUs
+                }
+                val itemEndUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlEndUs
+                    activeMoveOvlId -> activeMoveOvlEndUs
+                    else -> item.endUs
+                }
+                if (itemEndUs < pinCullLeftUs || itemStartUs > pinCullRightUs) continue
+
                 val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
                 val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val itemW = eX - sX
@@ -3680,24 +3942,42 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                        cornerRadius = pipLineCornerRadius,
                         style = draggedGlowStroke
                     )
                 }
 
-                buildClipCornerPath(
-                    path = pipLaneCardPath,
-                    left = sX,
-                    top = laneTop,
-                    right = eX,
-                    bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
-                )
+                val pipUseRectClip = (sX < -cornerRadiusPx && eX > pipCanvasW + cornerRadiusPx)
+                if (!pipUseRectClip) {
+                    buildClipCornerPath(
+                        path = pipLaneCardPath,
+                        left = sX,
+                        top = laneTop,
+                        right = eX,
+                        bottom = laneBottom,
+                        roundLeft = true,
+                        roundRight = true,
+                        radius = cornerRadiusPx
+                    )
+                }
 
-                clipPath(path = pipLaneCardPath) {
-                    drawPath(path = pipLaneCardPath, color = colorPipExpandedBg)
+                if (item.mediaPath.isEmpty()) {
+                    drawRoundRect(
+                        color = colorPipExpandedBg,
+                        topLeft = Offset(sX, laneTop),
+                        size = Size(itemW, lowerRowHeightPx),
+                        cornerRadius = pipLineCornerRadius
+                    )
+                }
+
+                clipRectOrPath(
+                    useRectClip = pipUseRectClip,
+                    rectLeft = 0f,
+                    rectTop = laneTop,
+                    rectRight = pipCanvasW,
+                    rectBottom = laneBottom,
+                    path = pipLaneCardPath
+                ) {
 
                     if (item.mediaPath.isNotEmpty()) {
                         // Use committed duration for cache-key lookup so live edge dragging reuses
@@ -3798,11 +4078,13 @@ fun TimelineCanvas(
                                         topLeft = Offset(phLeft, laneTop),
                                         size = Size(phW, lowerRowHeightPx)
                                     )
-                                    drawRect(
-                                        color = thumbPlaceholderHighlightColor,
-                                        topLeft = Offset(phLeft, laneTop),
-                                        size = Size(phW, lowerRowHeightPx * 0.38f)
-                                    )
+                                    if (pipShowPlaceholderHighlight) {
+                                        drawRect(
+                                            color = thumbPlaceholderHighlightColor,
+                                            topLeft = Offset(phLeft, laneTop),
+                                            size = Size(phW, lowerRowHeightPx * 0.38f)
+                                        )
+                                    }
                                     if (tileLeftX >= 0f && tileLeftX <= pipCanvasW) {
                                         drawLine(
                                             color = thumbPlaceholderDividerColor,
@@ -3849,10 +4131,17 @@ fun TimelineCanvas(
                     }
                 }
 
-                // Draw border with exact cornerRadiusPx rounding aligned inside the card bounds
-                clipPath(path = pipLaneCardPath) {
-                    drawPath(path = pipLaneCardPath, color = muteBtnBorderColor, style = unselectedInnerStroke)
-                }
+                // Draw border with exact cornerRadiusPx rounding aligned inside the card bounds (zero clipPath)
+                drawInsetRoundRectBorder(
+                    color = muteBtnBorderColor,
+                    left = sX,
+                    top = laneTop,
+                    right = eX,
+                    bottom = laneBottom,
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                    visibleStroke = unselectedVisibleBorderStroke
+                )
             }
 
             // PASS 2: Draw the selected PIP item's Yellow Handle, selection border, and badges LAST on top of all bars
@@ -3861,20 +4150,16 @@ fun TimelineCanvas(
                 val eX = selPipEX
                 val laneTop = selPipLaneTop
                 val laneBottom = laneTop + lowerRowHeightPx
-                buildClipCornerPath(
-                    path = pipLaneCardPath,
+                drawInsetRoundRectBorder(
+                    color = colorYellowHandle,
                     left = sX,
                     top = laneTop,
                     right = eX,
                     bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = pipSelVisibleBorderWidthPx,
+                    visibleStroke = pipSelVisibleBorderStroke
                 )
-
-                clipPath(path = pipLaneCardPath) {
-                    drawPath(path = pipLaneCardPath, color = colorYellowHandle, style = pipSelectionInnerStroke)
-                }
 
                 // Duration badge on right
                 val durBadgeStr = durationBadgeCache.get((selPipEndUs - selPipStartUs).coerceAtLeast(0L))
@@ -3952,6 +4237,11 @@ fun TimelineCanvas(
                     pxPerUs = pxPerUs,
                     tUs = tUs,
                     canvasWidth = size.width,
+                    zoomState = zoomState,
+                    density = density,
+                    style = style,
+                    paths = paths,
+                    dragState = dragState,
                     itemStartUs = selPipStartUs,
                     itemEndUs = selPipEndUs,
                     playheadUs = actualPlayheadUs
@@ -3968,16 +4258,26 @@ fun TimelineCanvas(
             var selAudioLaneTop = audioRowsTop
             val draggedId = draggedOverlayId.value
 
-            // PASS 1: Draw all visible Audio bars across lanes 0..3 in a single pass
-            for (itemIdx in overlayItems.indices) {
-                val item = overlayItems[itemIdx]
-                if (item.type != LayerType.AUDIO) continue
-                val lane = item.laneIndex.coerceIn(0, 3)
+            // PASS 1: Draw all visible Audio bars across lanes 0..3 from pre-bucketed audioItems
+            val audioItems = ovlIndex.audioItems
+            for (itemIdx in audioItems.indices) {
+                val item = audioItems[itemIdx]
+                val lane = (if (item.id == activeMoveOvlId) activeMoveOvlLane else item.laneIndex).coerceIn(0, 3)
                 val laneTop = audioRowsTop + (lane * lowerRowStepPx)
                 val laneBottom = laneTop + lowerRowHeightPx
 
-                val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
-                val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
+                val itemStartUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlStartUs
+                    activeMoveOvlId -> activeMoveOvlStartUs
+                    else -> item.startUs
+                }
+                val itemEndUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlEndUs
+                    activeMoveOvlId -> activeMoveOvlEndUs
+                    else -> item.endUs
+                }
+                if (itemEndUs < pinCullLeftUs || itemStartUs > pinCullRightUs) continue
+
                 val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
                 val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
                 val itemW = eX - sX
@@ -3998,24 +4298,18 @@ fun TimelineCanvas(
                         color = whiteColor,
                         topLeft = Offset(sX - 1.5f * density, laneTop - 1.5f * density),
                         size = Size(itemW + 3f * density, (laneBottom - laneTop) + 3f * density),
-                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                        cornerRadius = pipLineCornerRadius,
                         style = draggedGlowStroke
                     )
                 }
 
-                buildClipCornerPath(
-                    path = audioCardPath,
-                    left = sX,
-                    top = laneTop,
-                    right = eX,
-                    bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
-                )
-
                 val cardBgColor = if (isSelectedAudio) colorAudioCardSelectedBg else colorAudioCardBg
-                drawPath(path = audioCardPath, color = cardBgColor)
+                drawRoundRect(
+                    color = cardBgColor,
+                    topLeft = Offset(sX, laneTop),
+                    size = Size(itemW, lowerRowHeightPx),
+                    cornerRadius = pipLineCornerRadius
+                )
 
                 // Diagonal fade curve / shading if fadeInUs > 0 or fadeOutUs > 0
                 val durUs = (itemEndUs - itemStartUs).coerceAtLeast(1L)
@@ -4044,13 +4338,9 @@ fun TimelineCanvas(
                     }
                 }
 
-                // Inside bar: clipped strictly to [sX, eX]
+                // Inside bar: clipped strictly to [sX, eX] using precomputed zero-alloc audio label
                 clipRect(left = sX, top = laneTop, right = eX, bottom = laneBottom) {
-                    val label = if (item.audioSubType == 1) {
-                        "🎤 ${if (item.text.isNotEmpty()) item.text else "1"}"
-                    } else {
-                        "♪ ${if (item.text.isNotEmpty()) item.text else "Sound"}"
-                    }
+                    val label = ovlIndex.getAudioDisplayLabel(item)
                     drawTextSafe(
                         textMeasurer = textMeasurer,
                         text = label,
@@ -4060,10 +4350,17 @@ fun TimelineCanvas(
                     )
                 }
 
-                // Crisp divider stroke at clip boundaries aligned identically to selection border
-                clipPath(path = audioCardPath) {
-                    drawPath(path = audioCardPath, color = junctionBoxBorderColor, style = unselectedInnerStroke)
-                }
+                // Crisp divider stroke at clip boundaries aligned identically to selection border (zero clipPath)
+                drawInsetRoundRectBorder(
+                    color = junctionBoxBorderColor,
+                    left = sX,
+                    top = laneTop,
+                    right = eX,
+                    bottom = laneBottom,
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                    visibleStroke = unselectedVisibleBorderStroke
+                )
             }
 
             // PASS 2: Draw the selected audio item's border, duration badge, and trim handles LAST on top of all bars
@@ -4072,20 +4369,16 @@ fun TimelineCanvas(
                 val eX = selAudioEX
                 val laneTop = selAudioLaneTop
                 val laneBottom = laneTop + lowerRowHeightPx
-                buildClipCornerPath(
-                    path = audioCardPath,
+                drawInsetRoundRectBorder(
+                    color = whiteColor,
                     left = sX,
                     top = laneTop,
                     right = eX,
                     bottom = laneBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = audioSelVisibleBorderWidthPx,
+                    visibleStroke = audioSelVisibleBorderStroke
                 )
-
-                clipPath(path = audioCardPath) {
-                    drawPath(path = audioCardPath, color = whiteColor, style = audioSelectionInnerStroke)
-                }
 
                 val r = minOf(handleCornerRadiusPx, handleWidthPx / 2f, lowerRowHeightPx / 2f)
                 val leftHandleLeft = sX - handleWidthPx
@@ -4150,31 +4443,32 @@ fun TimelineCanvas(
             }
         } else {
             // Collapsed states (S0, S3, S4, S7):
-            // 1. Yellow/gold PIP indicator bars
-            val pipLineRadiusPx = cornerRadiusPx
-            for (lane in 0 until activePipLaneCount) {
+            // 1. Yellow/gold PIP indicator bars (single pass over pre-bucketed pipItems)
+            val pipItemsCollapsed = ovlIndex.pipItems
+            for (itemIdx in pipItemsCollapsed.indices) {
+                val item = pipItemsCollapsed[itemIdx]
+                val itemStartUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlStartUs
+                    activeMoveOvlId -> activeMoveOvlStartUs
+                    else -> item.startUs
+                }
+                val itemEndUs = when (item.id) {
+                    activeTrimOvlId -> activeTrimOvlEndUs
+                    activeMoveOvlId -> activeMoveOvlEndUs
+                    else -> item.endUs
+                }
+                if (itemEndUs < pinCullLeftUs || itemStartUs > pinCullRightUs) continue
+                val lane = (if (item.id == activeMoveOvlId) activeMoveOvlLane else item.laneIndex).coerceIn(0, 3)
                 val lineY = rowDTop + (lane * pipCollapsedStepPx)
-                for (itemIdx in overlayItems.indices) {
-                    val item = overlayItems[itemIdx]
-                    if (item.type != LayerType.VIDEO && item.type != LayerType.IMAGE) continue
-                    if (item.laneIndex.coerceIn(0, 3) != lane) continue
-                    val itemStartUs = if (item.id == activeTrimOvlId) activeTrimOvlStartUs else item.startUs
-                    val itemEndUs = if (item.id == activeTrimOvlId) activeTrimOvlEndUs else item.endUs
-                    val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
-                    val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
-                    if (eX > sX && eX >= -50f && sX <= size.width + 50f) {
-                        buildClipCornerPath(
-                            path = pipThinLinePath,
-                            left = sX,
-                            top = lineY,
-                            right = eX,
-                            bottom = lineY + pipCollapsedLineHeightPx,
-                            roundLeft = true,
-                            roundRight = true,
-                            radius = pipLineRadiusPx
-                        )
-                        drawPath(path = pipThinLinePath, color = colorPipAmberGold)
-                    }
+                val sX = zoomState.timeUsToX(itemStartUs, offsetPx, halfWidthInt, pxPerUs)
+                val eX = zoomState.timeUsToX(itemEndUs, offsetPx, halfWidthInt, pxPerUs)
+                if (eX > sX && eX >= -50f && sX <= size.width + 50f) {
+                    drawRoundRect(
+                        color = colorPipAmberGold,
+                        topLeft = Offset(sX, lineY),
+                        size = Size(eX - sX, pipCollapsedLineHeightPx),
+                        cornerRadius = pipLineCornerRadius
+                    )
                 }
             }
 
@@ -4187,89 +4481,147 @@ fun TimelineCanvas(
                 soundBarLeft + (120f * density)
             }
             val soundBarW = soundBarRight - soundBarLeft
+            val soundBarH = soundBarBottom - soundBarTop
 
             if (soundBarW > 0f && soundBarRight >= -50f && soundBarLeft <= size.width + 50f) {
-                buildClipCornerPath(
-                    path = soundBarPath,
+                drawRoundRect(
+                    color = colorSoundBarBg,
+                    topLeft = Offset(soundBarLeft, soundBarTop),
+                    size = Size(soundBarW, soundBarH),
+                    cornerRadius = soundBarCornerRadius
+                )
+                drawInsetRoundRectBorder(
+                    color = Color(0x26FFFFFF),
                     left = soundBarLeft,
                     top = soundBarTop,
                     right = soundBarRight,
                     bottom = soundBarBottom,
-                    roundLeft = true,
-                    roundRight = true,
-                    radius = cornerRadiusPx
+                    cornerRadiusPx = cornerRadiusPx,
+                    visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
+                    visibleStroke = unselectedVisibleBorderStroke
                 )
-                clipPath(path = soundBarPath) {
-                    drawPath(path = soundBarPath, color = colorSoundBarBg)
-                    drawPath(path = soundBarPath, color = Color(0x26FFFFFF), style = unselectedInnerStroke)
 
-                    // When NO audio items exist: show "♪ Sound collection" placeholder label centered vertically
-                    if (!hasAudioItems) {
-                        val visibleTextX = maxOf(soundBarLeft + (10f * density), 16f * density)
-                        if (visibleTextX < soundBarRight - (40f * density)) {
-                            val soundBarH = soundBarBottom - soundBarTop
-                            drawTextSafe(
-                                textMeasurer = textMeasurer,
-                                text = "♪ Sound collection",
-                                x = visibleTextX,
-                                y = soundBarTop + (soundBarH - (16f * density)) / 2f,
-                                style = soundLabelStyle
+                val barClipLeft = maxOf(soundBarLeft + (2f * density), 0f)
+                val barClipRight = minOf(soundBarRight - (2f * density), size.width)
+                if (barClipRight > barClipLeft) {
+                    clipRect(left = barClipLeft, top = soundBarTop, right = barClipRight, bottom = soundBarBottom) {
+                        // When NO audio items exist: show "♪ Sound collection" placeholder label centered vertically
+                        if (!hasAudioItems) {
+                            val visibleTextX = maxOf(soundBarLeft + (10f * density), 16f * density)
+                            if (visibleTextX < soundBarRight - (40f * density)) {
+                                drawTextSafe(
+                                    textMeasurer = textMeasurer,
+                                    text = "♪ Sound collection",
+                                    x = visibleTextX,
+                                    y = soundBarTop + (soundBarH - (16f * density)) / 2f,
+                                    style = soundLabelStyle
+                                )
+                            }
+                        } else if (pxPerUs > 0.0) {
+                            // Merge visible audio tracks into a single batched Path peak envelope (avoids 40x overdraw)
+                            val soundCenterY = soundBarTop + soundBarH / 2f
+                            val maxBarH = soundBarH * 0.7f
+                            val minBarH = 2f * density
+                            val tickStepPx = maxOf(3.5f * density, adaptiveWaveStepPx)
+                            val maxTracksSampled = TimelineAdaptivePolicy.maxCollapsedSoundTracksToSample(
+                                tier = currentThumbTier,
+                                governorLevel = currentGovLevel
                             )
-                        }
-                    } else {
-                        // When audio exists: HIDE the text label completely and show ONLY beat waveform bars
-                        val soundCenterY = soundBarTop + (soundBarBottom - soundBarTop) / 2f
-                        val maxBarH = (soundBarBottom - soundBarTop) * 0.7f
-                        val minBarH = 2f * density
-                        val tickStepPx = 3.5f * density
-                        for (itemIdx in overlayItems.indices) {
-                            val aItem = overlayItems[itemIdx]
-                            if (aItem.type != LayerType.AUDIO) continue
-                            val aStartUs = if (aItem.id == activeTrimOvlId) activeTrimOvlStartUs else aItem.startUs
-                            val aEndUs = if (aItem.id == activeTrimOvlId) activeTrimOvlEndUs else aItem.endUs
-                            val aSX = zoomState.timeUsToX(aStartUs, offsetPx, halfWidthInt, pxPerUs)
-                            val aEX = zoomState.timeUsToX(aEndUs, offsetPx, halfWidthInt, pxPerUs)
-                            val itemBarStart = maxOf(aSX, soundBarLeft)
-                            val itemBarEnd = minOf(aEX, soundBarRight)
-                            val visStart = maxOf(itemBarStart, -tickStepPx)
-                            val visEnd = minOf(itemBarEnd, size.width + tickStepPx)
-                            if (visEnd > visStart + 2f * density) {
-                                val wave = if (aItem.mediaPath.isNotEmpty()) waveformService.peek(aItem.mediaPath) else null
-                                val originX = itemBarStart + (2f * density)
-                                val firstTickIdx = if (visStart > originX) {
-                                    kotlin.math.ceil(((visStart - originX) / tickStepPx).toDouble()).toInt()
-                                } else 0
-                                var tickIdx = firstTickIdx
-                                var tickX = originX + firstTickIdx * tickStepPx
-                                val endLimit = visEnd - (2f * density)
-                                while (tickX <= endLimit) {
-                                    val tickH: Float
-                                    if (wave != null && wave.peaks.isNotEmpty()) {
-                                        val tickTimelineUs = zoomState.xToTimeUs(tickX, offsetPx, halfWidthInt, pxPerUs)
-                                        val localUs = (tickTimelineUs - aStartUs).coerceAtLeast(0L)
-                                        val speedVal = if (aItem.speed > 0f) aItem.speed.toDouble() else 1.0
-                                        val sourceUs = aItem.sourceInUs + (localUs.toDouble() * speedVal).toLong()
-                                        val pIdx = ((sourceUs * wave.samplesPerSec) / 1_000_000L).toInt().coerceIn(0, wave.peaks.lastIndex)
-                                        val peakVal = wave.peaks[pIdx]
-                                        tickH = maxOf(minBarH, peakVal * maxBarH)
-                                    } else {
-                                        tickH = when (tickIdx % 5) {
-                                            0 -> maxBarH * 0.62f
-                                            1 -> maxBarH * 0.36f
-                                            2 -> maxBarH * 0.85f
-                                            3 -> maxBarH * 0.44f
-                                            else -> maxBarH * 0.70f
+                            val audioList = ovlIndex.audioItems
+                            var activeCount = 0
+                            var visAudioStartUs = Long.MAX_VALUE
+                            var visAudioEndUs = Long.MIN_VALUE
+                            val cullAudioLeftUs = maxOf(0L, leftUs - ovlCullPadUs)
+                            val cullAudioRightUs = minOf(totalUsForSound, rightUs + ovlCullPadUs)
+                            for (aIdx in audioList.indices) {
+                                val aItem = audioList[aIdx]
+                                val aStartUs = when (aItem.id) {
+                                    activeTrimOvlId -> activeTrimOvlStartUs
+                                    activeMoveOvlId -> activeMoveOvlStartUs
+                                    else -> aItem.startUs
+                                }.coerceAtLeast(0L)
+                                val aEndUs = when (aItem.id) {
+                                    activeTrimOvlId -> activeTrimOvlEndUs
+                                    activeMoveOvlId -> activeMoveOvlEndUs
+                                    else -> aItem.endUs
+                                }.coerceAtMost(totalUsForSound)
+                                if (aEndUs <= aStartUs) continue
+                                if (aEndUs < cullAudioLeftUs || aStartUs > cullAudioRightUs) continue
+                                if (aStartUs < visAudioStartUs) visAudioStartUs = aStartUs
+                                if (aEndUs > visAudioEndUs) visAudioEndUs = aEndUs
+                                if (activeCount < activeAudioWaveScratch.size) {
+                                    activeAudioWaveScratch[activeCount] = if (aItem.mediaPath.isNotEmpty()) {
+                                        waveformService.peek(aItem.mediaPath)
+                                    } else null
+                                    activeAudioStartUsScratch[activeCount] = aStartUs
+                                    activeAudioEndUsScratch[activeCount] = aEndUs
+                                    activeAudioSourceInScratch[activeCount] = aItem.sourceInUs
+                                    activeAudioSpeedScratch[activeCount] = if (aItem.speed > 0f) aItem.speed.toDouble() else 1.0
+                                    activeCount++
+                                }
+                            }
+                            if (activeCount > 0 && visAudioEndUs > visAudioStartUs) {
+                                val audioSpanLeftX = maxOf(
+                                    zoomState.timeUsToX(visAudioStartUs, offsetPx, halfWidthInt, pxPerUs),
+                                    barClipLeft
+                                )
+                                val audioSpanRightX = minOf(
+                                    zoomState.timeUsToX(visAudioEndUs, offsetPx, halfWidthInt, pxPerUs),
+                                    barClipRight
+                                )
+                                if (audioSpanRightX > audioSpanLeftX) {
+                                    waveformScratchPath.rewind()
+                                    val originX = soundBarLeft + (2f * density)
+                                    val firstTickIdx = kotlin.math.ceil(((audioSpanLeftX - originX) / tickStepPx).toDouble()).toInt().coerceAtLeast(0)
+                                    var tickIdx = firstTickIdx
+                                    var tickX = originX + firstTickIdx * tickStepPx
+                                    var tickTimeAcc = zoomState.xToTimeUs(tickX, offsetPx, halfWidthInt, pxPerUs).toDouble()
+                                    val tickDtUs = tickStepPx.toDouble() / pxPerUs
+                                    while (tickX <= audioSpanRightX) {
+                                        val tickTimelineUs = tickTimeAcc.roundToLong()
+                                        var coveredAny = false
+                                        var sampledWaves = 0
+                                        var bestH = 0f
+                                        for (tIdx in 0 until activeCount) {
+                                            val aS = activeAudioStartUsScratch[tIdx]
+                                            val aE = activeAudioEndUsScratch[tIdx]
+                                            if (tickTimelineUs in aS..aE) {
+                                                coveredAny = true
+                                                val wave = activeAudioWaveScratch[tIdx]
+                                                if (wave != null && wave.peaks.isNotEmpty()) {
+                                                    val localUs = (tickTimelineUs - aS).coerceAtLeast(0L)
+                                                    val sourceUs = activeAudioSourceInScratch[tIdx] +
+                                                        (localUs.toDouble() * activeAudioSpeedScratch[tIdx]).toLong()
+                                                    val pIdx = ((sourceUs * wave.samplesPerSec) / 1_000_000L).toInt()
+                                                        .coerceIn(0, wave.peaks.lastIndex)
+                                                    val candidateH = maxOf(minBarH, wave.peaks[pIdx] * maxBarH)
+                                                    if (candidateH > bestH) bestH = candidateH
+                                                    sampledWaves++
+                                                    if (sampledWaves >= maxTracksSampled) break
+                                                }
+                                            }
                                         }
+                                        if (coveredAny) {
+                                            val finalH = if (bestH > 0f) bestH else when (tickIdx % 5) {
+                                                0 -> maxBarH * 0.62f
+                                                1 -> maxBarH * 0.36f
+                                                2 -> maxBarH * 0.85f
+                                                3 -> maxBarH * 0.44f
+                                                else -> maxBarH * 0.70f
+                                            }
+                                            val halfH = finalH / 2f
+                                            waveformScratchPath.moveTo(tickX, soundCenterY - halfH)
+                                            waveformScratchPath.lineTo(tickX, soundCenterY + halfH)
+                                        }
+                                        tickX += tickStepPx
+                                        tickTimeAcc += tickDtUs
+                                        tickIdx++
                                     }
-                                    drawLine(
+                                    drawPath(
+                                        path = waveformScratchPath,
                                         color = colorSoundWaveformTick,
-                                        start = Offset(tickX, soundCenterY - tickH / 2f),
-                                        end = Offset(tickX, soundCenterY + tickH / 2f),
-                                        strokeWidth = 1.5f * density,
-                                        cap = StrokeCap.Round
+                                        style = collapsedWaveStroke
                                     )
-                                    tickX += tickStepPx
-                                    tickIdx++
                                 }
                             }
                         }
@@ -4290,7 +4642,7 @@ fun TimelineCanvas(
             reusablePainterCtx.rightMs = rightMs
             reusablePainterCtx.density = density
             reusablePainterCtx.lanesTop = lanesTop
-            reusablePainterCtx.drawScope = this
+            reusablePainterCtx.drawScope = canvasDrawScope
             for (laneIdx in snapshot.lanes.indices) {
                 val lane = snapshot.lanes[laneIdx]
                 val kind = snapshot.project.lanes.getOrNull(laneIdx)?.kind ?: continue
@@ -4364,6 +4716,10 @@ fun TimelineCanvas(
                 strokeWidth = playheadStrokeWidth,
                 cap = StrokeCap.Round
             )
+        }
+        }
+        }
+        }
         }
     }
 }

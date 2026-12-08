@@ -18,6 +18,7 @@ import com.flowcut.app.engine.perf.Level
 import com.flowcut.app.engine.perf.QualityBudget
 import com.flowcut.app.engine.perf.QualityGovernor
 import com.flowcut.app.engine.perf.ThermalMonitor
+import com.flowcut.app.engine.perf.UiPerfMonitor
 import com.flowcut.app.engine.perf.TierPolicy
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.AndroidViewModel
@@ -230,7 +231,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         Thread(runnable, "FlowCut-PerfGovernor")
     }
     private val thermalMonitor = ThermalMonitor(application, perfExecutor)
-    val qualityGovernor = QualityGovernor()
+    val qualityGovernor = QualityGovernor(trackGlobal = true)
 
     private val isMemoryPressureActive = AtomicBoolean(false)
     private var lastLateFrames: Long = 0L
@@ -267,8 +268,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun isSourceLoading(source: String): Boolean = loadingManager.isSourceLoading(source)
 
+    @Volatile
+    private var cachedTimelineEntry: Pair<Project, ProgramTimeline>? = null
+
     val timeline: ProgramTimeline
-        get() = ProgramTimeline(_uiState.value.project)
+        get() {
+            val proj = _uiState.value.project
+            val cached = cachedTimelineEntry
+            if (cached != null && cached.first === proj) return cached.second
+            val built = ProgramTimeline(proj)
+            cachedTimelineEntry = proj to built
+            return built
+        }
 
     var previewEngine: PreviewEngine? = null
 
@@ -3445,6 +3456,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val item = _layerItems[idx]
         captureOverlayUndoIfNeeded()
 
+        if (item.type == LayerType.AUDIO) {
+            return
+        }
+
         val totalTimelineUs = getProjectTotalDurationUs().coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val dur = item.durationUs
         val clampedStartUs: Long
@@ -3467,12 +3482,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             resolvedLane = newLaneIndex
         }
 
-        _layerItems[idx] = item.copy(
+        val previewItem = item.copy(
             laneIndex = resolvedLane,
             startUs = clampedStartUs,
             endUs = clampedEndUs
         )
-        syncLayerPlan(audioChanged = (item.type == LayerType.AUDIO || item.type == LayerType.VIDEO), scheduleSave = false)
+        val previewItems = ArrayList<OverlayItem>(_layerItems.size)
+        for (i in _layerItems.indices) {
+            previewItems.add(if (i == idx) previewItem else _layerItems[i])
+        }
+        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
     }
 
     fun commitOverlayMove(itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) {
@@ -3706,8 +3725,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             newOffsetUs = newOffsetUs,
             durationUs = item.durationUs
         )
-        _layerItems[idx] = item.copy(keyframes = movedKfs)
-        syncLayerPlan(audioChanged = false, scheduleSave = false)
+        val previewItem = item.copy(keyframes = movedKfs)
+        val previewItems = ArrayList<OverlayItem>(_layerItems.size)
+        for (i in _layerItems.indices) {
+            previewItems.add(if (i == idx) previewItem else _layerItems[i])
+        }
+        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
     }
 
     fun commitMoveKeyframe(itemId: String, keyframeIndex: Int, newOffsetUs: Long) {
@@ -5563,7 +5586,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 lastLateFrames = currentLate
                 lastRenderedFrames = currentRendered
 
-                val latePct = if (dRendered > 0L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
+                val glLatePct = if (dRendered > 0L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
+                val uiJankPct = UiPerfMonitor.sampleWindowJankPct()
+                val latePct = maxOf(glLatePct, uiJankPct)
                 val level = qualityGovernor.update(
                     nowMs = nowMs,
                     moderate = thermalMonitor.isModerate,

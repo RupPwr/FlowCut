@@ -2,6 +2,7 @@ package com.flowcut.app.engine
 
 import android.view.Choreographer
 import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.Stable
 import com.flowcut.app.core.playback.PlaybackController
 
 /**
@@ -9,6 +10,7 @@ import com.flowcut.app.core.playback.PlaybackController
  * Drives timeline playhead, Compose draw invalidation via frameTick, and preview rendering.
  * Draws 0 CPU when idle (needsFrames() == false).
  */
+@Stable
 class FrameDriver(
     private val controller: PlaybackController,
     private val frameTick: MutableLongState,

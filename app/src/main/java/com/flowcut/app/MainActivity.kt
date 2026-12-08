@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.flowcut.app.engine.perf.UiPerfMonitor
 import com.flowcut.app.editor.AppScreen
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.TransitionRenderer
@@ -79,7 +80,7 @@ class MainActivity : ComponentActivity() {
 
         try {
             jankStats = androidx.metrics.performance.JankStats.createAndTrack(window) { frameData ->
-                // Logs or tracks jank if needed in debug
+                UiPerfMonitor.recordFrame(frameData.frameDurationUiNanos, frameData.isJank)
             }
         } catch (e: Exception) {
             // Best effort
@@ -120,10 +121,38 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val handleEditorBackPress = {
-                    editorExitGuard.onBackPressed()
-                    Unit
+                val handleEditorBackPress: () -> Unit = remember(editorExitGuard) {
+                    {
+                        editorExitGuard.onBackPressed()
+                        Unit
+                    }
                 }
+                val onExportButtonClickCached: () -> Unit = remember(viewModel) { { viewModel.openExportSheet() } }
+                val onUndoClickCached: () -> Unit = remember(viewModel) { { viewModel.undo() } }
+                val onRedoClickCached: () -> Unit = remember(viewModel) { { viewModel.redo() } }
+                val onPlayPauseClickCached: () -> Unit = remember(viewModel) { { viewModel.playPause() } }
+                val onSeekScrubCached: (Long) -> Unit = remember(viewModel) { { ms -> viewModel.scrubTo(ms) } }
+                val onSelectClipCached: (Int) -> Unit = remember(viewModel) { { index -> viewModel.selectClip(index) } }
+                val onDeleteClipCached: (Int) -> Unit = remember(viewModel) { { index -> viewModel.deleteClip(index) } }
+                val onSelectJunctionCached: (Int) -> Unit = remember(viewModel) { { index -> viewModel.selectJunction(index) } }
+                val onDeselectAllCached: () -> Unit = remember(viewModel) { { viewModel.deselectAll() } }
+                val onApplyTransitionCached: (com.flowcut.app.model.TransitionType) -> Unit = remember(viewModel) { { type -> viewModel.applyTransition(type) } }
+                val onUpdateTransitionDurationCached: (Long) -> Unit = remember(viewModel) { { dur -> viewModel.updateTransitionDurationLive(dur) } }
+                val onCommitTransitionDurationCached: (Long) -> Unit = remember(viewModel) { { dur -> viewModel.commitTransitionDuration(dur) } }
+                val onRemoveTransitionCached: () -> Unit = remember(viewModel) { { viewModel.removeTransition() } }
+                val onCloseDurationSheetCached: () -> Unit = remember(viewModel) { { viewModel.closeDurationSheet() } }
+                val onStartExportCached: () -> Unit = remember(viewModel) { { viewModel.startExport() } }
+                val onCancelExportCached: () -> Unit = remember(viewModel) { { viewModel.cancelExport() } }
+                val onShareExportCached: () -> Unit = remember(viewModel) {
+                    {
+                        viewModel.uiState.value.exportedUri?.let { uri ->
+                            shareExportedVideo(uri)
+                        }
+                    }
+                }
+                val onCloseExportSheetCached: () -> Unit = remember(viewModel) { { viewModel.closeExportSheet() } }
+                val onPlaybackStateChangeCached: (Boolean) -> Unit = remember(viewModel) { { playing -> viewModel.onPlaybackStateChange(playing) } }
+                val onPlayheadUpdateCached: (Long) -> Unit = remember(viewModel) { { ms -> viewModel.onPlayheadUpdate(ms) } }
 
                 // Show exit & save-to-drafts confirmation dialog before leaving EditorScreen
                 BackHandler(enabled = uiState.currentScreen == AppScreen.EDITOR) {
@@ -270,31 +299,27 @@ class MainActivity : ComponentActivity() {
                                 durationSheetVisible = uiState.durationSheetVisible,
                                 exportState = uiState.exportState,
                                 onBackClick = handleEditorBackPress,
-                                onExportButtonClick = { viewModel.openExportSheet() },
+                                onExportButtonClick = onExportButtonClickCached,
                                 onAddClipsClick = openEditorAddClipsGallery,
-                                onUndoClick = { viewModel.undo() },
-                                onRedoClick = { viewModel.redo() },
-                                onPlayPauseClick = { viewModel.playPause() },
-                                onSeekScrub = { ms -> viewModel.scrubTo(ms) },
-                                onSelectClip = { index -> viewModel.selectClip(index) },
-                                onDeleteClip = { index -> viewModel.deleteClip(index) },
-                                onSelectJunction = { index -> viewModel.selectJunction(index) },
-                                onDeselectAll = { viewModel.deselectAll() },
-                                onApplyTransition = { type -> viewModel.applyTransition(type) },
-                                onUpdateTransitionDuration = { dur -> viewModel.updateTransitionDurationLive(dur) },
-                                onCommitTransitionDuration = { dur -> viewModel.commitTransitionDuration(dur) },
-                                onRemoveTransition = { viewModel.removeTransition() },
-                                onCloseDurationSheet = { viewModel.closeDurationSheet() },
-                                onStartExport = { viewModel.startExport() },
-                                onCancelExport = { viewModel.cancelExport() },
-                                onShareExport = {
-                                    uiState.exportedUri?.let { uri ->
-                                        shareExportedVideo(uri)
-                                    }
-                                },
-                                onCloseExportSheet = { viewModel.closeExportSheet() },
-                                onPlaybackStateChange = { playing -> viewModel.onPlaybackStateChange(playing) },
-                                onPlayheadUpdate = { ms -> viewModel.onPlayheadUpdate(ms) }
+                                onUndoClick = onUndoClickCached,
+                                onRedoClick = onRedoClickCached,
+                                onPlayPauseClick = onPlayPauseClickCached,
+                                onSeekScrub = onSeekScrubCached,
+                                onSelectClip = onSelectClipCached,
+                                onDeleteClip = onDeleteClipCached,
+                                onSelectJunction = onSelectJunctionCached,
+                                onDeselectAll = onDeselectAllCached,
+                                onApplyTransition = onApplyTransitionCached,
+                                onUpdateTransitionDuration = onUpdateTransitionDurationCached,
+                                onCommitTransitionDuration = onCommitTransitionDurationCached,
+                                onRemoveTransition = onRemoveTransitionCached,
+                                onCloseDurationSheet = onCloseDurationSheetCached,
+                                onStartExport = onStartExportCached,
+                                onCancelExport = onCancelExportCached,
+                                onShareExport = onShareExportCached,
+                                onCloseExportSheet = onCloseExportSheetCached,
+                                onPlaybackStateChange = onPlaybackStateChangeCached,
+                                onPlayheadUpdate = onPlayheadUpdateCached
                             )
 
                             EditorExitConfirmationOverlay(

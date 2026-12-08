@@ -11,11 +11,24 @@ enum class Level { FULL, REDUCED, MINIMAL }
  * - Upgrade is CAUTIOUS: steps up one level at a time only after [upgradeAfterMs] (30 seconds) of sustained calm.
  * - Float.NaN for thermal headroom safely evaluates to false, falling back to frame timing and OS status.
  */
-class QualityGovernor(private val upgradeAfterMs: Long = 30_000L) {
+class QualityGovernor(
+    private val upgradeAfterMs: Long = 30_000L,
+    private val trackGlobal: Boolean = false
+) {
+
+    companion object {
+        @Volatile
+        var latestLevel: Level = Level.FULL
+            internal set
+    }
 
     @Volatile
     var currentLevel: Level = Level.FULL
         private set
+
+    init {
+        if (trackGlobal) latestLevel = currentLevel
+    }
 
     private var calmSince: Long = -1L
 
@@ -59,11 +72,13 @@ class QualityGovernor(private val upgradeAfterMs: Long = 30_000L) {
             calmSince = -1L
         }
 
+        if (trackGlobal) latestLevel = currentLevel
         return currentLevel
     }
 
     fun reset() {
         currentLevel = Level.FULL
         calmSince = -1L
+        if (trackGlobal) latestLevel = Level.FULL
     }
 }

@@ -1,5 +1,6 @@
 package com.flowcut.app.ui.timeline
 
+import androidx.compose.runtime.Immutable
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.core.timeline.TimelineSnapshot
@@ -11,6 +12,7 @@ import kotlin.math.abs
  * Unified Focus & Selection State Machine (VideoGuru / CapCut Reference Architecture).
  * Single source of truth driving vertical layout, toolbar, and preview gizmo.
  */
+@Immutable
 sealed interface TimelineFocusState {
     data object S0_NONE : TimelineFocusState
     data object S1_PIP_GROUP : TimelineFocusState
@@ -35,6 +37,7 @@ sealed interface TimelineFocusState {
 /**
  * Result of a timeline hit-test (Section 8).
  */
+@Immutable
 sealed interface TimelineSelection {
     data object None : TimelineSelection
     data class ClipSelected(val index: Int) : TimelineSelection
@@ -661,6 +664,11 @@ object TimelineHitTester {
      * 2. Second tap (a pin in this cluster is already selected): opens the overlapping pins
      *    selection box ([TimelineSelection.OverlappingPinsClicked]).
      */
+    private fun isRowAPinType(type: LayerType): Boolean =
+        type == LayerType.TEXT || type == LayerType.STICKER ||
+            type == LayerType.FILTER || type == LayerType.EFFECT ||
+            type == LayerType.MOSAIC
+
     fun hitTestRowAPins(
         tapX: Float,
         tapY: Float,
@@ -671,7 +679,8 @@ object TimelineHitTester {
         zoomState: TimelineZoomState,
         rowATopPx: Float,
         rowABottomPx: Float,
-        selectedOverlayId: String? = null
+        selectedOverlayId: String? = null,
+        overlayIndex: TimelineOverlayIndex? = null
     ): TimelineSelection? {
         val margin = 4f * density
         if (tapY < rowATopPx - margin || tapY > rowABottomPx + margin) return null
@@ -679,22 +688,19 @@ object TimelineHitTester {
         val stackClusterPx = PIN_STACK_CLUSTER_DP * density
         val pinTouchRadiusPx = 18f * density
 
-        val rowAPins = overlayItems.filter {
-            it.type == LayerType.TEXT || it.type == LayerType.STICKER ||
-            it.type == LayerType.FILTER || it.type == LayerType.EFFECT ||
-            it.type == LayerType.MOSAIC
-        }
-        if (rowAPins.isEmpty()) return null
+        val sourcePins = overlayIndex?.rowAPins ?: overlayItems
+        if (sourcePins.isEmpty()) return null
 
         val visibleLeftX = 0f
         val visibleRightX = halfWidthPx * 2f
 
-        // Pre-compute visible pin anchors once (O(N))
-        val visiblePins = ArrayList<OverlayItem>(rowAPins.size)
-        val visibleAnchors = FloatArray(rowAPins.size)
+        // Pre-compute visible pin anchors once (O(N)) without intermediate filtered lists
+        val visiblePins = ArrayList<OverlayItem>(minOf(sourcePins.size, 32))
+        val visibleAnchors = FloatArray(sourcePins.size)
         var visibleCount = 0
-        for (idx in rowAPins.indices) {
-            val item = rowAPins[idx]
+        for (idx in sourcePins.indices) {
+            val item = sourcePins[idx]
+            if (overlayIndex == null && !isRowAPinType(item.type)) continue
             val startX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
             val endX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
             if (isOverlayPinVisible(startX, endX, visibleLeftX, visibleRightX)) {
@@ -758,8 +764,9 @@ object TimelineHitTester {
 
         // 3. Fallback: Check duration underline hit (startX .. endX), picking frontmost (highest zIndex) match
         var bestUnderlineItem: OverlayItem? = null
-        for (idx in rowAPins.indices) {
-            val item = rowAPins[idx]
+        for (idx in sourcePins.indices) {
+            val item = sourcePins[idx]
+            if (overlayIndex == null && !isRowAPinType(item.type)) continue
             val startX = zoomState.timeUsToX(item.startUs, playheadUs, halfWidthPx, density)
             val endX = zoomState.timeUsToX(item.endUs, playheadUs, halfWidthPx, density)
             if (tapX in (startX - 8f * density)..(endX + 8f * density)) {
@@ -797,7 +804,8 @@ object TimelineHitTester {
         selectedOverlayId: String? = null,
         overlayItems: List<OverlayItem> = emptyList(),
         focusMode: TimelineFocusState = TimelineFocusState.S0_NONE,
-        selection: TimelineSelection = if (selectedClipIndex >= 0) TimelineSelection.ClipSelected(selectedClipIndex) else TimelineSelection.None
+        selection: TimelineSelection = if (selectedClipIndex >= 0) TimelineSelection.ClipSelected(selectedClipIndex) else TimelineSelection.None,
+        overlayIndex: TimelineOverlayIndex? = null
     ): TimelineSelection {
         val n = snapshot.main.n
         val totalUs = msToUs(snapshot.totalMs)
@@ -822,10 +830,19 @@ object TimelineHitTester {
         val lowerRowStepPx = LOWER_ROW_STEP_DP * density
         val lower4RowsBottomPx = (rowDTopDp(isUpperPinSel) + LOWER_4_ROWS_TOTAL_HEIGHT_DP) * density
 
-        val pipItems = overlayItems.filter { it.type == LayerType.VIDEO || it.type == LayerType.IMAGE }
-        val audioItems = overlayItems.filter { it.type == LayerType.AUDIO }
-        val occupiedLanes = pipItems.map { it.laneIndex.coerceIn(0, 3) }.toSet()
-        val activePipLaneCount = if (occupiedLanes.isEmpty()) 0 else (occupiedLanes.max() + 1).coerceIn(1, 4)
+        val activePipLaneCount = if (overlayIndex != null) {
+            overlayIndex.activePipLaneCount
+        } else {
+            var maxLane = -1
+            for (i in overlayItems.indices) {
+                val item = overlayItems[i]
+                if (item.type == LayerType.VIDEO || item.type == LayerType.IMAGE) {
+                    val lane = item.laneIndex.coerceIn(0, 3)
+                    if (lane > maxLane) maxLane = lane
+                }
+            }
+            if (maxLane >= 0) maxLane + 1 else 0
+        }
 
         val isPipExpanded = focusMode is TimelineFocusState.S1_PIP_GROUP || focusMode is TimelineFocusState.S2_PIP_ITEM
         val isAudioExpanded = focusMode is TimelineFocusState.S5_AUDIO_GROUP || focusMode is TimelineFocusState.S6_AUDIO_ITEM
@@ -948,7 +965,8 @@ object TimelineHitTester {
             zoomState = zoomState,
             rowATopPx = rowATopPx,
             rowABottomPx = rowABottomPx,
-            selectedOverlayId = effectiveSelectedOverlayId
+            selectedOverlayId = effectiveSelectedOverlayId,
+            overlayIndex = overlayIndex
         )
         if (pinHitResult != null) {
             return pinHitResult
@@ -958,7 +976,7 @@ object TimelineHitTester {
         // PRIORITY 1.5: Row B — Dynamic Selected Text / Sticker Bar
         // -----------------------------------------------------------------------------------------
         if (isRowBOpen && selectedOverlayId != null && tapY in rowBTopPx..rowBBottomPx) {
-            val selItem = overlayItems.firstOrNull { it.id == selectedOverlayId }
+            val selItem = overlayIndex?.findById(selectedOverlayId) ?: overlayItems.firstOrNull { it.id == selectedOverlayId }
             if (selItem != null) {
                 val leftX = zoomState.timeUsToX(selItem.startUs, playheadUs, halfWidthPx, density)
                 val rightX = zoomState.timeUsToX(selItem.endUs, playheadUs, halfWidthPx, density)
@@ -1037,9 +1055,17 @@ object TimelineHitTester {
             if (tapY in rowDTopPx..lower4RowsBottomPx) {
                 val relativeY = tapY - rowDTopPx
                 val laneIndex = (relativeY / lowerRowStepPx).toInt().coerceIn(0, 3)
-                val candidateItem = pipItems.firstOrNull {
-                    it.laneIndex.coerceIn(0, 3) == laneIndex &&
-                            tapTimeUs in it.startUs..it.endUs
+                val pipSource = overlayIndex?.pipLaneItems(laneIndex) ?: overlayItems
+                var candidateItem: OverlayItem? = null
+                for (i in pipSource.indices) {
+                    val item = pipSource[i]
+                    if ((overlayIndex != null || (item.type == LayerType.VIDEO || item.type == LayerType.IMAGE)) &&
+                        item.laneIndex.coerceIn(0, 3) == laneIndex &&
+                        tapTimeUs in item.startUs..item.endUs
+                    ) {
+                        candidateItem = item
+                        break
+                    }
                 }
                 if (candidateItem != null) {
                     return TimelineSelection.OverlaySelected(candidateItem.id)
@@ -1053,9 +1079,17 @@ object TimelineHitTester {
             if (tapY in audioRowsTopPx..audio4RowsBottomPx) {
                 val relativeY = tapY - audioRowsTopPx
                 val laneIndex = (relativeY / lowerRowStepPx).toInt().coerceIn(0, 3)
-                val candidateItem = audioItems.firstOrNull {
-                    it.laneIndex.coerceIn(0, 3) == laneIndex &&
-                            tapTimeUs in it.startUs..it.endUs
+                val audioSource = overlayIndex?.audioItems ?: overlayItems
+                var candidateItem: OverlayItem? = null
+                for (i in audioSource.indices) {
+                    val item = audioSource[i]
+                    if ((overlayIndex != null || item.type == LayerType.AUDIO) &&
+                        item.laneIndex.coerceIn(0, 3) == laneIndex &&
+                        tapTimeUs in item.startUs..item.endUs
+                    ) {
+                        candidateItem = item
+                        break
+                    }
                 }
                 if (candidateItem != null) {
                     return TimelineSelection.OverlaySelected(candidateItem.id)
@@ -1070,9 +1104,17 @@ object TimelineHitTester {
                 for (lane in 0 until activePipLaneCount) {
                     val lineY = rowDTopPx + (lane * ROW_D_PIP_COLLAPSED_STEP_DP * density)
                     if (abs(tapY - (lineY + (ROW_D_PIP_COLLAPSED_LINE_HEIGHT_DP * density / 2f))) <= laneHalfBandPx) {
-                        val hitItem = pipItems.firstOrNull {
-                            it.laneIndex.coerceIn(0, 3) == lane &&
-                                    tapTimeUs in it.startUs..it.endUs
+                        val pipSource = overlayIndex?.pipLaneItems(lane) ?: overlayItems
+                        var hitItem: OverlayItem? = null
+                        for (i in pipSource.indices) {
+                            val item = pipSource[i]
+                            if ((overlayIndex != null || (item.type == LayerType.VIDEO || item.type == LayerType.IMAGE)) &&
+                                item.laneIndex.coerceIn(0, 3) == lane &&
+                                tapTimeUs in item.startUs..item.endUs
+                            ) {
+                                hitItem = item
+                                break
+                            }
                         }
                         if (hitItem != null) {
                             return TimelineSelection.OverlaySelected(hitItem.id)

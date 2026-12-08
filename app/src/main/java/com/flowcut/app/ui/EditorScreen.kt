@@ -372,6 +372,7 @@ fun EditorScreen(
         var lastRequestedTrimPreviewUs = -1L
         var lastRequestedMode = PlayMode.PAUSED
         var lastRenderDirtyVersion = -1L
+        var lastGlRenderRequestNs = 0L
 
         FrameDriver(
             controller = playbackController,
@@ -473,20 +474,41 @@ fun EditorScreen(
                         isDirty
 
                 if (shouldRender && !isTrimPlaybackActive) {
-                    lastRequestedTimeUs = tUs
-                    lastRequestedTrimPreviewUs = currentTrimPreviewUs
-                    lastRequestedMode = mode
-                    lastRenderDirtyVersion = currentDirtyVersion
-                    if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && mode == PlayMode.PLAYING) {
-                        com.flowcut.app.engine.PacePerfTracker.onRequestRender(
-                            com.flowcut.app.engine.RenderRequestCaller.FRAME_DRIVER_TICK,
-                            mode
+                    val isUrgentRender = stoppedMoving ||
+                        stoppedActive ||
+                        isPausedJump ||
+                        mode == PlayMode.PAUSED ||
+                        mode != lastRequestedMode ||
+                        trimPreviewChanged ||
+                        isDirty ||
+                        previewRenderer.isWaitingForFrame
+                    val minIntervalNs = if (isUrgentRender) {
+                        0L
+                    } else {
+                        com.flowcut.app.ui.timeline.TimelineAdaptivePolicy.minPreviewRenderIntervalNsDuringMotion(
+                            tier = com.flowcut.app.ui.media.ThumbnailService.activeProfile.tier,
+                            governorLevel = com.flowcut.app.engine.perf.QualityGovernor.latestLevel,
+                            playMode = mode
                         )
                     }
-                    if (previewRenderer.glSurfaceView != null) {
-                        previewRenderer.glSurfaceView.requestRender()
-                    } else {
-                        previewRenderer.requestRender()
+                    val nowRenderNs = if (minIntervalNs > 0L) System.nanoTime() else 0L
+                    if (minIntervalNs == 0L || (nowRenderNs - lastGlRenderRequestNs) >= minIntervalNs) {
+                        lastGlRenderRequestNs = if (nowRenderNs != 0L) nowRenderNs else System.nanoTime()
+                        lastRequestedTimeUs = tUs
+                        lastRequestedTrimPreviewUs = currentTrimPreviewUs
+                        lastRequestedMode = mode
+                        lastRenderDirtyVersion = currentDirtyVersion
+                        if (com.flowcut.app.BuildConfig.PERF_TELEMETRY && mode == PlayMode.PLAYING) {
+                            com.flowcut.app.engine.PacePerfTracker.onRequestRender(
+                                com.flowcut.app.engine.RenderRequestCaller.FRAME_DRIVER_TICK,
+                                mode
+                            )
+                        }
+                        if (previewRenderer.glSurfaceView != null) {
+                            previewRenderer.glSurfaceView.requestRender()
+                        } else {
+                            previewRenderer.requestRender()
+                        }
                     }
                 }
             }
@@ -2745,6 +2767,7 @@ private fun EditorTransportAndTimelineSection(
     Spacer(modifier = Modifier.height(3.dp))
 
     if (USE_NEW_CORE) {
+        val noopBool = remember { { _: Boolean -> } }
         EditorTimelineCanvasHost(
             snapshotHolder = snapshotHolder,
             playbackController = playbackController,
@@ -2763,8 +2786,8 @@ private fun EditorTransportAndTimelineSection(
             isMainTrackMuted = isMainTrackMuted,
             onPositionTimeline = onPositionTimeline,
             onScrollingStateChanged = onScrollingStateChanged,
-            onThumbnailGeneratingChanged = {},
-            onWaveformGeneratingChanged = {},
+            onThumbnailGeneratingChanged = noopBool,
+            onWaveformGeneratingChanged = noopBool,
             onSelectClip = onSelectClip,
             onSelectJunction = onSelectJunction,
             onDeselectAll = onDeselectAll,
@@ -3215,37 +3238,154 @@ private fun EditorPreviewSection(
 
         val activeOverlayId = vmUiState?.selectedOverlayId
         val activeOverlay = if (activeOverlayId != null) resolvedViewModel?.getOverlayItem(activeOverlayId) else null
-        val activeOverlayState = rememberUpdatedState(activeOverlay)
-        val animEvaluator = remember { com.flowcut.app.engine.AnimatedTransformEvaluator() }
-        val isSelectedOverlayActiveAtPlayhead by remember(activeOverlayId) {
-            derivedStateOf {
-                val ov = activeOverlayState.value
-                if (ov == null) {
-                    false
-                } else {
-                    @Suppress("UNUSED_VARIABLE")
-                    val tick = frameTick.longValue
-                    val playheadUs = playbackController.playhead.timeUs
-                    com.flowcut.app.editor.isOverlayActiveAtTime(ov.startUs, ov.endUs, playheadUs)
-                }
+
+        // Isolated in child Composable so crossing overlay [startUs, endUs) boundaries during
+        // timeline scrolling never recomposes EditorPreviewSection or PreviewBox.
+        PreviewSpatialOverlayLayer(
+            hasClips = hasClips,
+            selectedClipIndex = selectedClipIndex,
+            activeOverlayId = activeOverlayId,
+            activeOverlay = activeOverlay,
+            clipCropVisible = clipCropSheet.isVisible,
+            chromaKeyVisible = chromaKeySession.isVisible,
+            targetCanvasAspect = targetCanvasAspect,
+            density = density,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            frameDriver = frameDriver,
+            playbackController = playbackController,
+            frameTick = frameTick,
+            isTextToolbarActive = isTextToolbarActive,
+            onDeselectPreviewOverlay = onDeselectPreviewOverlay,
+            onDeleteOverlayFromPreview = onDeleteOverlayFromPreview,
+            onEditTextOverlayFromPreview = onEditTextOverlayFromPreview,
+            onDuplicateOverlayFromPreview = onDuplicateOverlayFromPreview,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop or Chroma Key tool is open)
+        if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+            val activeClip = vmUiState?.project?.clips?.getOrNull(selectedClipIndex)
+            val activeClipId = activeClip?.id
+            if (activeClipId != null) {
+                PreviewClipTransformOverlay(
+                    activeClipId = activeClipId,
+                    activeClip = activeClip,
+                    selectedClipIndex = selectedClipIndex,
+                    resolvedViewModel = resolvedViewModel,
+                    previewRenderer = previewRenderer,
+                    frameDriver = frameDriver,
+                    snapshotHolder = snapshotHolder,
+                    triggerApplyToAllPill = { triggerApplyToAllPill() },
+                    targetCanvasAspect = targetCanvasAspect
+                )
             }
         }
 
-        // On-Preview Tap Detector to select any PIP/Text/Sticker quad or deselect Text/Overlay when tapping empty Preview space
-        val isSpatialOverlayBoxActive = !clipCropSheet.isVisible &&
-            !chromaKeySession.isVisible &&
-            selectedClipIndex == null &&
-            isSelectedOverlayActiveAtPlayhead &&
-            activeOverlay != null &&
-            activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
-            activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
-            activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
-            activeOverlayId != null
+        // On-Preview Interactive Custom Crop overlay (drag edges/corners/interior or pinch directly on Preview)
+        if (hasClips && clipCropSheet.isVisible && clipCropSheet.isCustomCropActive) {
+            PreviewCustomCropOverlay(
+                cropRect = clipCropSheet.customCropRect,
+                targetCanvasAspect = targetCanvasAspect,
+                clipDisplayWidth = clipCropSheet.activeClipDisplayWidth,
+                clipDisplayHeight = clipCropSheet.activeClipDisplayHeight,
+                rotationDeg = clipCropSheet.liveRotationDeg,
+                isFlippedH = clipCropSheet.liveIsFlippedH,
+                onCropChange = { updatedRect ->
+                    clipCropSheet.updateCustomCropFromPreview(updatedRect)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
-        if (hasClips && selectedClipIndex == null && !isSpatialOverlayBoxActive && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
+        // On-Preview Interactive Chroma Key Color Picker Loupe (shared by Main Clip & PIP layers)
+        PreviewChromaColorPickerHost(
+            hasClips = hasClips,
+            state = chromaKeySession,
+            targetCanvasAspect = targetCanvasAspect,
+            resolvedViewModel = resolvedViewModel,
+            previewRenderer = previewRenderer,
+            onWakeFrameDriver = { frameDriver.wake() },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
+        if (UniversalApplyToAllPolicy.shouldShowPreviewButton(
+                state = applyToAllState,
+                clipCount = clips.size,
+                selectedClipIndex = selectedClipIndex,
+                isCropSheetVisible = clipCropSheet.isVisible,
+                isChromaKeyVisible = chromaKeySession.isVisible
+            )
+        ) {
+            PreviewApplyToAllButton(
+                isApplied = applyToAllState.isApplied,
+                accentColor = accentColor,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 8.dp, bottom = 10.dp),
+                onClick = onToggleApplyToAll
+            )
+        }
+
+        // Touch blocker over preview area while loader is active
+        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+    }
+}
+
+@Composable
+private fun PreviewSpatialOverlayLayer(
+    hasClips: Boolean,
+    selectedClipIndex: Int?,
+    activeOverlayId: String?,
+    activeOverlay: com.flowcut.app.engine.OverlayItem?,
+    clipCropVisible: Boolean,
+    chromaKeyVisible: Boolean,
+    targetCanvasAspect: Float,
+    density: Float,
+    resolvedViewModel: EditorViewModel?,
+    previewRenderer: PreviewRenderer,
+    frameDriver: com.flowcut.app.engine.FrameDriver,
+    playbackController: PlaybackController,
+    frameTick: MutableLongState,
+    isTextToolbarActive: Boolean,
+    onDeselectPreviewOverlay: () -> Unit,
+    onDeleteOverlayFromPreview: () -> Unit,
+    onEditTextOverlayFromPreview: (String) -> Unit,
+    onDuplicateOverlayFromPreview: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val activeOverlayState = rememberUpdatedState(activeOverlay)
+    val animEvaluator = remember { com.flowcut.app.engine.AnimatedTransformEvaluator() }
+    val isSelectedOverlayActiveAtPlayhead by remember(activeOverlayId) {
+        derivedStateOf {
+            val ov = activeOverlayState.value
+            if (ov == null) {
+                false
+            } else {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = frameTick.longValue
+                val playheadUs = playbackController.playhead.timeUs
+                com.flowcut.app.editor.isOverlayActiveAtTime(ov.startUs, ov.endUs, playheadUs)
+            }
+        }
+    }
+
+    val isSpatialOverlayBoxActive = !clipCropVisible &&
+        !chromaKeyVisible &&
+        selectedClipIndex == null &&
+        isSelectedOverlayActiveAtPlayhead &&
+        activeOverlay != null &&
+        activeOverlay.type != com.flowcut.app.engine.LayerType.FILTER &&
+        activeOverlay.type != com.flowcut.app.engine.LayerType.EFFECT &&
+        activeOverlay.type != com.flowcut.app.engine.LayerType.AUDIO &&
+        activeOverlayId != null
+
+    Box(modifier = modifier) {
+        if (hasClips && selectedClipIndex == null && !isSpatialOverlayBoxActive && !clipCropVisible && !chromaKeyVisible) {
             val currentTapAspectState by rememberUpdatedState(targetCanvasAspect)
             val currentTapVmState by rememberUpdatedState(resolvedViewModel)
-            val currentSelectedOverlayIdState by rememberUpdatedState(vmUiState?.selectedOverlayId)
+            val currentSelectedOverlayIdState by rememberUpdatedState(activeOverlayId)
             val currentTextToolbarActiveState by rememberUpdatedState(isTextToolbarActive)
             val currentOnDeselectPreviewOverlay by rememberUpdatedState(onDeselectPreviewOverlay)
             Box(
@@ -3299,57 +3439,12 @@ private fun EditorPreviewSection(
             )
         }
 
-        // On-Preview Free Transform Gestures overlay when a clip is selected (disabled while Crop or Chroma Key tool is open)
-        if (hasClips && selectedClipIndex != null && !clipCropSheet.isVisible && !chromaKeySession.isVisible) {
-            val activeClip = vmUiState?.project?.clips?.getOrNull(selectedClipIndex)
-            val activeClipId = activeClip?.id
-            if (activeClipId != null) {
-                PreviewClipTransformOverlay(
-                    activeClipId = activeClipId,
-                    activeClip = activeClip,
-                    selectedClipIndex = selectedClipIndex,
-                    resolvedViewModel = resolvedViewModel,
-                    previewRenderer = previewRenderer,
-                    frameDriver = frameDriver,
-                    snapshotHolder = snapshotHolder,
-                    triggerApplyToAllPill = { triggerApplyToAllPill() },
-                    targetCanvasAspect = targetCanvasAspect
-                )
-            }
-        }
-
-        // On-Preview Interactive Custom Crop overlay (drag edges/corners/interior or pinch directly on Preview)
-        if (hasClips && clipCropSheet.isVisible && clipCropSheet.isCustomCropActive) {
-            PreviewCustomCropOverlay(
-                cropRect = clipCropSheet.customCropRect,
-                targetCanvasAspect = targetCanvasAspect,
-                clipDisplayWidth = clipCropSheet.activeClipDisplayWidth,
-                clipDisplayHeight = clipCropSheet.activeClipDisplayHeight,
-                rotationDeg = clipCropSheet.liveRotationDeg,
-                isFlippedH = clipCropSheet.liveIsFlippedH,
-                onCropChange = { updatedRect ->
-                    clipCropSheet.updateCustomCropFromPreview(updatedRect)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // On-Preview Interactive Chroma Key Color Picker Loupe (shared by Main Clip & PIP layers)
-        PreviewChromaColorPickerHost(
-            hasClips = hasClips,
-            state = chromaKeySession,
-            targetCanvasAspect = targetCanvasAspect,
-            resolvedViewModel = resolvedViewModel,
-            previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // On-Preview Free Transform Gestures overlay when a visual spatial Overlay Item (Text/Sticker/Mosaic/PIP) is selected and active
-        if (hasClips && isSpatialOverlayBoxActive && activeOverlay != null && activeOverlayId != null) {
+        if (hasClips && isSpatialOverlayBoxActive) {
+            val nonNullActiveOverlay = activeOverlay!!
+            val nonNullActiveOverlayId = activeOverlayId!!
             PreviewOverlayTransformBox(
-                activeOverlayId = activeOverlayId,
-                activeOverlay = activeOverlay,
+                activeOverlayId = nonNullActiveOverlayId,
+                activeOverlay = nonNullActiveOverlay,
                 targetCanvasAspect = targetCanvasAspect,
                 resolvedViewModel = resolvedViewModel,
                 previewRenderer = previewRenderer,
@@ -3364,28 +3459,6 @@ private fun EditorPreviewSection(
                 onDuplicateOverlay = onDuplicateOverlayFromPreview
             )
         }
-
-        // Compact "Apply to All" toggle button slightly lifted from the bottom-right corner of preview
-        if (UniversalApplyToAllPolicy.shouldShowPreviewButton(
-                state = applyToAllState,
-                clipCount = clips.size,
-                selectedClipIndex = selectedClipIndex,
-                isCropSheetVisible = clipCropSheet.isVisible,
-                isChromaKeyVisible = chromaKeySession.isVisible
-            )
-        ) {
-            PreviewApplyToAllButton(
-                isApplied = applyToAllState.isApplied,
-                accentColor = accentColor,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 10.dp),
-                onClick = onToggleApplyToAll
-            )
-        }
-
-        // Touch blocker over preview area while loader is active
-        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
     }
 }
 
@@ -3526,6 +3599,185 @@ private fun EditorTimelineCanvasHost(
     var trimMenuIsRightHandle by remember { mutableStateOf(true) }
     var trimMenuTapOffset by remember { mutableStateOf<Offset?>(null) }
 
+    val currentOnPositionTimeline by rememberUpdatedState(onPositionTimeline)
+    val currentOnScrollingStateChanged by rememberUpdatedState(onScrollingStateChanged)
+    val currentOnSelectClip by rememberUpdatedState(onSelectClip)
+    val currentOnSelectJunction by rememberUpdatedState(onSelectJunction)
+    val currentOnDeselectAll by rememberUpdatedState(onDeselectAll)
+    val currentOnApplyTransition by rememberUpdatedState(onApplyTransition)
+    val currentOnAddClipsClick by rememberUpdatedState(onAddClipsClick)
+    val currentOnCommitTrim by rememberUpdatedState(onCommitTrim)
+    val currentOnOpenCoverDialog by rememberUpdatedState(onOpenCoverDialog)
+    val currentOnSetOverlappingConflict by rememberUpdatedState(onSetOverlappingConflictItemIds)
+    val currentOnLongPressClip by rememberUpdatedState(onLongPressClip)
+    val currentTimelineTransitions by rememberUpdatedState(timelineTransitions)
+
+    val onScrollingChangedCached = remember {
+        { scrolling: Boolean ->
+            if (scrolling) showOverlayTrimMenu = false
+            currentOnScrollingStateChanged(scrolling)
+        }
+    }
+    val onOverlayTrimHandleTapCached = remember {
+        { id: String, isRight: Boolean, offset: Offset ->
+            trimMenuTargetOverlayId = id
+            trimMenuIsRightHandle = isRight
+            trimMenuTapOffset = offset
+            showOverlayTrimMenu = true
+        }
+    }
+    val onSelectCached: (TimelineSelection) -> Unit = remember(resolvedViewModel) {
+        { sel: TimelineSelection ->
+            when (sel) {
+                is TimelineSelection.ClipSelected -> currentOnSelectClip(sel.index)
+                is TimelineSelection.JunctionSelected -> {
+                    if (resolvedViewModel?.isJunctionTransitionEligible(sel.index) != false) {
+                        currentOnSelectJunction(sel.index)
+                    }
+                }
+                is TimelineSelection.TransitionClicked -> {
+                    if (resolvedViewModel?.isJunctionTransitionEligible(sel.junctionIndex) != false) {
+                        currentOnSelectJunction(sel.junctionIndex)
+                    }
+                }
+                is TimelineSelection.OverlaySelected -> {
+                    currentOnSetOverlappingConflict(null)
+                    resolvedViewModel?.selectOverlay(sel.itemId)
+                }
+                is TimelineSelection.OverlappingPinsClicked -> currentOnSetOverlappingConflict(sel.itemIds)
+                TimelineSelection.PipGroupClicked -> resolvedViewModel?.setFocusMode(TimelineFocusState.S1_PIP_GROUP)
+                TimelineSelection.CoverClicked -> currentOnOpenCoverDialog()
+                TimelineSelection.AddClipClicked -> currentOnAddClipsClick()
+                TimelineSelection.AudioGroupClicked -> resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
+                TimelineSelection.None -> {
+                    currentOnSetOverlappingConflict(null)
+                    currentOnDeselectAll()
+                }
+                is TimelineSelection.LaneItemSelected,
+                is TimelineSelection.TrimHandleLeft,
+                is TimelineSelection.TrimHandleRight -> {}
+                TimelineSelection.TrackMuteClicked -> resolvedViewModel?.toggleTrackMute()
+            }
+            Unit
+        }
+    }
+    val onLongPressCached = remember(resolvedViewModel) {
+        { sel: TimelineSelection ->
+            when (sel) {
+                is TimelineSelection.ClipSelected -> currentOnLongPressClip(sel.index)
+                is TimelineSelection.JunctionSelected -> {
+                    val j = sel.index
+                    if (resolvedViewModel?.isJunctionTransitionEligible(j) != false) {
+                        val currentT = currentTimelineTransitions.getOrNull(j)
+                        if (currentT != null && currentT.type != TransitionType.NONE) {
+                            currentOnApplyTransition(currentT.type)
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+    val onCommitTrimCached = remember(resolvedViewModel, previewRenderer, snapshotHolder, frameDriver) {
+        { k: Int, inUs: Long, outUs: Long, durMs: Long ->
+            previewRenderer.clearTrimPreview()
+            resolvedViewModel?.commitClipTrim(k, inUs, outUs, durMs)
+            if (USE_NEW_CORE) {
+                resolvedViewModel?.let { vm -> snapshotHolder.current = vm.getSnapshot() }
+            }
+            currentOnCommitTrim(k, inUs, outUs, durMs)
+            previewRenderer.requestAccurateSeek()
+            frameDriver.wake()
+        }
+    }
+    val onCommitOverlayTrimCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        { id: String, startUs: Long, endUs: Long ->
+            resolvedViewModel?.commitOverlayTrim(id, startUs, endUs)
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onLiveOverlayTrimCached = remember(resolvedViewModel, previewRenderer, playbackController, frameDriver) {
+        { id: String, startUs: Long, endUs: Long ->
+            val needsRender = resolvedViewModel?.liveOverlayTrim(
+                itemId = id,
+                newStartUs = startUs,
+                newEndUs = endUs,
+                currentPlayheadUs = playbackController.playhead.timeUs
+            ) ?: false
+            if (needsRender) {
+                previewRenderer.requestRender()
+            }
+            frameDriver.wake()
+        }
+    }
+    val onCancelOverlayTrimCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        {
+            resolvedViewModel?.cancelLiveOverlayTrim()
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onCommitOverlayMoveCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        { id: String, laneIndex: Int, startUs: Long, endUs: Long ->
+            resolvedViewModel?.commitOverlayMove(id, laneIndex, startUs, endUs)
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onLiveOverlayMoveCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        { id: String, laneIndex: Int, startUs: Long, endUs: Long ->
+            resolvedViewModel?.liveOverlayMove(id, laneIndex, startUs, endUs)
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onLiveMoveKeyframeCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        { id: String, keyframeIndex: Int, newOffsetUs: Long ->
+            resolvedViewModel?.liveMoveKeyframe(id, keyframeIndex, newOffsetUs)
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onCommitMoveKeyframeCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
+        { id: String, keyframeIndex: Int, newOffsetUs: Long ->
+            resolvedViewModel?.commitMoveKeyframe(id, keyframeIndex, newOffsetUs)
+            previewRenderer.requestAccurateSeek()
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onKeyframeSeekCached = remember(previewRenderer, frameDriver) {
+        { _: Long ->
+            previewRenderer.requestAccurateSeek()
+            previewRenderer.requestRender()
+            frameDriver.wake()
+        }
+    }
+    val onTrimPreviewCached = remember(previewRenderer, frameDriver) {
+        { previewUs: Long ->
+            val prev = previewRenderer.trimPreviewTimeUs
+            previewRenderer.trimPreviewMode = if (previewUs >= 0L) PlayMode.SCRUBBING else PlayMode.PAUSED
+            previewRenderer.trimPreviewTimeUs = previewUs
+            if (previewUs >= 0L) {
+                if (previewUs != prev) {
+                    previewRenderer.requestRender()
+                }
+            } else if (prev >= 0L) {
+                previewRenderer.requestAccurateSeek()
+            }
+            frameDriver.wake()
+        }
+    }
+    val getClipNaturalDurationUsCached = remember(snapshotHolder, resolvedViewModel) {
+        { k: Int ->
+            resolveClipNaturalDurationUs(snapshotHolder.current.project.clips.getOrNull(k), resolvedViewModel, k)
+        }
+    }
+    val onWakeFrameDriverCached = remember(frameDriver) { { frameDriver.wake() } }
+    val onToggleTrackMuteCached = remember(resolvedViewModel) { { resolvedViewModel?.toggleTrackMute(); Unit } }
+    val onToastCached = remember(resolvedViewModel) { { msg: String -> resolvedViewModel?.showToast(msg); Unit } }
+
     LaunchedEffect(selection) {
         showOverlayTrimMenu = false
     }
@@ -3534,9 +3786,9 @@ private fun EditorTimelineCanvasHost(
         modifier = modifier
             .fillMaxWidth()
             .height(timelineHeight)
-            .background(colors.surface1, FlowCutShapes.Control)
+            .clip(FlowCutShapes.Control)
             .onGloballyPositioned { coords ->
-                onPositionTimeline(coords.boundsInRoot())
+                currentOnPositionTimeline(coords.boundsInRoot())
             }
     ) {
         TimelineCanvas(
@@ -3550,161 +3802,27 @@ private fun EditorTimelineCanvasHost(
             overlayItems = layerItems,
             isLoaderActive = isLoaderActive,
             customCoverBitmap = customCoverBitmap,
-            onScrollingStateChanged = { scrolling ->
-                if (scrolling) showOverlayTrimMenu = false
-                onScrollingStateChanged(scrolling)
-            },
+            onScrollingStateChanged = onScrollingChangedCached,
             onThumbnailGeneratingChanged = onThumbnailGeneratingChanged,
             onWaveformGeneratingChanged = onWaveformGeneratingChanged,
-            onOverlayTrimHandleTap = { id, isRight, offset ->
-                trimMenuTargetOverlayId = id
-                trimMenuIsRightHandle = isRight
-                trimMenuTapOffset = offset
-                showOverlayTrimMenu = true
-            },
-            onSelect = { sel ->
-                when (sel) {
-                    is TimelineSelection.ClipSelected -> {
-                        onSelectClip(sel.index)
-                    }
-                    is TimelineSelection.JunctionSelected -> {
-                        if (resolvedViewModel?.isJunctionTransitionEligible(sel.index) != false) {
-                            onSelectJunction(sel.index)
-                        }
-                    }
-                    is TimelineSelection.TransitionClicked -> {
-                        if (resolvedViewModel?.isJunctionTransitionEligible(sel.junctionIndex) != false) {
-                            onSelectJunction(sel.junctionIndex)
-                        }
-                    }
-                    is TimelineSelection.OverlaySelected -> {
-                        onSetOverlappingConflictItemIds(null)
-                        resolvedViewModel?.selectOverlay(sel.itemId)
-                    }
-                    is TimelineSelection.OverlappingPinsClicked -> {
-                        onSetOverlappingConflictItemIds(sel.itemIds)
-                    }
-                    TimelineSelection.PipGroupClicked -> {
-                        resolvedViewModel?.setFocusMode(TimelineFocusState.S1_PIP_GROUP)
-                    }
-                    TimelineSelection.CoverClicked -> {
-                        onOpenCoverDialog()
-                    }
-                    TimelineSelection.AddClipClicked -> {
-                        onAddClipsClick()
-                    }
-                    TimelineSelection.AudioGroupClicked -> {
-                        resolvedViewModel?.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
-                    }
-                    TimelineSelection.None -> {
-                        onSetOverlappingConflictItemIds(null)
-                        onDeselectAll()
-                    }
-                    is TimelineSelection.LaneItemSelected -> {}
-                    is TimelineSelection.TrimHandleLeft -> {}
-                    is TimelineSelection.TrimHandleRight -> {}
-                    TimelineSelection.TrackMuteClicked -> {
-                        resolvedViewModel?.toggleTrackMute()
-                    }
-                }
-            },
-            onLongPress = { sel ->
-                when (sel) {
-                    is TimelineSelection.ClipSelected -> {
-                        onLongPressClip(sel.index)
-                    }
-                    is TimelineSelection.JunctionSelected -> {
-                        val j = sel.index
-                        if (resolvedViewModel?.isJunctionTransitionEligible(j) != false) {
-                            val currentT = timelineTransitions.getOrNull(j)
-                            if (currentT != null && currentT.type != TransitionType.NONE) {
-                                onApplyTransition(currentT.type)
-                            }
-                        }
-                    }
-                    else -> {}
-                }
-            },
-            onCommitTrim = { k, inUs, outUs, durMs ->
-                previewRenderer.clearTrimPreview()
-                resolvedViewModel?.commitClipTrim(k, inUs, outUs, durMs)
-                if (USE_NEW_CORE) {
-                    resolvedViewModel?.let { vm ->
-                        snapshotHolder.current = vm.getSnapshot()
-                    }
-                }
-                onCommitTrim(k, inUs, outUs, durMs)
-                previewRenderer.requestAccurateSeek()
-                frameDriver.wake()
-            },
-            onCommitOverlayTrim = { id, startUs, endUs ->
-                resolvedViewModel?.commitOverlayTrim(id, startUs, endUs)
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onLiveOverlayTrim = { id, startUs, endUs ->
-                val needsRender = resolvedViewModel?.liveOverlayTrim(
-                    itemId = id,
-                    newStartUs = startUs,
-                    newEndUs = endUs,
-                    currentPlayheadUs = playbackController.playhead.timeUs
-                ) ?: false
-                if (needsRender) {
-                    previewRenderer.requestRender()
-                }
-                frameDriver.wake()
-            },
-            onCancelOverlayTrim = {
-                resolvedViewModel?.cancelLiveOverlayTrim()
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onCommitOverlayMove = { id, laneIndex, startUs, endUs ->
-                resolvedViewModel?.commitOverlayMove(id, laneIndex, startUs, endUs)
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onLiveOverlayMove = { id, laneIndex, startUs, endUs ->
-                resolvedViewModel?.liveOverlayMove(id, laneIndex, startUs, endUs)
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onLiveMoveKeyframe = { id, keyframeIndex, newOffsetUs ->
-                resolvedViewModel?.liveMoveKeyframe(id, keyframeIndex, newOffsetUs)
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onCommitMoveKeyframe = { id, keyframeIndex, newOffsetUs ->
-                resolvedViewModel?.commitMoveKeyframe(id, keyframeIndex, newOffsetUs)
-                previewRenderer.requestAccurateSeek()
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onKeyframeSeek = { _ ->
-                previewRenderer.requestAccurateSeek()
-                previewRenderer.requestRender()
-                frameDriver.wake()
-            },
-            onTrimPreview = { previewUs ->
-                val prev = previewRenderer.trimPreviewTimeUs
-                previewRenderer.trimPreviewMode = if (previewUs >= 0L) PlayMode.SCRUBBING else PlayMode.PAUSED
-                previewRenderer.trimPreviewTimeUs = previewUs
-                if (previewUs >= 0L) {
-                    if (previewUs != prev) {
-                        previewRenderer.requestRender()
-                    }
-                } else if (prev >= 0L) {
-                    previewRenderer.requestAccurateSeek()
-                }
-                frameDriver.wake()
-            },
-            getClipNaturalDurationUs = { k ->
-                resolveClipNaturalDurationUs(snapshotHolder.current.project.clips.getOrNull(k), resolvedViewModel, k)
-            },
-            onWakeFrameDriver = { frameDriver.wake() },
+            onOverlayTrimHandleTap = onOverlayTrimHandleTapCached,
+            onSelect = onSelectCached,
+            onLongPress = onLongPressCached,
+            onCommitTrim = onCommitTrimCached,
+            onCommitOverlayTrim = onCommitOverlayTrimCached,
+            onLiveOverlayTrim = onLiveOverlayTrimCached,
+            onCancelOverlayTrim = onCancelOverlayTrimCached,
+            onCommitOverlayMove = onCommitOverlayMoveCached,
+            onLiveOverlayMove = onLiveOverlayMoveCached,
+            onLiveMoveKeyframe = onLiveMoveKeyframeCached,
+            onCommitMoveKeyframe = onCommitMoveKeyframeCached,
+            onKeyframeSeek = onKeyframeSeekCached,
+            onTrimPreview = onTrimPreviewCached,
+            getClipNaturalDurationUs = getClipNaturalDurationUsCached,
+            onWakeFrameDriver = onWakeFrameDriverCached,
             isMainTrackMuted = isMainTrackMuted,
-            onToggleTrackMute = { resolvedViewModel?.toggleTrackMute() },
-            onToast = { resolvedViewModel?.showToast(it) },
+            onToggleTrackMute = onToggleTrackMuteCached,
+            onToast = onToastCached,
             modifier = Modifier.fillMaxSize()
         )
 

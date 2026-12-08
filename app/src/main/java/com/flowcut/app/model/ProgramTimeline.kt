@@ -1,5 +1,6 @@
 package com.flowcut.app.model
 
+import androidx.compose.runtime.Immutable
 import com.flowcut.app.core.model.TransitionConstraints
 
 data class FrameSpec(
@@ -50,6 +51,7 @@ data class JunctionLayoutInfo(
     val durationMs: Long
 )
 
+@Immutable
 class ProgramTimeline(
     val clips: List<Clip>,
     val transitions: List<Transition>
@@ -99,6 +101,18 @@ class ProgramTimeline(
         } else {
             total = 0L
         }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ProgramTimeline) return false
+        return clips == other.clips && transitions == other.transitions
+    }
+
+    override fun hashCode(): Int {
+        var result = clips.hashCode()
+        result = 31 * result + transitions.hashCode()
+        return result
     }
 
     /** Largest index k such that start[k] <= t (binary search O(log n)). */

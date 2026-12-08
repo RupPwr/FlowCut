@@ -1,5 +1,6 @@
 package com.flowcut.app.core.feature
 
+import androidx.compose.runtime.Stable
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.timeline.ActiveSet
 import com.flowcut.app.core.timeline.TimelineSnapshot
@@ -53,6 +54,7 @@ interface PainterCtx {
 /**
  * Contributed by a feature to paint items on its assigned timeline lanes (UI thread).
  */
+@Stable
 interface LanePainter {
     fun draw(ctx: PainterCtx, laneIndex: Int, from: Int, to: Int)
 }
