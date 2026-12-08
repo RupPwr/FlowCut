@@ -426,4 +426,119 @@ class MultiTrackAudioMixingTest {
         ClipAudioContributor.syncAudioOverlays(emptyList())
         contributor.release()
     }
+
+    @Test
+    fun testNineSimultaneousStreamsMaxLoadMixingAndReadiness() {
+        // Max load: Main Clip + 4 PIP Videos + 4 Parallel Audio Tracks = 9 simultaneous streams
+        assertEquals(1.0f / kotlin.math.sqrt(9.0f), ClipAudioContributor.computeMultiStreamHeadroomGain(9), 0.001f)
+
+        val wavs = (0..8).map { idx ->
+            createTestWav(
+                sampleRate = 48000,
+                channels = 2,
+                durationSeconds = 1.0f,
+                frequencyHz = 180.0 + idx * 90.0
+            )
+        }
+        val mainClip = com.flowcut.app.core.model.Clip(
+            id = "main_max_0",
+            path = wavs[0].absolutePath,
+            durationMs = 1000L,
+            width = 1280,
+            height = 720,
+            rotation = 0
+        )
+        val project = Project(clips = listOf(mainClip))
+        val snapshotHolder = SnapshotHolder(TimelineSnapshot(version = 1L, project = project))
+        val contributor = ClipAudioContributor(snapshotHolder)
+
+        val overlays = mutableListOf<OverlayItem>()
+        for (p in 1..4) {
+            overlays.add(
+                OverlayItem(
+                    id = "max_pip_$p",
+                    type = LayerType.VIDEO,
+                    laneIndex = p - 1,
+                    zIndex = p,
+                    startUs = 0L,
+                    endUs = 1_000_000L,
+                    mediaPath = wavs[p].absolutePath,
+                    volume = 1.0f,
+                    speed = 1.0f,
+                    sourceInUs = 0L
+                )
+            )
+        }
+        for (a in 5..8) {
+            overlays.add(
+                OverlayItem(
+                    id = "max_audio_${a - 4}",
+                    type = LayerType.AUDIO,
+                    laneIndex = a - 5,
+                    zIndex = a,
+                    startUs = 0L,
+                    endUs = 1_000_000L,
+                    mediaPath = wavs[a].absolutePath,
+                    volume = 0.85f,
+                    speed = 1.0f,
+                    sourceInUs = 0L,
+                    // Include one fade-in track so both fast-path and envelope-path execute in the same block
+                    fadeInUs = if (a == 8) 100_000L else 0L
+                )
+            )
+        }
+
+        ClipAudioContributor.isMainTrackMuted = false
+        ClipAudioContributor.syncAudioOverlays(overlays)
+        assertTrue("syncAudioOverlays must never leak idle decoders into sharedOverlayDecoders", ClipAudioContributor.sharedOverlayDecoders.isEmpty())
+
+        // Prewarm all 9 streams in parallel and verify readiness
+        contributor.prewarmForScrubEnd(250_000L)
+        val deadlineMs = System.currentTimeMillis() + 2_000L
+        var ready = false
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (contributor.isAudioReadyForPlayback(timelineUs = 250_000L, minBufferedMs = 80)) {
+                ready = true
+                break
+            }
+            Thread.sleep(10L)
+        }
+        assertTrue("All 9 simultaneous streams (Main + 4 PIP + 4 Audio) must become ready after prewarm", ready)
+
+        // Render 25 consecutive 10ms live blocks (covering both steady-state fast path and boundary/fade blocks)
+        val block = FloatArray(480 * 2)
+        var nonZeroBlocks = 0
+        var maxPeak = 0f
+        for (b in 0 until 25) {
+            block.fill(0f)
+            contributor.render(startFrame = b * 480L, frames = 480, out = block)
+            var blockPeak = 0f
+            for (s in block) {
+                val a = kotlin.math.abs(s)
+                assertFalse("9-stream mix must never produce NaN", s.isNaN())
+                assertTrue("9-stream master bus dynamics must keep peaks strictly < 1.0", a < 1.0f)
+                if (a > blockPeak) blockPeak = a
+            }
+            if (blockPeak > 0.05f) nonZeroBlocks++
+            if (blockPeak > maxPeak) maxPeak = blockPeak
+        }
+        assertEquals("All 25 live blocks across 9 simultaneous streams must output clean audio", 25, nonZeroBlocks)
+        assertTrue("9-stream live mix must produce healthy audible output", maxPeak > 0.2f)
+
+        // Verify offline synchronous export path also mixes all 9 streams cleanly
+        val syncOut = FloatArray(480 * 2)
+        contributor.renderSynchronous(startFrame = 12000L, frames = 480, out = syncOut)
+        var syncPeak = 0f
+        for (s in syncOut) {
+            val a = kotlin.math.abs(s)
+            assertFalse("9-stream export must never produce NaN", s.isNaN())
+            assertTrue("9-stream export must keep peaks strictly < 1.0", a < 1.0f)
+            if (a > syncPeak) syncPeak = a
+        }
+        assertTrue("9-stream export must produce audible output", syncPeak > 0.2f)
+
+        ClipAudioContributor.syncAudioOverlays(emptyList())
+        contributor.release()
+    }
 }
+

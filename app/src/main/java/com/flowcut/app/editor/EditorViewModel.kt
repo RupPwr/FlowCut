@@ -5947,11 +5947,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
         val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
         ClipAudioContributor.syncAudioOverlays(audioOverlays)
-        for (item in audioOverlays) {
-            if (item.mediaPath.isNotEmpty()) {
-                ClipAudioContributor.prewarmAudioPath(item.mediaPath)
-            }
-        }
     }
 
     private fun applyLoadedDraft(

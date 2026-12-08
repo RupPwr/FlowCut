@@ -93,7 +93,7 @@ class OverlayTextureCache(
     private val swDecodeGate = CooperativeSwDecodeGate(initialMaxPermits = 1)
     // Pre-allocated frame-level active sets & batch blit scratch buffers (Rule R10: zero allocation on 60fps GL draw loop)
     private val activeFramePipIds = HashSet<String>(8)
-    private val activeFrameProtectedIds = HashSet<String>(32)
+    private val activeFrameProtectedIds = HashSet<String>(128)
     private val batchPipItems = arrayOfNulls<OverlayItem>(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
     private val batchReadyStates = arrayOfNulls<VideoPipState>(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
     private val batchReadyTexIds = IntArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
@@ -101,6 +101,7 @@ class OverlayTextureCache(
     private val batchReadyDstH = IntArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
     private val batchReadyBuckets = LongArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
     private var activeFramePipCount: Int = 0
+    private var activeFrameVisualCount: Int = 0
     private var activeFrameBudget: PipMultiLayerBudget = PipDecodePolicy.resolveActiveMultiLayerBudget(
         device = defaultDeviceProfile,
         tier = defaultTier,
@@ -108,6 +109,15 @@ class OverlayTextureCache(
         activePipCount = 1,
         liveHwBudgetCap = liveHardwareBudgetCap.get()
     )
+    @Volatile
+    private var activeHeavyLoadProfile: HeavyLoadProfile = LoadScalingPolicy.resolve(
+        tier = defaultTier,
+        governorLevel = defaultGovernorLevel,
+        activeVisualCount = 0,
+        activePipCount = 0,
+        cpuCores = Runtime.getRuntime().availableProcessors()
+    )
+    private val typefaceCache = ConcurrentHashMap<String, Typeface>(32)
     private var lastBudgetFingerprint: Int = Int.MIN_VALUE
     @Volatile
     private var isActivelyPlayingFrame: Boolean = false
@@ -155,11 +165,12 @@ class OverlayTextureCache(
             i++
         }
         activeFramePipCount = activeFramePipIds.size
+        activeFrameVisualCount = safeVisualCount
         val modeNow = PreviewRenderer.activeInstance?.playhead?.mode
         isActivelyPlayingFrame = (modeNow == PlayMode.PLAYING)
         isScrubOrFlingFrame = (modeNow == PlayMode.SCRUBBING || modeNow == PlayMode.FLINGING)
 
-        refreshActiveFrameBudgetIfNeeded(activeFramePipCount.coerceAtLeast(1))
+        refreshActiveFrameBudgetIfNeeded(activeFramePipCount.coerceAtLeast(1), safeVisualCount)
 
         val glActive = hasCurrentGlContext()
         if (glActive && videoStates.isNotEmpty()) {
@@ -402,23 +413,46 @@ class OverlayTextureCache(
         return true
     }
 
-    private fun refreshActiveFrameBudgetIfNeeded(effectivePipCount: Int) {
+    private fun refreshActiveFrameBudgetIfNeeded(effectivePipCount: Int, visualCount: Int = activeFrameVisualCount) {
         val device = defaultDeviceProfile
         val tier = defaultTier
         val gov = defaultGovernorLevel
         val hwCap = liveHardwareBudgetCap.get()
-        val fp = ((((tier.ordinal * 31 + gov.ordinal) * 31 + effectivePipCount) * 31 + hwCap) * 31 +
-            device.hwAvcDecInstances)
+        val densityBand = when {
+            visualCount >= LoadScalingPolicy.HEAVY_VISUAL_LOAD_THRESHOLD -> 2
+            visualCount >= LoadScalingPolicy.MODERATE_VISUAL_LOAD_THRESHOLD -> 1
+            else -> 0
+        }
+        val fp = (((((tier.ordinal * 31 + gov.ordinal) * 31 + effectivePipCount) * 31 + hwCap) * 31 +
+            device.hwAvcDecInstances) * 31 + densityBand)
         if (fp == lastBudgetFingerprint) return
         lastBudgetFingerprint = fp
 
-        val resolved = PipDecodePolicy.resolveActiveMultiLayerBudget(
+        val heavyProfile = LoadScalingPolicy.resolve(
+            tier = tier,
+            governorLevel = gov,
+            activeVisualCount = visualCount,
+            activePipCount = effectivePipCount,
+            cpuCores = Runtime.getRuntime().availableProcessors()
+        )
+        activeHeavyLoadProfile = heavyProfile
+
+        val baseResolved = PipDecodePolicy.resolveActiveMultiLayerBudget(
             device = device,
             tier = tier,
             governorLevel = gov,
             activePipCount = effectivePipCount,
             liveHwBudgetCap = hwCap
         )
+        val scaledPreviewDim = LoadScalingPolicy.scalePipPreviewDim(
+            baseMaxDim = baseResolved.previewMaxDim,
+            pipDimScaleFactor = heavyProfile.pipDimScaleFactor
+        )
+        val resolved = if (scaledPreviewDim != baseResolved.previewMaxDim) {
+            baseResolved.copy(previewMaxDim = scaledPreviewDim)
+        } else {
+            baseResolved
+        }
         activeFrameBudget = resolved
         swDecodeGate.updateMaxPermits(resolved.maxConcurrentSwDecodes)
 
@@ -561,7 +595,15 @@ class OverlayTextureCache(
 
     private fun maxTextTexPixels(): Long {
         val budgetPixels = (maxByteBudget / 8L) / 4L
-        return budgetPixels.coerceIn(2_097_152L, ExportDecodePolicy.DEFAULT_MAX_TEXT_TEX_PIXELS)
+        if (bakeScale > 1.05f) {
+            // Offline export: preserve full crisp text resolution
+            return budgetPixels.coerceIn(2_097_152L, ExportDecodePolicy.DEFAULT_MAX_TEXT_TEX_PIXELS)
+        }
+        val adaptiveCap = activeHeavyLoadProfile.maxTextTexPixels
+        return minOf(budgetPixels, adaptiveCap).coerceIn(
+            LoadScalingPolicy.LOW_TIER_HEAVY_TEXT_TEX_PIXELS,
+            ExportDecodePolicy.DEFAULT_MAX_TEXT_TEX_PIXELS
+        )
     }
 
     /**
@@ -592,7 +634,7 @@ class OverlayTextureCache(
             }
         }
         if (pendingPruneRequested.get() && pendingPruneRequested.compareAndSet(true, false)) {
-            pruneToBudget(protectedItemId)
+            pruneProtectingActiveFrame(protectedItemId)
         }
     }
 
@@ -671,9 +713,16 @@ class OverlayTextureCache(
         val existing = cache[item.id]
         val useDynamicTextScale = item.type == LayerType.TEXT && displayWidth > 0 && displayHeight > 0
 
+        val isExportBake = bakeScale > 1.05f
         var dynamicTextTargetScale: Float? = null
         if (existing != null && existing.contentHash == targetHash && existing.texId > 0) {
-            if (!useDynamicTextScale) {
+            if (!useDynamicTextScale || LoadScalingPolicy.shouldFreezeDynamicTextRebake(
+                    isPlaying = isActivelyPlayingFrame,
+                    isScrubOrFling = isScrubOrFlingFrame,
+                    isExport = isExportBake,
+                    hasExistingMatchingTex = true
+                )
+            ) {
                 existing.lastUsedNs = ++accessCounter
                 return existing
             }
@@ -761,13 +810,10 @@ class OverlayTextureCache(
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
 
         if (item.type == LayerType.TEXT) {
-            // Trilinear mipmaps keep zoomed-out text smooth and shimmer-free on Android 11+ (GLES 3.0)
+            // Trilinear mipmaps keep zoomed-out text smooth and shimmer-free on Android 11+ (GLES 3.0).
+            // RGBA8 2D NPOT mipmaps are mandatory in GLES 3.0 — skip synchronous glGetError() pipeline stall.
             GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
-            if (GLES20.glGetError() == GLES20.GL_NO_ERROR) {
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
-            } else {
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            }
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR)
         } else {
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         }
@@ -794,7 +840,9 @@ class OverlayTextureCache(
         }
         bakedDimensions[item.id] = BakedDimensions(w, h, targetHash)
 
-        pruneToBudget(item.id)
+        // Protect ALL layers visible in the current frame (up to 40 Text/Stickers + 4 PIPs)
+        // so baking layer #25 never evicts layers #1..#10 on the same frame.
+        pruneProtectingActiveFrame(item.id)
         return entry
     }
 
@@ -1096,40 +1144,49 @@ class OverlayTextureCache(
             isItalic -> Typeface.ITALIC
             else -> Typeface.NORMAL
         }
+        val cacheKey = "$fontName|$customFontPath|$style"
+        typefaceCache[cacheKey]?.let { return it }
 
-        if (customFontPath.isNotEmpty()) {
-            val file = java.io.File(customFontPath)
-            if (file.exists()) {
-                try {
-                    val tf = Typeface.createFromFile(file)
-                    return Typeface.create(tf, style)
-                } catch (_: Throwable) {}
+        val resolved: Typeface = run {
+            if (customFontPath.isNotEmpty()) {
+                val file = java.io.File(customFontPath)
+                if (file.exists()) {
+                    try {
+                        val tf = Typeface.createFromFile(file)
+                        return@run Typeface.create(tf, style)
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            val boldStyle = if (isItalic) Typeface.BOLD_ITALIC else Typeface.BOLD
+            val italicStyle = if (isBold) Typeface.BOLD_ITALIC else Typeface.ITALIC
+
+            when (fontName.lowercase()) {
+                "permanentmarker", "marker", "casual" -> Typeface.create("casual", style)
+                "bebas", "bebas-bold" -> Typeface.create("sans-serif-condensed", boldStyle)
+                "condensed" -> Typeface.create("sans-serif-condensed", style)
+                "condensed-light" -> Typeface.create("sans-serif-condensed-light", style)
+                "aileron" -> Typeface.create("sans-serif", style)
+                "roboto-thin", "thin" -> Typeface.create("sans-serif-thin", style)
+                "roboto-light", "light" -> Typeface.create("sans-serif-light", style)
+                "roboto-black", "heavy" -> Typeface.create("sans-serif-black", style)
+                "roboto-italic", "slant" -> Typeface.create("sans-serif", italicStyle)
+                "serif-bold" -> Typeface.create(Typeface.SERIF, boldStyle)
+                "serif-classic", "serif" -> Typeface.create(Typeface.SERIF, style)
+                "serif-italic", "editorial" -> Typeface.create(Typeface.SERIF, italicStyle)
+                "monospace", "mono" -> Typeface.create(Typeface.MONOSPACE, style)
+                "mono-bold" -> Typeface.create(Typeface.MONOSPACE, boldStyle)
+                "slab-mono", "typewriter" -> Typeface.create("serif-monospace", style)
+                "cursive", "script" -> Typeface.create("cursive", style)
+                "smallcaps", "caps" -> Typeface.create("sans-serif-smallcaps", style)
+                else -> Typeface.create("sans-serif-medium", style)
             }
         }
-
-        val boldStyle = if (isItalic) Typeface.BOLD_ITALIC else Typeface.BOLD
-        val italicStyle = if (isBold) Typeface.BOLD_ITALIC else Typeface.ITALIC
-
-        return when (fontName.lowercase()) {
-            "permanentmarker", "marker", "casual" -> Typeface.create("casual", style)
-            "bebas", "bebas-bold" -> Typeface.create("sans-serif-condensed", boldStyle)
-            "condensed" -> Typeface.create("sans-serif-condensed", style)
-            "condensed-light" -> Typeface.create("sans-serif-condensed-light", style)
-            "aileron" -> Typeface.create("sans-serif", style)
-            "roboto-thin", "thin" -> Typeface.create("sans-serif-thin", style)
-            "roboto-light", "light" -> Typeface.create("sans-serif-light", style)
-            "roboto-black", "heavy" -> Typeface.create("sans-serif-black", style)
-            "roboto-italic", "slant" -> Typeface.create("sans-serif", italicStyle)
-            "serif-bold" -> Typeface.create(Typeface.SERIF, boldStyle)
-            "serif-classic", "serif" -> Typeface.create(Typeface.SERIF, style)
-            "serif-italic", "editorial" -> Typeface.create(Typeface.SERIF, italicStyle)
-            "monospace", "mono" -> Typeface.create(Typeface.MONOSPACE, style)
-            "mono-bold" -> Typeface.create(Typeface.MONOSPACE, boldStyle)
-            "slab-mono", "typewriter" -> Typeface.create("serif-monospace", style)
-            "cursive", "script" -> Typeface.create("cursive", style)
-            "smallcaps", "caps" -> Typeface.create("sans-serif-smallcaps", style)
-            else -> Typeface.create("sans-serif-medium", style)
+        if (typefaceCache.size >= 64) {
+            typefaceCache.clear()
         }
+        typefaceCache[cacheKey] = resolved
+        return resolved
     }
 
     private fun bakeText(
@@ -1307,14 +1364,23 @@ class OverlayTextureCache(
         if (glyph.isEmpty()) return null
 
         val effScale = bakeScale.coerceIn(1.0f, 2.5f)
-        val size = (256 * effScale).roundToInt().coerceIn(256, 1024)
+        val baseStickerDim = if (bakeScale > 1.05f) {
+            LoadScalingPolicy.DEFAULT_PREVIEW_STICKER_DIM
+        } else {
+            activeHeavyLoadProfile.previewStickerMaxDim.coerceIn(
+                LoadScalingPolicy.LOW_TIER_HEAVY_STICKER_DIM,
+                LoadScalingPolicy.DEFAULT_PREVIEW_STICKER_DIM
+            )
+        }
+        val size = (baseStickerDim * effScale).roundToInt().coerceIn(128, 1024)
+        val dimRatio = size.toFloat() / 256f
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 170f * effScale
+            textSize = 170f * dimRatio
             textAlign = Paint.Align.CENTER
-            setShadowLayer(14f * effScale, 0f, 6f * effScale, 0x55000000.toInt())
+            setShadowLayer(14f * dimRatio, 0f, 6f * dimRatio, 0x55000000.toInt())
         }
 
         val maxGlyphWidth = size * 0.84f
@@ -1342,10 +1408,15 @@ class OverlayTextureCache(
         android.graphics.BitmapFactory.decodeFile(path, boundsOpts)
         if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
 
-        // Scale max dimension cleanly with bakeScale (1024px in live preview, up to 2048px in 4K export)
-        val maxImageDim = (1024f * bakeScale.coerceIn(1.0f, 2.0f))
-            .roundToInt()
-            .coerceIn(1024, minOf(2048, maxSupportedTextureSize()))
+        // Scale max dimension cleanly with bakeScale (adaptive preview cap under heavy load, up to 2048px in 4K export)
+        val maxTex = maxSupportedTextureSize()
+        val maxImageDim = if (bakeScale > 1.05f) {
+            (1024f * bakeScale.coerceIn(1.0f, 2.0f))
+                .roundToInt()
+                .coerceIn(1024, minOf(2048, maxTex))
+        } else {
+            activeHeavyLoadProfile.previewImageMaxDim.coerceIn(512, minOf(1024, maxTex))
+        }
         var sampleSize = 1
         val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
         while (maxDim / (sampleSize * 2) >= maxImageDim) {

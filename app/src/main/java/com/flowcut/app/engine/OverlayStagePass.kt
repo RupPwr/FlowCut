@@ -290,24 +290,30 @@ class OverlayStagePass(
             val selId = host.selectedOverlayIdForPreview
             val table = kindToEntry
             var selectedItemIndex = -1
+            val quadDrawer = renderServices?.quadDrawer
 
-            // Pass 1: Render unselected items in normal z-order
-            for (i in 0 until safeVisualCount) {
-                val itemIndex = host.activeLayerSet.activeVisualIndices[i]
-                val item = plan.items.getOrNull(itemIndex) ?: continue
-                if (selId != null && item.id == selId) {
-                    selectedItemIndex = itemIndex
-                    continue
+            quadDrawer?.beginOverlayBatch()
+            try {
+                // Pass 1: Render unselected items in normal z-order
+                for (i in 0 until safeVisualCount) {
+                    val itemIndex = host.activeLayerSet.activeVisualIndices[i]
+                    val item = plan.items.getOrNull(itemIndex) ?: continue
+                    if (selId != null && item.id == selId) {
+                        selectedItemIndex = itemIndex
+                        continue
+                    }
+                    drawItem(item, ctx, selected = false, table = table)
                 }
-                drawItem(item, ctx, selected = false, table = table)
-            }
 
-            // Pass 2: Render selected visual overlay item last (topmost) without mutating stored zIndex (Rule R10)
-            if (selectedItemIndex >= 0) {
-                val item = plan.items.getOrNull(selectedItemIndex)
-                if (item != null) {
-                    drawItem(item, ctx, selected = true, table = table)
+                // Pass 2: Render selected visual overlay item last (topmost) without mutating stored zIndex (Rule R10)
+                if (selectedItemIndex >= 0) {
+                    val item = plan.items.getOrNull(selectedItemIndex)
+                    if (item != null) {
+                        drawItem(item, ctx, selected = true, table = table)
+                    }
                 }
+            } finally {
+                quadDrawer?.endOverlayBatch()
             }
         }
     }
@@ -346,10 +352,12 @@ class OverlayStagePass(
             com.flowcut.app.engine.perf.PreviewEventLog.logSwallowedException("OverlayStagePass.draw(${target.renderer.id})", t)
             threw = true
             caughtThrowable = t
-            // Failure isolation: restore baseline state and reset overlay state for remaining layers
+            // Failure isolation: restore baseline state and re-establish overlay batch state for remaining layers
             try {
+                renderServices?.quadDrawer?.endOverlayBatch()
                 GlPassScope.restoreBaseline(ctx.outputWidth, ctx.outputHeight)
                 setupOverlayGlState()
+                renderServices?.quadDrawer?.beginOverlayBatch()
             } catch (_: Throwable) {}
         }
 

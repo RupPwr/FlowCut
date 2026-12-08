@@ -60,8 +60,11 @@ class ClipAudioDecoder(val filePath: String) {
         private const val PCM_32BIT = 22        // AudioFormat.ENCODING_PCM_32BIT (API 31+)
 
         private val decodeThreadCounter = AtomicInteger(1)
-        // Bounded shared pool services Main + 4 PIPs + Audio tracks in parallel off FlowCut-Audio.
-        private val backgroundDecodePool = Executors.newFixedThreadPool(3) { runnable ->
+        // Bounded shared pool scaled to 4..6 threads to service Main + 4 PIPs + 4 Audio tracks
+        // (up to 9 simultaneous compressed audio streams) in parallel without ring-buffer starvation.
+        private val backgroundDecodePool = Executors.newFixedThreadPool(
+            com.flowcut.app.engine.LoadScalingPolicy.computeAudioPoolThreads(Runtime.getRuntime().availableProcessors())
+        ) { runnable ->
             Thread({
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)

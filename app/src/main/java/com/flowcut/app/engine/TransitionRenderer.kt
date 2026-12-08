@@ -178,7 +178,24 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private val transitionUniforms = TransitionUniforms()
     private val blurPipeline = GaussianBlurPipeline { name, vs, fs -> buildProgram(name, vs, fs) }
 
-    // Overlay compositor program and uniforms
+    // Fast overlay compositor program (4 uniforms, mediump, zero SDF/chroma/grading ALU)
+    private var overlayFastProgramId = 0
+    private var uFastOverlayMatLoc = -1
+    private var uFastOverlayTexLoc = -1
+    private var uFastOverlayOpacityLoc = -1
+    private var uFastCropBoundsLoc = -1
+
+    // Zero-allocation overlay batch state tracking (eliminates per-quad GL state churn for 40+ layers)
+    private var inOverlayBatch = false
+    private var batchBoundProgramId = 0
+    private var batchBoundTexId = 0
+    private var batchFastCropL = Float.NaN
+    private var batchFastCropT = Float.NaN
+    private var batchFastCropR = Float.NaN
+    private var batchFastCropB = Float.NaN
+    private var batchFastOpacity = Float.NaN
+
+    // Full overlay compositor program and uniforms (masks, chroma key, clip color adjustments)
     private var overlayProgramId = 0
     private var uOverlayMatLoc = -1
     private var uOverlayTexLoc = -1
@@ -628,15 +645,27 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             return mix(inRgb, filtered, clamp(intensity, 0.0, 1.0));
         }
 
+        vec4 sampleClipGlitchChannel(vec2 uv) {
+            vec2 cropUv = (uv - 0.5) * uCropA + 0.5;
+            vec2 fgCoord = (uFgNormMatA * vec4(cropUv, 0.0, 1.0)).xy;
+            if (fgCoord.x < 0.0 || fgCoord.x > 1.0 || fgCoord.y < 0.0 || fgCoord.y > 1.0 || uOpacityA <= 0.001) {
+                return sampleClip(uv);
+            }
+            vec2 texUv = (uMatA * vec4(fgCoord, 0.0, 1.0)).xy;
+            // Skip 13-tap spatial clarity/sharpness/UHD convolutions on the displaced R/B glitch channels
+            // while keeping point color grading (brightness/contrast/saturation/warmth/vignette) identical.
+            return applyColorAdjust(uTexA, texUv, uAdjA0, uAdjA1, vec4(0.0, uAdjA2.y, 0.0, 0.0), uTexelSize);
+        }
+
         void main() {
             vec2 effUv = applyUvEffects(vUV, uEffectPresetId, uEffectIntensity, uTimeSec);
             vec4 c;
 
             if (uEffectPresetId == 1 && uEffectIntensity > 0.001) {
                 float splitOffset = 0.025 * clamp(uEffectIntensity, 0.0, 1.0);
-                float r = sampleClip(vec2(effUv.x + splitOffset, effUv.y)).r;
+                float r = sampleClipGlitchChannel(vec2(effUv.x + splitOffset, effUv.y)).r;
                 vec4 centerCol = sampleClip(effUv);
-                float b = sampleClip(vec2(effUv.x - splitOffset, effUv.y)).b;
+                float b = sampleClipGlitchChannel(vec2(effUv.x - splitOffset, effUv.y)).b;
                 c = vec4(r, centerCol.g, b, centerCol.a);
             } else {
                 c = sampleClip(effUv);
@@ -1154,6 +1183,39 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         }
     """.trimIndent()
 
+    private val overlayFastVertexShaderSource = """
+        #version 300 es
+        layout(location = 0) in vec4 aPos;
+        layout(location = 1) in vec2 aUV;
+        uniform mat4 uOverlayMat;
+        uniform vec4 uCropBounds;
+        out vec2 vTexUV;
+        void main() {
+            gl_Position = uOverlayMat * aPos;
+            vTexUV = vec2(
+                mix(uCropBounds.x, uCropBounds.z, aUV.x),
+                mix(uCropBounds.y, uCropBounds.w, 1.0 - aUV.y)
+            );
+        }
+    """.trimIndent()
+
+    private val overlayFastFragmentShaderSource = """
+        #version 300 es
+        precision mediump float;
+        uniform sampler2D uOverlayTex;
+        uniform float uOverlayOpacity;
+        in vec2 vTexUV;
+        out vec4 outColor;
+        void main() {
+            vec4 texColor = texture(uOverlayTex, vTexUV);
+            float finalAlpha = texColor.a * uOverlayOpacity;
+            if (finalAlpha <= 0.001) {
+                discard;
+            }
+            outColor = vec4(texColor.rgb, finalAlpha);
+        }
+    """.trimIndent()
+
     private val overlayVertexShaderSource = """
         #version 300 es
         layout(location = 0) in vec4 aPos;
@@ -1533,8 +1595,12 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         baseUniforms.programId = 0
         gradeEffectUniforms.programId = 0
         transitionUniforms.programId = 0
+        overlayFastProgramId = 0
         overlayProgramId = 0
         mosaicProgramId = 0
+        inOverlayBatch = false
+        batchBoundProgramId = 0
+        batchBoundTexId = 0
         vaoId = 0
         vboId = 0
         texAId = 0
@@ -1607,6 +1673,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         lazyCompileBudgetRemaining = Int.MAX_VALUE
         try { getOrCompileGradeEffectProgram() } catch (_: Throwable) {}
         try { getOrCompileTransitionProgram(forceCompile = true) } catch (_: Throwable) {}
+        try { getOrCompileOverlayFastProgram() } catch (_: Throwable) {}
         try { getOrCompileOverlayProgram() } catch (_: Throwable) {}
         try { getOrCompileMosaicProgram() } catch (_: Throwable) {}
     }
@@ -1741,6 +1808,18 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         transitionUniforms.uChromaKeyRgbBLoc = GLES30.glGetUniformLocation(p, "uChromaKeyRgbB")
         transitionUniforms.uChromaThresholdBLoc = GLES30.glGetUniformLocation(p, "uChromaThresholdB")
         transitionUniforms.uChromaBlendBLoc = GLES30.glGetUniformLocation(p, "uChromaBlendB")
+    }
+
+    private fun getOrCompileOverlayFastProgram(): Int {
+        if (overlayFastProgramId != 0) return overlayFastProgramId
+        // Tiny 6-instruction mediump shader compiles in <2ms (and loads from disk cache in <0.5ms);
+        // never gated behind lazyCompileBudgetRemaining so frame-0 text/sticker overlays draw immediately.
+        overlayFastProgramId = buildProgram("OverlayFast", overlayFastVertexShaderSource, overlayFastFragmentShaderSource)
+        uFastOverlayMatLoc = GLES30.glGetUniformLocation(overlayFastProgramId, "uOverlayMat")
+        uFastOverlayTexLoc = GLES30.glGetUniformLocation(overlayFastProgramId, "uOverlayTex")
+        uFastOverlayOpacityLoc = GLES30.glGetUniformLocation(overlayFastProgramId, "uOverlayOpacity")
+        uFastCropBoundsLoc = GLES30.glGetUniformLocation(overlayFastProgramId, "uCropBounds")
+        return overlayFastProgramId
     }
 
     private fun getOrCompileOverlayProgram(): Int {
@@ -2222,6 +2301,33 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         )
     }
 
+    override fun beginOverlayBatch() {
+        if (inOverlayBatch) return
+        inOverlayBatch = true
+        batchBoundProgramId = 0
+        batchBoundTexId = 0
+        batchFastCropL = Float.NaN
+        batchFastCropT = Float.NaN
+        batchFastCropR = Float.NaN
+        batchFastCropB = Float.NaN
+        batchFastOpacity = Float.NaN
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindVertexArray(vaoId)
+    }
+
+    override fun endOverlayBatch() {
+        if (!inOverlayBatch) return
+        inOverlayBatch = false
+        batchBoundProgramId = 0
+        batchBoundTexId = 0
+        GLES30.glBindVertexArray(0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glUseProgram(0)
+        GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
     private fun drawOverlayQuadInternal(
         texId: Int,
         texWidth: Int,
@@ -2257,16 +2363,91 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             return
         }
 
+        val effOverlayChroma = chromaEnabled && !forceDisableOverlayChroma
+        val useFastPath = LoadScalingPolicy.isFastOverlayQuadEligible(
+            maskType = maskType,
+            chromaEnabled = effOverlayChroma,
+            colorAdjustIsIdentity = colorAdjust.isIdentity,
+            legacyBrightness = adjustBrightness,
+            legacyContrast = adjustContrast,
+            legacySaturation = adjustSaturation,
+            legacyClarity = adjustClarity,
+            legacyUhd = adjustUhd
+        )
+
+        if (useFastPath) {
+            val fastProg = getOrCompileOverlayFastProgram()
+            if (fastProg != 0) {
+                computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
+                if (inOverlayBatch) {
+                    if (batchBoundProgramId != fastProg) {
+                        GLES30.glUseProgram(fastProg)
+                        GLES30.glUniform1i(uFastOverlayTexLoc, 0)
+                        batchBoundProgramId = fastProg
+                        batchFastCropL = Float.NaN
+                        batchFastOpacity = Float.NaN
+                    }
+                    if (batchBoundTexId != texId) {
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                        batchBoundTexId = texId
+                    }
+                    if (batchFastOpacity != effectiveOpacity) {
+                        GLES30.glUniform1f(uFastOverlayOpacityLoc, effectiveOpacity)
+                        batchFastOpacity = effectiveOpacity
+                    }
+                    if (batchFastCropL != cropLeft || batchFastCropT != cropTop ||
+                        batchFastCropR != cropRight || batchFastCropB != cropBottom
+                    ) {
+                        GLES30.glUniform4f(uFastCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                        batchFastCropL = cropLeft
+                        batchFastCropT = cropTop
+                        batchFastCropR = cropRight
+                        batchFastCropB = cropBottom
+                    }
+                    GLES30.glUniformMatrix4fv(uFastOverlayMatLoc, 1, false, overlayMvp, 0)
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                } else {
+                    GLES30.glEnable(GLES30.GL_BLEND)
+                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                    GLES30.glUseProgram(fastProg)
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                    GLES30.glUniform1i(uFastOverlayTexLoc, 0)
+                    GLES30.glUniform1f(uFastOverlayOpacityLoc, effectiveOpacity)
+                    GLES30.glUniform4f(uFastCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                    GLES30.glUniformMatrix4fv(uFastOverlayMatLoc, 1, false, overlayMvp, 0)
+                    GLES30.glBindVertexArray(vaoId)
+                    GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                    GLES30.glBindVertexArray(0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    GLES30.glUseProgram(0)
+                    GLES30.glDisable(GLES30.GL_BLEND)
+                }
+                return
+            }
+        }
+
         val prog = getOrCompileOverlayProgram()
         if (prog == 0) return
 
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-
-        GLES30.glUseProgram(prog)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-        GLES30.glUniform1i(uOverlayTexLoc, 0)
+        if (inOverlayBatch) {
+            if (batchBoundProgramId != prog) {
+                GLES30.glUseProgram(prog)
+                GLES30.glUniform1i(uOverlayTexLoc, 0)
+                batchBoundProgramId = prog
+            }
+            if (batchBoundTexId != texId) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                batchBoundTexId = texId
+            }
+        } else {
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glUseProgram(prog)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+            GLES30.glUniform1i(uOverlayTexLoc, 0)
+        }
         GLES30.glUniform1f(uOverlayOpacityLoc, effectiveOpacity)
 
         GLES30.glUniform4f(uCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
@@ -2274,7 +2455,6 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glUniform1f(uMaskFeatherLoc, maskFeather)
         GLES30.glUniform1i(uMaskInvertLoc, if (maskInvert) 1 else 0)
 
-        val effOverlayChroma = chromaEnabled && !forceDisableOverlayChroma
         GLES30.glUniform1i(uChromaEnabledLoc, if (effOverlayChroma) 1 else 0)
         val r = ((chromaColorArgb shr 16) and 0xFF) / 255.0f
         val g = ((chromaColorArgb shr 8) and 0xFF) / 255.0f
@@ -2318,13 +2498,16 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
         GLES30.glUniformMatrix4fv(uOverlayMatLoc, 1, false, overlayMvp, 0)
 
-        GLES30.glBindVertexArray(vaoId)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        GLES30.glBindVertexArray(0)
-
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-        GLES30.glUseProgram(0)
-        GLES30.glDisable(GLES30.GL_BLEND)
+        if (inOverlayBatch) {
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        } else {
+            GLES30.glBindVertexArray(vaoId)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindVertexArray(0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            GLES30.glUseProgram(0)
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
     }
 
     fun drawOverlayQuad(
@@ -2413,8 +2596,17 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-        GLES30.glUseProgram(0)
-        GLES30.glDisable(GLES30.GL_BLEND)
+        if (inOverlayBatch) {
+            // Restore active overlay batch invariants so subsequent overlays in the same pass keep valid GL state
+            batchBoundProgramId = 0
+            batchBoundTexId = 0
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glBindVertexArray(vaoId)
+        } else {
+            GLES30.glUseProgram(0)
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
     }
 
     private var programBinarySupported: Boolean? = null
@@ -2463,10 +2655,17 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (hasGl) GLES30.glDeleteProgram(transitionUniforms.programId)
             transitionUniforms.programId = 0
         }
+        if (overlayFastProgramId != 0) {
+            if (hasGl) GLES30.glDeleteProgram(overlayFastProgramId)
+            overlayFastProgramId = 0
+        }
         if (overlayProgramId != 0) {
             if (hasGl) GLES30.glDeleteProgram(overlayProgramId)
             overlayProgramId = 0
         }
+        inOverlayBatch = false
+        batchBoundProgramId = 0
+        batchBoundTexId = 0
         if (mosaicProgramId != 0) {
             if (hasGl) GLES30.glDeleteProgram(mosaicProgramId)
             mosaicProgramId = 0

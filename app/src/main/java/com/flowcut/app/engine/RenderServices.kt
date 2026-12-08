@@ -45,6 +45,14 @@ interface PipTextureProvider {
  * without accessing TransitionRenderer or PreviewRenderer directly.
  */
 interface QuadDrawer {
+    /**
+     * Optional zero-allocation batch scope invoked once per frame around all overlay quad draws
+     * in OverlayStagePass, eliminating per-quad GL_BLEND, VAO, program, and uniform state churn
+     * when compositing 40+ simultaneous Text/Sticker/PIP layers.
+     */
+    fun beginOverlayBatch() {}
+    fun endOverlayBatch() {}
+
     fun drawOverlayQuad(
         texId: Int,
         texWidth: Int,
