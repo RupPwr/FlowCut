@@ -6,14 +6,75 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import com.flowcut.app.engine.perf.ResourceTracker
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.abs
+
+/**
+ * Fair FIFO concurrency gate shared across active software PIP stream decoders.
+ *
+ * Prevents 3–4 simultaneous software `MediaCodec` instances (each spawning 2–4 internal SIMD
+ * threads) from saturating CPU cores and starving the Main UI Thread (ANR), Audio Thread, or
+ * Main Video Preview. Supports lock-free fast-path permit resizing from the GL thread.
+ */
+internal class CooperativeSwDecodeGate(initialMaxPermits: Int = 1) {
+    private val lock = ReentrantLock(true)
+    private val slotAvailable = lock.newCondition()
+
+    @Volatile
+    private var maxPermits: Int = initialMaxPermits.coerceAtLeast(1)
+    private var activePermits: Int = 0
+
+    fun updateMaxPermits(newMax: Int) {
+        val clamped = newMax.coerceAtLeast(1)
+        if (maxPermits == clamped) return
+        lock.lock()
+        try {
+            maxPermits = clamped
+            slotAvailable.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun tryAcquire(timeoutMs: Long, isCancelled: () -> Boolean): Boolean {
+        var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+        lock.lock()
+        try {
+            while (activePermits >= maxPermits) {
+                if (isCancelled() || remainingNanos <= 0L) return false
+                remainingNanos = slotAvailable.awaitNanos(remainingNanos)
+            }
+            if (isCancelled()) return false
+            activePermits++
+            return true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun release() {
+        lock.lock()
+        try {
+            if (activePermits > 0) activePermits--
+            slotAvailable.signal()
+        } finally {
+            lock.unlock()
+        }
+    }
+}
 
 /**
  * Dedicated non-blocking sequential MediaCodec video stream decoder for live PIP preview.
@@ -24,9 +85,13 @@ import kotlin.math.abs
  *   GOP re-seeking, zero GLUtils.texImage2D stalls, zero Main-Thread work).
  * - Uses lock-free [AtomicLong] + [LockSupport.unpark] target updates so the GL draw thread
  *   never blocks or allocates (Rule R10).
- * - Protects Main Video Preview by honoring hardware decoder headroom (`allowHardware`),
- *   configuring lower codec priority (`KEY_PRIORITY = 1`), and transparently falling back
- *   to software MediaCodec (`c2.android.*` / `OMX.google.*`) on resource contention or stalls.
+ * - Protects Main Video Preview and UI responsiveness by honoring hardware decoder headroom
+ *   (`allowHardware`), setting lower codec priority (`KEY_PRIORITY = 1`), bounding hardware
+ *   `KEY_OPERATING_RATE`, cooperatively pacing software decode slices via [CooperativeSwDecodeGate],
+ *   and lowering SW worker OS thread priority (`THREAD_PRIORITY_BACKGROUND`) so Main UI and Audio
+ *   always preempt background PIP decoding.
+ * - Reports real hardware codec exhaustion (`ERROR_INSUFFICIENT_RESOURCE` / `ERROR_RECLAIMED`)
+ *   to the coordinator so remaining layers adapt immediately without repeatedly stalling the VPU.
  * - Releases native MediaCodec, MediaExtractor, Surface, and SurfaceTexture in strict reverse
  *   ownership order on worker exit to eliminate BufferQueue abandonment and codec leaks.
  */
@@ -35,12 +100,27 @@ internal class PipVideoStreamDecoder(
     val mediaPath: String,
     private val surfaceTexture: SurfaceTexture,
     private val allowHardware: Boolean,
-    private val maxStreamFps: Int,
+    initialMaxStreamFps: Int,
+    initialPreviewMaxDim: Int = 540,
+    private val swDecodeGate: CooperativeSwDecodeGate? = null,
+    private val onHardwareResourceExhausted: (() -> Unit)? = null,
     private val onPermanentlyFailed: (() -> Unit)? = null
 ) {
     private val requestedTargetUs = AtomicLong(-1L)
     private val workerParked = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+
+    @Volatile
+    private var runtimeMaxStreamFps: Int = initialMaxStreamFps.coerceIn(10, 60)
+
+    @Volatile
+    private var runtimePreviewMaxDim: Int = initialPreviewMaxDim.coerceIn(320, 1080)
+
+    @Volatile
+    private var runtimeSwSliceBudgetMs: Long = 20L
+
+    @Volatile
+    private var runtimeForwardSeekThresholdUs: Long = PipDecodePolicy.DEFAULT_FORWARD_SEEK_THRESHOLD_US
 
     @Volatile
     var isUsingHardwareCodec: Boolean = false
@@ -64,6 +144,9 @@ internal class PipVideoStreamDecoder(
     var lastRenderedPtsUs: Long = -1L
         private set
 
+    val hasDisplayedFrame: Boolean
+        get() = lastRenderedPtsUs >= 0L
+
     @Volatile
     var isFailed: Boolean = false
         private set
@@ -81,12 +164,78 @@ internal class PipVideoStreamDecoder(
     private var currentDecoderPtsUs: Long = -1L
     private var lastVideoPtsUs: Long = -1L
     private var swFallbackUsed: Boolean = !allowHardware
+    private var hwExhaustionReported: Boolean = false
     private var recoveryAttempts: Int = 0
     private var consecutiveZeroOutputPasses: Int = 0
     private var lastOutputProgressMs: Long = 0L
 
     private val bufferInfo = MediaCodec.BufferInfo()
     private val workerThread: Thread
+
+    companion object {
+        // Cached per-MIME software decoder names & HW capability probe results (queried off Main/GL thread).
+        private val swDecoderNameCache = ConcurrentHashMap<String, String>()
+        private val hwMaxInstancesByMimeCache = ConcurrentHashMap<String, Int>()
+        private const val NO_SW_DECODER = "__NONE__"
+
+        private fun lookupSoftwareDecoderName(mime: String): String? {
+            val cached = swDecoderNameCache[mime]
+            if (cached != null) return if (cached == NO_SW_DECODER) null else cached
+            val found = try {
+                val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
+                var candidate: String? = null
+                for (info in codecList.codecInfos) {
+                    if (info.isEncoder) continue
+                    val name = info.name
+                    if (name.startsWith("c2.android.", ignoreCase = true) ||
+                        name.startsWith("OMX.google.", ignoreCase = true)
+                    ) {
+                        if (info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) {
+                            candidate = name
+                            break
+                        }
+                    }
+                }
+                candidate
+            } catch (_: Throwable) {
+                null
+            }
+            swDecoderNameCache[mime] = found ?: NO_SW_DECODER
+            return found
+        }
+
+        private fun isHardwareSizeSupported(mime: String, width: Int, height: Int): Boolean {
+            if (width <= 0 || height <= 0) return true
+            return try {
+                val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                for (info in codecList.codecInfos) {
+                    if (info.isEncoder) continue
+                    val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        info.isHardwareAccelerated
+                    } else {
+                        !info.name.startsWith("c2.android.", ignoreCase = true) &&
+                            !info.name.startsWith("OMX.google.", ignoreCase = true)
+                    }
+                    if (!isHw) continue
+                    if (info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) {
+                        val caps = info.getCapabilitiesForType(mime)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            hwMaxInstancesByMimeCache.putIfAbsent(mime, caps.maxSupportedInstances)
+                        }
+                        val vCaps = caps.videoCapabilities ?: return true
+                        if (vCaps.isSizeSupported(width, height)) return true
+                    }
+                }
+                false
+            } catch (_: Throwable) {
+                true
+            }
+        }
+
+        private fun getCachedHwInstancesForMime(mime: String): Int {
+            return hwMaxInstancesByMimeCache[mime] ?: Int.MAX_VALUE
+        }
+    }
 
     init {
         val shortId = if (itemId.length > 8) itemId.substring(0, 8) else itemId
@@ -95,6 +244,21 @@ internal class PipVideoStreamDecoder(
             priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
         }
         workerThread.start()
+    }
+
+    /**
+     * Lock-free, zero-allocation runtime budget update safe to invoke once per frame from the GL thread.
+     */
+    fun updateRuntimeParams(
+        maxStreamFps: Int,
+        previewMaxDim: Int,
+        swSliceBudgetMs: Long,
+        forwardSeekThresholdUs: Long
+    ) {
+        runtimeMaxStreamFps = maxStreamFps.coerceIn(10, 60)
+        runtimePreviewMaxDim = previewMaxDim.coerceIn(320, 1080)
+        runtimeSwSliceBudgetMs = swSliceBudgetMs.coerceIn(10L, 40L)
+        runtimeForwardSeekThresholdUs = forwardSeekThresholdUs.coerceAtLeast(500_000L)
     }
 
     /**
@@ -126,16 +290,44 @@ internal class PipVideoStreamDecoder(
         }
     }
 
+    private fun applyWorkerThreadPriority() {
+        try {
+            if (isUsingHardwareCodec) {
+                // Slightly below normal so Main UI, Audio, and GL threads always take priority,
+                // while still servicing HW codec output buffers promptly.
+                Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE)
+            } else {
+                // Software MediaCodec performs heavy CPU SIMD work; background nice priority
+                // guarantees zero Main Thread ANR and zero Audio Thread underruns.
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun runDecodeLoop() {
         try {
+            try {
+                Process.setThreadPriority(
+                    if (allowHardware) Process.THREAD_PRIORITY_LESS_FAVORABLE
+                    else Process.THREAD_PRIORITY_BACKGROUND
+                )
+            } catch (_: Throwable) {}
+
             if (!prepareExtractor()) {
                 markPermanentlyFailed()
                 return
             }
-            if (!openCodec(preferHardware = allowHardware && !swFallbackUsed)) {
+
+            // Respect per-MIME hardware support and instance limits before opening HW codec.
+            val canTryHardware = allowHardware && !swFallbackUsed &&
+                isHardwareSizeSupported(currentMime, displayWidth, displayHeight) &&
+                getCachedHwInstancesForMime(currentMime) > PipDecodePolicy.RESERVED_MAIN_HW_DECODERS
+
+            if (!openCodec(preferHardware = canTryHardware)) {
                 markPermanentlyFailed()
                 return
             }
+            applyWorkerThreadPriority()
 
             while (!released.get() && !isFailed) {
                 val targetUs = requestedTargetUs.get()
@@ -151,7 +343,8 @@ internal class PipVideoStreamDecoder(
                     currentDecoderPtsUs = currentDecoderPtsUs,
                     frameDurationUs = effectiveFrameDurUs,
                     outputEos = outputEos,
-                    lastVideoPtsUs = lastVideoPtsUs
+                    lastVideoPtsUs = lastVideoPtsUs,
+                    forwardSeekThresholdUs = runtimeForwardSeekThresholdUs
                 )
 
                 when (action) {
@@ -159,17 +352,20 @@ internal class PipVideoStreamDecoder(
                         parkUntilSignal()
                     }
                     PipStreamAction.SEEK_AND_FLUSH -> {
-                        if (!seekAndFlush(targetUs)) {
-                            if (!attemptCodecRecovery(targetUs)) {
-                                markPermanentlyFailed()
-                                break
+                        runWithCooperativeGateIfSw {
+                            if (!seekAndFlush(targetUs)) {
+                                if (!attemptCodecRecovery(targetUs)) {
+                                    markPermanentlyFailed()
+                                }
+                            } else {
+                                decodeUntilTarget(initialTargetUs = targetUs, fromSeek = true)
                             }
-                            continue
                         }
-                        decodeUntilTarget(initialTargetUs = targetUs, fromSeek = true)
                     }
                     PipStreamAction.DECODE_FORWARD -> {
-                        decodeUntilTarget(initialTargetUs = targetUs, fromSeek = false)
+                        runWithCooperativeGateIfSw {
+                            decodeUntilTarget(initialTargetUs = targetUs, fromSeek = false)
+                        }
                     }
                 }
             }
@@ -182,8 +378,27 @@ internal class PipVideoStreamDecoder(
         }
     }
 
+    private inline fun runWithCooperativeGateIfSw(block: () -> Unit) {
+        val gate = if (!isUsingHardwareCodec) swDecodeGate else null
+        if (gate == null) {
+            block()
+            return
+        }
+        val waitTimeoutMs = if (lastRenderedPtsUs < 0L) 60L else 40L
+        if (!gate.tryAcquire(waitTimeoutMs) { released.get() || isFailed }) {
+            // Another SW PIP is currently in its bounded slice; loop will re-read latest timeline clock.
+            return
+        }
+        try {
+            block()
+        } finally {
+            gate.release()
+        }
+    }
+
     private fun computeEffectiveFrameDurationUs(): Long {
-        val minIntervalForCapUs = if (maxStreamFps > 0) 1_000_000L / maxStreamFps.toLong() else 33_333L
+        val capFps = runtimeMaxStreamFps
+        val minIntervalForCapUs = if (capFps > 0) 1_000_000L / capFps.toLong() else 33_333L
         return maxOf(frameDurationUs, minIntervalForCapUs)
     }
 
@@ -203,6 +418,29 @@ internal class PipVideoStreamDecoder(
     private fun markPermanentlyFailed() {
         isFailed = true
         onPermanentlyFailed?.invoke()
+    }
+
+    private fun notifyHardwareResourceExhaustedOnce() {
+        if (!hwExhaustionReported) {
+            hwExhaustionReported = true
+            onHardwareResourceExhausted?.invoke()
+        }
+    }
+
+    private fun isResourceExhaustionError(t: Throwable): Boolean {
+        if (t is MediaCodec.CodecException) {
+            val code = t.errorCode
+            if (code == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE ||
+                code == MediaCodec.CodecException.ERROR_RECLAIMED
+            ) {
+                return true
+            }
+        }
+        val msg = t.message ?: return false
+        return msg.contains("INSUFFICIENT_RESOURCE", ignoreCase = true) ||
+            msg.contains("RECLAIMED", ignoreCase = true) ||
+            msg.contains("0xfffffff4", ignoreCase = true) ||
+            msg.contains("-12")
     }
 
     private fun prepareExtractor(): Boolean {
@@ -293,10 +531,18 @@ internal class PipVideoStreamDecoder(
 
     private fun openCodec(preferHardware: Boolean): Boolean {
         val ext = extractor ?: return false
-        val format = videoFormat ?: return false
+        if (videoFormat == null) return false
         val targetMime = currentMime.ifEmpty { MediaFormat.MIMETYPE_VIDEO_AVC }
 
         if (surface == null) {
+            try {
+                val (bufW, bufH) = PipDecodePolicy.computeAdaptivePreviewDims(
+                    intrinsicWidth = displayWidth,
+                    intrinsicHeight = displayHeight,
+                    maxDimCap = runtimePreviewMaxDim
+                )
+                surfaceTexture.setDefaultBufferSize(bufW, bufH)
+            } catch (_: Throwable) {}
             surface = try {
                 Surface(surfaceTexture).also {
                     ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, "pip:$itemId")
@@ -309,15 +555,17 @@ internal class PipVideoStreamDecoder(
 
         var createdCodec: MediaCodec? = null
         var isHw = false
+        var hwFailedWithResourcePressure = false
 
-        // Pass 1: Hardware decoder with best-effort priority (1) so Main Video (priority 0)
-        // ALWAYS wins hardware media resources on Android 11+ SoCs.
+        // Pass 1: Hardware decoder with best-effort priority (1) and bounded operating rate so
+        // Main Video (priority 0) ALWAYS wins hardware media resources on Android 11+ SoCs.
         if (preferHardware) {
             try {
                 val hwFormat = ext.getTrackFormat(videoTrackIndex)
                 hwFormat.setString(MediaFormat.KEY_MIME, targetMime)
                 try {
                     hwFormat.setInteger(MediaFormat.KEY_PRIORITY, 1)
+                    hwFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, runtimeMaxStreamFps.coerceIn(15, 60))
                     if (Build.VERSION.SDK_INT >= 30) {
                         hwFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
@@ -334,7 +582,8 @@ internal class PipVideoStreamDecoder(
                 } catch (_: Throwable) {
                     true
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (isResourceExhaustionError(t)) hwFailedWithResourcePressure = true
                 createdCodec?.let {
                     try { it.release() } catch (_: Throwable) {}
                     ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
@@ -342,8 +591,8 @@ internal class PipVideoStreamDecoder(
                 createdCodec = null
             }
 
-            // Pass 2: Clean hardware track format without vendor priority/low-latency hints
-            if (createdCodec == null) {
+            // Pass 2: Clean hardware track format without vendor priority/rate hints
+            if (createdCodec == null && !hwFailedWithResourcePressure) {
                 try {
                     val cleanFormat = ext.getTrackFormat(videoTrackIndex)
                     cleanFormat.setString(MediaFormat.KEY_MIME, targetMime)
@@ -359,7 +608,8 @@ internal class PipVideoStreamDecoder(
                     } catch (_: Throwable) {
                         true
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (isResourceExhaustionError(t)) hwFailedWithResourcePressure = true
                     createdCodec?.let {
                         try { it.release() } catch (_: Throwable) {}
                         ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
@@ -367,12 +617,16 @@ internal class PipVideoStreamDecoder(
                     createdCodec = null
                 }
             }
+
+            if (createdCodec == null && hwFailedWithResourcePressure) {
+                notifyHardwareResourceExhaustedOnce()
+            }
         }
 
         // Pass 3: Software MediaCodec fallback (c2.android.* / OMX.google.*)
-        // Sequential SW decode to SurfaceTexture runs smoothly with zero HW contention.
+        // Cooperatively paced via CooperativeSwDecodeGate so 4 concurrent PIPs never cause ANRs.
         if (createdCodec == null) {
-            val swName = findSoftwareDecoderName(targetMime)
+            val swName = lookupSoftwareDecoderName(targetMime)
             if (swName != null) {
                 try {
                     val swFormat = ext.getTrackFormat(videoTrackIndex)
@@ -421,7 +675,10 @@ internal class PipVideoStreamDecoder(
             consecutiveZeroOutputPasses = 0
             lastOutputProgressMs = SystemClock.elapsedRealtime()
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (isUsingHardwareCodec && isResourceExhaustionError(t)) {
+                notifyHardwareResourceExhaustedOnce()
+            }
             false
         }
     }
@@ -434,6 +691,13 @@ internal class PipVideoStreamDecoder(
         var targetUs = initialTargetUs
         var renderedIntermediateForSeek = false
         val passStartMs = SystemClock.elapsedRealtime()
+        // Software decoders yield after a tight slice budget so all 4 PIPs rotate fairly.
+        // Cold start (no displayed frame yet) gets a slightly wider slice to appear immediately.
+        val maxPassSliceMs = when {
+            isUsingHardwareCodec -> 28L
+            lastRenderedPtsUs < 0L -> maxOf(runtimeSwSliceBudgetMs, 32L)
+            else -> runtimeSwSliceBudgetMs
+        }
         var pendingOutIdx = -1
         var pendingOutPtsUs = -1L
         var eosEmptyRetries = 0
@@ -444,20 +708,19 @@ internal class PipVideoStreamDecoder(
                 // Re-read live playhead target so rapid scrubbing or playback never chases stale timestamps.
                 val liveTargetUs = requestedTargetUs.get()
                 if (liveTargetUs >= 0L && liveTargetUs != targetUs) {
-                    if (fromSeek && abs(liveTargetUs - targetUs) > PipDecodePolicy.DEFAULT_FORWARD_SEEK_THRESHOLD_US) {
-                        // User scrubbed far away mid-catch-up: abort stale catch-up immediately.
+                    if (fromSeek && abs(liveTargetUs - targetUs) > runtimeForwardSeekThresholdUs) {
                         break
                     }
                     if (fromSeek && currentDecoderPtsUs >= 0L && liveTargetUs < currentDecoderPtsUs - effectiveFrameDurUs * 2L) {
-                        // User scrubbed backward mid-catch-up: abort immediately and seek backward.
                         break
                     }
                     targetUs = liveTargetUs
                 }
 
-                // 1. Burst-feed up to 8 input samples without blocking
+                // 1. Burst-feed input samples without blocking
+                val maxFeedBatch = if (isUsingHardwareCodec) 8 else 4
                 var fed = 0
-                while (fed < 8 && !inputEos && !released.get()) {
+                while (fed < maxFeedBatch && !inputEos && !released.get()) {
                     val inIdx = dec.dequeueInputBuffer(0L)
                     if (inIdx < 0) break
                     val inBuf = dec.getInputBuffer(inIdx)
@@ -478,7 +741,7 @@ internal class PipVideoStreamDecoder(
                 }
 
                 // 2. Drain decoded output frames
-                val waitUs = if (inputEos) 4_000L else 5_000L
+                val waitUs = if (inputEos) 3_000L else if (isUsingHardwareCodec) 4_000L else 2_500L
                 val outIdx = dec.dequeueOutputBuffer(bufferInfo, waitUs)
                 if (outIdx >= 0) {
                     eosEmptyRetries = 0
@@ -515,7 +778,7 @@ internal class PipVideoStreamDecoder(
                         (mediaDurationUs > 0L && ptsUs >= mediaDurationUs - effectiveFrameDurUs)
 
                     if (ptsUs >= targetUs - halfFrameUs || atClipEnd) {
-                        // Discard any older queued intermediate frame and present the target frame.
+                        // Discard any older queued intermediate frame and present the synchronized target frame.
                         if (pendingOutIdx >= 0) {
                             dec.releaseOutputBuffer(pendingOutIdx, false)
                             pendingOutIdx = -1
@@ -525,12 +788,11 @@ internal class PipVideoStreamDecoder(
                         return
                     } else {
                         // Intermediate frame during seek catch-up or >1x playback:
-                        // If this is a cold start or a slow seek catch-up (> 24ms), present one
-                        // preview frame immediately so PIP never stays blank/frozen while catching up.
+                        // Present the very first frame immediately on cold start so no PIP stays blank.
                         val nowMs = SystemClock.elapsedRealtime()
                         val shouldShowPreviewKeyframe =
                             (lastRenderedPtsUs < 0L) ||
-                            (fromSeek && !renderedIntermediateForSeek && (nowMs - passStartMs) >= 24L)
+                            (fromSeek && !renderedIntermediateForSeek && (nowMs - passStartMs) >= 20L)
                         if (shouldShowPreviewKeyframe) {
                             if (pendingOutIdx >= 0) {
                                 dec.releaseOutputBuffer(pendingOutIdx, false)
@@ -546,6 +808,11 @@ internal class PipVideoStreamDecoder(
                             pendingOutIdx = outIdx
                             pendingOutPtsUs = ptsUs
                         }
+
+                        // Yield bounded SW slice even while draining fast frames so other PIPs rotate fairly.
+                        if (!isUsingHardwareCodec && (nowMs - passStartMs) >= maxPassSliceMs) {
+                            break
+                        }
                     }
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     try {
@@ -555,6 +822,7 @@ internal class PipVideoStreamDecoder(
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
                     continue
                 } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    val elapsedMs = SystemClock.elapsedRealtime() - passStartMs
                     if (inputEos) {
                         eosEmptyRetries++
                         if (eosEmptyRetries >= 15) {
@@ -569,26 +837,25 @@ internal class PipVideoStreamDecoder(
                                 dec.releaseOutputBuffer(pendingOutIdx, false)
                                 pendingOutIdx = -1
                             }
+                            if (isUsingHardwareCodec) {
+                                notifyHardwareResourceExhaustedOnce()
+                            }
                             if (!attemptCodecRecovery(targetUs)) {
                                 markPermanentlyFailed()
                             }
                             return
                         }
-                        // Only yield back to outer loop once we have a valid decoder PTS;
-                        // during post-seek warmup (currentDecoderPtsUs < 0L), keep feeding/draining
-                        // so 4K/HEVC B-frame pipelines are never prematurely flushed.
-                        if (currentDecoderPtsUs >= 0L && (SystemClock.elapsedRealtime() - passStartMs) >= 25L) {
+                        // During post-seek warmup on HW, keep feeding briefly; on SW, respect bounded slice.
+                        if ((currentDecoderPtsUs >= 0L || !isUsingHardwareCodec) && elapsedMs >= maxPassSliceMs) {
                             break
                         }
-                    } else if (currentDecoderPtsUs >= 0L && (SystemClock.elapsedRealtime() - passStartMs) >= 30L) {
-                        // Bounded slice: render newest pending frame if we made progress
+                    } else if (currentDecoderPtsUs >= 0L && elapsedMs >= maxPassSliceMs) {
                         break
                     }
                 }
             }
 
-            // If we hit EOS or finished a bounded slice with a newer decoded frame held in pendingOutIdx,
-            // present it so playback stays visually advancing without stalling.
+            // Present newest decoded frame held in pendingOutIdx so playback stays visually advancing.
             if (pendingOutIdx >= 0 && !released.get()) {
                 val shouldPresent = outputEos || lastRenderedPtsUs < 0L || pendingOutPtsUs > lastRenderedPtsUs
                 dec.releaseOutputBuffer(pendingOutIdx, shouldPresent)
@@ -597,9 +864,12 @@ internal class PipVideoStreamDecoder(
                 }
                 pendingOutIdx = -1
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             if (pendingOutIdx >= 0) {
                 try { dec.releaseOutputBuffer(pendingOutIdx, false) } catch (_: Throwable) {}
+            }
+            if (isUsingHardwareCodec && isResourceExhaustionError(t)) {
+                notifyHardwareResourceExhaustedOnce()
             }
             if (!released.get()) {
                 if (!attemptCodecRecovery(targetUs)) {
@@ -637,6 +907,7 @@ internal class PipVideoStreamDecoder(
         if (!openCodec(preferHardware = false)) {
             return false
         }
+        applyWorkerThreadPriority()
         return seekAndFlush(targetUs)
     }
 
@@ -666,25 +937,5 @@ internal class PipVideoStreamDecoder(
             surfaceTexture.release()
             ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE_TEXTURE, "pip:$itemId")
         } catch (_: Throwable) {}
-    }
-
-    private fun findSoftwareDecoderName(mime: String): String? {
-        return try {
-            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
-            for (info in codecList.codecInfos) {
-                if (info.isEncoder) continue
-                val name = info.name
-                if (name.startsWith("c2.android.", ignoreCase = true) ||
-                    name.startsWith("OMX.google.", ignoreCase = true)
-                ) {
-                    if (info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) {
-                        return name
-                    }
-                }
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
     }
 }

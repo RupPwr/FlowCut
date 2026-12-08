@@ -30,6 +30,12 @@ interface TextureProvider {
  * dynamic frame-accurate video textures without accessing internal cache structures.
  */
 interface PipTextureProvider {
+    /**
+     * Optional zero-allocation frame-start hook invoked once per GL frame before any overlay
+     * layer draws, enabling coordinated multi-layer PIP scheduling, active-set eviction
+     * protection, and adaptive budget updates across up to 4 concurrent PIP layers.
+     */
+    fun beginFrame(timelineUs: Long, plan: CompiledLayerPlan, activeLayerSet: ActiveLayerSet) {}
     fun getVideoTexture(item: OverlayItem, timelineUs: Long): LayerTexture?
     fun releaseTexture(itemId: String)
 }

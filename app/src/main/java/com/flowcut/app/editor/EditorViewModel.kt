@@ -66,6 +66,7 @@ import com.flowcut.app.ui.timeline.TimelineFocusState
 import com.flowcut.app.model.AUTO_PLAY_MARGIN_MS
 import com.flowcut.app.model.Clip
 import com.flowcut.app.engine.OverlayTextureCache
+import com.flowcut.app.engine.PipDecodePolicy
 import com.flowcut.app.engine.proxy.PipProxyGenerator
 import com.flowcut.app.engine.proxy.ProxyStore
 import com.flowcut.app.model.MAX_4K_LONG_SIDE
@@ -1978,10 +1979,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             naturalDurationUs = if (naturalDurUs > 0L) naturalDurUs else durationUs
         )
         val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
-        if (added != null && (qualityBudget.autoProxy || qualityGovernor.currentLevel != Level.FULL)) {
-            pipProxyGenerator.getOrGenerateProxy(mediaPath).invokeOnCompletion {
-                previewEngine?.requestRender()
-            }
+        if (added != null) {
+            schedulePipProxyForAddedVideoLayer(added)
         }
         return added
     }
@@ -2122,12 +2121,47 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
         )
         val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
-        if (added != null && (qualityBudget.autoProxy || qualityGovernor.currentLevel != Level.FULL)) {
-            pipProxyGenerator.getOrGenerateProxy(mediaPath).invokeOnCompletion {
-                previewEngine?.requestRender()
-            }
+        if (added != null) {
+            schedulePipProxyForAddedVideoLayer(added)
         }
         return added
+    }
+
+    private fun schedulePipProxyForAddedVideoLayer(added: OverlayItem) {
+        val mediaPath = added.mediaPath
+        if (mediaPath.isEmpty()) return
+        // Always warm ProxyStore's lock-free in-memory lookup off Main/GL thread.
+        pipProxyGenerator.warmReadyProxyCache(mediaPath)
+        val videoLayers = _layerItems.filter { it.type == LayerType.VIDEO && it.mediaPath.isNotEmpty() }
+        val totalVideoPips = videoLayers.size
+        val hwExhausted = OverlayTextureCache.liveHardwareBudgetCap.get() <
+            OverlayTextureCache.defaultPlaybackProfile.maxHardwareStreamDecoders
+        val needsProxy = qualityBudget.autoProxy ||
+            qualityGovernor.currentLevel != Level.FULL ||
+            PipDecodePolicy.shouldAutoGenerateProxy(
+                tier = qualityBudget.tier,
+                totalVideoPipCount = totalVideoPips,
+                intrinsicWidth = added.intrinsicWidth,
+                intrinsicHeight = added.intrinsicHeight,
+                hwExhausted = hwExhausted
+            )
+        if (needsProxy) {
+            // If stacking a 2nd+ PIP crossed the multi-layer proxy threshold on HIGH tier,
+            // also enqueue idle-gated proxies for previously added PIP layers.
+            if (totalVideoPips >= 2) {
+                for (layer in videoLayers) {
+                    pipProxyGenerator.getOrGenerateProxy(layer.mediaPath).invokeOnCompletion {
+                        PreviewRenderer.activeInstance?.requestRender()
+                        previewEngine?.requestRender()
+                    }
+                }
+            } else {
+                pipProxyGenerator.getOrGenerateProxy(mediaPath).invokeOnCompletion {
+                    PreviewRenderer.activeInstance?.requestRender()
+                    previewEngine?.requestRender()
+                }
+            }
+        }
     }
 
     fun updateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int? = null): Boolean {
@@ -5549,6 +5583,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     Level.MINIMAL -> 10
                 }
                 OverlayTextureCache.defaultPipUpdateFps = targetFps
+                OverlayTextureCache.updateGovernorLevel(level)
 
                 val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
                     device = deviceProfile,
@@ -6438,13 +6473,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun warmProxiesForVideoLayers() {
-        if (!qualityBudget.autoProxy && qualityGovernor.currentLevel == Level.FULL) return
-        for (item in _layerItems) {
-            if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty()) {
-                if (proxyStore.getReadyProxyPath(item.mediaPath) == null) {
-                    pipProxyGenerator.getOrGenerateProxy(item.mediaPath).invokeOnCompletion {
-                        previewEngine?.requestRender()
-                    }
+        val videoLayers = _layerItems.filter { it.type == LayerType.VIDEO && it.mediaPath.isNotEmpty() }
+        if (videoLayers.isEmpty()) return
+        val totalVideoPips = videoLayers.size
+        val hwExhausted = OverlayTextureCache.liveHardwareBudgetCap.get() <
+            OverlayTextureCache.defaultPlaybackProfile.maxHardwareStreamDecoders
+        for (item in videoLayers) {
+            // Non-blocking off-thread lookup keeps Main Thread free of disk I/O and SHA-256 hashing.
+            pipProxyGenerator.warmReadyProxyCache(item.mediaPath)
+            val shouldGenerate = qualityBudget.autoProxy ||
+                qualityGovernor.currentLevel != Level.FULL ||
+                PipDecodePolicy.shouldAutoGenerateProxy(
+                    tier = qualityBudget.tier,
+                    totalVideoPipCount = totalVideoPips,
+                    intrinsicWidth = item.intrinsicWidth,
+                    intrinsicHeight = item.intrinsicHeight,
+                    hwExhausted = hwExhausted
+                )
+            if (shouldGenerate) {
+                pipProxyGenerator.getOrGenerateProxy(item.mediaPath).invokeOnCompletion {
+                    PreviewRenderer.activeInstance?.requestRender()
+                    previewEngine?.requestRender()
                 }
             }
         }
@@ -8080,7 +8129,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         if (isSeverePressure) {
             isMemoryPressureActive.set(true)
-            qualityGovernor.update(
+            val updatedLevel = qualityGovernor.update(
                 nowMs = SystemClock.uptimeMillis(),
                 moderate = thermalMonitor.isModerate,
                 severe = thermalMonitor.isSevere,
@@ -8088,6 +8137,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 lateFramePct = 0f,
                 memLow = true
             )
+            OverlayTextureCache.updateGovernorLevel(updatedLevel)
             OverlayTextureCache.pruneDefaultCache()
             val emergencyProfile = ThumbnailCapabilityPolicy.resolve(
                 device = deviceProfile,

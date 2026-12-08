@@ -3,6 +3,7 @@ package com.flowcut.app.engine.proxy
 import android.content.Context
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 /**
@@ -10,6 +11,10 @@ import kotlin.math.roundToInt
  *
  * Proxies are stored inside `context.noBackupFilesDir.resolve("pip_proxies")` with a default
  * size budget of 1 GB (1_024 MB). Oldest proxies are evicted according to LRU timestamp.
+ *
+ * Maintains a lock-free in-memory lookup table ([peekReadyProxyPath]) so the 60fps GL draw
+ * thread can resolve ready proxy paths in O(1) with zero disk I/O, zero locks, and zero SHA-256
+ * hashing (Rule R10).
  */
 class ProxyStore(
     val proxyDir: File,
@@ -21,6 +26,10 @@ class ProxyStore(
     )
 
     private val lock = Any()
+    // Lock-free memory cache: sourcePath -> ready absolute proxy path (populated off GL thread)
+    private val readyProxyBySource = ConcurrentHashMap<String, String>()
+    private val sourceByKey = ConcurrentHashMap<String, String>()
+    private val lastTouchMsByKey = ConcurrentHashMap<String, Long>()
 
     init {
         try {
@@ -32,14 +41,42 @@ class ProxyStore(
     }
 
     /**
-     * Thread-safe lookup for a ready proxy.
+     * Lock-free, zero-disk-I/O, zero-allocation lookup safe for the 60fps GL draw thread (Rule R10).
+     * Returns the ready proxy path if previously warmed, discovered, or committed in this session.
+     */
+    fun peekReadyProxyPath(sourcePath: String): String? {
+        if (sourcePath.isEmpty()) return null
+        return readyProxyBySource[sourcePath]
+    }
+
+    /**
+     * Registers a known ready proxy path in the lock-free memory cache without blocking.
+     */
+    fun registerReadyProxy(sourcePath: String, key: String, proxyPath: String) {
+        if (sourcePath.isNotEmpty() && proxyPath.isNotEmpty()) {
+            readyProxyBySource[sourcePath] = proxyPath
+            if (key.isNotEmpty()) {
+                sourceByKey[key] = sourcePath
+            }
+        }
+    }
+
+    /**
+     * Thread-safe lookup for a ready proxy (performs disk check; call off GL/Main thread).
      * Returns valid absolute file path ONLY when the .mp4 proxy is completely written,
-     * updating its lastModified timestamp for LRU eviction.
+     * throttling lastModified disk writes for LRU eviction.
      */
     fun getReadyProxyPath(sourcePath: String): String? {
         if (sourcePath.isEmpty()) return null
         val key = computeKeyForSource(sourcePath)
-        return getReadyProxyPathForKey(key)
+        sourceByKey[key] = sourcePath
+        val resolved = getReadyProxyPathForKey(key)
+        if (resolved != null) {
+            readyProxyBySource[sourcePath] = resolved
+        } else {
+            readyProxyBySource.remove(sourcePath)
+        }
+        return resolved
     }
 
     /**
@@ -50,10 +87,18 @@ class ProxyStore(
         val proxyFile = getProxyFile(key)
         synchronized(lock) {
             if (proxyFile.exists() && proxyFile.isFile && proxyFile.length() > 0L) {
-                proxyFile.setLastModified(System.currentTimeMillis())
-                return proxyFile.absolutePath
+                val now = System.currentTimeMillis()
+                val lastTouch = lastTouchMsByKey[key] ?: 0L
+                if (now - lastTouch >= LRU_TOUCH_THROTTLE_MS) {
+                    proxyFile.setLastModified(now)
+                    lastTouchMsByKey[key] = now
+                }
+                val absPath = proxyFile.absolutePath
+                sourceByKey[key]?.let { src -> readyProxyBySource[src] = absPath }
+                return absPath
             }
         }
+        sourceByKey[key]?.let { src -> readyProxyBySource.remove(src) }
         return null
     }
 
@@ -67,7 +112,11 @@ class ProxyStore(
         } else {
             Pair(0L, 0L)
         }
-        return computeCacheKey(sourcePath, size, mtime)
+        val key = computeCacheKey(sourcePath, size, mtime)
+        if (sourcePath.isNotEmpty()) {
+            sourceByKey[key] = sourcePath
+        }
+        return key
     }
 
     /**
@@ -87,9 +136,9 @@ class ProxyStore(
 
     /**
      * Atomically commits a completed temporary proxy file to its final destination.
-     * Updates lastModified timestamp and triggers budget pruning.
+     * Updates lastModified timestamp, refreshes the lock-free memory cache, and triggers budget pruning.
      */
-    fun commitProxy(key: String): File? {
+    fun commitProxy(key: String, sourcePath: String? = null): File? {
         val temp = getTempProxyFile(key)
         val target = getProxyFile(key)
         synchronized(lock) {
@@ -104,7 +153,14 @@ class ProxyStore(
                 target.delete()
             }
             if (temp.renameTo(target)) {
-                target.setLastModified(System.currentTimeMillis())
+                val now = System.currentTimeMillis()
+                target.setLastModified(now)
+                lastTouchMsByKey[key] = now
+                val resolvedSource = sourcePath ?: sourceByKey[key]
+                if (!resolvedSource.isNullOrEmpty()) {
+                    sourceByKey[key] = resolvedSource
+                    readyProxyBySource[resolvedSource] = target.absolutePath
+                }
                 pruneToBudget()
                 return target
             }
@@ -127,8 +183,13 @@ class ProxyStore(
                 val oldestFirst = files.sortedBy { it.lastModified() }
                 for (f in oldestFirst) {
                     val len = f.length()
+                    val evictedKey = f.name.removeSuffix(".mp4")
                     if (f.delete()) {
                         totalBytes -= len
+                        lastTouchMsByKey.remove(evictedKey)
+                        sourceByKey.remove(evictedKey)?.let { src ->
+                            readyProxyBySource.remove(src)
+                        }
                         if (totalBytes <= maxBytes) break
                     }
                 }
@@ -158,6 +219,7 @@ class ProxyStore(
      */
     fun deleteProxyFor(sourcePath: String) {
         if (sourcePath.isEmpty()) return
+        readyProxyBySource.remove(sourcePath)
         val key = computeKeyForSource(sourcePath)
         deleteProxyForKey(key)
     }
@@ -168,6 +230,8 @@ class ProxyStore(
     fun deleteProxyForKey(key: String) {
         if (key.isEmpty()) return
         synchronized(lock) {
+            lastTouchMsByKey.remove(key)
+            sourceByKey.remove(key)?.let { src -> readyProxyBySource.remove(src) }
             val target = getProxyFile(key)
             val temp = getTempProxyFile(key)
             try { if (target.exists()) target.delete() } catch (_: Throwable) {}
@@ -180,6 +244,9 @@ class ProxyStore(
      */
     fun clearAll() {
         synchronized(lock) {
+            readyProxyBySource.clear()
+            sourceByKey.clear()
+            lastTouchMsByKey.clear()
             try {
                 proxyDir.listFiles()?.forEach { file ->
                     try { file.delete() } catch (_: Throwable) {}
@@ -191,6 +258,7 @@ class ProxyStore(
     companion object {
         const val DEFAULT_MAX_BYTES: Long = 1_024L * 1024L * 1024L // 1 GB cap
         const val STALE_TEMP_MAX_AGE_MS: Long = 60L * 60L * 1000L // 1 hour
+        const val LRU_TOUCH_THROTTLE_MS: Long = 60_000L // Avoid per-lookup filesystem writes
 
         /**
          * Computes deterministic SHA-256 cache key for source media.

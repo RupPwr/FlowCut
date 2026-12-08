@@ -279,7 +279,12 @@ class OverlayStagePass(
         val alreadyResolved = (cachedPlan === currentPlan && host.resolvedLayerPlanTimeUs == ctx.tUs)
         val found = if (alreadyResolved) true else plan.resolveAt(ctx.tUs, host.activeLayerSet)
         val safeVisualCount = host.activeLayerSet.visualCount.coerceAtMost(host.activeLayerSet.activeVisualIndices.size)
-        if (!found || safeVisualCount == 0) return
+        if (!found || safeVisualCount == 0) {
+            renderServices?.pipTextureProvider?.beginFrame(ctx.tUs, plan, host.activeLayerSet)
+            return
+        }
+
+        renderServices?.pipTextureProvider?.beginFrame(ctx.tUs, plan, host.activeLayerSet)
 
         passScopeRunner(ID, ctx.outputWidth, ctx.outputHeight) {
             val selId = host.selectedOverlayIdForPreview

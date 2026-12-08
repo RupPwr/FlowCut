@@ -1,6 +1,7 @@
 package com.flowcut.app.engine
 
 import com.flowcut.app.engine.perf.DeviceProfile
+import com.flowcut.app.engine.perf.Level
 import com.flowcut.app.engine.perf.Tier
 import com.flowcut.app.engine.perf.TierPolicy
 import kotlin.math.abs
@@ -16,6 +17,31 @@ data class PipPlaybackProfile(
     val maxHardwareStreamDecoders: Int,
     val previewMaxDim: Int,
     val maxStreamFps: Int,
+    val idleReleaseMs: Long
+)
+
+/**
+ * Per-frame resolved multi-layer playback budget for Main Clip + up to 4 active PIP video layers.
+ *
+ * Key guarantees:
+ * - [maxActiveStreamDecoders] ALWAYS covers all active visible PIP layers up to
+ *   [PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS] (4), eliminating per-frame eviction thrash
+ *   and disappearing PIP previews on Low-End and Mid-Range devices.
+ * - [maxHardwareStreamDecoders] strictly honors [PipDecodePolicy.RESERVED_MAIN_HW_DECODERS]
+ *   and runtime hardware exhaustion caps so Main Video Preview never stalls.
+ * - [maxConcurrentSwDecodes] and [swSliceBudgetMs] cooperatively pace software decoders so
+ *   4 concurrent SW streams never saturate CPU cores or trigger Main Thread ANRs.
+ * - [previewMaxDim] and [targetStreamFps] adapt smoothly to active PIP count and
+ *   [QualityGovernor] [Level] strictly for live preview (never affecting Final Export).
+ */
+data class PipMultiLayerBudget(
+    val maxActiveStreamDecoders: Int,
+    val maxOffscreenWarmDecoders: Int,
+    val maxHardwareStreamDecoders: Int,
+    val maxConcurrentSwDecodes: Int,
+    val previewMaxDim: Int,
+    val targetStreamFps: Int,
+    val swSliceBudgetMs: Long,
     val idleReleaseMs: Long
 )
 
@@ -39,10 +65,14 @@ enum class PipStreamAction {
  * - Live preview streams PIP video sequentially via [PipVideoStreamDecoder] directly into
  *   GPU textures, reserving hardware decoder headroom for Main Video Preview so main
  *   playback never stalls or drops frames.
- * - Synchronous offline export ALWAYS uses exact frame decoding (`useKeyframeFastPath = false`).
+ * - Synchronous offline export ALWAYS uses exact frame decoding (`useKeyframeFastPath = false`)
+ *   on original media at full resolution.
  * - Fallback retriever path adapts when stream decoding is unavailable.
  */
 object PipDecodePolicy {
+
+    /** Maximum simultaneous PIP video layers supported on screen without eviction thrash. */
+    const val MAX_CONCURRENT_PIP_LAYERS: Int = 4
 
     const val SLOW_DECODE_THRESHOLD_MS: Long = 55L
     const val SCRUB_JUMP_BUCKETS: Long = 2L
@@ -73,11 +103,11 @@ object PipDecodePolicy {
     )
 
     /**
-     * Resolves device-adaptive PIP preview streaming limits from [DeviceProfile] and [Tier].
+     * Resolves baseline device-adaptive PIP preview streaming limits from [DeviceProfile] and [Tier].
      *
-     * Low-End devices prioritize Main Video Preview stability by keeping PIP on sequential
-     * software MediaCodec (`maxHardwareStreamDecoders = 0`) unless ample HW instances exist,
-     * while Mid/High devices leverage spare HW decoder headroom with automatic SW overflow.
+     * Note: [PipPlaybackProfile.maxConcurrentStreamDecoders] governs the off-screen warm keep-alive
+     * pool; active visible PIP layers on the current frame (up to [MAX_CONCURRENT_PIP_LAYERS]) are
+     * protected from eviction by [resolveActiveMultiLayerBudget].
      */
     fun resolvePlaybackProfile(
         device: DeviceProfile,
@@ -107,6 +137,203 @@ object PipDecodePolicy {
                 maxStreamFps = 60,
                 idleReleaseMs = 4_000L
             )
+        }
+    }
+
+    /**
+     * Resolves the live, frame-adaptive multi-layer PIP budget given the device profile,
+     * current [QualityGovernor] [Level], simultaneous active PIP count (1..4), and any runtime
+     * hardware decoder cap lowered after real `ERROR_INSUFFICIENT_RESOURCE` / `ERROR_RECLAIMED`.
+     */
+    fun resolveActiveMultiLayerBudget(
+        device: DeviceProfile,
+        tier: Tier = TierPolicy.tier(device),
+        governorLevel: Level = Level.FULL,
+        activePipCount: Int = 1,
+        liveHwBudgetCap: Int = Int.MAX_VALUE
+    ): PipMultiLayerBudget {
+        val base = resolvePlaybackProfile(device, tier)
+        val safeActive = activePipCount.coerceIn(1, MAX_CONCURRENT_PIP_LAYERS)
+
+        // Never allow maxActiveStreamDecoders to drop below the active visible PIP count (up to 4).
+        // This guarantees all 4 active PIP layers stay alive and visible without eviction storms.
+        val maxActive = maxOf(base.maxConcurrentStreamDecoders, safeActive)
+            .coerceAtMost(MAX_CONCURRENT_PIP_LAYERS)
+
+        val maxOffscreenWarm = when (governorLevel) {
+            Level.MINIMAL -> 0
+            Level.REDUCED -> when (tier) {
+                Tier.LOW -> 0
+                Tier.MID -> 1
+                Tier.HIGH -> 2
+            }
+            Level.FULL -> when (tier) {
+                Tier.LOW -> 1
+                Tier.MID -> 2
+                Tier.HIGH -> 3
+            }
+        }
+
+        // Hardware PIP admission respects static SoC headroom, live exhaustion signals, and thermal pressure.
+        val thermalHwCap = when (governorLevel) {
+            Level.FULL -> base.maxHardwareStreamDecoders
+            Level.REDUCED -> base.maxHardwareStreamDecoders.coerceAtMost(if (tier == Tier.HIGH) 3 else 1)
+            Level.MINIMAL -> if (tier == Tier.HIGH) base.maxHardwareStreamDecoders.coerceAtMost(2) else 0
+        }
+        val effectiveHwBudget = minOf(thermalHwCap, liveHwBudgetCap.coerceAtLeast(0))
+            .coerceIn(0, MAX_CONCURRENT_PIP_LAYERS)
+
+        // Cooperative SW concurrency cap prevents 4 SW codecs (12+ SIMD threads) from causing ANRs.
+        val maxConcurrentSw = when (governorLevel) {
+            Level.MINIMAL -> 1
+            Level.REDUCED -> if (tier == Tier.HIGH) 2 else 1
+            Level.FULL -> when (tier) {
+                Tier.LOW -> 1
+                Tier.MID -> 2
+                Tier.HIGH -> if (safeActive >= 4) 2 else 3
+            }
+        }
+
+        // Adaptive preview texture resolution scales down smoothly as simultaneous PIP layers increase
+        // or thermal/memory pressure rises. Original media & offline export are NEVER affected.
+        val baseDimForCount = when (tier) {
+            Tier.LOW -> when {
+                safeActive >= 3 -> 360
+                safeActive == 2 -> 480
+                else -> 540
+            }
+            Tier.MID -> when {
+                safeActive >= 4 -> 480
+                safeActive == 3 -> 540
+                else -> 640
+            }
+            Tier.HIGH -> when {
+                safeActive >= 3 -> 640
+                else -> 720
+            }
+        }
+        val previewMaxDim = when (governorLevel) {
+            Level.FULL -> baseDimForCount
+            Level.REDUCED -> when (tier) {
+                Tier.LOW -> minOf(baseDimForCount, 360)
+                Tier.MID -> minOf(baseDimForCount, 480)
+                Tier.HIGH -> minOf(baseDimForCount, 540)
+            }
+            Level.MINIMAL -> when (tier) {
+                Tier.LOW -> 320
+                Tier.MID -> 360
+                Tier.HIGH -> 480
+            }
+        }
+
+        // Adaptive per-layer cadence (always uses minOf with governor pressure, never maxOf).
+        val baseFpsForCount = when (tier) {
+            Tier.LOW -> when {
+                safeActive >= 4 -> 15
+                safeActive == 3 -> 20
+                else -> 24
+            }
+            Tier.MID -> when {
+                safeActive >= 4 -> 20
+                safeActive == 3 -> 24
+                else -> 30
+            }
+            Tier.HIGH -> when {
+                safeActive >= 3 -> 30
+                else -> 60
+            }
+        }
+        val governorFpsCap = when (governorLevel) {
+            Level.FULL -> base.maxStreamFps
+            Level.REDUCED -> when (tier) {
+                Tier.LOW -> 15
+                Tier.MID -> 20
+                Tier.HIGH -> 24
+            }
+            Level.MINIMAL -> 12
+        }
+        val targetStreamFps = minOf(baseFpsForCount, governorFpsCap).coerceAtLeast(12)
+
+        // Shorter SW slices when 3–4 layers compete ensure fair round-robin updates & responsive UI.
+        val swSliceBudgetMs = when {
+            safeActive >= 3 || governorLevel != Level.FULL -> 16L
+            else -> 24L
+        }
+
+        val idleReleaseMs = when (governorLevel) {
+            Level.MINIMAL -> minOf(base.idleReleaseMs, 1_000L)
+            Level.REDUCED -> minOf(base.idleReleaseMs, 1_500L)
+            Level.FULL -> base.idleReleaseMs
+        }
+
+        return PipMultiLayerBudget(
+            maxActiveStreamDecoders = maxActive,
+            maxOffscreenWarmDecoders = maxOffscreenWarm,
+            maxHardwareStreamDecoders = effectiveHwBudget,
+            maxConcurrentSwDecodes = maxConcurrentSw,
+            previewMaxDim = previewMaxDim,
+            targetStreamFps = targetStreamFps,
+            swSliceBudgetMs = swSliceBudgetMs,
+            idleReleaseMs = idleReleaseMs
+        )
+    }
+
+    /**
+     * Decides whether a lightweight preview proxy should be generated in the background
+     * (when playback is idle) for a PIP video layer.
+     *
+     * Always enabled on LOW/MID tiers, and enabled on HIGH tier when multiple PIPs are stacked,
+     * source resolution exceeds 1080p (e.g. 4K), or hardware decoder exhaustion occurred.
+     * Original media and final export quality remain untouched.
+     */
+    fun shouldAutoGenerateProxy(
+        tier: Tier,
+        totalVideoPipCount: Int,
+        intrinsicWidth: Int = 0,
+        intrinsicHeight: Int = 0,
+        hwExhausted: Boolean = false
+    ): Boolean {
+        if (tier != Tier.HIGH) return true
+        if (hwExhausted) return true
+        if (totalVideoPipCount >= 2) return true
+        val maxSide = maxOf(intrinsicWidth, intrinsicHeight)
+        val minSide = minOf(intrinsicWidth, intrinsicHeight)
+        return maxSide > 1920 || minSide > 1080
+    }
+
+    /**
+     * Returns true when a PIP `SurfaceTexture.OnFrameAvailableListener` should request an
+     * immediate GLSurfaceView render.
+     *
+     * During active playback, [FrameDriver] already drives vsync rendering continuously, so
+     * suppressing redundant per-PIP `requestRender()` calls eliminates 120–240 duplicate GL
+     * draw triggers per second while ALWAYS rendering the very first frame immediately.
+     */
+    fun shouldNotifyFrameReadyOnGl(
+        isActivelyPlaying: Boolean,
+        hasDisplayedFirstFrame: Boolean
+    ): Boolean {
+        return !isActivelyPlaying || !hasDisplayedFirstFrame
+    }
+
+    /**
+     * Computes the maximum acceptable forward catch-up delta before jumping to a keyframe seek
+     * for a PIP stream. Under heavy multi-layer SW load, a tighter forward jump threshold lets
+     * a lagging SW decoder leap straight to the live timeline clock instead of decoding dozens
+     * of stale intermediate frames.
+     */
+    fun computeForwardSeekThresholdUs(
+        isUsingHardwareCodec: Boolean,
+        activePipCount: Int,
+        governorLevel: Level
+    ): Long {
+        if (isUsingHardwareCodec && governorLevel == Level.FULL) {
+            return DEFAULT_FORWARD_SEEK_THRESHOLD_US
+        }
+        return when {
+            governorLevel == Level.MINIMAL || activePipCount >= 4 -> 1_000_000L
+            activePipCount >= 3 || governorLevel == Level.REDUCED -> 1_500_000L
+            else -> DEFAULT_FORWARD_SEEK_THRESHOLD_US
         }
     }
 

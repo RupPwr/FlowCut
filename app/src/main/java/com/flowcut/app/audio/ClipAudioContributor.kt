@@ -51,6 +51,7 @@ class ClipAudioContributor(
     // Per-instance overlay decoders keyed by overlay item ID (prevents preview/export cross-release and same-file seek thrash)
     private val overlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
     private val overlayDecoderLastUsedBlock = ConcurrentHashMap<String, Long>()
+    private val inFlightOverlayPreps = ConcurrentHashMap.newKeySet<String>()
     private var renderBlockSeq: Long = 0L
 
     // Dedicated single-thread background worker for pre-warming next clips
@@ -728,7 +729,12 @@ class ClipAudioContributor(
             val sourceStartFrame = usToAudioFrames(sourceAudioUs.coerceAtLeast(0L))
 
             val decoderKey = if (item.id.isNotEmpty()) item.id else path
-            val decoder = getOrCreateOverlayDecoder(decoderKey, path)
+            val decoder = getOrCreateOverlayDecoder(
+                key = decoderKey,
+                path = path,
+                isSynchronous = isSynchronous,
+                initialSourceFrame = sourceStartFrame
+            ) ?: continue
             val neededSamples = framesToRender * 2
             if (neededSamples <= scratch.size) {
                 scratch.fill(0f, 0, neededSamples)
@@ -849,7 +855,12 @@ class ClipAudioContributor(
         }
     }
 
-    private fun getOrCreateOverlayDecoder(key: String, path: String): ClipAudioDecoder {
+    private fun getOrCreateOverlayDecoder(
+        key: String,
+        path: String,
+        isSynchronous: Boolean,
+        initialSourceFrame: Long
+    ): ClipAudioDecoder? {
         val currentSeq = renderBlockSeq
         val existing = overlayDecoders[key]
         if (existing != null) {
@@ -898,6 +909,45 @@ class ClipAudioContributor(
                 }
             }
         }
+
+        // Live preview (Rule R10): NEVER synchronously open MediaExtractor/MediaCodec on the
+        // 10ms real-time FlowCut-Audio callback; prepare compressed video/audio decoders
+        // asynchronously so AudioClock never stalls. Uncompressed PCM .wav files open in <0.2ms
+        // without MediaCodec and remain immediately available.
+        val isUncompressedWav = path.endsWith(".wav", ignoreCase = true)
+        if (!isSynchronous && !isUncompressedWav) {
+            if (!isReleased && inFlightOverlayPreps.add(key)) {
+                try {
+                    prewarmExecutor.execute {
+                        try {
+                            if (isReleased) return@execute
+                            val dec = ClipAudioDecoder(path)
+                            dec.prepare()
+                            if (isReleased) {
+                                try { dec.release() } catch (_: Throwable) {}
+                                return@execute
+                            }
+                            if (dec.isPrepared && initialSourceFrame > 0L) {
+                                try { dec.seekToFrame(initialSourceFrame) } catch (_: Throwable) {}
+                            }
+                            val prev = overlayDecoders.putIfAbsent(key, dec)
+                            if (prev != null && prev !== dec) {
+                                try { dec.release() } catch (_: Throwable) {}
+                            } else {
+                                overlayDecoderLastUsedBlock[key] = renderBlockSeq
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            inFlightOverlayPreps.remove(key)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    inFlightOverlayPreps.remove(key)
+                }
+            }
+            return null
+        }
+
         val created = overlayDecoders.computeIfAbsent(key) {
             val dec = ClipAudioDecoder(path)
             dec.prepare()

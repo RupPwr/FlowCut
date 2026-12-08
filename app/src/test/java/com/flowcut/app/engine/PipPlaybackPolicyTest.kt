@@ -193,4 +193,202 @@ class PipPlaybackPolicyTest {
         assertEquals(0, landW % 2)
         assertEquals(0, landH % 2)
     }
+
+    @Test
+    fun resolveActiveMultiLayerBudget_supportsAllFourPipsWithoutEvictionAcrossAllTiers() {
+        val lowEnd = DeviceProfile(
+            sdk = 30,
+            totalRamMb = 2800L,
+            isLowRam = true,
+            mediaPerfClass = 0,
+            hwAvcEnc1080p60 = false,
+            hwAvcDecInstances = 3
+        )
+        val midRange = DeviceProfile(
+            sdk = 31,
+            totalRamMb = 4096L,
+            isLowRam = false,
+            mediaPerfClass = 0,
+            hwAvcEnc1080p60 = true,
+            hwAvcDecInstances = 5
+        )
+        val highEnd = DeviceProfile(
+            sdk = 34,
+            totalRamMb = 8192L,
+            isLowRam = false,
+            mediaPerfClass = 33,
+            hwAvcEnc1080p60 = true,
+            hwAvcDecInstances = 8
+        )
+
+        // Low-End with 4 simultaneous PIPs: ALL 4 stay alive (zero eviction thrash!),
+        // 0 HW PIPs (Main Video protected), 1 cooperative SW decode at a time (zero CPU ANR),
+        // adaptive 360p preview resolution & 15fps cadence.
+        val low4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = lowEnd,
+            tier = Tier.LOW,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL,
+            activePipCount = 4
+        )
+        assertEquals(4, low4.maxActiveStreamDecoders)
+        assertEquals(0, low4.maxHardwareStreamDecoders)
+        assertEquals(1, low4.maxConcurrentSwDecodes)
+        assertEquals(360, low4.previewMaxDim)
+        assertEquals(15, low4.targetStreamFps)
+        assertEquals(16L, low4.swSliceBudgetMs)
+
+        // Mid-Range with 4 simultaneous PIPs: ALL 4 stay alive, 2 HW + 2 SW cooperative, 480p @ 20fps.
+        val mid4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = midRange,
+            tier = Tier.MID,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL,
+            activePipCount = 4
+        )
+        assertEquals(4, mid4.maxActiveStreamDecoders)
+        assertEquals(2, mid4.maxHardwareStreamDecoders)
+        assertEquals(2, mid4.maxConcurrentSwDecodes)
+        assertEquals(480, mid4.previewMaxDim)
+        assertEquals(20, mid4.targetStreamFps)
+
+        // High-End with 4 simultaneous PIPs: ALL 4 stay alive on HW (4 spare HW after reserving 3 for Main), 640p @ 30fps.
+        val high4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = highEnd,
+            tier = Tier.HIGH,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL,
+            activePipCount = 4
+        )
+        assertEquals(4, high4.maxActiveStreamDecoders)
+        assertEquals(4, high4.maxHardwareStreamDecoders)
+        assertEquals(640, high4.previewMaxDim)
+        assertEquals(30, high4.targetStreamFps)
+    }
+
+    @Test
+    fun resolveActiveMultiLayerBudget_respondsToGovernorPressureAndLiveHwExhaustion() {
+        val highEnd = DeviceProfile(
+            sdk = 34,
+            totalRamMb = 8192L,
+            isLowRam = false,
+            mediaPerfClass = 33,
+            hwAvcEnc1080p60 = true,
+            hwAvcDecInstances = 8
+        )
+        val full1 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = highEnd,
+            tier = Tier.HIGH,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL,
+            activePipCount = 1
+        )
+        val reduced4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = highEnd,
+            tier = Tier.HIGH,
+            governorLevel = com.flowcut.app.engine.perf.Level.REDUCED,
+            activePipCount = 4
+        )
+        val minimal4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
+            device = highEnd,
+            tier = Tier.HIGH,
+            governorLevel = com.flowcut.app.engine.perf.Level.MINIMAL,
+            activePipCount = 4,
+            liveHwBudgetCap = 0
+        )
+
+        // Governor pressure must strictly step down resolution & cadence (never maxOf!),
+        // while still keeping all 4 PIP layers visible.
+        assertEquals(4, reduced4.maxActiveStreamDecoders)
+        assertEquals(4, minimal4.maxActiveStreamDecoders)
+        assertTrue(reduced4.previewMaxDim < full1.previewMaxDim)
+        assertTrue(minimal4.previewMaxDim < reduced4.previewMaxDim)
+        assertTrue(reduced4.targetStreamFps < full1.targetStreamFps)
+        assertTrue(minimal4.targetStreamFps < reduced4.targetStreamFps)
+        assertTrue(minimal4.targetStreamFps >= 12)
+        // Runtime hardware exhaustion signal immediately drops HW allocation to 0 & limits SW concurrency to 1
+        assertEquals(0, minimal4.maxHardwareStreamDecoders)
+        assertEquals(1, minimal4.maxConcurrentSwDecodes)
+        assertEquals(0, minimal4.maxOffscreenWarmDecoders)
+    }
+
+    @Test
+    fun proxyAdmission_renderStormSuppression_andExportAccuracy_arePreserved() {
+        // Proxy generation adapts to stacked PIPs & 4K even on HIGH tier
+        assertTrue(PipDecodePolicy.shouldAutoGenerateProxy(Tier.LOW, totalVideoPipCount = 1))
+        assertTrue(PipDecodePolicy.shouldAutoGenerateProxy(Tier.MID, totalVideoPipCount = 1))
+        assertFalse(PipDecodePolicy.shouldAutoGenerateProxy(Tier.HIGH, totalVideoPipCount = 1, intrinsicWidth = 1920, intrinsicHeight = 1080))
+        assertTrue(PipDecodePolicy.shouldAutoGenerateProxy(Tier.HIGH, totalVideoPipCount = 2, intrinsicWidth = 1920, intrinsicHeight = 1080))
+        assertTrue(PipDecodePolicy.shouldAutoGenerateProxy(Tier.HIGH, totalVideoPipCount = 1, intrinsicWidth = 3840, intrinsicHeight = 2160))
+        assertTrue(PipDecodePolicy.shouldAutoGenerateProxy(Tier.HIGH, totalVideoPipCount = 1, hwExhausted = true))
+
+        // Render-storm suppression: first frame always renders, paused always renders,
+        // redundant mid-playback PIP callbacks are suppressed while FrameDriver drives vsync.
+        assertTrue(PipDecodePolicy.shouldNotifyFrameReadyOnGl(isActivelyPlaying = true, hasDisplayedFirstFrame = false))
+        assertFalse(PipDecodePolicy.shouldNotifyFrameReadyOnGl(isActivelyPlaying = true, hasDisplayedFirstFrame = true))
+        assertTrue(PipDecodePolicy.shouldNotifyFrameReadyOnGl(isActivelyPlaying = false, hasDisplayedFirstFrame = true))
+
+        // Lagging 4-PIP SW stream uses tighter forward jump threshold than single HW stream
+        val hwThreshold = PipDecodePolicy.computeForwardSeekThresholdUs(
+            isUsingHardwareCodec = true,
+            activePipCount = 1,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL
+        )
+        val sw4Threshold = PipDecodePolicy.computeForwardSeekThresholdUs(
+            isUsingHardwareCodec = false,
+            activePipCount = 4,
+            governorLevel = com.flowcut.app.engine.perf.Level.FULL
+        )
+        assertTrue(sw4Threshold < hwThreshold)
+
+        // Offline export NEVER uses keyframe approximation fast-path
+        assertFalse(
+            PipDecodePolicy.shouldUseKeyframeFastPath(
+                isSynchronousExport = true,
+                hasReadyProxy = false,
+                lastBucket = 0L,
+                targetBucket = 100L,
+                lastDecodeDurationMs = 200L
+            )
+        )
+    }
+
+    @Test
+    fun cooperativeSwDecodeGate_boundsConcurrencyAndAllowsAllFourWorkersToProgress() {
+        val gate = CooperativeSwDecodeGate(initialMaxPermits = 1)
+        val activeNow = java.util.concurrent.atomic.AtomicInteger(0)
+        val peakActive = java.util.concurrent.atomic.AtomicInteger(0)
+        val completedCounts = IntArray(4)
+        val threads = Array(4) { idx ->
+            Thread {
+                var slices = 0
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (slices < 4 && System.currentTimeMillis() < deadline) {
+                    if (gate.tryAcquire(200L) { false }) {
+                        try {
+                            val cur = activeNow.incrementAndGet()
+                            peakActive.accumulateAndGet(cur) { a, b -> maxOf(a, b) }
+                            Thread.sleep(5L)
+                            slices++
+                        } finally {
+                            activeNow.decrementAndGet()
+                            gate.release()
+                        }
+                    }
+                }
+                completedCounts[idx] = slices
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000L) }
+
+        assertEquals(1, peakActive.get())
+        for (i in 0 until 4) {
+            assertEquals("Worker $i should complete all 4 cooperative slices", 4, completedCounts[i])
+        }
+
+        // Dynamic permit upgrade to 2 (e.g., Mid-Range / High-End) takes effect cleanly
+        gate.updateMaxPermits(2)
+        assertTrue(gate.tryAcquire(100L) { false })
+        assertTrue(gate.tryAcquire(100L) { false })
+        assertFalse(gate.tryAcquire(20L) { false })
+        gate.release()
+        gate.release()
+    }
 }

@@ -152,4 +152,37 @@ class ProxyStoreTest {
         store.clearAll()
         assertEquals(0, proxyDir.listFiles()?.size ?: 0)
     }
+
+    @Test
+    fun testPeekReadyProxyPathMemoryCacheCoherence() {
+        val proxyDir = tempFolder.newFolder("pip_proxies_mem_cache")
+        val store = ProxyStore(proxyDir, maxBytes = 10_000_000L)
+        val source = File(tempFolder.root, "pip_layer_1.mp4").apply {
+            writeBytes(ByteArray(2048))
+        }
+
+        // Initially absent in lock-free memory cache
+        assertNull(store.peekReadyProxyPath(source.absolutePath))
+
+        val key = store.computeKeyForSource(source.absolutePath)
+        store.getTempProxyFile(key).writeBytes(ByteArray(1024))
+        assertNull(store.peekReadyProxyPath(source.absolutePath))
+
+        // Commit populates lock-free memory cache immediately with zero subsequent disk reads
+        val committed = store.commitProxy(key, source.absolutePath)
+        assertNotNull(committed)
+        assertEquals(committed!!.absolutePath, store.peekReadyProxyPath(source.absolutePath))
+
+        // Deleting proxy invalidates lock-free memory cache
+        store.deleteProxyFor(source.absolutePath)
+        assertNull(store.peekReadyProxyPath(source.absolutePath))
+
+        // Re-commit and verify clearAll invalidates memory cache
+        store.getTempProxyFile(key).writeBytes(ByteArray(1024))
+        val recommitted = store.commitProxy(key, source.absolutePath)
+        assertNotNull(recommitted)
+        assertEquals(recommitted!!.absolutePath, store.peekReadyProxyPath(source.absolutePath))
+        store.clearAll()
+        assertNull(store.peekReadyProxyPath(source.absolutePath))
+    }
 }

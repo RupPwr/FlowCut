@@ -20,8 +20,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
+import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.export.FrameGate
+import com.flowcut.app.shared.BackgroundWorkGate
+import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -64,11 +68,28 @@ class PipProxyGenerator(
     fun getReadyProxyPath(sourcePath: String): String? = proxyStore.getReadyProxyPath(sourcePath)
 
     /**
-     * Retrieves an existing proxy or enqueues a background transcode task.
+     * Asynchronously warms [ProxyStore]'s lock-free in-memory lookup cache from disk so the
+     * 60fps GL draw thread picks up previously generated proxies with zero disk I/O.
+     */
+    fun warmReadyProxyCache(sourcePath: String) {
+        if (sourcePath.isEmpty() || !job.isActive) return
+        if (proxyStore.peekReadyProxyPath(sourcePath) != null) return
+        proxyScope.async(Dispatchers.IO) {
+            try {
+                val ready = proxyStore.getReadyProxyPath(sourcePath)
+                if (ready != null) {
+                    PreviewRenderer.activeInstance?.requestRender()
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Retrieves an existing proxy or enqueues an idle-gated background transcode task.
      * Deduplicates in-flight jobs using source cache key and serializes hardware codec usage.
      */
     fun getOrGenerateProxy(sourcePath: String): Deferred<String?> {
-        val ready = proxyStore.getReadyProxyPath(sourcePath)
+        val ready = proxyStore.peekReadyProxyPath(sourcePath)
         if (ready != null) {
             return CompletableDeferred(ready)
         }
@@ -84,15 +105,33 @@ class PipProxyGenerator(
         var selfRef: Deferred<String?>? = null
         val created = proxyScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
+                // Fast disk check before waiting on playback idle
+                val alreadyOnDisk = proxyStore.getReadyProxyPath(sourcePath)
+                if (alreadyOnDisk != null) {
+                    PreviewRenderer.activeInstance?.requestRender()
+                    return@async alreadyOnDisk
+                }
+
+                // Wait until active playback/scrubbing settles so proxy encoding NEVER steals
+                // hardware MediaCodec instances, CPU, or GPU bandwidth from live 5-stream preview.
+                BackgroundWorkGate.awaitIdle()
+
                 transcodeSemaphore.withPermit {
+                    BackgroundWorkGate.awaitIdle()
                     val existing = proxyStore.getReadyProxyPath(sourcePath)
-                    if (existing != null) return@withPermit existing
+                    if (existing != null) {
+                        PreviewRenderer.activeInstance?.requestRender()
+                        return@withPermit existing
+                    }
 
                     val tempFile = proxyStore.getTempProxyFile(key)
                     val checkCancelled = { !isActive || Thread.currentThread().isInterrupted }
                     val ok = transcodeWithFallback(sourcePath, tempFile, checkCancelled)
                     if (ok && !checkCancelled() && tempFile.exists() && tempFile.length() > 0L) {
-                        val committed = proxyStore.commitProxy(key)
+                        val committed = proxyStore.commitProxy(key, sourcePath)
+                        if (committed != null) {
+                            PreviewRenderer.activeInstance?.requestRender()
+                        }
                         committed?.absolutePath
                     } else {
                         try { tempFile.delete() } catch (_: Throwable) {}
@@ -260,12 +299,13 @@ class PipProxyGenerator(
             extractor.selectTrack(videoTrackIdx)
 
             // 1. Encoder setup (video-only, AVC, max-side 640, 4 Mbps, 30 fps, I-frame interval 0)
-            // Try HW encoder first, then fall back to c2.android.avc.encoder on low-end codec pressure.
+            // Lower priority (KEY_PRIORITY = 1) so live Preview always wins hardware codec resources.
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, targetW, targetH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0)
+                try { setInteger(MediaFormat.KEY_PRIORITY, 1) } catch (_: Throwable) {}
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
@@ -420,8 +460,15 @@ class PipProxyGenerator(
             var lastEncodedPtsUs = -1L
             var lastMuxedPtsUs = -1L
 
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) } catch (_: Throwable) {}
             while (!encoderEos) {
                 if (isCancelled()) return false
+                // Cooperatively pause proxy transcoding whenever live playback or scrubbing starts
+                // so CPU/GPU/VPU remain dedicated to smooth multi-layer preview.
+                while (BackgroundWorkGate.shouldDeferHeavyWork()) {
+                    if (isCancelled()) return false
+                    LockSupport.parkNanos(40_000_000L)
+                }
                 // A. Feed Extractor -> Decoder
                 if (!inputEos) {
                     val inIdx = vDec.dequeueInputBuffer(10_000L)
@@ -582,6 +629,7 @@ class PipProxyGenerator(
         format: MediaFormat,
         surface: Surface
     ): MediaCodec? {
+        try { format.setInteger(MediaFormat.KEY_PRIORITY, 1) } catch (_: Throwable) {}
         var dec: MediaCodec? = null
         try {
             dec = MediaCodec.createDecoderByType(mime)
