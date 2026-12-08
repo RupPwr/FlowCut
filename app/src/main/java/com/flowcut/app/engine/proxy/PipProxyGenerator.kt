@@ -25,7 +25,6 @@ import android.view.Surface
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.export.FrameGate
 import com.flowcut.app.shared.BackgroundWorkGate
-import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -112,32 +111,57 @@ class PipProxyGenerator(
                     return@async alreadyOnDisk
                 }
 
-                // Wait until active playback/scrubbing settles so proxy encoding NEVER steals
-                // hardware MediaCodec instances, CPU, or GPU bandwidth from live 5-stream preview.
-                BackgroundWorkGate.awaitIdle()
-
-                transcodeSemaphore.withPermit {
+                var yieldRetries = 0
+                while (isActive && yieldRetries < 6) {
+                    // Wait until active playback/scrubbing settles BEFORE acquiring the transcode
+                    // permit or opening HW MediaCodec / EGL resources so live multi-layer preview
+                    // never suffers decoder exhaustion or GPU bandwidth contention on low-end SoCs.
                     BackgroundWorkGate.awaitIdle()
-                    val existing = proxyStore.getReadyProxyPath(sourcePath)
-                    if (existing != null) {
-                        PreviewRenderer.activeInstance?.requestRender()
-                        return@withPermit existing
+                    if (!isActive) return@async null
+
+                    var yieldedToPlayback = false
+                    val resultPath = transcodeSemaphore.withPermit {
+                        if (BackgroundWorkGate.shouldDeferHeavyWork()) {
+                            yieldedToPlayback = true
+                            return@withPermit null
+                        }
+                        val existing = proxyStore.getReadyProxyPath(sourcePath)
+                        if (existing != null) {
+                            PreviewRenderer.activeInstance?.requestRender()
+                            return@withPermit existing
+                        }
+
+                        val tempFile = proxyStore.getTempProxyFile(key)
+                        val checkCancelled = {
+                            !isActive ||
+                                Thread.currentThread().isInterrupted ||
+                                BackgroundWorkGate.shouldDeferHeavyWork()
+                        }
+                        val ok = transcodeWithFallback(sourcePath, tempFile, checkCancelled)
+                        if (ok && !checkCancelled() && tempFile.exists() && tempFile.length() > 0L) {
+                            val committed = proxyStore.commitProxy(key, sourcePath)
+                            if (committed != null) {
+                                PreviewRenderer.activeInstance?.requestRender()
+                            }
+                            committed?.absolutePath
+                        } else {
+                            try { tempFile.delete() } catch (_: Throwable) {}
+                            if (isActive && BackgroundWorkGate.shouldDeferHeavyWork()) {
+                                yieldedToPlayback = true
+                            }
+                            null
+                        }
                     }
 
-                    val tempFile = proxyStore.getTempProxyFile(key)
-                    val checkCancelled = { !isActive || Thread.currentThread().isInterrupted }
-                    val ok = transcodeWithFallback(sourcePath, tempFile, checkCancelled)
-                    if (ok && !checkCancelled() && tempFile.exists() && tempFile.length() > 0L) {
-                        val committed = proxyStore.commitProxy(key, sourcePath)
-                        if (committed != null) {
-                            PreviewRenderer.activeInstance?.requestRender()
-                        }
-                        committed?.absolutePath
-                    } else {
-                        try { tempFile.delete() } catch (_: Throwable) {}
-                        null
+                    if (resultPath != null) {
+                        return@async resultPath
                     }
+                    if (!yieldedToPlayback) {
+                        return@async null
+                    }
+                    yieldRetries++
                 }
+                null
             } catch (_: Throwable) {
                 try { proxyStore.getTempProxyFile(key).delete() } catch (_: Throwable) {}
                 null
@@ -261,6 +285,7 @@ class PipProxyGenerator(
             try { retriever.release() } catch (_: Throwable) {}
         }
         if (srcW <= 0 || srcH <= 0) return false
+        if (isCancelled() || BackgroundWorkGate.shouldDeferHeavyWork()) return false
 
         val (targetW, targetH) = ProxyStore.computeProxyDimensions(srcW, srcH, rotation, maxSide = 640)
 
@@ -462,13 +487,10 @@ class PipProxyGenerator(
 
             try { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) } catch (_: Throwable) {}
             while (!encoderEos) {
-                if (isCancelled()) return false
-                // Cooperatively pause proxy transcoding whenever live playback or scrubbing starts
-                // so CPU/GPU/VPU remain dedicated to smooth multi-layer preview.
-                while (BackgroundWorkGate.shouldDeferHeavyWork()) {
-                    if (isCancelled()) return false
-                    LockSupport.parkNanos(40_000_000L)
-                }
+                // Immediately abort transcoding if live playback or scrubbing starts so our
+                // finally block releases the HW decoder, HW encoder, and EGL context at once
+                // instead of parking while holding scarce SoC codec instances.
+                if (isCancelled() || BackgroundWorkGate.shouldDeferHeavyWork()) return false
                 // A. Feed Extractor -> Decoder
                 if (!inputEos) {
                     val inIdx = vDec.dequeueInputBuffer(10_000L)

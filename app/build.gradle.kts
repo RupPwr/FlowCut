@@ -8,6 +8,7 @@ plugins {
 android {
     namespace = "com.flowcut.app"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.flowcut.app"

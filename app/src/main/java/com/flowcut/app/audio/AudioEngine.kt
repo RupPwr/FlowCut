@@ -69,6 +69,7 @@ class AudioEngine(
     @Volatile private var isReleased: Boolean = false
     @Volatile private var pendingPlay: Boolean = false
     @Volatile private var pendingStop: Boolean = false
+    @Volatile private var pendingFlush: Boolean = false
     private val lock = java.lang.Object()
 
     private var currentTimelineFrame: Long = 0L
@@ -258,6 +259,13 @@ class AudioEngine(
                     consecutiveWriteErrors = 0
                     try {
                         if (audioTrack.state == AudioTrack.STATE_INITIALIZED) {
+                            if (pendingFlush) {
+                                pendingFlush = false
+                                try {
+                                    audioTrack.pause()
+                                    audioTrack.flush()
+                                } catch (_: Exception) {}
+                            }
                             audioTrack.play()
                         }
                     } catch (_: Exception) {}
@@ -401,6 +409,7 @@ class AudioEngine(
 
                 pendingPlay = true
                 pendingStop = false
+                pendingFlush = true
                 isPlaying = true
                 lock.notifyAll()
             }
@@ -415,6 +424,7 @@ class AudioEngine(
                 if (isReleased) return
                 isPlaying = false
                 pendingStop = true
+                pendingFlush = true
                 pendingPlay = false
                 sessionBaseFramePos = -1L
                 hasValidHardwareTimestamp = false
