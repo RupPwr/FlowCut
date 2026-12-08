@@ -22,8 +22,11 @@ import android.util.Log
 import android.view.Surface
 import com.flowcut.app.BuildConfig
 import com.flowcut.app.audio.ClipAudioContributor
+import com.flowcut.app.engine.perf.CodecStallException
+import com.flowcut.app.engine.perf.CodecWatchdog
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.DeviceProfile
-import com.flowcut.app.engine.perf.DeviceProfileProbe
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.ThermalMonitor
 import com.flowcut.app.engine.proxy.ProxyStore
 import com.flowcut.app.engine.export.Android16ExportCompat
@@ -37,6 +40,7 @@ import com.flowcut.app.engine.export.ExportFrameTimeoutException
 import com.flowcut.app.engine.export.ExportMediaStoreWriter
 import com.flowcut.app.engine.export.ExportPauseGate
 import com.flowcut.app.engine.export.ExportPhase
+import com.flowcut.app.engine.export.ExportPipDecoderManager
 import com.flowcut.app.engine.export.ExportProgressSnapshot
 import com.flowcut.app.engine.export.ExportProgressTracker
 import com.flowcut.app.engine.export.ExportRotationFbo
@@ -325,7 +329,7 @@ class ExportEngine(private val context: Context) {
         }
 
         val profile = deviceProfile ?: try {
-            DeviceProfileProbe(context).probe()
+            DeviceCapabilityStore.getOrInitialize(context).profile
         } catch (_: Throwable) {
             DeviceProfile(
                 sdk = Build.VERSION.SDK_INT,
@@ -388,6 +392,7 @@ class ExportEngine(private val context: Context) {
         var renderer: TransitionRenderer? = null
         var rotationFbo: ExportRotationFbo? = null
         var overlayTextureCache: OverlayTextureCache? = null
+        var exportPipDecoderManager: ExportPipDecoderManager? = null
         var surfaceTextureA: SurfaceTexture? = null
         var surfaceTextureB: SurfaceTexture? = null
         var frameSourceA: FrameSource? = null
@@ -395,6 +400,7 @@ class ExportEngine(private val context: Context) {
         var audioContributor: ClipAudioContributor? = null
         var thermalExec: ScheduledExecutorService? = null
         var thermalMonitor: ThermalMonitor? = null
+        var exportWatchdog: CodecWatchdog? = null
         val snapshotHolder = SnapshotHolder(snapshot)
         val activeLayerSet = ActiveLayerSet()
         val exportPlan = renderState.layerPlan
@@ -579,16 +585,20 @@ class ExportEngine(private val context: Context) {
             PreviewRenderer.setCanvasAspectRatio(exportAspect)
             TransitionRenderer.canvasAspect = exportAspect
             GLES30.glViewport(0, 0, width, height)
-            if (choice.encodeRotationDegrees != 0) {
-                rotationFbo = ExportRotationFbo(width, height, choice.encodeRotationDegrees).apply {
-                    init()
-                }
-            }
-
             // Step 5: Setup TransitionRenderer and SurfaceTextures
             val rnd = TransitionRenderer(context.cacheDir)
             renderer = rnd
             rnd.init()
+            if (choice.encodeRotationDegrees != 0) {
+                rotationFbo = ExportRotationFbo(
+                    displayWidth = width,
+                    displayHeight = height,
+                    orientationHintDegrees = choice.encodeRotationDegrees,
+                    fboPool = rnd.fboPool
+                ).apply {
+                    init()
+                }
+            }
             // Precompile all shaders (GradeEffect, Transition, Overlay, Mosaic) and lift the
             // per-frame lazy-compile budget so Frame 0 never drops filters, text, stickers, PIP, or mosaic.
             rnd.precompileAllPrograms()
@@ -607,9 +617,48 @@ class ExportEngine(private val context: Context) {
             activeGateA.set(gateA)
             activeGateB.set(gateB)
 
+            val watchdogThresholdMs = if (!choice.hardware || lowMemoryMode) {
+                CodecWatchdog.EXPORT_SW_LOW_MEM_STALL_THRESHOLD_MS
+            } else {
+                CodecWatchdog.EXPORT_HW_STALL_THRESHOLD_MS
+            }
+            val watchdog = CodecWatchdog(
+                name = "export_${choice.codecName}",
+                initialThresholdMs = watchdogThresholdMs,
+                clockMs = SystemClock::uptimeMillis,
+                onStall = { stalledMs ->
+                    Log.w(
+                        "EXPORT",
+                        "CodecWatchdog tripped during export (codec=${choice.codecName}, hw=${choice.hardware}, lowMem=$lowMemoryMode, stalledMs=${stalledMs}ms)"
+                    )
+                    gateA.cancel()
+                    gateB.cancel()
+                }
+            )
+            exportWatchdog = watchdog
+
+            fun checkExportWatchdog(stage: String) {
+                if (watchdog.evaluateNow()) {
+                    throw CodecStallException(
+                        stage = stage,
+                        stalledMs = watchdog.lastStalledDurationMs.coerceAtLeast(watchdog.thresholdMs),
+                        codecName = choice.codecName
+                    )
+                }
+            }
+
             val cbThread = HandlerThread("FlowCut-ExportFrameCb").apply { start() }
             frameCallbackThread = cbThread
             val cbHandler = Handler(cbThread.looper)
+
+            val pipDecoderManager = ExportPipDecoderManager.createDefault(
+                matrix = DeviceCapabilityMatrix.resolve(profile),
+                softwareOnly = softwareOnly,
+                lowMemoryMode = lowMemoryMode,
+                callbackHandler = cbHandler,
+                isCancelled = { isCancelled.get() }
+            )
+            exportPipDecoderManager = pipDecoderManager
 
             val stA = SurfaceTexture(rnd.textureIdA()).apply {
                 setDefaultBufferSize(width, height)
@@ -751,6 +800,7 @@ class ExportEngine(private val context: Context) {
                     )
                     pendingSamplesBytes += data.size.toLong()
                 }
+                watchdog.markProgress()
             }
 
             val videoDrainInfo = MediaCodec.BufferInfo()
@@ -770,9 +820,11 @@ class ExportEngine(private val context: Context) {
                     val status = vEnc.dequeueOutputBuffer(videoDrainInfo, timeoutUs)
                     if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
+                        checkExportWatchdog("video_eos_drain")
                         triesWithoutOutput++
                         if (triesWithoutOutput > maxEosTries) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        watchdog.markProgress()
                         // Android 16 Codec2 encoders can emit a second INFO_OUTPUT_FORMAT_CHANGED
                         // (e.g. color aspect updates). Ignore once the track is already registered.
                         if (videoTrackIndex < 0 && !muxerStarted) {
@@ -783,6 +835,7 @@ class ExportEngine(private val context: Context) {
                         }
                     } else if (status >= 0) {
                         triesWithoutOutput = 0
+                        watchdog.markProgress()
                         val outBuf = vEnc.getOutputBuffer(status)
                         if (outBuf != null) {
                             writeOutputSample(isVideo = true, buffer = outBuf, info = videoDrainInfo)
@@ -805,9 +858,11 @@ class ExportEngine(private val context: Context) {
                     val status = aEnc.dequeueOutputBuffer(audioDrainInfo, timeoutUs)
                     if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
+                        checkExportWatchdog("audio_eos_drain")
                         triesWithoutOutput++
                         if (triesWithoutOutput > 500) break
                     } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        watchdog.markProgress()
                         if (audioTrackIndex < 0 && !muxerStarted) {
                             audioTrackIndex = mux.addTrack(aEnc.outputFormat)
                             checkStartMuxer()
@@ -816,6 +871,7 @@ class ExportEngine(private val context: Context) {
                         }
                     } else if (status >= 0) {
                         triesWithoutOutput = 0
+                        watchdog.markProgress()
                         val outBuf = aEnc.getOutputBuffer(status)
                         if (outBuf != null) {
                             writeOutputSample(isVideo = false, buffer = outBuf, info = audioDrainInfo)
@@ -867,6 +923,7 @@ class ExportEngine(private val context: Context) {
                     } else {
                         // Drain encoded audio output so the codec can recycle input buffers
                         drainAudio(false)
+                        checkExportWatchdog("audio_input_feed")
                         stalledRetries++
                         if (stalledRetries > 200) {
                             throw IllegalStateException("Audio encoder input buffer stalled during export")
@@ -897,17 +954,20 @@ class ExportEngine(private val context: Context) {
             )
             val activeVisualIdsForTrim = HashSet<String>()
             emitProgress(progressTracker.onRenderStarted(SystemClock.uptimeMillis()))
+            watchdog.start(watchdogThresholdMs)
 
             for (i in 0 until totalFrames) {
                 if (isCancelled.get()) {
                     throw CancellationException("Export cancelled by user")
                 }
+                checkExportWatchdog("frame_loop_$i")
 
                 // Non-blocking cooperative Pause/Resume gate:
                 // Drains pending encoder buffers and detaches EGL before suspending so neither
                 // the UI thread, HWUI RenderThread, nor any IO thread can stall or ANR while paused.
                 if (!pauseGate.awaitIfPausedSuspend(
                         onEnterPause = {
+                            watchdog.stop()
                             try { drainVideo(false) } catch (_: Throwable) {}
                             try { drainAudio(false) } catch (_: Throwable) {}
                             eglSession.detachCurrent()
@@ -920,6 +980,7 @@ class ExportEngine(private val context: Context) {
                             }
                             GLES30.glViewport(0, 0, width, height)
                             lastPacingCheckMs = SystemClock.uptimeMillis()
+                            watchdog.start(watchdogThresholdMs)
                             emitProgress(progressTracker.onResumed(lastPacingCheckMs), force = true)
                         }
                     )
@@ -992,9 +1053,11 @@ class ExportEngine(private val context: Context) {
                 if (renderedA) {
                     val gateTimeoutMs = currentPacing.frameGateTimeoutMs
                     var ok = gateA.await(gateTimeoutMs)
+                    checkExportWatchdog("frame_gate_A_$i")
                     if (!ok && !isCancelled.get()) {
                         timeoutsA++
                         ok = gateA.await(gateTimeoutMs)
+                        checkExportWatchdog("frame_gate_A_retry_$i")
                     }
                     if (isCancelled.get()) {
                         throw CancellationException("Export cancelled by user")
@@ -1082,9 +1145,11 @@ class ExportEngine(private val context: Context) {
                     if (renderedB) {
                         val gateTimeoutMs = currentPacing.frameGateTimeoutMs
                         var ok = gateB.await(gateTimeoutMs)
+                        checkExportWatchdog("frame_gate_B_$i")
                         if (!ok && !isCancelled.get()) {
                             timeoutsB++
                             ok = gateB.await(gateTimeoutMs)
+                            checkExportWatchdog("frame_gate_B_retry_$i")
                         }
                         if (isCancelled.get()) {
                             throw CancellationException("Export cancelled by user")
@@ -1260,6 +1325,7 @@ class ExportEngine(private val context: Context) {
                 } else {
                     activeLayerSet.reset()
                 }
+                pipDecoderManager.evictExpiredDecoders(res.tUs)
                 if (exportPlan.segments.isNotEmpty() && activeLayerSet.visualCount > 0) {
                     val safeVisualCount = activeLayerSet.visualCount.coerceAtMost(activeLayerSet.activeVisualIndices.size)
                     for (v in 0 until safeVisualCount) {
@@ -1287,6 +1353,44 @@ class ExportEngine(private val context: Context) {
                                 continue
                             }
 
+                            if (item.type == LayerType.VIDEO) {
+                                val seqFrame = pipDecoderManager.acquireFrameTexture(item, res.tUs)
+                                rnd.glStateCache.invalidateProgramAndTextures()
+                                if (seqFrame != null && seqFrame.texId > 0) {
+                                    watchdog.markProgress()
+                                    if (seqFrame.isExternalOes && rnd.supportsDirectOesOverlay) {
+                                        val drawnOes = rnd.drawOverlayOesQuadWithClipAdjust(
+                                            oesTexId = seqFrame.texId,
+                                            stMatrix = seqFrame.stMatrix,
+                                            texWidth = seqFrame.width,
+                                            texHeight = seqFrame.height,
+                                            transform = effTransform,
+                                            opacity = effTransform.opacity,
+                                            displayWidth = width,
+                                            displayHeight = height,
+                                            cropLeft = item.cropLeft,
+                                            cropTop = item.cropTop,
+                                            cropRight = item.cropRight,
+                                            cropBottom = item.cropBottom,
+                                            maskType = item.maskType,
+                                            maskFeather = item.maskFeather,
+                                            maskInvert = item.maskInvert,
+                                            chromaEnabled = item.chromaEnabled,
+                                            chromaColorArgb = item.chromaColorArgb,
+                                            chromaThreshold = item.chromaThreshold,
+                                            chromaBlend = item.chromaBlend,
+                                            colorAdjust = item.colorAdjust,
+                                            legacyBrightness = item.adjustBrightness,
+                                            legacyContrast = item.adjustContrast,
+                                            legacySaturation = item.adjustSaturation,
+                                            legacyClarity = item.adjustClarity,
+                                            legacyUhd = item.adjustUhd
+                                        )
+                                        if (drawnOes) continue
+                                    }
+                                }
+                            }
+
                             val cached = if (item.type == LayerType.VIDEO) {
                                 otc.getOrUpdateVideoTexture(
                                     item = item,
@@ -1294,7 +1398,10 @@ class ExportEngine(private val context: Context) {
                                     isSynchronous = true,
                                     exportFpsOverride = fps,
                                     exportMaxDimOverride = exportPipMaxDim
-                                )
+                                ).also {
+                                    rnd.glStateCache.invalidateProgramAndTextures()
+                                    if (it != null && it.texId > 0) watchdog.markProgress()
+                                }
                             } else {
                                 otc.getOrBakeTexture(
                                     item = item,
@@ -1391,6 +1498,7 @@ class ExportEngine(private val context: Context) {
                 }
 
                 val completedFrames = i + 1
+                watchdog.markProgress()
                 emitProgress(
                     progressTracker.onFrameCompleted(completedFrames, SystemClock.uptimeMillis()),
                     force = (completedFrames == totalFrames)
@@ -1405,6 +1513,7 @@ class ExportEngine(private val context: Context) {
             drainAudio(false)
             drainVideo(true)
             drainAudio(true)
+            watchdog.stop()
 
             // If audio never emitted a track format (e.g. ultra-short/silent edge case) but valid
             // video frames were produced, flush video-only into the muxer instead of losing the export.
@@ -1483,6 +1592,7 @@ class ExportEngine(private val context: Context) {
             return@withContext uri
 
         } finally {
+            try { exportWatchdog?.stop() } catch (_: Throwable) {}
             activeGateA.set(null)
             activeGateB.set(null)
             previousThreadPriority?.let { prevPrio ->
@@ -1505,6 +1615,7 @@ class ExportEngine(private val context: Context) {
             try { surfaceTextureB?.release() } catch (_: Throwable) {}
             try { frameCallbackThread?.quitSafely() } catch (_: Throwable) {}
             try { surfaceSession?.makeCurrent() } catch (_: Throwable) {}
+            try { exportPipDecoderManager?.releaseAll() } catch (_: Throwable) {}
             try { overlayTextureCache?.release() } catch (_: Throwable) {}
             try { rotationFbo?.release() } catch (_: Throwable) {}
             try { renderer?.release() } catch (_: Throwable) {}

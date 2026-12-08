@@ -12,6 +12,9 @@ import android.os.SystemClock
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.flowcut.app.engine.perf.Level
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
+import com.flowcut.app.engine.perf.MemoryPressureLevel
+import com.flowcut.app.engine.perf.MemoryTrimParticipant
 import com.flowcut.app.storage.StillClipMediaDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -56,7 +59,7 @@ class ThumbnailService(
     @Volatile private var maxMemEntries: Int = activeProfile.maxMemEntries,
     @Volatile private var maxDiskBytes: Long = activeProfile.maxDiskBytes,
     @Volatile private var maxMemBytes: Long = activeProfile.maxMemBytes
-) {
+) : MemoryTrimParticipant {
     constructor(
         context: Context,
         scope: CoroutineScope,
@@ -719,6 +722,7 @@ class ThumbnailService(
 
     init {
         activeInstance = this
+        MemoryPressureCoordinator.register(this)
         try {
             if (!diskDir.exists()) {
                 diskDir.mkdirs()
@@ -1412,11 +1416,26 @@ class ThumbnailService(
             readyByPath = emptyMap()
             totalMemBytes = 0L
         }
+        MemoryPressureCoordinator.unregister(this)
         if (activeInstance === this) {
             activeInstance = null
         }
         poolCleared = false
         checkGeneratingState()
+    }
+
+    /**
+     * Graduated [MemoryTrimParticipant] handler that shrinks only the in-memory LRU cache
+     * (`SOFT` -> 60%, `AGGRESSIVE` -> 25%, `EMERGENCY` -> 0 entries) while strictly preserving
+     * the persisted WebP disk cache.
+     */
+    override fun onMemoryPressure(level: MemoryPressureLevel) {
+        val targetEntries = when (level) {
+            MemoryPressureLevel.SOFT -> (maxMemEntries * 0.60f).toInt().coerceAtLeast(1)
+            MemoryPressureLevel.AGGRESSIVE -> (maxMemEntries * 0.25f).toInt().coerceAtLeast(1)
+            MemoryPressureLevel.EMERGENCY -> 0
+        }
+        trimMemory(targetEntries)
     }
 
     /**
@@ -2777,7 +2796,39 @@ class ThumbnailService(
         const val DEFAULT_MAX_DISK_BYTES = ThumbnailProfile.TARGET_DISK_CACHE_BYTES_MID
 
         @Volatile
-        var activeProfile: ThumbnailProfile = ThumbnailProfile.DEFAULT_MID
+        private var cachedActiveProfile: ThumbnailProfile = ThumbnailProfile.DEFAULT_MID
+
+        @Volatile
+        private var cachedMatrixVersion: Long = -1L
+
+        @Deprecated(
+            message = "Resolve from DeviceCapabilityStore.currentMatrix() via ThumbnailCapabilityPolicy.resolve()",
+            replaceWith = ReplaceWith(
+                "ThumbnailCapabilityPolicy.resolve(com.flowcut.app.engine.perf.DeviceCapabilityStore.currentMatrix())"
+            )
+        )
+        var activeProfile: ThumbnailProfile
+            get() {
+                val storeVersion = com.flowcut.app.engine.perf.DeviceCapabilityStore.version
+                if (cachedMatrixVersion == storeVersion) {
+                    return cachedActiveProfile
+                }
+                val resolved = if (com.flowcut.app.engine.perf.DeviceCapabilityStore.isInitialized) {
+                    ThumbnailCapabilityPolicy.resolve(
+                        matrix = com.flowcut.app.engine.perf.DeviceCapabilityStore.currentMatrix(),
+                        governorLevel = com.flowcut.app.engine.perf.DeviceCapabilityStore.currentGovernorLevel()
+                    )
+                } else {
+                    cachedActiveProfile
+                }
+                cachedActiveProfile = resolved
+                cachedMatrixVersion = storeVersion
+                return resolved
+            }
+            set(value) {
+                cachedActiveProfile = value
+                cachedMatrixVersion = com.flowcut.app.engine.perf.DeviceCapabilityStore.version
+            }
 
         @Volatile
         var defaultMaxMemEntries: Int = ThumbnailProfile.DEFAULT_MID.maxMemEntries
@@ -2807,7 +2858,8 @@ class ThumbnailService(
         }
 
         fun applyGlobalProfile(newProfile: ThumbnailProfile) {
-            activeProfile = newProfile
+            cachedActiveProfile = newProfile
+            cachedMatrixVersion = com.flowcut.app.engine.perf.DeviceCapabilityStore.version
             defaultMaxMemEntries = newProfile.maxMemEntries
             defaultMaxMemBytes = minOf(newProfile.maxMemBytes, newProfile.maxGpuTextureBytes)
             defaultMaxDecodeWorkers = newProfile.maxDecodeWorkers

@@ -10,7 +10,8 @@ import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.OverlayTextureCache
 import com.flowcut.app.engine.PreviewRenderer
-import com.flowcut.app.engine.perf.DeviceProfileProbe
+import com.flowcut.app.engine.perf.CodecStallException
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.shared.ExportState
 import kotlinx.coroutines.CoroutineScope
@@ -105,8 +106,10 @@ object ExportCoordinator {
     fun takePendingRequest(): ExportRequest? = pendingRequest.getAndSet(null)
 
     fun start(context: Context, rawRequest: ExportRequest) {
-        val safeSpec = if (rawRequest.spec.shortSide > ExportCapabilityResolver.MAX_EXPORT_RESOLUTION) {
-            rawRequest.spec.copy(shortSide = ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
+        val matrix = DeviceCapabilityStore.getOrInitialize(context)
+        val clampedShortSide = ExportCapabilityResolver.clampExportResolution(rawRequest.spec.shortSide, matrix)
+        val safeSpec = if (rawRequest.spec.shortSide != clampedShortSide) {
+            rawRequest.spec.copy(shortSide = clampedShortSide)
         } else {
             rawRequest.spec
         }
@@ -284,6 +287,34 @@ object ExportCoordinator {
         return plan
     }
 
+    /** True when [attempt] targets a hardware-only encoder pass (subject to [SessionGuard] exclusion). */
+    fun isHardwareAttempt(attempt: ExportAttempt): Boolean =
+        !attempt.softwareOnly && !attempt.allowSoftware
+
+    /**
+     * Filters out hardware attempts whose spec key is excluded by [SessionGuard] (`>= 2` prior
+     * crashes or stalls), while always retaining software fallback passes so export remains safe.
+     */
+    fun filterExcludedAttempts(
+        attempts: List<ExportAttempt>,
+        isSpecExcluded: (String) -> Boolean
+    ): List<ExportAttempt> = attempts.filterNot { attempt ->
+        isHardwareAttempt(attempt) && isSpecExcluded(attempt.spec.key())
+    }
+
+    /**
+     * Convenience helper building the attempt plan with excluded hardware specs skipped immediately.
+     */
+    fun buildEffectiveAttemptPlan(
+        requestedSpec: OutputSpec,
+        isSpecExcluded: (String) -> Boolean
+    ): List<ExportAttempt> = filterExcludedAttempts(buildAttemptPlan(requestedSpec), isSpecExcluded)
+
+    /** Explicit user/diagnostic reset for all persisted [SessionGuard] exclusions. */
+    fun resetSessionGuard(context: Context) {
+        SessionGuard(context).clearAllExclusions()
+    }
+
     /**
      * Converts internal export exceptions into short, clear, user-friendly messages
      * with zero technical codec, encoder, EGL, or system jargon.
@@ -311,7 +342,8 @@ object ExportCoordinator {
                 raw.contains("output stream", ignoreCase = true) ||
                 raw.contains("permission", ignoreCase = true) ->
                 "Couldn't save the video to your gallery. Please check storage permissions and try again."
-            e is ExportFrameTimeoutException ||
+            e is CodecStallException ||
+                e is ExportFrameTimeoutException ||
                 raw.contains("timeout", ignoreCase = true) ->
                 "Export took too long. Close other apps and try again."
             else ->
@@ -329,12 +361,8 @@ object ExportCoordinator {
         val requestedSpec = request.spec
         val settingShortLabel = "${Resolutions.label(requestedSpec.shortSide)} ${requestedSpec.fps} FPS"
 
-        for (spec in ExportLadder.candidates(requestedSpec)) {
-            guard.resetFailures(spec.key())
-        }
-
         val deviceProfile = try {
-            DeviceProfileProbe(context).probe()
+            DeviceCapabilityStore.getOrInitialize(context).profile
         } catch (_: Throwable) {
             null
         }
@@ -364,9 +392,19 @@ object ExportCoordinator {
                 }
 
                 val candidateSpec = attempt.spec
+                val hwAttempt = isHardwareAttempt(attempt)
+                if (hwAttempt && guard.isExcluded(candidateSpec.key())) {
+                    Log.w(
+                        "EXPORT",
+                        "Skipping excluded HW attempt $attemptIndex (${candidateSpec.key()}, failures=${guard.failureCount(candidateSpec.key())}); advancing to next safe candidate"
+                    )
+                    continue
+                }
                 fallbackNotice = null
 
-                guard.markExportStart(candidateSpec.key())
+                if (hwAttempt) {
+                    guard.markExportStart(candidateSpec.key())
+                }
                 var lastNotifiedPct = -1
                 var selectedCodecName: String? = null
                 try {
@@ -410,6 +448,10 @@ object ExportCoordinator {
                         }
                     }
                     guard.markExportEnd()
+                    // Only clear SessionGuard failure counts after a verified hardware export succeeds.
+                    if (hwAttempt && verifiedResult?.passed == true) {
+                        guard.resetFailures(candidateSpec.key())
+                    }
                     lastCompletedSpec = candidateSpec
                     lastVerification = verifiedResult
                     exportedUri = uri
@@ -426,6 +468,13 @@ object ExportCoordinator {
                         e.message?.contains("cancelled", ignoreCase = true) == true
                     if (isCancelled) {
                         throw e
+                    }
+                    if (hwAttempt && (e is CodecStallException || e is ExportFrameTimeoutException)) {
+                        val failCount = guard.recordStall(candidateSpec.key())
+                        Log.w(
+                            "EXPORT",
+                            "Recorded HW stall for ${candidateSpec.key()} (failures=$failCount, excluded=${guard.isExcluded(candidateSpec.key())}): ${e.message}"
+                        )
                     }
                     when (ExportDevicePolicy.classifyFailureAction(e)) {
                         FailureRecoveryAction.ABORT_IMMEDIATELY -> {

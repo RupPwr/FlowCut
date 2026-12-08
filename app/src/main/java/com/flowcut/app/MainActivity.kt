@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
 import com.flowcut.app.engine.perf.UiPerfMonitor
 import com.flowcut.app.editor.AppScreen
 import com.flowcut.app.editor.EditorViewModel
@@ -65,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DeviceCapabilityStore.initialize(applicationContext)
         SessionGuard(this).recordCrashIfAny()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -394,6 +397,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        MemoryPressureCoordinator.dispatchTrimMemory(level)
         viewModel.onTrimMemory(level)
     }
 

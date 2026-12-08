@@ -1,10 +1,10 @@
 package com.flowcut.app.engine
 
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Level
 import com.flowcut.app.engine.perf.PreviewAdaptivePolicy
 import com.flowcut.app.engine.perf.Tier
-import com.flowcut.app.engine.perf.TierPolicy
 import kotlin.math.abs
 
 /**
@@ -112,14 +112,22 @@ object PipDecodePolicy {
      */
     fun resolvePlaybackProfile(
         device: DeviceProfile,
-        tier: Tier = TierPolicy.tier(device)
+        tier: Tier = DeviceCapabilityMatrix.resolve(device).tier
+    ): PipPlaybackProfile = resolvePlaybackProfile(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        tierOverride = tier
+    )
+
+    fun resolvePlaybackProfile(
+        matrix: DeviceCapabilityMatrix,
+        tierOverride: Tier = matrix.tier
     ): PipPlaybackProfile {
         val maxHwDecoders = PreviewAdaptivePolicy.computeEffectiveMaxHwPipDecoders(
-            device = device,
-            tier = tier,
+            matrix = matrix,
+            tierOverride = tierOverride,
             reservedMainInstances = RESERVED_MAIN_HW_DECODERS
         )
-        return when (tier) {
+        return when (tierOverride) {
             Tier.LOW -> PipPlaybackProfile(
                 maxConcurrentStreamDecoders = 2,
                 maxHardwareStreamDecoders = maxHwDecoders,
@@ -151,12 +159,12 @@ object PipDecodePolicy {
      */
     fun resolveActiveMultiLayerBudget(
         device: DeviceProfile,
-        tier: Tier = TierPolicy.tier(device),
+        tier: Tier = DeviceCapabilityMatrix.resolve(device).tier,
         governorLevel: Level = Level.FULL,
         activePipCount: Int = 1,
         liveHwBudgetCap: Int = Int.MAX_VALUE
     ): PipMultiLayerBudget {
-        val base = resolvePlaybackProfile(device, tier)
+        val base = resolvePlaybackProfile(DeviceCapabilityMatrix.resolve(device), tier)
         val safeActive = activePipCount.coerceIn(1, MAX_CONCURRENT_PIP_LAYERS)
 
         // Never allow maxActiveStreamDecoders to drop below the active visible PIP count (up to 4).

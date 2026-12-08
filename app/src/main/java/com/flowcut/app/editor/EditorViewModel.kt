@@ -12,14 +12,14 @@ import android.os.SystemClock
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.DeviceProfile
-import com.flowcut.app.engine.perf.DeviceProfileProbe
 import com.flowcut.app.engine.perf.Level
 import com.flowcut.app.engine.perf.QualityBudget
 import com.flowcut.app.engine.perf.QualityGovernor
 import com.flowcut.app.engine.perf.ThermalMonitor
 import com.flowcut.app.engine.perf.UiPerfMonitor
-import com.flowcut.app.engine.perf.TierPolicy
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -224,8 +224,9 @@ data class ReorderResult(
 
 class EditorViewModel(application: Application) : AndroidViewModel(application) {
 
-    val deviceProfile: DeviceProfile = DeviceProfileProbe(application).probe()
-    val qualityBudget: QualityBudget = TierPolicy.budget(deviceProfile)
+    val capabilityMatrix: DeviceCapabilityMatrix = DeviceCapabilityStore.getOrInitialize(application)
+    val deviceProfile: DeviceProfile = capabilityMatrix.profile
+    val qualityBudget: QualityBudget = capabilityMatrix.qualityBudget
 
     private val perfExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "FlowCut-PerfGovernor")
@@ -5543,9 +5544,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
         OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
         OverlayTextureCache.configureAdaptivePipProfile(deviceProfile, qualityBudget)
-        com.flowcut.app.engine.FrameSource.activeDeviceProfile = deviceProfile
         ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
-        val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(deviceProfile)
+        val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(capabilityMatrix)
         ThumbnailService.applyGlobalProfile(initialThumbProfile)
         ThumbnailService.getOrCreateShared(application, viewModelScope)
 
@@ -5588,15 +5588,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 lastRenderedFrames = currentRendered
 
                 val glLatePct = if (dRendered >= 12L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
+                val budgetTracker = PreviewRenderer.activeFrameBudgetTracker()
+                val trackerLatePct = if (budgetTracker != null && budgetTracker.sampleCount >= 12) {
+                    budgetTracker.overBudgetPct
+                } else {
+                    0f
+                }
+                val budgetPressure = budgetTracker?.pressureState
+                    ?: com.flowcut.app.engine.perf.FrameBudgetPressure.CALM
                 val uiJankPct = UiPerfMonitor.sampleWindowJankPct()
-                val latePct = maxOf(glLatePct, uiJankPct)
+                val latePct = maxOf(glLatePct, trackerLatePct, uiJankPct)
                 val level = qualityGovernor.update(
                     nowMs = nowMs,
                     moderate = thermalMonitor.isModerate,
                     severe = thermalMonitor.isSevere,
                     headroom = thermalMonitor.headroom,
                     lateFramePct = latePct,
-                    memLow = isMemoryPressureActive.get()
+                    memLow = isMemoryPressureActive.get(),
+                    budgetPressure = budgetPressure
                 )
 
                 val targetFps = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolveGovernorPipUpdateFps(
@@ -5608,7 +5617,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 OverlayTextureCache.updateGovernorLevel(level)
 
                 val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
-                    device = deviceProfile,
+                    matrix = capabilityMatrix,
                     governorLevel = level,
                     isThermalThrottling = thermalMonitor.isModerate || thermalMonitor.isSevere,
                     isMemoryLow = isMemoryPressureActive.get()
@@ -7854,7 +7863,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pause()
         _uiState.update {
             it.copy(
-                exportResolution = it.exportResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION),
+                exportResolution = ExportCapabilityResolver.clampExportResolution(it.exportResolution, capabilityMatrix),
                 exportSheetVisible = true,
                 exportState = ExportState.Ready
             )
@@ -7884,7 +7893,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportResolution(resolution: Int) {
-        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution, capabilityMatrix)
         _uiState.update { it.copy(exportResolution = safeResolution) }
     }
 
@@ -7901,7 +7910,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportConfig(resolution: Int, fps: Int, bitratePreset: Int) {
-        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution, capabilityMatrix)
         val calculatedBps = calculateTargetBitrateBps(safeResolution, fps, bitratePreset)
         _uiState.update {
             it.copy(
@@ -7914,7 +7923,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setExportConfigWithBitrate(resolution: Int, fps: Int, bitrateBps: Int) {
-        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution, capabilityMatrix)
         _uiState.update {
             it.copy(
                 exportResolution = safeResolution,
@@ -7938,7 +7947,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         fps: Int = _uiState.value.exportFps,
         bitrateBps: Int = _uiState.value.exportBitrateBps
     ) {
-        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution)
+        val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution, capabilityMatrix)
         pause()
         // Reclaim UI thumbnail & overlay cache memory before export so low-RAM devices have maximum headroom
         try { ThumbnailService.trimActiveMemory(0) } catch (_: Throwable) {}
@@ -8149,6 +8158,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val isUiHiddenOrBg = level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
                 level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
 
+        // OverlayTextureCache, ThumbnailService, and GlFrameBufferPool cache trimming are
+        // coordinated centrally via MemoryPressureCoordinator from MainActivity.onTrimMemory.
         if (isSeverePressure) {
             isMemoryPressureActive.set(true)
             val updatedLevel = qualityGovernor.update(
@@ -8160,7 +8171,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 memLow = true
             )
             OverlayTextureCache.updateGovernorLevel(updatedLevel)
-            OverlayTextureCache.pruneDefaultCache()
             val emergencyProfile = ThumbnailCapabilityPolicy.resolve(
                 device = deviceProfile,
                 governorLevel = Level.MINIMAL,
@@ -8168,12 +8178,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 isMemoryLow = true
             )
             ThumbnailService.applyGlobalProfile(emergencyProfile)
-            ThumbnailService.trimActiveMemory(emergencyProfile.maxMemEntries)
             PipThumbLoader.trimActiveMemory(24)
             GalleryThumbnailCache.trimMemory()
         } else if (isUiHiddenOrBg) {
-            // Normal backgrounding: gently trim caches while keeping visible window light.
-            ThumbnailService.trimActiveMemory(minOf(ThumbnailService.activeProfile.maxMemEntries, 16))
             PipThumbLoader.trimActiveMemory(48)
             GalleryThumbnailCache.trimMemory()
         }

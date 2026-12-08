@@ -45,6 +45,10 @@ class ClipAudioDecoder(
 
     constructor(clip: Clip, initialTargetFrame: Long = 0L) : this(clip.path, initialTargetFrame)
 
+    /** Primitive block sequence stamp updated lock-free on the real-time audio thread (zero boxing). */
+    @Volatile
+    var lastUsedBlockSeq: Long = 0L
+
     companion object {
         const val TARGET_SAMPLE_RATE = 48000
         const val TARGET_CHANNELS = 2

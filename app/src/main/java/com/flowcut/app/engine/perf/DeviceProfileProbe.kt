@@ -23,7 +23,7 @@ class DeviceProfileProbe(private val context: Context) {
 
     companion object {
         private const val PREFS_NAME = "flowcut_device_profile"
-        private const val PROBE_SCHEMA_VERSION = 5
+        private const val PROBE_SCHEMA_VERSION = 6
         private const val KEY_PROBE_VERSION = "probe_version"
         private const val KEY_FINGERPRINT = "fingerprint"
         private const val KEY_SDK = "sdk"
@@ -35,6 +35,7 @@ class DeviceProfileProbe(private val context: Context) {
         private const val KEY_CPU_CORES = "cpu_cores"
         private const val KEY_IS_64_BIT = "is_64_bit"
         private const val KEY_HW_HEVC_ENC_1080P = "hw_hevc_enc_1080p"
+        private const val KEY_HW_1440P_ENC = "hw_1440p_enc"
         private const val KEY_HW_4K_ENC = "hw_4k_enc"
         private const val KEY_GPU_TIER = "gpu_tier"
         private const val KEY_HAS_VULKAN_11 = "has_vulkan_11"
@@ -46,7 +47,21 @@ class DeviceProfileProbe(private val context: Context) {
         private const val KEY_HW_HEVC_DEC_SUPPORTED = "hw_hevc_dec_supported"
         private const val KEY_HW_HEVC_DEC_INSTANCES = "hw_hevc_dec_instances"
         private const val KEY_DISPLAY_REFRESH_HZ = "display_refresh_hz"
+        private const val KEY_GL_RENDERER = "gl_renderer"
         private const val VULKAN_VERSION_1_1 = 0x401000
+
+        /** Persists a GL_RENDERER string discovered on the GL thread for future cold starts. */
+        fun saveGlRenderer(context: Context, glRenderer: String) {
+            val trimmed = glRenderer.trim()
+            if (trimmed.isEmpty() || trimmed.equals("unknown", ignoreCase = true)) return
+            try {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_GL_RENDERER, trimmed)
+                    .apply()
+            } catch (_: Throwable) {}
+        }
     }
 
     private data class HwDecoderMetrics(
@@ -70,6 +85,9 @@ class DeviceProfileProbe(private val context: Context) {
         val currentFingerprint = Build.FINGERPRINT
         val liveRefreshHz = queryDisplayRefreshHz()
 
+        val cachedGlRenderer = prefs.getString(KEY_GL_RENDERER, null).orEmpty()
+        val identity = DeviceQuirkRegistry.readBuildIdentity(cachedGlRenderer)
+
         if (cachedVersion == PROBE_SCHEMA_VERSION &&
             cachedFingerprint == currentFingerprint &&
             prefs.contains(KEY_TOTAL_RAM_MB)
@@ -80,6 +98,7 @@ class DeviceProfileProbe(private val context: Context) {
                 GpuTier.MID
             }
             val avcInstances = prefs.getInt(KEY_HW_AVC_DEC_INSTANCES, 1)
+            val cached4kEnc = prefs.getBoolean(KEY_HW_4K_ENC, false)
             return DeviceProfile(
                 sdk = prefs.getInt(KEY_SDK, Build.VERSION.SDK_INT),
                 totalRamMb = prefs.getLong(KEY_TOTAL_RAM_MB, 0L),
@@ -90,7 +109,8 @@ class DeviceProfileProbe(private val context: Context) {
                 cpuCores = prefs.getInt(KEY_CPU_CORES, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
                 is64Bit = prefs.getBoolean(KEY_IS_64_BIT, Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()),
                 hwHevcEnc1080p = prefs.getBoolean(KEY_HW_HEVC_ENC_1080P, false),
-                hw4kEnc = prefs.getBoolean(KEY_HW_4K_ENC, false),
+                hw1440pEnc = prefs.getBoolean(KEY_HW_1440P_ENC, cached4kEnc),
+                hw4kEnc = cached4kEnc,
                 gpuTier = cachedGpuTier,
                 hasVulkan11 = prefs.getBoolean(KEY_HAS_VULKAN_11, false),
                 glEsVersionMajor = prefs.getInt(KEY_GLES_MAJOR, 3),
@@ -100,11 +120,17 @@ class DeviceProfileProbe(private val context: Context) {
                 hwAvcDec4k = prefs.getBoolean(KEY_HW_AVC_DEC_4K, false),
                 hwHevcDecSupported = prefs.getBoolean(KEY_HW_HEVC_DEC_SUPPORTED, true),
                 hwHevcDecInstances = prefs.getInt(KEY_HW_HEVC_DEC_INSTANCES, avcInstances),
-                displayRefreshHz = liveRefreshHz
+                displayRefreshHz = liveRefreshHz,
+                manufacturer = identity.manufacturer,
+                brand = identity.brand,
+                hardware = identity.hardware,
+                board = identity.board,
+                socModel = identity.socModel,
+                glRenderer = identity.glRenderer
             )
         }
 
-        val probed = runProbe(liveRefreshHz)
+        val probed = runProbe(liveRefreshHz, identity)
 
         prefs.edit()
             .putInt(KEY_PROBE_VERSION, PROBE_SCHEMA_VERSION)
@@ -118,6 +144,7 @@ class DeviceProfileProbe(private val context: Context) {
             .putInt(KEY_CPU_CORES, probed.cpuCores)
             .putBoolean(KEY_IS_64_BIT, probed.is64Bit)
             .putBoolean(KEY_HW_HEVC_ENC_1080P, probed.hwHevcEnc1080p)
+            .putBoolean(KEY_HW_1440P_ENC, probed.hw1440pEnc)
             .putBoolean(KEY_HW_4K_ENC, probed.hw4kEnc)
             .putString(KEY_GPU_TIER, probed.gpuTier.name)
             .putBoolean(KEY_HAS_VULKAN_11, probed.hasVulkan11)
@@ -134,7 +161,7 @@ class DeviceProfileProbe(private val context: Context) {
         return probed
     }
 
-    private fun runProbe(displayRefreshHz: Float): DeviceProfile {
+    private fun runProbe(displayRefreshHz: Float, identity: DeviceHardwareIdentity): DeviceProfile {
         val sdk = Build.VERSION.SDK_INT
 
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -202,10 +229,18 @@ class DeviceProfileProbe(private val context: Context) {
             false
         }
 
+        val hw1440pEnc = try {
+            capabilities.hasHardwareEncoder(
+                OutputSpec(Aspect.R16_9, shortSide = 1440, fps = 30, quality = Quality.HIGH, codec = OutCodec.AVC)
+            ) && hasVerifiedHwEncoderPoint(2560, 1440, 30)
+        } catch (_: Throwable) {
+            false
+        }
+
         val hw4kEnc = try {
             capabilities.hasHardwareEncoder(
                 OutputSpec(Aspect.R16_9, shortSide = 2160, fps = 30, quality = Quality.HIGH, codec = OutCodec.AVC)
-            )
+            ) && hasVerifiedHwEncoderPoint(3840, 2160, 30)
         } catch (_: Throwable) {
             false
         }
@@ -243,6 +278,7 @@ class DeviceProfileProbe(private val context: Context) {
             cpuCores = cpuCores,
             is64Bit = is64Bit,
             hwHevcEnc1080p = hwHevcEnc1080p,
+            hw1440pEnc = hw1440pEnc || hw4kEnc,
             hw4kEnc = hw4kEnc,
             gpuTier = gpuTier,
             hasVulkan11 = hasVulkan11,
@@ -253,8 +289,70 @@ class DeviceProfileProbe(private val context: Context) {
             hwAvcDec4k = hwDecMetrics.avc4k,
             hwHevcDecSupported = hwDecMetrics.hevcSupported,
             hwHevcDecInstances = hwDecMetrics.hevcInstances,
-            displayRefreshHz = displayRefreshHz
+            displayRefreshHz = displayRefreshHz,
+            manufacturer = identity.manufacturer,
+            brand = identity.brand,
+            hardware = identity.hardware,
+            board = identity.board,
+            socModel = identity.socModel,
+            glRenderer = identity.glRenderer
         )
+    }
+
+    /**
+     * Verifies hardware encoder capability using Android [MediaCodecInfo.VideoCapabilities] and
+     * [MediaCodecInfo.VideoCapabilities.PerformancePoint] (when advertised by the vendor HAL)
+     * across hardware AVC/HEVC encoders.
+     */
+    private fun hasVerifiedHwEncoderPoint(width: Int, height: Int, fps: Int): Boolean {
+        return try {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val targetPoint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaCodecInfo.VideoCapabilities.PerformancePoint(width, height, fps)
+            } else {
+                null
+            }
+            val rotatedPoint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaCodecInfo.VideoCapabilities.PerformancePoint(height, width, fps)
+            } else {
+                null
+            }
+            for (info in codecs) {
+                if (!info.isEncoder) continue
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    !info.name.startsWith("omx.google.", ignoreCase = true) &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true)
+                }
+                if (!isHw) continue
+                for (mime in arrayOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+                    if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+                    val vCaps = try {
+                        info.getCapabilitiesForType(mime).videoCapabilities
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    val sizeOk = vCaps.isSizeSupported(width, height) || vCaps.isSizeSupported(height, width)
+                    if (!sizeOk) continue
+                    val points = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try { vCaps.supportedPerformancePoints } catch (_: Throwable) { null }
+                    } else {
+                        null
+                    }
+                    if (!points.isNullOrEmpty() && targetPoint != null && rotatedPoint != null) {
+                        if (points.any { it.covers(targetPoint) || it.covers(rotatedPoint) }) return true
+                    } else if (vCaps.areSizeAndRateSupported(width, height, fps.toDouble()) ||
+                        vCaps.areSizeAndRateSupported(height, width, fps.toDouble())
+                    ) {
+                        return true
+                    }
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun queryDisplayRefreshHz(): Float {

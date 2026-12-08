@@ -20,6 +20,7 @@ import com.flowcut.app.core.feature.RenderPass
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.TransitionType
 import com.flowcut.app.core.model.map
+import com.flowcut.app.core.model.resolveSourceUs
 import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.core.playback.PlayheadReader
 import com.flowcut.app.core.time.msToUs
@@ -27,10 +28,12 @@ import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.core.timeline.ActiveSet
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.core.timeline.TimelineSnapshot
+import com.flowcut.app.engine.gl.RenderScratchBuffers
 import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
 import com.flowcut.app.engine.perf.PreviewWatchdog
 import com.flowcut.app.engine.perf.PreviewWatchdogStateProvider
+import com.flowcut.app.engine.perf.RenderFrameBudgetTracker
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.model.ProgramTimeline
 import kotlinx.coroutines.CoroutineDispatcher
@@ -432,6 +435,7 @@ class PreviewRenderer(
     var lateFrames: Long = 0L
     @Volatile
     var renderedFrames: Long = 0L
+    val frameBudgetTracker = RenderFrameBudgetTracker()
     private val animEvaluator = AnimatedTransformEvaluator()
     private val animatedClipTransformA = ClipTransform()
     private val animatedClipTransformB = ClipTransform()
@@ -972,25 +976,25 @@ class PreviewRenderer(
     private val resolvedFrame = ResolvedFrame()
     private val frameCtx = MutableFrameCtx()
 
-    private val matA = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
-    private val matB = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
-    private val rawMatA = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
-    private val rawMatB = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
-    private val cropA = FloatArray(2) { 1f }
-    private val cropB = FloatArray(2) { 1f }
-    private val scissorRect = IntArray(4)
-
-    // Pre-allocated per-slot color adjustment uniforms (Rule R10: Zero heap allocations on GL render path)
-    private val adjA0 = FloatArray(4)
-    private val adjA1 = FloatArray(4)
-    private val adjA2 = FloatArray(4)
-    private val adjB0 = FloatArray(4)
-    private val adjB1 = FloatArray(4)
-    private val adjB2 = FloatArray(4)
-    private val texelSize = FloatArray(2).apply {
-        this[0] = 1.0f / PREVIEW_W.toFloat()
-        this[1] = 1.0f / PREVIEW_H.toFloat()
+    // Centralized zero-GC GL-thread scratch workspace (Rule R10)
+    private val scratch = RenderScratchBuffers().apply {
+        texelSize[0] = 1.0f / PREVIEW_W.toFloat()
+        texelSize[1] = 1.0f / PREVIEW_H.toFloat()
     }
+    private val matA: FloatArray get() = scratch.matA
+    private val matB: FloatArray get() = scratch.matB
+    private val rawMatA: FloatArray get() = scratch.rawMatA
+    private val rawMatB: FloatArray get() = scratch.rawMatB
+    private val cropA: FloatArray get() = scratch.cropA
+    private val cropB: FloatArray get() = scratch.cropB
+    private val scissorRect: IntArray get() = scratch.scissorRect
+    private val adjA0: FloatArray get() = scratch.adjA0
+    private val adjA1: FloatArray get() = scratch.adjA1
+    private val adjA2: FloatArray get() = scratch.adjA2
+    private val adjB0: FloatArray get() = scratch.adjB0
+    private val adjB1: FloatArray get() = scratch.adjB1
+    private val adjB2: FloatArray get() = scratch.adjB2
+    private val texelSize: FloatArray get() = scratch.texelSize
 
     private var viewportWidth: Int = PREVIEW_W
     private var viewportHeight: Int = PREVIEW_H
@@ -1108,18 +1112,18 @@ class PreviewRenderer(
         }
     }
 
-    // Pre-allocated per-slot background and foreground matrices & parameters (Rule R10)
-    private val fgNormMatA = FloatArray(16)
-    private val fgNormMatB = FloatArray(16)
-    private val bgNormMat = FloatArray(16)
-    private val cropUvMat = FloatArray(16)
-    private val bgMatA = FloatArray(16)
-    private val bgMatB = FloatArray(16)
-    private val bgParamsA = FloatArray(4)
-    private val bgParamsB = FloatArray(4)
+    // Foreground/background matrices & parameters delegated to RenderScratchBuffers (Rule R10)
+    private val fgNormMatA: FloatArray get() = scratch.fgNormMatA
+    private val fgNormMatB: FloatArray get() = scratch.fgNormMatB
+    private val bgNormMat: FloatArray get() = scratch.bgNormMat
+    private val cropUvMat: FloatArray get() = scratch.cropUvMat
+    private val bgMatA: FloatArray get() = scratch.bgMatA
+    private val bgMatB: FloatArray get() = scratch.bgMatB
+    private val bgParamsA: FloatArray get() = scratch.bgParamsA
+    private val bgParamsB: FloatArray get() = scratch.bgParamsB
     private var lastActiveVideoTexId: Int = 0
-    private val lastActiveVideoMat = FloatArray(16)
-    private val lastActiveCrop = floatArrayOf(1f, 1f)
+    private val lastActiveVideoMat: FloatArray get() = scratch.lastActiveVideoMat
+    private val lastActiveCrop: FloatArray get() = scratch.lastActiveCrop
 
     internal val drawSpec = DrawSpec()
 
@@ -1228,15 +1232,15 @@ class PreviewRenderer(
         }
         s.resolve(tUs, activeSet)
 
-        // Step 3: Enforce Rule R11 (TimeMap) for clip source timestamps
+        // Step 3: Enforce Rule R11 (TimeMap) for clip source timestamps (zero-allocation)
         val clipA = if (activeSet.aIndex in s.project.clips.indices) {
             s.project.clips[activeSet.aIndex]
         } else null
-        val sourceUsA = clipA?.map()?.sourceUs(activeSet.aLocalUs) ?: 0L
+        val sourceUsA = clipA?.resolveSourceUs(activeSet.aLocalUs) ?: 0L
 
         val isTransition = activeSet.bIndex >= 0 && activeSet.bIndex in s.project.clips.indices
         val clipB = if (isTransition) s.project.clips[activeSet.bIndex] else null
-        val sourceUsB = clipB?.map()?.sourceUs(activeSet.bLocalUs) ?: 0L
+        val sourceUsB = clipB?.resolveSourceUs(activeSet.bLocalUs) ?: 0L
 
         // Step 4: Write resolved state into pre-allocated container
         resolvedFrame.clipAIndex = activeSet.aIndex
@@ -1342,7 +1346,7 @@ class PreviewRenderer(
             try { overlayTextureCache.clear() } catch (_: Throwable) {}
         }
         renderer.init()
-        GlPassScope.restoreBaseline(PREVIEW_W, PREVIEW_H)
+        GlPassScope.restoreBaseline(PREVIEW_W, PREVIEW_H, renderer.glStateCache)
         recreateSurfaceTextures(regenerateGlTextures = false)
         releaseDecoders(synchronous = true)
         passRegistry.onGlCreated()
@@ -1442,7 +1446,7 @@ class PreviewRenderer(
             Companion.setCanvasAspectRatio(targetAspect)
             TransitionRenderer.canvasAspect = targetAspect
         }
-        GlPassScope.restoreBaseline(width, height)
+        GlPassScope.restoreBaseline(width, height, renderer.glStateCache)
         requestRender()
         onRenderRequested?.invoke()
     }
@@ -1587,11 +1591,13 @@ class PreviewRenderer(
         if (isReleased) return
         glDrawInFlight.set(true)
         PreviewWatchdog.onDrawFrameStart()
-        val startNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
+        val startNs = System.nanoTime()
         val wasWaitingInitial = isWaitingForFrame
         var showedNewFrame = false
+        var didDrawFrame = false
         try {
             if (isReleased) return
+            scratch.resetFrameLists()
             lastResolvedLayerPlan = null
             lastResolvedLayerPlanTimeUs = Long.MIN_VALUE
             if (isSuspendedForLifecycle) {
@@ -1600,7 +1606,7 @@ class PreviewRenderer(
             }
             if (isSuspendedForExport) {
                 PreviewEventLog.onBlackoutClearBranch("isSuspendedForExport", "isSuspended=true")
-                GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+                renderer.glStateCache.viewport(0, 0, viewportWidth, viewportHeight)
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                 return
@@ -1630,13 +1636,13 @@ class PreviewRenderer(
                 isFirstFrameLatched = false
                 hasEverLatchedPreviewFrame = false
                 isWaitingForFrame = false
-                GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+                renderer.glStateCache.viewport(0, 0, viewportWidth, viewportHeight)
                 GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                 return
             }
 
-            GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+            renderer.glStateCache.viewport(0, 0, viewportWidth, viewportHeight)
 
             val frame = renderFrame(viewportWidth, viewportHeight)
             if (frame.clipAIndex < 0) {
@@ -1697,6 +1703,9 @@ class PreviewRenderer(
             // eliminates mid-frame mobile TBDR tile-buffer flushes/reloads, removes glGetIntegerv stalls,
             // and dispatches PIP target timestamps at the exact start of the frame.
             preparePipsBeforeBasePass(frame.tUs)
+            // PipOesBlitter issues direct GL calls on offscreen FBOs; resync state cache cheaply.
+            renderer.glStateCache.reset()
+            didDrawFrame = true
 
             // Case 1: Active transition between Clip A and Clip B
             if (frame.isTransition && frame.clipBIndex >= 0) {
@@ -2168,7 +2177,8 @@ class PreviewRenderer(
                         viewportHeight = viewportHeight,
                         enableBlend = false,
                         enableScissor = false,
-                        scissorRect = null
+                        scissorRect = null,
+                        stateCache = renderer.glStateCache
                     ) {
                         val adjustA = getClipColorAdjust(clipA.id)
                         packAdjust(adjustA, adjA0, adjA1, adjA2)
@@ -2576,7 +2586,8 @@ class PreviewRenderer(
                 viewportHeight = viewportHeight,
                 enableBlend = false,
                 enableScissor = needsScissor,
-                scissorRect = if (needsScissor) scissorRect else null
+                scissorRect = if (needsScissor) scissorRect else null,
+                stateCache = renderer.glStateCache
             ) {
                 val adjustA = getClipColorAdjust(clipA.id)
                 packAdjust(adjustA, adjA0, adjA1, adjA2)
@@ -2870,7 +2881,8 @@ class PreviewRenderer(
                 viewportHeight = viewportHeight,
                 enableBlend = false,
                 enableScissor = needsScissor,
-                scissorRect = if (needsScissor) scissorRect else null
+                scissorRect = if (needsScissor) scissorRect else null,
+                stateCache = renderer.glStateCache
             ) {
                 packAdjust(ClipColorAdjust.DEFAULT, adjA0, adjA1, adjA2)
                 val adjustB = getClipColorAdjust(clipA.id)
@@ -2960,9 +2972,23 @@ class PreviewRenderer(
                 }
             }
 
+            val drawEndNs = System.nanoTime()
+            val isPlayingNow = playhead.mode == PlayMode.PLAYING
+            if (didDrawFrame) {
+                val isOverBudget = frameBudgetTracker.recordFrame(
+                    drawDurationNs = drawEndNs - startNs,
+                    frameStartNs = startNs,
+                    isPlaying = isPlayingNow
+                )
+                renderedFrames++
+                if (isOverBudget) lateFrames++
+            } else if (!isPlayingNow) {
+                frameBudgetTracker.onPlaybackPaused()
+            }
+
             if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) {
-                val nowNs = System.nanoTime()
-                val isPlaying = playhead.mode == PlayMode.PLAYING
+                val nowNs = drawEndNs
+                val isPlaying = isPlayingNow
                 if (isPlaying) {
                     val wholeDurNs = nowNs - startNs
                     framePerfWholeDrawTotalNs += wholeDurNs
@@ -3357,6 +3383,7 @@ class PreviewRenderer(
 
         fun activeLateFrames(): Long = activeInstance?.lateFrames ?: 0L
         fun activeRenderedFrames(): Long = activeInstance?.renderedFrames ?: 0L
+        fun activeFrameBudgetTracker(): RenderFrameBudgetTracker? = activeInstance?.frameBudgetTracker
 
         val canvasAspectRatio: Float get() = RenderStateStore.canvasAspectRatio
 

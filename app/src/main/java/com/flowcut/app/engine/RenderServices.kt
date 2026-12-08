@@ -63,6 +63,13 @@ interface QuadDrawer {
     fun beginOverlayBatch() {}
     fun endOverlayBatch() {}
 
+    /**
+     * Invalidates cached program/texture/batch bindings after an external direct GL pass
+     * (e.g., `PipOesBlitter.blit` mid-batch fallback or `OverlayTextureCache.beginFrame`)
+     * mutates GL state directly outside the quad drawer's state cache.
+     */
+    fun invalidateGlStateCache() {}
+
     fun drawOverlayQuad(
         texId: Int,
         texWidth: Int,

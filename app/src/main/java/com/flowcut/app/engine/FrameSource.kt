@@ -13,6 +13,8 @@ import com.flowcut.app.BuildConfig
 import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
+import com.flowcut.app.engine.perf.CodecStallException
+import com.flowcut.app.engine.perf.CodecWatchdog
 import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
 import com.flowcut.app.engine.perf.ResourceTracker
@@ -31,9 +33,22 @@ class FrameSource(
     private val surfaceTexture: SurfaceTexture
 ) {
     companion object {
-        /** Active device profile configured at Editor startup for Android 11-16 / VPU-aware codec hints. */
-        @Volatile
-        var activeDeviceProfile: com.flowcut.app.engine.perf.DeviceProfile? = null
+        /** Active device profile routed through [com.flowcut.app.engine.perf.DeviceCapabilityStore]. */
+        @Deprecated(
+            message = "Read from DeviceCapabilityStore.currentProfileOrNull() / DeviceCapabilityStore.currentMatrix()",
+            replaceWith = ReplaceWith(
+                "com.flowcut.app.engine.perf.DeviceCapabilityStore.currentProfileOrNull()"
+            )
+        )
+        var activeDeviceProfile: com.flowcut.app.engine.perf.DeviceProfile?
+            get() = com.flowcut.app.engine.perf.DeviceCapabilityStore.currentProfileOrNull()
+            set(value) {
+                if (value != null) {
+                    com.flowcut.app.engine.perf.DeviceCapabilityStore.updateProfile(value)
+                } else {
+                    com.flowcut.app.engine.perf.DeviceCapabilityStore.resetToDefault()
+                }
+            }
 
         private val releaseExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "FlowCut-CodecRelease").apply { isDaemon = true }
@@ -264,6 +279,31 @@ class FrameSource(
             }
             return false
         }
+
+        /**
+         * Classifies whether a decoder failure should immediately promote a [FrameSource] instance
+         * from its hardware decoder to the clean software decoder (`c2.android.*` / `OMX.google.*`).
+         */
+        internal fun shouldPromoteToSoftwareForException(cause: Throwable?): Boolean {
+            if (cause == null) return false
+            if (cause is CodecStallException) return true
+            if (cause is MediaCodec.CodecException) {
+                val code = cause.errorCode
+                if (code == MediaCodec.CodecException.ERROR_RECLAIMED ||
+                    code == MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE
+                ) {
+                    return true
+                }
+                return cause.isRecoverable || cause.isTransient || !cause.isRecoverable
+            }
+            return false
+        }
+
+        internal fun isSoftwareCodecName(name: String?): Boolean {
+            if (name.isNullOrBlank()) return false
+            return name.startsWith("c2.android.", ignoreCase = true) ||
+                name.startsWith("OMX.google.", ignoreCase = true)
+        }
     }
 
     var slot: Int = -1
@@ -308,6 +348,12 @@ class FrameSource(
                 lastScrubTargetUs = -1L
                 lastScrubDirection = 0
                 didAttemptNoProgressRecovery = false
+                forceSoftwareDecoder = false
+                isSoftwareDecoderActive = false
+                pendingWatchdogSwPromotion = false
+                inActiveDecodeCall = false
+                lastActivePlayCallMs = 0L
+                previewDecodeWatchdog.reset()
             } else {
                 // Same file — duration may have changed (handle drag / trim extend)
                 if (value.durationMs != oldDurationMs) {
@@ -411,9 +457,36 @@ class FrameSource(
     private var _isCatchingUpFromSeek: Boolean = false
     private var mediaDurationUs: Long = -1L
 
+    /** True once this [FrameSource] instance has been promoted to a software decoder (`c2.android.*` / `OMX.google.*`). */
+    @Volatile var isSoftwareDecoderActive: Boolean = false
+        private set
+    @Volatile private var forceSoftwareDecoder: Boolean = false
+    @Volatile private var lastActivePlayCallMs: Long = 0L
+    @Volatile private var inActiveDecodeCall: Boolean = false
+    @Volatile private var pendingWatchdogSwPromotion: Boolean = false
+
+    private val previewDecodeWatchdog = CodecWatchdog(
+        name = "frameSource_${clip.id}",
+        initialThresholdMs = CodecWatchdog.PREVIEW_DECODE_STALL_THRESHOLD_MS,
+        clockMs = SystemClock::elapsedRealtime,
+        onStall = { stalledMs ->
+            val nowMs = SystemClock.elapsedRealtime()
+            val activelyPlaying = inActiveDecodeCall ||
+                (lastActivePlayCallMs > 0L && (nowMs - lastActivePlayCallMs) < CodecWatchdog.PREVIEW_DECODE_STALL_THRESHOLD_MS)
+            if (activelyPlaying) {
+                pendingWatchdogSwPromotion = true
+                Log.w(
+                    "CODEC",
+                    "Preview decode watchdog tripped for clip=${clip.id} (codec=$codecName, sw=$isSoftwareDecoderActive, stalledMs=${stalledMs}ms)"
+                )
+            }
+        }
+    )
+
     private fun markDecodeProgress(ptsUs: Long) {
         consecutiveZeroOutputCalls = 0
         didAttemptNoProgressRecovery = false
+        previewDecodeWatchdog.markProgress()
         if (ptsUs != lastCatchUpProgressPtsUs) {
             lastCatchUpProgressPtsUs = ptsUs
             lastCatchUpProgressMs = SystemClock.elapsedRealtime()
@@ -477,9 +550,9 @@ class FrameSource(
                 return
             }
             val stalledMs = now - (if (lastCatchUpProgressMs > 0L) lastCatchUpProgressMs else catchUpStartMs)
-            if (stalledMs > 2000L) {
-                // Genuine decoder stall: no PTS progress for > 2s.
-                // Recover the codec cleanly instead of leaving a wedged decoder.
+            if (stalledMs > CodecWatchdog.PREVIEW_DECODE_STALL_THRESHOLD_MS) {
+                // Genuine decoder stall: no PTS progress for > 2.5s.
+                // Promote wedged HW decoder to clean software decode instead of looping on broken HW.
                 isAccuratePausedFrameLatched = false
                 lastRenderedPtsUs = -1L
                 lastVideoPtsUs = -1L
@@ -490,7 +563,7 @@ class FrameSource(
                     lastRenderedLocalUs >= 0L -> lastRenderedLocalUs
                     else -> 0L
                 }
-                recoverCodec(recoveryTargetUs)
+                recoverCodec(recoveryTargetUs, promoteToSoftware = !isSoftwareDecoderActive)
             }
         }
     }
@@ -750,14 +823,21 @@ class FrameSource(
             surface = Surface(surfaceTexture)
             ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, clip.id)
             try {
-                val hints = activeDeviceProfile?.let { profile ->
+                val matrix = if (com.flowcut.app.engine.perf.DeviceCapabilityStore.isInitialized) {
+                    com.flowcut.app.engine.perf.DeviceCapabilityStore.currentMatrix()
+                } else {
+                    null
+                }
+                val hints = matrix?.let {
                     com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolveMainCodecConfigHints(
-                        device = profile,
+                        matrix = it,
                         clipFps = clip.frameRate
                     )
                 }
                 format.setInteger(MediaFormat.KEY_PRIORITY, hints?.priority ?: 0)
-                format.setInteger(MediaFormat.KEY_OPERATING_RATE, hints?.operatingRate ?: Short.MAX_VALUE.toInt())
+                if (hints?.disableOperatingRateKey != true) {
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, hints?.operatingRate ?: Short.MAX_VALUE.toInt())
+                }
                 val useLowLatency = hints?.useLowLatency ?: (android.os.Build.VERSION.SDK_INT in 30..34)
                 if (useLowLatency && android.os.Build.VERSION.SDK_INT >= 30) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -765,34 +845,43 @@ class FrameSource(
             } catch (_: Exception) {}
             var decoder: MediaCodec? = null
 
-            // Pass 1: Try Hardware Decoder
-            try {
-                val hwDec = MediaCodec.createDecoderByType(targetMime)
-                decoder = hwDec
-                ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                hwDec.configure(format, surface, null, 0)
-                hwDec.start()
-            } catch (e1: Exception) {
-                PreviewEventLog.logSwallowedException("FrameSource.startCodec_hwPass1", e1)
-                try {
-                    if (decoder != null) {
-                        decoder.release()
-                        ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                    }
-                } catch (_: Exception) {}
-                decoder = null
-
-                // Pass 2: Retry Hardware Decoder with stripped profile/level and basic dimensions
-                try {
-                    val fallbackFormat = ext.getTrackFormat(videoTrackIndex)
-                    fallbackFormat.setString(MediaFormat.KEY_MIME, targetMime)
-                    val hwRetry = MediaCodec.createDecoderByType(targetMime)
-                    decoder = hwRetry
+            fun tryStartSoftwareDecoder(): MediaCodec? {
+                val swCodecName = findSoftwareDecoderName(targetMime) ?: return null
+                var swCandidate: MediaCodec? = null
+                return try {
+                    val swFormat = ext.getTrackFormat(videoTrackIndex)
+                    swFormat.setString(MediaFormat.KEY_MIME, targetMime)
+                    val swDec = MediaCodec.createByCodecName(swCodecName)
+                    swCandidate = swDec
                     ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                    hwRetry.configure(fallbackFormat, surface, null, 0)
-                    hwRetry.start()
-                } catch (e2: Exception) {
-                    PreviewEventLog.logSwallowedException("FrameSource.startCodec_hwPass2", e2)
+                    swDec.configure(swFormat, surface, null, 0)
+                    swDec.start()
+                    swDec
+                } catch (e3: Exception) {
+                    PreviewEventLog.logSwallowedException("FrameSource.startCodec_swPass3", e3)
+                    try {
+                        if (swCandidate != null) {
+                            swCandidate.release()
+                            ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
+                        }
+                    } catch (_: Exception) {}
+                    null
+                }
+            }
+
+            if (forceSoftwareDecoder) {
+                // Promoted after persistent HW stall or MediaCodec.CodecException: skip broken HW directly.
+                decoder = tryStartSoftwareDecoder()
+            } else {
+                // Pass 1: Try Hardware Decoder
+                try {
+                    val hwDec = MediaCodec.createDecoderByType(targetMime)
+                    decoder = hwDec
+                    ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
+                    hwDec.configure(format, surface, null, 0)
+                    hwDec.start()
+                } catch (e1: Exception) {
+                    PreviewEventLog.logSwallowedException("FrameSource.startCodec_hwPass1", e1)
                     try {
                         if (decoder != null) {
                             decoder.release()
@@ -801,28 +890,28 @@ class FrameSource(
                     } catch (_: Exception) {}
                     decoder = null
 
-                    // Pass 3: Fallback to Software Codec (c2.android.* / OMX.google.*)
-                    // Use a clean track format without vendor real-time/low-latency keys that SW codecs may reject on Android 11+
-                    val swCodecName = findSoftwareDecoderName(targetMime)
-                    if (swCodecName != null) {
+                    // Pass 2: Retry Hardware Decoder with stripped profile/level and basic dimensions
+                    try {
+                        val fallbackFormat = ext.getTrackFormat(videoTrackIndex)
+                        fallbackFormat.setString(MediaFormat.KEY_MIME, targetMime)
+                        val hwRetry = MediaCodec.createDecoderByType(targetMime)
+                        decoder = hwRetry
+                        ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
+                        hwRetry.configure(fallbackFormat, surface, null, 0)
+                        hwRetry.start()
+                    } catch (e2: Exception) {
+                        PreviewEventLog.logSwallowedException("FrameSource.startCodec_hwPass2", e2)
                         try {
-                            val swFormat = ext.getTrackFormat(videoTrackIndex)
-                            swFormat.setString(MediaFormat.KEY_MIME, targetMime)
-                            val swDec = MediaCodec.createByCodecName(swCodecName)
-                            decoder = swDec
-                            ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                            swDec.configure(swFormat, surface, null, 0)
-                            swDec.start()
-                        } catch (e3: Exception) {
-                            PreviewEventLog.logSwallowedException("FrameSource.startCodec_swPass3", e3)
-                            try {
-                                if (decoder != null) {
-                                    decoder.release()
-                                    ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
-                                }
-                            } catch (_: Exception) {}
-                            decoder = null
-                        }
+                            if (decoder != null) {
+                                decoder.release()
+                                ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
+                            }
+                        } catch (_: Exception) {}
+                        decoder = null
+
+                        // Pass 3: Fallback to Software Codec (c2.android.* / OMX.google.*)
+                        // Use a clean track format without vendor real-time/low-latency keys that SW codecs may reject on Android 11+
+                        decoder = tryStartSoftwareDecoder()
                     }
                 }
             }
@@ -834,11 +923,15 @@ class FrameSource(
                 } catch (_: Exception) {}
                 surface = null
                 isPrepared = false
+                isSoftwareDecoderActive = false
                 return false
             }
 
             codec = decoder
             isPrepared = true
+            isSoftwareDecoderActive = forceSoftwareDecoder || isSoftwareCodecName(
+                try { decoder.name } catch (_: Throwable) { null }
+            )
 
             if (BuildConfig.DEBUG) {
                 try {
@@ -1077,7 +1170,7 @@ class FrameSource(
             }
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.stepPrewarmTo", e)
-            recoverCodec(targetUs)
+            recoverCodec(targetUs, cause = e)
             return false
         } finally {
             if (pendingIdx >= 0) {
@@ -1151,11 +1244,48 @@ class FrameSource(
     private var isRecoveringCodec = false
 
     /**
-     * Recreates the codec if it crashes or flushes with an unrecoverable error during rapid seeks.
+     * Tears down the current hardware decoder and permanently promotes this [FrameSource]
+     * instance to the clean software decoder (`c2.android.*` / `OMX.google.*`).
      */
-    fun recoverCodec(targetUs: Long): Boolean {
+    fun promoteToSoftwareDecoder(targetUs: Long, reason: String): Boolean {
+        val prevCodec = codecName
+        if (!forceSoftwareDecoder) {
+            forceSoftwareDecoder = true
+            Log.w(
+                "CODEC",
+                "Promoting FrameSource (clip=${clip.id}, prevCodec=$prevCodec) to software decoder: reason=$reason"
+            )
+            PreviewEventLog.log(
+                PreviewEventType.FRAMESOURCE_RELEASE,
+                slot = slot,
+                clipId = clip.id,
+                reason = "promote_sw_$reason"
+            )
+        }
+        return recoverCodec(targetUs, promoteToSoftware = true)
+    }
+
+    /**
+     * Recreates the codec if it crashes, stalls, or flushes with an unrecoverable error.
+     * Automatically promotes to the clean software decoder when [promoteToSoftware] is true
+     * or [cause] is a [MediaCodec.CodecException] / [CodecStallException].
+     */
+    fun recoverCodec(
+        targetUs: Long,
+        cause: Throwable? = null,
+        promoteToSoftware: Boolean = false
+    ): Boolean {
         if (isRecoveringCodec) return false
         isRecoveringCodec = true
+        previewDecodeWatchdog.reset()
+        pendingWatchdogSwPromotion = false
+        if ((promoteToSoftware || shouldPromoteToSoftwareForException(cause)) && !forceSoftwareDecoder) {
+            forceSoftwareDecoder = true
+            Log.w(
+                "CODEC",
+                "Auto-promoting FrameSource (clip=${clip.id}, prevCodec=$codecName) to software decoder on ${cause?.javaClass?.simpleName ?: "stall"}"
+            )
+        }
         if (isDirectStillSource) {
             return try {
                 synchronized(surfaceLock) {
@@ -1195,6 +1325,7 @@ class FrameSource(
             }
             surface = null
             codec = null
+            isSoftwareDecoderActive = false
             currentPtsUs = -1L
             lastRenderedPtsUs = -1L
             lastFastSeekKeyframeUs = -1L
@@ -1284,7 +1415,8 @@ class FrameSource(
         fastKeyframeOnly: Boolean = false,
         isExport: Boolean = false,
         exportFps: Int = 30,
-        maxSliceMs: Long = 28L
+        maxSliceMs: Long = 28L,
+        allowSwRetry: Boolean = true
     ): Boolean {
         if (isDirectStillSource) {
             acceptedTargetUs = -1L
@@ -1437,7 +1569,7 @@ class FrameSource(
                     PreviewEventLog.flushCounter.recordFlush("seekTo_fast$fastKeyframeOnly")
                 } catch (e: Exception) {
                     PreviewEventLog.logSwallowedException("FrameSource.seekTo_flush", e)
-                    val recovered = recoverCodec(localUs)
+                    val recovered = recoverCodec(localUs, cause = e)
                     val renderedNow = if (recovered) {
                         stepPrewarmTo(localUs, budgetNs = 22_000_000L) || didReleaseOutputBuffer
                     } else {
@@ -1461,6 +1593,7 @@ class FrameSource(
             var pendingPts = -1L
 
             var eosTryAgain = 0
+            var lastOutputProgressMs = SystemClock.elapsedRealtime()
             while (!rendered && attempts < maxAttempts && !outputEos) {
                 attempts++
 
@@ -1495,6 +1628,7 @@ class FrameSource(
                 val outIndex = dec.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 if (outIndex >= 0) {
                     eosTryAgain = 0
+                    lastOutputProgressMs = SystemClock.elapsedRealtime()
                     val pts = bufferInfo.presentationTimeUs
                     markDecodeProgress(pts)
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -1580,7 +1714,37 @@ class FrameSource(
                     }
                 }
 
-                if (!isExport && System.nanoTime() >= deadlineNs) {
+                if (isExport) {
+                    val exportStalledMs = SystemClock.elapsedRealtime() - lastOutputProgressMs
+                    val exportStallLimitMs = if (isSoftwareDecoderActive) {
+                        CodecWatchdog.EXPORT_SW_LOW_MEM_STALL_THRESHOLD_MS
+                    } else {
+                        CodecWatchdog.EXPORT_HW_STALL_THRESHOLD_MS
+                    }
+                    if (exportStalledMs >= exportStallLimitMs) {
+                        if (pendingIndex >= 0) {
+                            try { dec.releaseOutputBuffer(pendingIndex, false) } catch (_: Exception) {}
+                            pendingIndex = -1
+                        }
+                        if (allowSwRetry && !isSoftwareDecoderActive &&
+                            promoteToSoftwareDecoder(localUs, "export_seek_stall")
+                        ) {
+                            return seekTo(
+                                localUs = localUs,
+                                fastKeyframeOnly = fastKeyframeOnly,
+                                isExport = true,
+                                exportFps = exportFps,
+                                maxSliceMs = maxSliceMs,
+                                allowSwRetry = false
+                            )
+                        }
+                        throw CodecStallException(
+                            stage = "FrameSource.seekTo_export",
+                            stalledMs = exportStalledMs,
+                            codecName = codecName
+                        )
+                    }
+                } else if (System.nanoTime() >= deadlineNs) {
                     break
                 }
             }
@@ -1806,9 +1970,23 @@ class FrameSource(
             PreviewEventLog.log(PreviewEventType.SEEK_RESULT, slot = slot, clipId = clip.id, arg0 = totalDurMs, arg1 = if (rendered) 1L else 0L, reason = "seekTo_rendered=$rendered")
             if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-7 rendered=$rendered target=$localUs")
             return rendered
+        } catch (e: CodecStallException) {
+            throw e
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.seekTo", e)
-            recoverCodec(localUs)
+            val shouldRetrySw = isExport && allowSwRetry && !isSoftwareDecoderActive &&
+                shouldPromoteToSoftwareForException(e)
+            val recovered = recoverCodec(localUs, cause = e)
+            if (shouldRetrySw && recovered) {
+                return seekTo(
+                    localUs = localUs,
+                    fastKeyframeOnly = fastKeyframeOnly,
+                    isExport = true,
+                    exportFps = exportFps,
+                    maxSliceMs = maxSliceMs,
+                    allowSwRetry = false
+                )
+            }
             isCatchingUpFromSeek = false
             isAccuratePausedFrameLatched = false
             if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-8 rendered=false target=$localUs")
@@ -2040,7 +2218,7 @@ class FrameSource(
             return reached
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.decodeCatchUpSlice", e)
-            recoverCodec(targetUs)
+            recoverCodec(targetUs, cause = e)
             isCatchingUpFromSeek = false
             return false
         } finally {
@@ -2189,7 +2367,7 @@ class FrameSource(
             return false
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.decodeForwardScrubSlice", e)
-            recoverCodec(targetUs)
+            recoverCodec(targetUs, cause = e)
             isCatchingUpFromSeek = false
             return false
         } finally {
@@ -2352,7 +2530,7 @@ class FrameSource(
                         arg1 = currentPtsUs,
                         reason = "decodeForwardFast_stall_recover"
                     )
-                    recoverCodec(localUs)
+                    recoverCodec(localUs, promoteToSoftware = !isSoftwareDecoderActive)
                     return false
                 }
             }
@@ -2414,6 +2592,17 @@ class FrameSource(
             if (mode == PlayMode.PLAYING) {
                 lastScrubTargetUs = -1L
                 lastScrubDirection = 0
+                lastActivePlayCallMs = SystemClock.elapsedRealtime()
+
+                if (pendingWatchdogSwPromotion || previewDecodeWatchdog.evaluateNow()) {
+                    pendingWatchdogSwPromotion = false
+                    previewDecodeWatchdog.reset()
+                    promoteToSoftwareDecoder(localUs, "preview_play_watchdog_stall")
+                    return false
+                }
+                if (!previewDecodeWatchdog.isRunning && !outputEos) {
+                    previewDecodeWatchdog.start(CodecWatchdog.PREVIEW_DECODE_STALL_THRESHOLD_MS)
+                }
 
                 val inTargetWindow = shouldReusePreviousFrame(lastRenderedPtsUs, localUs, frameDurationUs, mode)
                 val holdSlightlyAhead = shouldHoldSlightlyAheadFrameDuringPlay(
@@ -2426,6 +2615,11 @@ class FrameSource(
                     (outputEos || lastRenderedPtsUs >= clipDurationUs - 85_000L) &&
                     localUs >= clipDurationUs - 500_000L
                 if (!isScrubbing && !isCatchingUpFromSeek && (inTargetWindow || holdSlightlyAhead || atClipEnd)) {
+                    if (atClipEnd && outputEos) {
+                        previewDecodeWatchdog.reset()
+                    } else {
+                        previewDecodeWatchdog.markProgress()
+                    }
                     prewarmStage = 3
                     lastRenderedLocalUs = localUs
                     PreviewEventLog.log(PreviewEventType.SEEK_RESULT, slot = slot, clipId = clip.id, arg0 = localUs, arg1 = lastRenderedPtsUs, reason = "frameAt_coalesced_skip")
@@ -2469,7 +2663,12 @@ class FrameSource(
                             isCatchingUpFromSeek = true
                             lastSeekTargetUs = localUs
                         }
-                        return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                        inActiveDecodeCall = true
+                        return try {
+                            decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                        } finally {
+                            inActiveDecodeCall = false
+                        }
                     }
                 }
 
@@ -2493,7 +2692,12 @@ class FrameSource(
                     lastForwardKeyframeHopUs = -1L
                     // Keep GL-thread seek slice under 1 vsync (14ms) during active PLAYING so multi-layer PIP
                     // compositing never stalls; any remaining GOP frames finish via resumable catch-up.
-                    val didRender = seekTo(localUs, fastKeyframeOnly = false, maxSliceMs = 14L)
+                    inActiveDecodeCall = true
+                    val didRender = try {
+                        seekTo(localUs, fastKeyframeOnly = false, maxSliceMs = 14L)
+                    } finally {
+                        inActiveDecodeCall = false
+                    }
                     if (didRender) {
                         lastRenderedLocalUs = localUs
                         isAccuratePausedFrameLatched = true
@@ -2511,8 +2715,17 @@ class FrameSource(
                     return didRender
                 }
 
-                return decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                inActiveDecodeCall = true
+                return try {
+                    decodeForwardFast(localUs, ext, dec, clipDurationUs, isScrubbing = false, mode = mode)
+                } finally {
+                    inActiveDecodeCall = false
+                }
             }
+
+            // PAUSED / SCRUBBING / FLINGING modes: disarm active-playback watchdog so idle never trips it.
+            previewDecodeWatchdog.reset()
+            pendingWatchdogSwPromotion = false
 
             // PAUSED and SCRUBBING modes: evaluate through pure SeekDecisionEngine
             val isForwardScrub = if (isScrubbing) {
@@ -2678,7 +2891,7 @@ class FrameSource(
             }
         } catch (e: Exception) {
             PreviewEventLog.logSwallowedException("FrameSource.frameAt", e)
-            recoverCodec(localUs)
+            recoverCodec(localUs, cause = e)
             isCatchingUpFromSeek = false
             return false
         }
@@ -2742,6 +2955,12 @@ class FrameSource(
             val maxAttempts = ExportDecodePolicy.exportMaxDecodeAttempts(frameDurationUs, exportFps)
             var attempts = 0
             var eosTryAgain = 0
+            var lastOutputProgressMs = SystemClock.elapsedRealtime()
+            val exportStallLimitMs = if (isSoftwareDecoderActive) {
+                CodecWatchdog.EXPORT_SW_LOW_MEM_STALL_THRESHOLD_MS
+            } else {
+                CodecWatchdog.EXPORT_HW_STALL_THRESHOLD_MS
+            }
 
             while (attempts < maxAttempts && !outputEos) {
                 attempts++
@@ -2778,6 +2997,7 @@ class FrameSource(
                 val outIndex = dec.dequeueOutputBuffer(bufferInfo, 5_000L)
                 if (outIndex >= 0) {
                     eosTryAgain = 0
+                    lastOutputProgressMs = SystemClock.elapsedRealtime()
                     val pts = bufferInfo.presentationTimeUs
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (isEos) {
@@ -2812,11 +3032,36 @@ class FrameSource(
                         currentPtsUs = pts
                         markDecodeProgress(pts)
                     }
-                } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
-                    eosTryAgain++
-                    if (eosTryAgain >= 40) {
-                        recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
-                        break
+                } else {
+                    if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER && inputEos) {
+                        eosTryAgain++
+                        if (eosTryAgain >= 40) {
+                            recordOutputEos(-1L, hasPayload = false, pendingPtsUs = pendingPts)
+                            break
+                        }
+                    }
+                    val stalledMs = SystemClock.elapsedRealtime() - lastOutputProgressMs
+                    if (stalledMs >= exportStallLimitMs) {
+                        if (pendingIndex >= 0) {
+                            try { dec.releaseOutputBuffer(pendingIndex, false) } catch (_: Throwable) {}
+                            pendingIndex = -1
+                        }
+                        if (!isSoftwareDecoderActive &&
+                            promoteToSoftwareDecoder(localUs, "export_decode_stall")
+                        ) {
+                            return seekTo(
+                                localUs = localUs,
+                                fastKeyframeOnly = false,
+                                isExport = true,
+                                exportFps = exportFps,
+                                allowSwRetry = false
+                            )
+                        }
+                        throw CodecStallException(
+                            stage = "FrameSource.frameAtExport",
+                            stalledMs = stalledMs,
+                            codecName = codecName
+                        )
                     }
                 }
             }
@@ -2832,9 +3077,26 @@ class FrameSource(
                 lastRenderedLocalUs = localUs
                 return true
             }
-        } catch (_: Exception) {
+        } catch (e: CodecStallException) {
             if (pendingIndex >= 0) {
                 try { dec.releaseOutputBuffer(pendingIndex, false) } catch (_: Throwable) {}
+            }
+            throw e
+        } catch (e: Exception) {
+            if (pendingIndex >= 0) {
+                try { dec.releaseOutputBuffer(pendingIndex, false) } catch (_: Throwable) {}
+            }
+            PreviewEventLog.logSwallowedException("FrameSource.frameAtExport", e)
+            if (shouldPromoteToSoftwareForException(e) && !isSoftwareDecoderActive &&
+                promoteToSoftwareDecoder(localUs, "export_codec_exception_${e.javaClass.simpleName}")
+            ) {
+                return seekTo(
+                    localUs = localUs,
+                    fastKeyframeOnly = false,
+                    isExport = true,
+                    exportFps = exportFps,
+                    allowSwRetry = false
+                )
             }
             return false
         }
@@ -2849,6 +3111,12 @@ class FrameSource(
     fun release(synchronous: Boolean = false) {
         val t0 = SystemClock.elapsedRealtime()
         stopFast()
+        previewDecodeWatchdog.reset()
+        pendingWatchdogSwPromotion = false
+        inActiveDecodeCall = false
+        lastActivePlayCallMs = 0L
+        forceSoftwareDecoder = false
+        isSoftwareDecoderActive = false
         lastHopKfUs = -1L
         val oldCodec = codec
         val oldExt = extractor

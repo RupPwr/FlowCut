@@ -16,6 +16,7 @@ data class DeviceProfile(
     val cpuCores: Int = 8,
     val is64Bit: Boolean = true,
     val hwHevcEnc1080p: Boolean = false,
+    val hw1440pEnc: Boolean = false,
     val hw4kEnc: Boolean = false,
     val gpuTier: GpuTier = GpuTier.MID,
     val hasVulkan11: Boolean = false,
@@ -26,7 +27,13 @@ data class DeviceProfile(
     val hwAvcDec4k: Boolean = false,
     val hwHevcDecSupported: Boolean = true,
     val hwHevcDecInstances: Int = hwAvcDecInstances,
-    val displayRefreshHz: Float = 60f
+    val displayRefreshHz: Float = 60f,
+    val manufacturer: String = "",
+    val brand: String = "",
+    val hardware: String = "",
+    val board: String = "",
+    val socModel: String = "",
+    val glRenderer: String = ""
 ) {
     /**
      * True when the probed hardware video decoder is a single-VPU entry-level block

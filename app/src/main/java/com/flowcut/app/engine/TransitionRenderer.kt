@@ -5,6 +5,9 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import com.flowcut.app.BuildConfig
 import com.flowcut.app.core.model.ClipFilterParams
+import com.flowcut.app.engine.gl.GlFrameBufferPool
+import com.flowcut.app.engine.gl.GlStateCache
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.TransitionType
 import java.io.File
@@ -68,6 +71,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var vboId = 0
     private var texAId = 0
     private var texBId = 0
+
+    /** GL-thread state cache eliminating redundant driver calls across render passes. */
+    val glStateCache = GlStateCache()
 
     // Strict rule for live preview: compile at most ONE lazy program per frame call.
     // Offline export enables unlimitedLazyCompile via precompileAllPrograms().
@@ -176,7 +182,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private val baseUniforms = BaseUniforms()
     private val gradeEffectUniforms = GradeEffectUniforms()
     private val transitionUniforms = TransitionUniforms()
-    private val blurPipeline = GaussianBlurPipeline { name, vs, fs -> buildProgram(name, vs, fs) }
+    val fboPool: GlFrameBufferPool = GlFrameBufferPool()
+    private val blurPipeline = GaussianBlurPipeline(fboPool) { name, vs, fs -> buildProgram(name, vs, fs) }
 
     // Fast overlay compositor program (4 uniforms, mediump, zero SDF/chroma/grading ALU)
     private var overlayFastProgramId = 0
@@ -1967,6 +1974,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         glVersion = ""
         programBinarySupported = null
         blurPipeline.resetHandlesOnContextLost()
+        fboPool.onContextLost()
+        glStateCache.reset()
+        MemoryPressureCoordinator.register(fboPool)
 
         // Base passthrough program: compiled immediately in < 10ms
         baseUniforms.programId = buildProgram("BasePassthrough", vertexShaderSource, baseFragmentShaderSource)
@@ -2338,6 +2348,8 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     }
 
     fun draw(spec: DrawSpec) {
+        blurPipeline.releaseFrameOutputs()
+        fboPool.drainPendingTrimOnGlThread()
         lazyCompileBudgetRemaining = if (unlimitedLazyCompile) Int.MAX_VALUE else 1
 
         val isSlotBPrimary = (spec.opacityA <= 0.001f && spec.opacityB > 0.001f)
@@ -2382,19 +2394,18 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
         val blurTexId = if (bgMode == 2 && bgParams[3] > 0.001f) {
             blurPipeline.renderBlur(vaoId, activeTexId, bgMat, crop, bgParams[3], slotIndex = 0)
+                .also { glStateCache.invalidateProgramAndTextures() }
         } else {
             0
         }
 
         val p = baseUniforms.programId
-        GLES30.glUseProgram(p)
+        glStateCache.useProgram(p)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
+        glStateCache.bindTextureOes(0, activeTexId)
         GLES30.glUniform1i(baseUniforms.uTexALoc, 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        glStateCache.bindTexture2D(1, blurTexId)
         GLES30.glUniform1i(baseUniforms.uBlurTexALoc, 1)
         GLES30.glUniform1i(baseUniforms.uUseBlurTexALoc, if (blurTexId != 0) 1 else 0)
 
@@ -2412,11 +2423,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glBindVertexArray(0)
 
         if (blurTexId != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            glStateCache.bindTexture2D(1, 0)
         }
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glUseProgram(0)
+        glStateCache.activeTexture(0)
+        glStateCache.useProgram(0)
     }
 
     private fun drawGradeEffect(spec: DrawSpec, isSlotBPrimary: Boolean) {
@@ -2431,19 +2441,18 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
         val blurTexId = if (bgMode == 2 && bgParams[3] > 0.001f) {
             blurPipeline.renderBlur(vaoId, activeTexId, bgMat, crop, bgParams[3], slotIndex = 0)
+                .also { glStateCache.invalidateProgramAndTextures() }
         } else {
             0
         }
 
         val p = gradeEffectUniforms.programId
-        GLES30.glUseProgram(p)
+        glStateCache.useProgram(p)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, activeTexId)
+        glStateCache.bindTextureOes(0, activeTexId)
         GLES30.glUniform1i(gradeEffectUniforms.uTexALoc, 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        glStateCache.bindTexture2D(1, blurTexId)
         GLES30.glUniform1i(gradeEffectUniforms.uBlurTexALoc, 1)
         GLES30.glUniform1i(gradeEffectUniforms.uUseBlurTexALoc, if (blurTexId != 0) 1 else 0)
 
@@ -2486,11 +2495,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glBindVertexArray(0)
 
         if (blurTexId != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            glStateCache.bindTexture2D(1, 0)
         }
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glUseProgram(0)
+        glStateCache.activeTexture(0)
+        glStateCache.useProgram(0)
     }
 
     private fun drawTransition(spec: DrawSpec) {
@@ -2503,33 +2511,31 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
         val blurTexA = if (spec.bgModeA == 2 && bgParamsA[3] > 0.001f) {
             blurPipeline.renderBlur(vaoId, outgoingTex, bgMatA, spec.cropA, bgParamsA[3], slotIndex = 0)
+                .also { glStateCache.invalidateProgramAndTextures() }
         } else {
             0
         }
         val blurTexB = if (spec.bgModeB == 2 && bgParamsB[3] > 0.001f) {
             blurPipeline.renderBlur(vaoId, incomingTex, bgMatB, spec.cropB, bgParamsB[3], slotIndex = 1)
+                .also { glStateCache.invalidateProgramAndTextures() }
         } else {
             0
         }
 
         val p = transitionUniforms.programId
-        GLES30.glUseProgram(p)
+        glStateCache.useProgram(p)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, outgoingTex)
+        glStateCache.bindTextureOes(0, outgoingTex)
         GLES30.glUniform1i(transitionUniforms.uTexALoc, 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, incomingTex)
+        glStateCache.bindTextureOes(1, incomingTex)
         GLES30.glUniform1i(transitionUniforms.uTexBLoc, 1)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexA)
+        glStateCache.bindTexture2D(2, blurTexA)
         GLES30.glUniform1i(transitionUniforms.uBlurTexALoc, 2)
         GLES30.glUniform1i(transitionUniforms.uUseBlurTexALoc, if (blurTexA != 0) 1 else 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexB)
+        glStateCache.bindTexture2D(3, blurTexB)
         GLES30.glUniform1i(transitionUniforms.uBlurTexBLoc, 3)
         GLES30.glUniform1i(transitionUniforms.uUseBlurTexBLoc, if (blurTexB != 0) 1 else 0)
 
@@ -2604,15 +2610,13 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glBindVertexArray(0)
 
         if (blurTexB != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            glStateCache.bindTexture2D(3, 0)
         }
         if (blurTexA != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            glStateCache.bindTexture2D(2, 0)
         }
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glUseProgram(0)
+        glStateCache.activeTexture(0)
+        glStateCache.useProgram(0)
     }
 
     override fun drawOverlayQuad(
@@ -2738,9 +2742,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         batchFastOesCropR = Float.NaN
         batchFastOesCropB = Float.NaN
         batchFastOesOpacity = Float.NaN
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        glStateCache.setBlendEnabled(true)
+        glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        glStateCache.activeTexture(0)
         GLES30.glBindVertexArray(vaoId)
     }
 
@@ -2752,12 +2756,25 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         batchBoundTexId = 0
         batchBoundOesTexId = 0
         GLES30.glBindVertexArray(0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        glStateCache.bindTexture2D(0, 0)
         if (hadOesBind) {
-            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+            glStateCache.bindTextureOes(0, 0)
         }
-        GLES30.glUseProgram(0)
-        GLES30.glDisable(GLES30.GL_BLEND)
+        glStateCache.useProgram(0)
+        glStateCache.setBlendEnabled(false)
+    }
+
+    override fun invalidateGlStateCache() {
+        glStateCache.invalidateProgramAndTextures()
+        if (inOverlayBatch) {
+            batchBoundProgramId = 0
+            batchBoundTexId = 0
+            batchBoundOesTexId = 0
+            batchFastCropL = Float.NaN
+            batchFastOpacity = Float.NaN
+            batchFastOesCropL = Float.NaN
+            batchFastOesOpacity = Float.NaN
+        }
     }
 
     override fun drawOverlayOesQuadWithClipAdjust(
@@ -2812,20 +2829,19 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg == 0) return false
             computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
             if (inOverlayBatch) {
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 if (batchBoundTexId != 0) {
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    glStateCache.bindTexture2D(0, 0)
                     batchBoundTexId = 0
                 }
                 if (batchBoundProgramId != fastProg) {
-                    GLES30.glUseProgram(fastProg)
+                    glStateCache.useProgram(fastProg)
                     GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
                     batchBoundProgramId = fastProg
                     batchFastOesCropL = Float.NaN
                     batchFastOesOpacity = Float.NaN
                 }
                 if (batchBoundOesTexId != oesTexId) {
-                    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                    glStateCache.bindTextureOes(0, oesTexId)
                     batchBoundOesTexId = oesTexId
                 }
                 if (batchFastOesOpacity != effectiveOpacity) {
@@ -2845,11 +2861,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             } else {
-                GLES30.glEnable(GLES30.GL_BLEND)
-                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-                GLES30.glUseProgram(fastProg)
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                glStateCache.setBlendEnabled(true)
+                glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                glStateCache.useProgram(fastProg)
+                glStateCache.bindTextureOes(0, oesTexId)
                 GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
                 GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
                 GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
@@ -2858,9 +2873,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 GLES30.glBindVertexArray(vaoId)
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
                 GLES30.glBindVertexArray(0)
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-                GLES30.glUseProgram(0)
-                GLES30.glDisable(GLES30.GL_BLEND)
+                glStateCache.bindTextureOes(0, 0)
+                glStateCache.useProgram(0)
+                glStateCache.setBlendEnabled(false)
             }
             return true
         }
@@ -2873,20 +2888,19 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg == 0) return false
             computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
             if (inOverlayBatch) {
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                 if (batchBoundTexId != 0) {
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    glStateCache.bindTexture2D(0, 0)
                     batchBoundTexId = 0
                 }
                 if (batchBoundProgramId != fastProg) {
-                    GLES30.glUseProgram(fastProg)
+                    glStateCache.useProgram(fastProg)
                     GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
                     batchBoundProgramId = fastProg
                     batchFastOesCropL = Float.NaN
                     batchFastOesOpacity = Float.NaN
                 }
                 if (batchBoundOesTexId != oesTexId) {
-                    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                    glStateCache.bindTextureOes(0, oesTexId)
                     batchBoundOesTexId = oesTexId
                 }
                 GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
@@ -2895,11 +2909,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             } else {
-                GLES30.glEnable(GLES30.GL_BLEND)
-                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-                GLES30.glUseProgram(fastProg)
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                glStateCache.setBlendEnabled(true)
+                glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                glStateCache.useProgram(fastProg)
+                glStateCache.bindTextureOes(0, oesTexId)
                 GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
                 GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
                 GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
@@ -2908,34 +2921,32 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 GLES30.glBindVertexArray(vaoId)
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
                 GLES30.glBindVertexArray(0)
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-                GLES30.glUseProgram(0)
-                GLES30.glDisable(GLES30.GL_BLEND)
+                glStateCache.bindTextureOes(0, 0)
+                glStateCache.useProgram(0)
+                glStateCache.setBlendEnabled(false)
             }
             return true
         }
 
         if (inOverlayBatch) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             if (batchBoundTexId != 0) {
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                glStateCache.bindTexture2D(0, 0)
                 batchBoundTexId = 0
             }
             if (batchBoundProgramId != prog) {
-                GLES30.glUseProgram(prog)
+                glStateCache.useProgram(prog)
                 GLES30.glUniform1i(uOesOverlayTexLoc, 0)
                 batchBoundProgramId = prog
             }
             if (batchBoundOesTexId != oesTexId) {
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                glStateCache.bindTextureOes(0, oesTexId)
                 batchBoundOesTexId = oesTexId
             }
         } else {
-            GLES30.glEnable(GLES30.GL_BLEND)
-            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-            GLES30.glUseProgram(prog)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+            glStateCache.setBlendEnabled(true)
+            glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            glStateCache.useProgram(prog)
+            glStateCache.bindTextureOes(0, oesTexId)
             GLES30.glUniform1i(uOesOverlayTexLoc, 0)
         }
         GLES30.glUniformMatrix4fv(uOesSTMatrixLoc, 1, false, stMatrix, 0)
@@ -2995,9 +3006,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             GLES30.glBindVertexArray(vaoId)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glBindVertexArray(0)
-            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
-            GLES30.glUseProgram(0)
-            GLES30.glDisable(GLES30.GL_BLEND)
+            glStateCache.bindTextureOes(0, 0)
+            glStateCache.useProgram(0)
+            glStateCache.setBlendEnabled(false)
         }
         return true
     }
@@ -3054,20 +3065,19 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg != 0) {
                 computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
                 if (inOverlayBatch) {
-                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
                     if (batchBoundOesTexId != 0) {
-                        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                        glStateCache.bindTextureOes(0, 0)
                         batchBoundOesTexId = 0
                     }
                     if (batchBoundProgramId != fastProg) {
-                        GLES30.glUseProgram(fastProg)
+                        glStateCache.useProgram(fastProg)
                         GLES30.glUniform1i(uFastOverlayTexLoc, 0)
                         batchBoundProgramId = fastProg
                         batchFastCropL = Float.NaN
                         batchFastOpacity = Float.NaN
                     }
                     if (batchBoundTexId != texId) {
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                        glStateCache.bindTexture2D(0, texId)
                         batchBoundTexId = texId
                     }
                     if (batchFastOpacity != effectiveOpacity) {
@@ -3086,11 +3096,10 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     GLES30.glUniformMatrix4fv(uFastOverlayMatLoc, 1, false, overlayMvp, 0)
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
                 } else {
-                    GLES30.glEnable(GLES30.GL_BLEND)
-                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-                    GLES30.glUseProgram(fastProg)
-                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                    glStateCache.setBlendEnabled(true)
+                    glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                    glStateCache.useProgram(fastProg)
+                    glStateCache.bindTexture2D(0, texId)
                     GLES30.glUniform1i(uFastOverlayTexLoc, 0)
                     GLES30.glUniform1f(uFastOverlayOpacityLoc, effectiveOpacity)
                     GLES30.glUniform4f(uFastCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
@@ -3098,9 +3107,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                     GLES30.glBindVertexArray(vaoId)
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
                     GLES30.glBindVertexArray(0)
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-                    GLES30.glUseProgram(0)
-                    GLES30.glDisable(GLES30.GL_BLEND)
+                    glStateCache.bindTexture2D(0, 0)
+                    glStateCache.useProgram(0)
+                    glStateCache.setBlendEnabled(false)
                 }
                 return
             }
@@ -3110,26 +3119,24 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         if (prog == 0) return
 
         if (inOverlayBatch) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             if (batchBoundOesTexId != 0) {
-                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                glStateCache.bindTextureOes(0, 0)
                 batchBoundOesTexId = 0
             }
             if (batchBoundProgramId != prog) {
-                GLES30.glUseProgram(prog)
+                glStateCache.useProgram(prog)
                 GLES30.glUniform1i(uOverlayTexLoc, 0)
                 batchBoundProgramId = prog
             }
             if (batchBoundTexId != texId) {
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                glStateCache.bindTexture2D(0, texId)
                 batchBoundTexId = texId
             }
         } else {
-            GLES30.glEnable(GLES30.GL_BLEND)
-            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-            GLES30.glUseProgram(prog)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+            glStateCache.setBlendEnabled(true)
+            glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            glStateCache.useProgram(prog)
+            glStateCache.bindTexture2D(0, texId)
             GLES30.glUniform1i(uOverlayTexLoc, 0)
         }
         GLES30.glUniform1f(uOverlayOpacityLoc, effectiveOpacity)
@@ -3188,9 +3195,9 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             GLES30.glBindVertexArray(vaoId)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glBindVertexArray(0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            GLES30.glUseProgram(0)
-            GLES30.glDisable(GLES30.GL_BLEND)
+            glStateCache.bindTexture2D(0, 0)
+            glStateCache.useProgram(0)
+            glStateCache.setBlendEnabled(false)
         }
     }
 
@@ -3235,22 +3242,20 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
                 slotIndex = 0,
                 explicitWidth = displayWidth,
                 explicitHeight = displayHeight
-            )
+            ).also { glStateCache.invalidateProgramAndTextures() }
         } else {
             0
         }
 
-        GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        glStateCache.setBlendEnabled(true)
+        glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
-        GLES30.glUseProgram(prog)
+        glStateCache.useProgram(prog)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTexId)
+        glStateCache.bindTextureOes(0, videoTexId)
         GLES30.glUniform1i(uMosaicVideoTexLoc, 0)
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blurTexId)
+        glStateCache.bindTexture2D(1, blurTexId)
         GLES30.glUniform1i(uMosaicBlurTexLoc, 1)
         GLES30.glUniform1i(uMosaicUseBlurTexLoc, if (blurTexId != 0) 1 else 0)
 
@@ -3275,22 +3280,20 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         GLES30.glBindVertexArray(0)
 
         if (blurTexId != 0) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            glStateCache.bindTexture2D(1, 0)
         }
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        glStateCache.bindTextureOes(0, 0)
         if (inOverlayBatch) {
             // Restore active overlay batch invariants so subsequent overlays in the same pass keep valid GL state
             batchBoundProgramId = 0
             batchBoundTexId = 0
             batchBoundOesTexId = 0
-            GLES30.glEnable(GLES30.GL_BLEND)
-            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            glStateCache.setBlendEnabled(true)
+            glStateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             GLES30.glBindVertexArray(vaoId)
         } else {
-            GLES30.glUseProgram(0)
-            GLES30.glDisable(GLES30.GL_BLEND)
+            glStateCache.useProgram(0)
+            glStateCache.setBlendEnabled(false)
         }
     }
 
@@ -3361,6 +3364,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         batchBoundProgramId = 0
         batchBoundTexId = 0
         batchBoundOesTexId = 0
+        glStateCache.reset()
         if (mosaicProgramId != 0) {
             if (hasGl) GLES30.glDeleteProgram(mosaicProgramId)
             mosaicProgramId = 0
@@ -3378,7 +3382,13 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             texAId = 0
             texBId = 0
         }
+        MemoryPressureCoordinator.unregister(fboPool)
         blurPipeline.release(hasGl)
+        if (hasGl) {
+            fboPool.releaseAll()
+        } else {
+            fboPool.onContextLost()
+        }
         programBinarySupported = null
     }
 

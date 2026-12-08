@@ -601,7 +601,8 @@ private fun VideoSettingsSubScreen(
     onReset: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
-    val resolutions = listOf(720, 1080, 1440)
+    val maxExportRes = com.flowcut.app.engine.export.ExportCapabilityResolver.maxExportResolution()
+    val resolutions = listOf(720, 1080, 1440, 2160).filter { it <= maxExportRes }.ifEmpty { listOf(720, 1080) }
     val frameRates = listOf(24, 30, 60)
     val bitratePresets = listOf(0, 1, 2)
     val aspectOptions = listOf(-1, 0, 1, 2, 3)
@@ -639,9 +640,9 @@ private fun VideoSettingsSubScreen(
                 title = "Default Export Resolution",
                 subtitle = "Applied automatically when opening the Export panel",
                 options = resolutions,
-                selected = videoSettings.defaultResolution.coerceAtMost(1440),
+                selected = videoSettings.defaultResolution.coerceAtMost(maxExportRes),
                 labelFor = { SettingsLogic.resolutionLabel(it) },
-                onSelect = { onUpdate(videoSettings.copy(defaultResolution = it.coerceAtMost(1440))) }
+                onSelect = { onUpdate(videoSettings.copy(defaultResolution = it.coerceAtMost(maxExportRes))) }
             )
 
             VideoOptionGroup(

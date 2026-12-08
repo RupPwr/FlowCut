@@ -41,6 +41,7 @@ class QualityGovernor(
      * @param headroom Forecast thermal headroom (1.0 = throttling threshold, NaN = unsupported).
      * @param lateFramePct Percentage of rendered frames exceeding deadline over recent sampling window.
      * @param memLow True if system reported low memory (e.g. TRIM_MEMORY_RUNNING_CRITICAL).
+     * @param budgetPressure Proactive rolling frame-budget signal from [RenderFrameBudgetTracker].
      */
     fun update(
         nowMs: Long,
@@ -48,11 +49,14 @@ class QualityGovernor(
         severe: Boolean,
         headroom: Float,
         lateFramePct: Float,
-        memLow: Boolean
+        memLow: Boolean,
+        budgetPressure: FrameBudgetPressure = FrameBudgetPressure.CALM
     ): Level {
         val target = when {
-            severe || headroom >= 1.0f || memLow -> Level.MINIMAL
-            moderate || headroom >= 0.95f || lateFramePct > 8f -> Level.REDUCED
+            severe || headroom >= 1.0f || memLow ||
+                budgetPressure == FrameBudgetPressure.SEVERE_JANK -> Level.MINIMAL
+            moderate || headroom >= 0.95f || lateFramePct > 8f ||
+                budgetPressure == FrameBudgetPressure.MODERATE_JANK -> Level.REDUCED
             else -> Level.FULL
         }
 

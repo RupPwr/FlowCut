@@ -86,6 +86,9 @@ class PipLayerRenderer(
                 // Direct OES failed mid-frame: re-query provider so OverlayTextureCache can immediately
                 // blit the latched OES SurfaceTexture into a real GL_TEXTURE_2D on this exact frame.
                 val fallback = s.pipTextureProvider.getVideoTexture(item, ctx.tUs) ?: cached
+                // Fallback PipOesBlitter.blit() mutates raw GL program/FBO/OES texture state mid-batch;
+                // invalidate QuadDrawer's GlStateCache so the subsequent 2D draw never skips rebinding.
+                s.quadDrawer.invalidateGlStateCache()
                 if (fallback.texId > 0) {
                     s.quadDrawer.drawOverlayQuadWithClipAdjust(
                         texId = fallback.texId,

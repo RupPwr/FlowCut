@@ -3,6 +3,7 @@ package com.flowcut.app.engine
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.util.Log
+import com.flowcut.app.engine.gl.GlStateCache
 
 /**
  * Isolated GL Pass Scope for FlowCut preview rendering (GL state isolation).
@@ -24,7 +25,31 @@ object GlPassScope {
      * - Textures unbound on units 0 & 1
      * - Program and VAO unbound
      */
-    fun restoreBaseline(viewportWidth: Int, viewportHeight: Int) {
+    fun restoreBaseline(
+        viewportWidth: Int,
+        viewportHeight: Int,
+        stateCache: GlStateCache? = null
+    ) {
+        if (stateCache != null) {
+            stateCache.setBlendEnabled(false)
+            stateCache.blendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+
+            GLES30.glBindVertexArray(0)
+            stateCache.useProgram(0)
+
+            stateCache.bindTextureOes(1, 0)
+            stateCache.bindTexture2D(1, 0)
+            stateCache.bindTextureOes(0, 0)
+            stateCache.bindTexture2D(0, 0)
+            stateCache.activeTexture(0)
+
+            if (viewportWidth > 0 && viewportHeight > 0) {
+                stateCache.viewport(0, 0, viewportWidth, viewportHeight)
+            }
+            return
+        }
+
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
@@ -58,6 +83,7 @@ object GlPassScope {
      * @param blendDst Blend destination factor (default GL_ONE_MINUS_SRC_ALPHA).
      * @param enableScissor Whether GL_SCISSOR_TEST should be enabled for this pass.
      * @param scissorRect Scissor box [x, y, width, height] when enableScissor is true.
+     * @param stateCache Optional [GlStateCache] used to skip redundant GL state changes.
      * @param pass Lambda executing the draw operations.
      */
     inline fun runPass(
@@ -69,14 +95,26 @@ object GlPassScope {
         blendDst: Int = GLES30.GL_ONE_MINUS_SRC_ALPHA,
         enableScissor: Boolean = false,
         scissorRect: IntArray? = null,
+        stateCache: GlStateCache? = null,
         pass: () -> Unit
     ) {
         try {
             if (viewportWidth > 0 && viewportHeight > 0) {
-                GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+                if (stateCache != null) {
+                    stateCache.viewport(0, 0, viewportWidth, viewportHeight)
+                } else {
+                    GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+                }
             }
 
-            if (enableBlend) {
+            if (stateCache != null) {
+                if (enableBlend) {
+                    stateCache.setBlendEnabled(true)
+                    stateCache.blendFunc(blendSrc, blendDst)
+                } else {
+                    stateCache.setBlendEnabled(false)
+                }
+            } else if (enableBlend) {
                 GLES30.glEnable(GLES30.GL_BLEND)
                 GLES30.glBlendFunc(blendSrc, blendDst)
             } else {
@@ -90,14 +128,18 @@ object GlPassScope {
                 GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
             }
 
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            if (stateCache != null) {
+                stateCache.activeTexture(0)
+            } else {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            }
 
             pass()
         } catch (e: Throwable) {
             com.flowcut.app.engine.perf.PreviewEventLog.logSwallowedException("GlPassScope.runPass($passName)", e)
             Log.e(TAG, "GL draw pass '$passName' failed: ${e.message}", e)
         } finally {
-            restoreBaseline(viewportWidth, viewportHeight)
+            restoreBaseline(viewportWidth, viewportHeight, stateCache)
         }
     }
 }

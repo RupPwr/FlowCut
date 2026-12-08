@@ -3,7 +3,11 @@ package com.flowcut.app.audio
 import android.os.Looper
 import com.flowcut.app.core.feature.AudioContributor
 import com.flowcut.app.core.model.Clip
-import com.flowcut.app.core.model.map
+import com.flowcut.app.core.model.resolveInUs
+import com.flowcut.app.core.model.resolveOutUs
+import com.flowcut.app.core.model.resolveSourceUs
+import com.flowcut.app.core.model.resolveSpeedDen
+import com.flowcut.app.core.model.resolveSpeedNum
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToAudioFrames
 import com.flowcut.app.core.timeline.ActiveSet
@@ -50,7 +54,6 @@ class ClipAudioContributor(
 
     // Per-instance overlay decoders keyed by overlay item ID (prevents preview/export cross-release and same-file seek thrash)
     private val overlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
-    private val overlayDecoderLastUsedBlock = ConcurrentHashMap<String, Long>()
     private val inFlightOverlayPreps = ConcurrentHashMap.newKeySet<String>()
     private val inFlightMainPreps = ConcurrentHashMap.newKeySet<String>()
     private val overlayReadyRamped = ConcurrentHashMap.newKeySet<String>()
@@ -68,10 +71,11 @@ class ClipAudioContributor(
     @Volatile
     private var isReleased: Boolean = false
 
-    // Pre-allocated scratch buffers for zero-allocation overlay and transition mixing (Rule R10)
-    private val overlayScratch = FloatArray(MAX_SCRATCH_SAMPLES)
-    private val syncScratch = FloatArray(MAX_SCRATCH_SAMPLES)
-    private val transitionMixScratch = FloatArray(MAX_SCRATCH_SAMPLES)
+    // Pre-allocated zero-GC scratch workspace for overlay and transition mixing (Rule R10)
+    private val mixScratch = AudioMixScratchBuffer(maxScratchSamples = MAX_SCRATCH_SAMPLES)
+    private val overlayScratch: FloatArray get() = mixScratch.overlayScratch
+    private val syncScratch: FloatArray get() = mixScratch.syncScratch
+    private val transitionMixScratch: FloatArray get() = mixScratch.transitionMixScratch
     // Dedicated ActiveSet for background playback-start prewarming (never touches audio-thread activeSet)
     private val prewarmActiveSet = ActiveSet(laneCount = 16)
 
@@ -310,7 +314,7 @@ class ClipAudioContributor(
                         val nextStartUs = msToUs(snapshot.main.startMs[m])
                         val remainingUs = nextStartUs - startTimelineUs
                         if (remainingUs in 0L..LOOKAHEAD_PREWARM_US) {
-                            val targetInUs = nextClip.map().inUs
+                            val targetInUs = nextClip.resolveInUs()
                             val nextKey = clipDecoderKey(nextClip)
                             if (lastPrewarmedClipKey != nextKey || lastPrewarmedInUs != targetInUs) {
                                 lastPrewarmedClipKey = nextKey
@@ -331,7 +335,7 @@ class ClipAudioContributor(
                     if (bIndex == -1 && nextIndex in clips.indices) {
                         val nextClip = clips[nextIndex]
                         val isSamePathContiguous = nextClip.path == clipA.path &&
-                                kotlin.math.abs(nextClip.map().inUs - clipA.map().outUs) <= 5_000L
+                                kotlin.math.abs(nextClip.resolveInUs() - clipA.resolveOutUs()) <= 5_000L
 
                         if (!isSamePathContiguous) {
                             val clipEndUs = msToUs(snapshot.main.endMs[aIndex])
@@ -342,15 +346,16 @@ class ClipAudioContributor(
                                 val framesBeforeCut = usToAudioFrames(clipEndUs - startTimelineUs).toInt().coerceIn(0, frames)
                                 val framesAfterCut = frames - framesBeforeCut
 
-                                out.fill(0f, 0, frames * 2)
+                                AudioMixScratchBuffer.clear(out, 0, frames * 2)
 
                                 // 1. Render first N frames from Clip k
                                 if (framesBeforeCut > 0) {
-                                    val mapA = clipA.map()
-                                    if (mapA.speedNum > 0) {
-                                        val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                                    val speedNumA = clipA.resolveSpeedNum()
+                                    if (speedNumA > 0) {
+                                        val speedDenA = clipA.resolveSpeedDen()
+                                        val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                         if (speedA <= 10.0f) {
-                                            val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                            val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                             val srcFrameA = usToAudioFrames(srcUsA)
                                             val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
                                             if (decoderA != null) {
@@ -366,11 +371,12 @@ class ClipAudioContributor(
 
                                 // 2. Render remaining (frames - N) frames from Clip k + 1
                                 if (framesAfterCut > 0) {
-                                    val mapNext = nextClip.map()
-                                    if (mapNext.speedNum > 0) {
-                                        val speedNext = if (mapNext.speedDen > 0) mapNext.speedNum.toFloat() / mapNext.speedDen.toFloat() else 1.0f
+                                    val speedNumNext = nextClip.resolveSpeedNum()
+                                    if (speedNumNext > 0) {
+                                        val speedDenNext = nextClip.resolveSpeedDen()
+                                        val speedNext = if (speedDenNext > 0) speedNumNext.toFloat() / speedDenNext.toFloat() else 1.0f
                                         if (speedNext <= 10.0f) {
-                                            val srcUsNext = mapNext.sourceUs(0L)
+                                            val srcUsNext = nextClip.resolveSourceUs(0L)
                                             val srcFrameNext = usToAudioFrames(srcUsNext)
                                             val decoderNext = getOrCreateLiveDecoder(nextClip, srcFrameNext)
                                             if (decoderNext != null) {
@@ -393,21 +399,22 @@ class ClipAudioContributor(
                     }
 
                     if (!handledCutSplit) {
-                        out.fill(0f, 0, frames * 2)
+                        AudioMixScratchBuffer.clear(out, 0, frames * 2)
                         val isSamePathContiguous = lastAIndex in clips.indices && aIndex in clips.indices &&
                                 clips[lastAIndex].path == clipA.path &&
-                                kotlin.math.abs(clipA.map().inUs - clips[lastAIndex].map().outUs) <= 5_000L
+                                kotlin.math.abs(clipA.resolveInUs() - clips[lastAIndex].resolveOutUs()) <= 5_000L
 
                         val isCutTransition = (lastAIndex != -1 && lastAIndex != aIndex && lastBIndex == -1 && bIndex == -1 && !isSamePathContiguous)
                         val needsDeclick = isFirstBlockAfterStop || isCutTransition
 
                         if (bIndex == -1) {
                             // Case 1: Single clip playback
-                            val mapA = clipA.map()
-                            if (mapA.speedNum > 0) {
-                                val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                            val speedNumA = clipA.resolveSpeedNum()
+                            if (speedNumA > 0) {
+                                val speedDenA = clipA.resolveSpeedDen()
+                                val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                 if (speedA <= 10.0f) {
-                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
                                     val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
                                     if (decoderA != null) {
@@ -443,16 +450,17 @@ class ClipAudioContributor(
                             val sampleCount = frames * 2
                             val canRamp = sampleCount <= transitionMixScratch.size
 
-                            val mapA = clipA.map()
-                            if (mapA.speedNum > 0) {
-                                val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                            val speedNumA = clipA.resolveSpeedNum()
+                            if (speedNumA > 0) {
+                                val speedDenA = clipA.resolveSpeedDen()
+                                val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                 if (speedA <= 10.0f) {
-                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
                                     val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
                                     if (decoderA != null) {
                                         if (canRamp) {
-                                            transitionMixScratch.fill(0f, 0, sampleCount)
+                                            AudioMixScratchBuffer.clear(transitionMixScratch, 0, sampleCount)
                                             if (decoderA.readResampledTracked(srcFrameA, frames, speedA, transitionMixScratch, 0, 1.0f)) {
                                                 mainContributed = true
                                                 mainReadyRamped.add(keyA)
@@ -460,9 +468,7 @@ class ClipAudioContributor(
                                             com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
                                                 transitionMixScratch, frames, gainAStart, gainAEnd
                                             )
-                                            for (si in 0 until sampleCount) {
-                                                out[si] += transitionMixScratch[si]
-                                            }
+                                            AudioMixScratchBuffer.mixAdditive(transitionMixScratch, out, sampleCount)
                                         } else {
                                             if (decoderA.readResampledTracked(srcFrameA, frames, speedA, out, 0, 0.5f * (gainAStart + gainAEnd))) {
                                                 mainContributed = true
@@ -473,16 +479,17 @@ class ClipAudioContributor(
                                 }
                             }
 
-                            val mapB = clipB.map()
-                            if (mapB.speedNum > 0) {
-                                val speedB = if (mapB.speedDen > 0) mapB.speedNum.toFloat() / mapB.speedDen.toFloat() else 1.0f
+                            val speedNumB = clipB.resolveSpeedNum()
+                            if (speedNumB > 0) {
+                                val speedDenB = clipB.resolveSpeedDen()
+                                val speedB = if (speedDenB > 0) speedNumB.toFloat() / speedDenB.toFloat() else 1.0f
                                 if (speedB <= 10.0f) {
-                                    val srcUsB = mapB.sourceUs(activeSet.bLocalUs)
+                                    val srcUsB = clipB.resolveSourceUs(activeSet.bLocalUs)
                                     val srcFrameB = usToAudioFrames(srcUsB)
                                     val decoderB = getOrCreateLiveDecoder(clipB, srcFrameB)
                                     if (decoderB != null) {
                                         if (canRamp) {
-                                            transitionMixScratch.fill(0f, 0, sampleCount)
+                                            AudioMixScratchBuffer.clear(transitionMixScratch, 0, sampleCount)
                                             if (decoderB.readResampledTracked(srcFrameB, frames, speedB, transitionMixScratch, 0, 1.0f)) {
                                                 mainContributed = true
                                                 keyB?.let { mainReadyRamped.add(it) }
@@ -490,9 +497,7 @@ class ClipAudioContributor(
                                             com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
                                                 transitionMixScratch, frames, gainBStart, gainBEnd
                                             )
-                                            for (si in 0 until sampleCount) {
-                                                out[si] += transitionMixScratch[si]
-                                            }
+                                            AudioMixScratchBuffer.mixAdditive(transitionMixScratch, out, sampleCount)
                                         } else {
                                             if (decoderB.readResampledTracked(srcFrameB, frames, speedB, out, 0, 0.5f * (gainBStart + gainBEnd))) {
                                                 mainContributed = true
@@ -564,7 +569,7 @@ class ClipAudioContributor(
                     if (bIndex == -1 && nextIndex in clips.indices) {
                         val nextClip = clips[nextIndex]
                         val isSamePathContiguous = nextClip.path == clipA.path &&
-                                kotlin.math.abs(nextClip.map().inUs - clipA.map().outUs) <= 5_000L
+                                kotlin.math.abs(nextClip.resolveInUs() - clipA.resolveOutUs()) <= 5_000L
 
                         if (!isSamePathContiguous) {
                             val clipEndUs = msToUs(snapshot.main.endMs[aIndex])
@@ -575,15 +580,16 @@ class ClipAudioContributor(
                                 val framesBeforeCut = usToAudioFrames(clipEndUs - startTimelineUs).toInt().coerceIn(0, frames)
                                 val framesAfterCut = frames - framesBeforeCut
 
-                                out.fill(0f, 0, frames * 2)
+                                AudioMixScratchBuffer.clear(out, 0, frames * 2)
 
                                 if (framesBeforeCut > 0) {
-                                    val mapA = clipA.map()
-                                    if (mapA.speedNum > 0) {
-                                        val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                                    val speedNumA = clipA.resolveSpeedNum()
+                                    if (speedNumA > 0) {
+                                        val speedDenA = clipA.resolveSpeedDen()
+                                        val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                         if (speedA > 0f && speedA <= 10.0f) {
                                             val decoderA = getOrCreateExportDecoder(clipA)
-                                            val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                            val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                             val srcFrameA = usToAudioFrames(srcUsA)
                                             val rawVolA = exportRenderState?.getClipVolume(clipA.id) ?: getClipVolume(clipA.id)
                                             val volA = computeEffectiveGain(rawVolA)
@@ -593,12 +599,13 @@ class ClipAudioContributor(
                                 }
 
                                 if (framesAfterCut > 0) {
-                                    val mapNext = nextClip.map()
-                                    if (mapNext.speedNum > 0) {
-                                        val speedNext = if (mapNext.speedDen > 0) mapNext.speedNum.toFloat() / mapNext.speedDen.toFloat() else 1.0f
+                                    val speedNumNext = nextClip.resolveSpeedNum()
+                                    if (speedNumNext > 0) {
+                                        val speedDenNext = nextClip.resolveSpeedDen()
+                                        val speedNext = if (speedDenNext > 0) speedNumNext.toFloat() / speedDenNext.toFloat() else 1.0f
                                         if (speedNext > 0f && speedNext <= 10.0f) {
                                             val decoderNext = getOrCreateExportDecoder(nextClip)
-                                            val srcUsNext = mapNext.sourceUs(0L)
+                                            val srcUsNext = nextClip.resolveSourceUs(0L)
                                             val srcFrameNext = usToAudioFrames(srcUsNext)
                                             val rawVolNext = exportRenderState?.getClipVolume(nextClip.id) ?: getClipVolume(nextClip.id)
                                             val volNext = computeEffectiveGain(rawVolNext)
@@ -616,21 +623,22 @@ class ClipAudioContributor(
                     }
 
                     if (!handledCutSplit) {
-                        out.fill(0f, 0, frames * 2)
+                        AudioMixScratchBuffer.clear(out, 0, frames * 2)
                         val isSamePathContiguous = lastAIndex in clips.indices && aIndex in clips.indices &&
                                 clips[lastAIndex].path == clipA.path &&
-                                kotlin.math.abs(clipA.map().inUs - clips[lastAIndex].map().outUs) <= 5_000L
+                                kotlin.math.abs(clipA.resolveInUs() - clips[lastAIndex].resolveOutUs()) <= 5_000L
 
                         val isCutTransition = (lastAIndex != -1 && lastAIndex != aIndex && lastBIndex == -1 && bIndex == -1 && !isSamePathContiguous)
                         val needsDeclick = isFirstBlockAfterStop || isCutTransition
 
                         if (bIndex == -1) {
-                            val mapA = clipA.map()
-                            if (mapA.speedNum > 0) {
-                                val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                            val speedNumA = clipA.resolveSpeedNum()
+                            if (speedNumA > 0) {
+                                val speedDenA = clipA.resolveSpeedDen()
+                                val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                 if (speedA > 0f && speedA <= 10.0f) {
                                     val decoderA = getOrCreateExportDecoder(clipA)
-                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
                                     val rawVolA = exportRenderState?.getClipVolume(clipA.id) ?: getClipVolume(clipA.id)
                                     val volA = computeEffectiveGain(rawVolA)
@@ -663,44 +671,42 @@ class ClipAudioContributor(
                             val sampleCount = frames * 2
                             val canRamp = sampleCount <= transitionMixScratch.size
 
-                            val mapA = clipA.map()
-                            if (mapA.speedNum > 0) {
-                                val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
+                            val speedNumA = clipA.resolveSpeedNum()
+                            if (speedNumA > 0) {
+                                val speedDenA = clipA.resolveSpeedDen()
+                                val speedA = if (speedDenA > 0) speedNumA.toFloat() / speedDenA.toFloat() else 1.0f
                                 if (speedA > 0f && speedA <= 10.0f) {
                                     val decoderA = getOrCreateExportDecoder(clipA)
-                                    val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
+                                    val srcUsA = clipA.resolveSourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
                                     if (canRamp) {
-                                        transitionMixScratch.fill(0f, 0, sampleCount)
+                                        AudioMixScratchBuffer.clear(transitionMixScratch, 0, sampleCount)
                                         decoderA.readResampledSynchronous(srcFrameA, frames, speedA, transitionMixScratch, 0, 1.0f)
                                         com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
                                             transitionMixScratch, frames, gainAStart, gainAEnd
                                         )
-                                        for (si in 0 until sampleCount) {
-                                            out[si] += transitionMixScratch[si]
-                                        }
+                                        AudioMixScratchBuffer.mixAdditive(transitionMixScratch, out, sampleCount)
                                     } else {
                                         decoderA.readResampledSynchronous(srcFrameA, frames, speedA, out, 0, 0.5f * (gainAStart + gainAEnd))
                                     }
                                 }
                             }
 
-                            val mapB = clipB.map()
-                            if (mapB.speedNum > 0) {
-                                val speedB = if (mapB.speedDen > 0) mapB.speedNum.toFloat() / mapB.speedDen.toFloat() else 1.0f
+                            val speedNumB = clipB.resolveSpeedNum()
+                            if (speedNumB > 0) {
+                                val speedDenB = clipB.resolveSpeedDen()
+                                val speedB = if (speedDenB > 0) speedNumB.toFloat() / speedDenB.toFloat() else 1.0f
                                 if (speedB > 0f && speedB <= 10.0f) {
                                     val decoderB = getOrCreateExportDecoder(clipB)
-                                    val srcUsB = mapB.sourceUs(activeSet.bLocalUs)
+                                    val srcUsB = clipB.resolveSourceUs(activeSet.bLocalUs)
                                     val srcFrameB = usToAudioFrames(srcUsB)
                                     if (canRamp) {
-                                        transitionMixScratch.fill(0f, 0, sampleCount)
+                                        AudioMixScratchBuffer.clear(transitionMixScratch, 0, sampleCount)
                                         decoderB.readResampledSynchronous(srcFrameB, frames, speedB, transitionMixScratch, 0, 1.0f)
                                         com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
                                             transitionMixScratch, frames, gainBStart, gainBEnd
                                         )
-                                        for (si in 0 until sampleCount) {
-                                            out[si] += transitionMixScratch[si]
-                                        }
+                                        AudioMixScratchBuffer.mixAdditive(transitionMixScratch, out, sampleCount)
                                     } else {
                                         decoderB.readResampledSynchronous(srcFrameB, frames, speedB, out, 0, 0.5f * (gainBStart + gainBEnd))
                                     }
@@ -985,16 +991,7 @@ class ClipAudioContributor(
         frames: Int,
         rampLen: Int = DECLICK_RAMP_FRAMES
     ) {
-        val safeLen = rampLen.coerceAtLeast(1)
-        val rampCount = minOf(frames, safeLen)
-        val denom = safeLen.toFloat()
-        for (f in 0 until rampCount) {
-            val factor = f.toFloat() / denom
-            val lIdx = offset + (f shl 1)
-            val rIdx = lIdx + 1
-            out[lIdx] *= factor
-            out[rIdx] *= factor
-        }
+        AudioMixScratchBuffer.applyStereoDeclickRampIn(out, offset, frames, rampLen.coerceAtLeast(1))
     }
 
     /**
@@ -1028,12 +1025,12 @@ class ClipAudioContributor(
                     val bIdx = prewarmActiveSet.bIndex
                     if (aIdx in clips.indices) {
                         val clipA = clips[aIdx]
-                        val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                        val srcUsA = clipA.resolveSourceUs(prewarmActiveSet.aLocalUs)
                         prewarmMainAt(clipA, usToAudioFrames(srcUsA.coerceAtLeast(0L)))
                     }
                     if (bIdx in clips.indices) {
                         val clipB = clips[bIdx]
-                        val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                        val srcUsB = clipB.resolveSourceUs(prewarmActiveSet.bLocalUs)
                         prewarmMainAt(clipB, usToAudioFrames(srcUsB.coerceAtLeast(0L)))
                     }
                 }
@@ -1073,14 +1070,14 @@ class ClipAudioContributor(
                     if (aIdx in clips.indices) {
                         val clipA = clips[aIdx]
                         if (!clipA.isStill && clipA.path.isNotEmpty()) {
-                            val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                            val srcUsA = clipA.resolveSourceUs(prewarmActiveSet.aLocalUs)
                             prewarmMainAt(clipA, usToAudioFrames(srcUsA.coerceAtLeast(0L)))
                         }
                     }
                     if (bIdx in clips.indices) {
                         val clipB = clips[bIdx]
                         if (!clipB.isStill && clipB.path.isNotEmpty()) {
-                            val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                            val srcUsB = clipB.resolveSourceUs(prewarmActiveSet.bLocalUs)
                             prewarmMainAt(clipB, usToAudioFrames(srcUsB.coerceAtLeast(0L)))
                         }
                     }
@@ -1146,7 +1143,7 @@ class ClipAudioContributor(
                             if (decA == null || decA.filePath != clipA.path) {
                                 ok = false
                             } else {
-                                val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                                val srcUsA = clipA.resolveSourceUs(prewarmActiveSet.aLocalUs)
                                 if (!decA.isReadyForPlaybackAt(usToAudioFrames(srcUsA.coerceAtLeast(0L)), minFrames)) {
                                     ok = false
                                 }
@@ -1161,7 +1158,7 @@ class ClipAudioContributor(
                             if (decB == null || decB.filePath != clipB.path) {
                                 ok = false
                             } else {
-                                val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                                val srcUsB = clipB.resolveSourceUs(prewarmActiveSet.bLocalUs)
                                 if (!decB.isReadyForPlaybackAt(usToAudioFrames(srcUsB.coerceAtLeast(0L)), minFrames)) {
                                     ok = false
                                 }
@@ -1263,7 +1260,7 @@ class ClipAudioContributor(
                                 prev.seekAndPrefillAsync(targetFrame)
                             }
                         } else {
-                            overlayDecoderLastUsedBlock[key] = renderBlockSeq
+                            dec.lastUsedBlockSeq = renderBlockSeq
                         }
                     } catch (_: Throwable) {
                     } finally {
@@ -1308,12 +1305,11 @@ class ClipAudioContributor(
         val existing = overlayDecoders[key]
         if (existing != null) {
             if (existing.filePath == path) {
-                overlayDecoderLastUsedBlock[key] = currentSeq
+                existing.lastUsedBlockSeq = currentSeq
                 return existing
             }
             // Item's media path was replaced while preserving item ID; release stale decoder.
             if (overlayDecoders.remove(key, existing)) {
-                overlayDecoderLastUsedBlock.remove(key)
                 overlayReadyRamped.remove(key)
                 try {
                     prewarmExecutor.execute {
@@ -1334,14 +1330,13 @@ class ClipAudioContributor(
             while (iter.hasNext()) {
                 val entry = iter.next()
                 val k = entry.key
-                val usedSeq = overlayDecoderLastUsedBlock[k] ?: 0L
+                val usedSeq = entry.value.lastUsedBlockSeq
                 if (usedSeq < currentSeq && usedSeq < oldestSeq) {
                     oldestSeq = usedSeq
                     victimKey = k
                 }
             }
             if (victimKey != null) {
-                overlayDecoderLastUsedBlock.remove(victimKey)
                 overlayReadyRamped.remove(victimKey)
                 val victim = overlayDecoders.remove(victimKey)
                 if (victim != null) {
@@ -1380,7 +1375,7 @@ class ClipAudioContributor(
                             if (prev != null && prev !== dec) {
                                 try { dec.release() } catch (_: Throwable) {}
                             } else {
-                                overlayDecoderLastUsedBlock[key] = renderBlockSeq
+                                dec.lastUsedBlockSeq = renderBlockSeq
                             }
                         } catch (_: Throwable) {
                         } finally {
@@ -1399,7 +1394,7 @@ class ClipAudioContributor(
             dec.prepare()
             dec
         }
-        overlayDecoderLastUsedBlock[key] = currentSeq
+        created.lastUsedBlockSeq = currentSeq
         return created
     }
 
@@ -1529,7 +1524,6 @@ class ClipAudioContributor(
 
         toRelease.addAll(overlayDecoders.values)
         overlayDecoders.clear()
-        overlayDecoderLastUsedBlock.clear()
 
         lastAIndex = -1
         lastBIndex = -1

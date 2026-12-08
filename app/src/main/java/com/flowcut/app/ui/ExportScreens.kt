@@ -84,20 +84,24 @@ fun ExportConfigSheet(
     onDismiss: () -> Unit
 ) {
     val resolutionOptions = remember {
-        listOf(
+        val supported = ExportCapabilityResolver.supportedResolutions()
+        val all = listOf(
             480 to "480p",
             720 to "720p (HD)",
             1080 to "1080p (FHD)",
-            1440 to "1440p (2K)"
+            1440 to "1440p (2K)",
+            2160 to "2160p (4K)"
         )
+        all.filter { it.first in supported }.ifEmpty { all.take(3) }
     }
-    val clampedInitialResolution = initialResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
-    val initialResIndex = remember(clampedInitialResolution) {
+    val maxResIndex = (resolutionOptions.size - 1).coerceAtLeast(0)
+    val clampedInitialResolution = ExportCapabilityResolver.clampExportResolution(initialResolution)
+    val initialResIndex = remember(clampedInitialResolution, resolutionOptions) {
         val idx = resolutionOptions.indexOfFirst { it.first == clampedInitialResolution }
-        if (idx >= 0) idx else 2 // default 1080p
+        if (idx >= 0) idx else resolutionOptions.indexOfFirst { it.first == 1080 }.coerceAtLeast(0)
     }
     var resolutionIndex by remember { mutableFloatStateOf(initialResIndex.toFloat()) }
-    val currentResPair = resolutionOptions[resolutionIndex.roundToInt().coerceIn(0, 3)]
+    val currentResPair = resolutionOptions[resolutionIndex.roundToInt().coerceIn(0, maxResIndex)]
     val currentResolution = currentResPair.first
     val currentResolutionLabel = currentResPair.second
 
@@ -203,8 +207,8 @@ fun ExportConfigSheet(
                     FlowCutSlider(
                         value = resolutionIndex,
                         onValueChange = { newVal -> resolutionIndex = newVal },
-                        valueRange = 0f..3f,
-                        steps = 2,
+                        valueRange = 0f..maxResIndex.toFloat().coerceAtLeast(1f),
+                        steps = (resolutionOptions.size - 2).coerceAtLeast(0),
                         valueLabel = currentResolutionLabel,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -213,7 +217,7 @@ fun ExportConfigSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         resolutionOptions.forEachIndexed { idx, pair ->
-                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, 3)
+                            val isSelected = idx == resolutionIndex.roundToInt().coerceIn(0, maxResIndex)
                             Text(
                                 text = pair.second,
                                 color = if (isSelected) colors.textPrimary else colors.textSecondary,
@@ -517,7 +521,7 @@ fun ExportScreen(
             ) {
                 // Unboxed export specification metadata
                 Text(
-                    text = "${uiState.exportResolution.coerceAtMost(ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)}p  ·  ${uiState.exportFps} FPS  ·  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
+                    text = "${ExportCapabilityResolver.clampExportResolution(uiState.exportResolution)}p  ·  ${uiState.exportFps} FPS  ·  ${String.format(Locale.US, "%.1f", bitrateMbps)} Mbps",
                     color = Color(0xFF8C96A8),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,

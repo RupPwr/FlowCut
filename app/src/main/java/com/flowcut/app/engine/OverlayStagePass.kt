@@ -285,6 +285,9 @@ class OverlayStagePass(
         }
 
         renderServices?.pipTextureProvider?.beginFrame(ctx.tUs, plan, host.activeLayerSet)
+        // If beginFrame ran PipOesBlitter directly inside OverlayStagePass (pre-batch miss),
+        // invalidate QuadDrawer's GlStateCache so subsequent overlay draws rebind cleanly.
+        renderServices?.quadDrawer?.invalidateGlStateCache()
 
         passScopeRunner(ID, ctx.outputWidth, ctx.outputHeight) {
             val selId = host.selectedOverlayIdForPreview

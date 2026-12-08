@@ -1,6 +1,8 @@
 package com.flowcut.app.ui.media
 
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.DeviceProfile
+import com.flowcut.app.engine.perf.DeviceTier
 import com.flowcut.app.engine.perf.GpuTier
 import com.flowcut.app.engine.perf.Level
 import java.util.concurrent.ConcurrentHashMap
@@ -142,36 +144,22 @@ object ThumbnailCapabilityPolicy {
     private const val EOF_SAFETY_MARGIN_US: Long = 33_333L
 
     /**
-     * Classifies a device into one of 5 thumbnail performance tiers using RAM, CPU cores,
-     * 64-bit ABI support, hardware MediaCodec concurrency, Media Performance Class, and encode headroom.
+     * Maps the unified [DeviceTier] from [DeviceCapabilityMatrix] 1:1 to [ThumbnailTier].
      */
-    fun classifyTier(device: DeviceProfile): ThumbnailTier {
-        if (device.isLowRam ||
-            device.totalRamMb in 1L..2559L ||
-            device.hwAvcDecInstances <= 2 ||
-            (!device.is64Bit && device.totalRamMb < 4096L)
-        ) {
-            return ThumbnailTier.ULTRA_LOW
-        }
-        if (device.totalRamMb < 3600L || device.cpuCores <= 4 || device.hwAvcDecInstances <= 3) {
-            return ThumbnailTier.LOW
-        }
-        val isFlagshipHardware = device.totalRamMb >= 7500L &&
-            device.cpuCores >= 8 &&
-            device.hwAvcDecInstances >= 8 &&
-            (device.mediaPerfClass >= 33 || (device.hw4kEnc && device.hwAvcEnc1080p60))
-        if (isFlagshipHardware) {
-            return ThumbnailTier.FLAGSHIP
-        }
-        val isHighHardware = device.totalRamMb >= 5600L &&
-            device.cpuCores >= 6 &&
-            device.hwAvcDecInstances >= 5 &&
-            device.hwAvcEnc1080p60
-        if (isHighHardware) {
-            return ThumbnailTier.HIGH
-        }
-        return ThumbnailTier.MID
+    fun classifyTier(matrix: DeviceCapabilityMatrix): ThumbnailTier = when (matrix.deviceTier) {
+        DeviceTier.ULTRA_LOW -> ThumbnailTier.ULTRA_LOW
+        DeviceTier.LOW -> ThumbnailTier.LOW
+        DeviceTier.MID -> ThumbnailTier.MID
+        DeviceTier.HIGH -> ThumbnailTier.HIGH
+        DeviceTier.FLAGSHIP -> ThumbnailTier.FLAGSHIP
     }
+
+    /**
+     * Classifies a device into one of 5 thumbnail performance tiers via [DeviceCapabilityMatrix]
+     * (single source of truth).
+     */
+    fun classifyTier(device: DeviceProfile): ThumbnailTier =
+        classifyTier(DeviceCapabilityMatrix.resolve(device))
 
     /**
      * Resolves an effective [ThumbnailProfile] combining static RAM/CPU/GPU hardware capabilities
@@ -182,8 +170,22 @@ object ThumbnailCapabilityPolicy {
         governorLevel: Level = Level.FULL,
         isThermalThrottling: Boolean = false,
         isMemoryLow: Boolean = false
+    ): ThumbnailProfile = resolve(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        governorLevel = governorLevel,
+        isThermalThrottling = isThermalThrottling,
+        isMemoryLow = isMemoryLow
+    )
+
+    fun resolve(
+        matrix: DeviceCapabilityMatrix,
+        governorLevel: Level = Level.FULL,
+        isThermalThrottling: Boolean = false,
+        isMemoryLow: Boolean = false
     ): ThumbnailProfile {
-        val tier = classifyTier(device)
+        val device = matrix.profile
+        val tier = classifyTier(matrix)
+        val resolvedGpuTier = matrix.gpuTier
 
         // Reserve at least 2 HW video decoders for PreviewRenderer (main clip + transition/PIP)
         val safeCodecHeadroom = (device.hwAvcDecInstances - 2).coerceAtLeast(1)
@@ -386,11 +388,12 @@ object ThumbnailCapabilityPolicy {
             maxMemBytes = minOf(base.maxMemBytes, heapSafeBytes).coerceAtLeast(1_536L * 1024L),
             maxGpuTextureBytes = minOf(base.maxGpuTextureBytes, heapSafeBytes).coerceAtLeast(1_536L * 1024L)
         )
-        if (device.gpuTier == GpuTier.LOW && tier != ThumbnailTier.ULTRA_LOW) {
+        if (resolvedGpuTier == GpuTier.LOW && tier != ThumbnailTier.ULTRA_LOW) {
             // Weak GPU paired with mid/high RAM: batch UI invalidations and throttle GPU upload rate
             // while still retaining a full 90-tile RGB_565 clip in RAM (~1.6-2.0 MB) so scrolling
             // never flashes blank placeholders.
             adapted = adapted.copy(
+                gpuTier = resolvedGpuTier,
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 56L),
                 interTileYieldMs = maxOf(adapted.interTileYieldMs, 8L),
                 maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 2_048L * 1024L),
@@ -400,10 +403,13 @@ object ThumbnailCapabilityPolicy {
                 allowLiveSingleLaneWhileScrub = false,
                 allowLiveSingleLaneWhilePlaying = false
             )
-        } else if (device.gpuTier == GpuTier.MID && (tier == ThumbnailTier.HIGH || tier == ThumbnailTier.FLAGSHIP)) {
+        } else if (resolvedGpuTier == GpuTier.MID && (tier == ThumbnailTier.HIGH || tier == ThumbnailTier.FLAGSHIP)) {
             adapted = adapted.copy(
+                gpuTier = resolvedGpuTier,
                 notifyThrottleMs = maxOf(adapted.notifyThrottleMs, 32L)
             )
+        } else {
+            adapted = adapted.copy(gpuTier = resolvedGpuTier)
         }
 
         val effectiveLevel = when {

@@ -427,18 +427,38 @@ class ExportOptimizationModulesTest {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Max 2K (1440p) export resolution cap
+    // 7. Dynamic capability-matrix export resolution clamping (1080p / 1440p / 4K)
     // -------------------------------------------------------------------------
 
     @Test
-    fun capabilityResolver_capsExportResolutionsAt2K() {
-        assertEquals(1440, ExportCapabilityResolver.MAX_EXPORT_RESOLUTION)
-        assertTrue(ExportCapabilityResolver.STANDARD_RESOLUTIONS.all { it <= 1440 })
-        assertFalse(ExportCapabilityResolver.STANDARD_RESOLUTIONS.contains(2160))
-        assertEquals(1440, ExportCapabilityResolver.clampExportResolution(2160))
-        assertEquals(1440, ExportCapabilityResolver.clampExportResolution(4320))
-        assertEquals(1080, ExportCapabilityResolver.clampExportResolution(1080))
-        assertEquals(480, ExportCapabilityResolver.clampExportResolution(360))
+    fun capabilityResolver_resolvesExportResolutionsDynamicallyFromCapabilityMatrix() {
+        assertEquals(2160, ExportCapabilityResolver.ABSOLUTE_MAX_EXPORT_RESOLUTION)
+        assertTrue(ExportCapabilityResolver.STANDARD_RESOLUTIONS.contains(2160))
+
+        val lowEnd = DeviceProfile(
+            sdk = 31, totalRamMb = 3072L, isLowRam = true, mediaPerfClass = 0,
+            hwAvcEnc1080p60 = false, hwAvcDecInstances = 2, cpuCores = 4, is64Bit = true
+        )
+        val mid1440p = DeviceProfile(
+            sdk = 33, totalRamMb = 5500L, isLowRam = false, mediaPerfClass = 31,
+            hwAvcEnc1080p60 = true, hwAvcDecInstances = 6, cpuCores = 8, is64Bit = true,
+            hw1440pEnc = true, hw4kEnc = true
+        )
+        val flagship4k = DeviceProfile(
+            sdk = 35, totalRamMb = 12288L, isLowRam = false, mediaPerfClass = 35,
+            hwAvcEnc1080p60 = true, hwAvcDecInstances = 16, cpuCores = 8, is64Bit = true,
+            hw1440pEnc = true, hw4kEnc = true
+        )
+
+        assertEquals(1080, ExportCapabilityResolver.maxExportResolution(lowEnd))
+        assertEquals(1080, ExportCapabilityResolver.clampExportResolution(2160, lowEnd))
+        assertEquals(1440, ExportCapabilityResolver.maxExportResolution(mid1440p))
+        assertEquals(1440, ExportCapabilityResolver.clampExportResolution(2160, mid1440p))
+        assertEquals(2160, ExportCapabilityResolver.maxExportResolution(flagship4k))
+        assertEquals(2160, ExportCapabilityResolver.clampExportResolution(2160, flagship4k))
+        assertEquals(2160, ExportCapabilityResolver.clampExportResolution(4320, flagship4k))
+        assertEquals(1080, ExportCapabilityResolver.clampExportResolution(1080, flagship4k))
+        assertEquals(480, ExportCapabilityResolver.clampExportResolution(360, flagship4k))
     }
 
     // -------------------------------------------------------------------------

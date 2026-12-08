@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 
 class ExportCapabilities(
     private val encoders: List<MediaCodecInfo> = discoverEncoders()
@@ -493,8 +494,10 @@ class ExportCapabilities(
             }
 
             val vc = caps.videoCapabilities ?: continue
-            val alignW = vc.widthAlignment.coerceAtLeast(2)
-            val alignH = vc.heightAlignment.coerceAtLeast(2)
+            val forceMb16 = DeviceCapabilityStore.currentQuirks().requireMacroblock16Alignment
+            val minAlign = if (forceMb16) 16 else 2
+            val alignW = vc.widthAlignment.coerceAtLeast(minAlign)
+            val alignH = vc.heightAlignment.coerceAtLeast(minAlign)
             val orient = evaluateOrientationSupport(
                 spec = spec,
                 alignW = alignW,

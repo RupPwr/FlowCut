@@ -2,6 +2,8 @@ package com.flowcut.app.engine
 
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import com.flowcut.app.engine.gl.GlFrameBufferPool
+import com.flowcut.app.engine.gl.PooledFbo
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.max
@@ -213,6 +215,7 @@ object GaussianBlurMath {
  * scissor, blend, texture units).
  */
 internal class GaussianBlurPipeline(
+    private val fboPool: GlFrameBufferPool = GlFrameBufferPool(),
     private val buildProgramFn: (name: String, vertexSrc: String, fragmentSrc: String) -> Int
 ) {
 
@@ -243,16 +246,13 @@ internal class GaussianBlurPipeline(
     private var uUp2DTexLoc = -1
     private var uUp2DHalfPixelLoc = -1
 
-    // Pre-allocated pyramid targets:
+    // Pooled pyramid targets:
     // L1: outA (slot 0), outB (slot 1), scratch (ping-pong partner for both slots)
-    // L2: a, b (ping-pong)
-    // L3: a, b (ping-pong)
+    // L2: a, b (ping-pong); L3: a, b (ping-pong)
+    private val pooledSlots = arrayOfNulls<PooledFbo>(7)
     private val fbos = IntArray(7)
     private val texs = IntArray(7)
-    private var allocatedVpW = 0
-    private var allocatedVpH = 0
     private var dims = GaussianBlurMath.PyramidDims(0, 0, 0, 0, 0, 0)
-    private var fbosReady = false
 
     // Pre-allocated hot-path scratch buffers (Rule R10: zero allocation during draw)
     private val savedViewport = IntArray(4)
@@ -387,12 +387,19 @@ internal class GaussianBlurPipeline(
         progGauss1D = 0
         progUp2D = 0
         for (i in fbos.indices) {
+            pooledSlots[i] = null
             fbos[i] = 0
             texs[i] = 0
         }
-        allocatedVpW = 0
-        allocatedVpH = 0
-        fbosReady = false
+    }
+
+    /**
+     * Releases any retained output-slot FBOs (`outA`/`outB`) back to [fboPool] at frame start
+     * so idle blur buffers become eligible for LRU reuse or memory-pressure eviction.
+     */
+    fun releaseFrameOutputs() {
+        releaseSlotToPool(IDX_L1_OUT_A)
+        releaseSlotToPool(IDX_L1_OUT_B)
     }
 
     fun release(hasGlContext: Boolean) {
@@ -401,7 +408,7 @@ internal class GaussianBlurPipeline(
             if (progDown2D != 0) GLES30.glDeleteProgram(progDown2D)
             if (progGauss1D != 0) GLES30.glDeleteProgram(progGauss1D)
             if (progUp2D != 0) GLES30.glDeleteProgram(progUp2D)
-            deletePyramidFbos(hasGlContext = true)
+            releaseAllSlotsToPool()
         }
         resetHandlesOnContextLost()
     }
@@ -454,104 +461,57 @@ internal class GaussianBlurPipeline(
         }
     }
 
-    private fun deletePyramidFbos(hasGlContext: Boolean) {
-        if (hasGlContext) {
-            var hasFbo = false
-            var hasTex = false
-            for (i in fbos.indices) {
-                if (fbos[i] != 0) hasFbo = true
-                if (texs[i] != 0) hasTex = true
+    private fun acquireSlot(index: Int, width: Int, height: Int): Boolean {
+        val existing = pooledSlots[index]
+        if (existing != null) {
+            if (existing.width == width && existing.height == height) {
+                fbos[index] = existing.fboId
+                texs[index] = existing.textureId
+                return true
             }
-            if (hasFbo) {
-                GLES30.glDeleteFramebuffers(fbos.size, fbos, 0)
-            }
-            if (hasTex) {
-                GLES30.glDeleteTextures(texs.size, texs, 0)
-            }
+            fboPool.release(existing)
+            pooledSlots[index] = null
+            fbos[index] = 0
+            texs[index] = 0
         }
-        for (i in fbos.indices) {
-            fbos[i] = 0
-            texs[i] = 0
-        }
-        fbosReady = false
+        val acquired = fboPool.acquire(width, height) ?: return false
+        pooledSlots[index] = acquired
+        fbos[index] = acquired.fboId
+        texs[index] = acquired.textureId
+        return true
     }
 
-    private fun ensurePyramidFbos(vpW: Int, vpH: Int): Boolean {
-        if (fbosReady && allocatedVpW == vpW && allocatedVpH == vpH) {
-            return true
-        }
-        val nextDims = GaussianBlurMath.computePyramidDims(vpW, vpH)
-        if (fbosReady && nextDims == dims) {
-            allocatedVpW = vpW
-            allocatedVpH = vpH
-            return true
-        }
+    private fun releaseSlotToPool(index: Int) {
+        val slot = pooledSlots[index] ?: return
+        pooledSlots[index] = null
+        fbos[index] = 0
+        texs[index] = 0
+        fboPool.release(slot)
+    }
 
-        deletePyramidFbos(hasGlContext = true)
+    private fun releaseScratchSlotsToPool() {
+        for (i in IDX_L1_SCRATCH..IDX_L3_B) {
+            releaseSlotToPool(i)
+        }
+    }
+
+    private fun releaseAllSlotsToPool() {
+        for (i in pooledSlots.indices) {
+            releaseSlotToPool(i)
+        }
+    }
+
+    private fun acquireNeededSlots(outL1Idx: Int, targetLevel: Int, nextDims: GaussianBlurMath.PyramidDims): Boolean {
         dims = nextDims
-        allocatedVpW = vpW
-        allocatedVpH = vpH
-
-        GLES30.glGenFramebuffers(fbos.size, fbos, 0)
-        GLES30.glGenTextures(texs.size, texs, 0)
-
-        var ok = true
-        for (i in fbos.indices) {
-            val w: Int
-            val h: Int
-            when (i) {
-                IDX_L1_OUT_A, IDX_L1_OUT_B, IDX_L1_SCRATCH -> {
-                    w = dims.w1
-                    h = dims.h1
-                }
-                IDX_L2_A, IDX_L2_B -> {
-                    w = dims.w2
-                    h = dims.h2
-                }
-                else -> {
-                    w = dims.w3
-                    h = dims.h3
-                }
-            }
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texs[i])
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D,
-                0,
-                GLES30.GL_RGBA8,
-                w,
-                h,
-                0,
-                GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE,
-                null
-            )
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[i])
-            GLES30.glFramebufferTexture2D(
-                GLES30.GL_FRAMEBUFFER,
-                GLES30.GL_COLOR_ATTACHMENT0,
-                GLES30.GL_TEXTURE_2D,
-                texs[i],
-                0
-            )
-            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-            if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-                ok = false
-                break
-            }
+        if (!acquireSlot(outL1Idx, dims.w1, dims.h1)) return false
+        return when (targetLevel) {
+            1 -> acquireSlot(IDX_L1_SCRATCH, dims.w1, dims.h1)
+            2 -> acquireSlot(IDX_L2_A, dims.w2, dims.h2) &&
+                acquireSlot(IDX_L2_B, dims.w2, dims.h2)
+            else -> acquireSlot(IDX_L2_A, dims.w2, dims.h2) &&
+                acquireSlot(IDX_L3_A, dims.w3, dims.h3) &&
+                acquireSlot(IDX_L3_B, dims.w3, dims.h3)
         }
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-
-        if (!ok) {
-            deletePyramidFbos(hasGlContext = true)
-            return false
-        }
-        fbosReady = true
-        return true
     }
 
     /**
@@ -592,14 +552,14 @@ internal class GaussianBlurPipeline(
             if (wasScissorEnabled) GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
             if (wasBlendEnabled) GLES30.glDisable(GLES30.GL_BLEND)
 
-            if (!ensurePyramidFbos(vpW, vpH)) {
+            GaussianBlurMath.planPasses(blurLevel, plan)
+            val outL1Idx = if (slotIndex == 0) IDX_L1_OUT_A else IDX_L1_OUT_B
+            val nextDims = GaussianBlurMath.computePyramidDims(vpW, vpH)
+            if (!acquireNeededSlots(outL1Idx, plan.targetLevel, nextDims)) {
                 return 0
             }
 
-            GaussianBlurMath.planPasses(blurLevel, plan)
             GaussianBlurMath.computeGaussian13LinearTaps(plan.passSigma, blurWeights, blurOffsets)
-
-            val outL1Idx = if (slotIndex == 0) IDX_L1_OUT_A else IDX_L1_OUT_B
 
             GLES30.glBindVertexArray(vaoId)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -696,6 +656,7 @@ internal class GaussianBlurPipeline(
 
             return texs[outL1Idx]
         } finally {
+            releaseScratchSlotsToPool()
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
             GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
             GLES30.glBindVertexArray(0)

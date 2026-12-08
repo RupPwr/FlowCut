@@ -1,8 +1,9 @@
 package com.flowcut.app.engine.export
 
 import android.content.Context
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.DeviceProfile
-import com.flowcut.app.engine.perf.DeviceProfileProbe
 import com.flowcut.app.engine.perf.Tier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,7 +44,8 @@ data class DeviceExportCapabilityReport(
     val recommendedResolution: Int,
     val recommendedFps: Int,
     val maxHardwareResolution: Int,
-    val presetMatrix: Map<Pair<Int, Int>, PresetCapabilityInfo>
+    val presetMatrix: Map<Pair<Int, Int>, PresetCapabilityInfo>,
+    val maxSafeExportResolution: Int = maxHardwareResolution.coerceAtLeast(1080)
 ) {
     fun lookup(shortSide: Int, fps: Int): PresetCapabilityInfo? = presetMatrix[shortSide to fps]
 
@@ -60,12 +62,39 @@ data class DeviceExportCapabilityReport(
  */
 object ExportCapabilityResolver {
 
-    const val MAX_EXPORT_RESOLUTION = 1440
-    val STANDARD_RESOLUTIONS = listOf(480, 720, 1080, 1440)
+    const val MIN_EXPORT_RESOLUTION = DeviceCapabilityMatrix.MIN_EXPORT_RESOLUTION
+    const val ABSOLUTE_MAX_EXPORT_RESOLUTION = DeviceCapabilityMatrix.MAX_POSSIBLE_EXPORT_RESOLUTION
+    val STANDARD_RESOLUTIONS = DeviceCapabilityMatrix.ALL_EXPORT_RESOLUTIONS
     val STANDARD_FPS = listOf(24, 25, 30, 50, 60)
 
-    fun clampExportResolution(shortSide: Int): Int =
-        shortSide.coerceIn(480, MAX_EXPORT_RESOLUTION)
+    /**
+     * Dynamically resolves the maximum safe export resolution (1080p / 1440p / 2160p) from
+     * [DeviceCapabilityMatrix] instead of an arbitrary global constant.
+     */
+    fun maxExportResolution(
+        matrix: DeviceCapabilityMatrix = DeviceCapabilityStore.currentMatrix()
+    ): Int = matrix.maxSafeExportResolution
+
+    fun maxExportResolution(profile: DeviceProfile): Int =
+        DeviceCapabilityMatrix.resolve(profile).maxSafeExportResolution
+
+    /**
+     * Returns standard export resolutions permitted for the resolved [DeviceCapabilityMatrix].
+     */
+    fun supportedResolutions(
+        matrix: DeviceCapabilityMatrix = DeviceCapabilityStore.currentMatrix()
+    ): List<Int> = matrix.supportedExportResolutions
+
+    fun supportedResolutions(profile: DeviceProfile): List<Int> =
+        DeviceCapabilityMatrix.resolve(profile).supportedExportResolutions
+
+    fun clampExportResolution(
+        shortSide: Int,
+        matrix: DeviceCapabilityMatrix = DeviceCapabilityStore.currentMatrix()
+    ): Int = shortSide.coerceIn(MIN_EXPORT_RESOLUTION, matrix.maxSafeExportResolution)
+
+    fun clampExportResolution(shortSide: Int, profile: DeviceProfile): Int =
+        clampExportResolution(shortSide, DeviceCapabilityMatrix.resolve(profile))
 
     /**
      * Resolves the exact [Quality] tier closest to a requested bitrate for a given (aspect, res, fps, codec).
@@ -160,12 +189,20 @@ object ExportCapabilityResolver {
     fun buildReport(
         profile: DeviceProfile,
         presetCandidates: Map<Pair<Int, Int>, Pair<List<ExportCapabilities.EncoderCandidateInfo>, List<ExportCapabilities.EncoderCandidateInfo>>>
+    ): DeviceExportCapabilityReport = buildReport(
+        matrix = DeviceCapabilityMatrix.resolve(profile),
+        presetCandidates = presetCandidates
+    )
+
+    fun buildReport(
+        matrix: DeviceCapabilityMatrix,
+        presetCandidates: Map<Pair<Int, Int>, Pair<List<ExportCapabilities.EncoderCandidateInfo>, List<ExportCapabilities.EncoderCandidateInfo>>>
     ): DeviceExportCapabilityReport {
-        val effectiveTier = ExportDevicePolicy.resolveEffectiveTier(profile)
+        val effectiveTier = matrix.tier
         val preliminary = LinkedHashMap<Pair<Int, Int>, PresetCapabilityInfo>()
         var maxHwRes = 0
 
-        for (res in STANDARD_RESOLUTIONS) {
+        for (res in matrix.supportedExportResolutions) {
             for (fps in STANDARD_FPS) {
                 val pair = presetCandidates[res to fps] ?: (emptyList<ExportCapabilities.EncoderCandidateInfo>() to emptyList())
                 val info = evaluatePreset(
@@ -180,6 +217,13 @@ object ExportCapabilityResolver {
                     maxHwRes = res
                 }
             }
+        }
+
+        val hasVerifiedHw4k = preliminary.entries.any { it.key.first >= 2160 && it.value.isHardware }
+        val verifiedMaxSafeRes = if (matrix.maxSafeExportResolution >= 2160 && !hasVerifiedHw4k) {
+            minOf(matrix.maxSafeExportResolution, if (maxHwRes >= 1440) 1440 else 1080)
+        } else {
+            matrix.maxSafeExportResolution
         }
 
         val targetRecRes = when (effectiveTier) {
@@ -198,6 +242,7 @@ object ExportCapabilityResolver {
 
         val finalMatrix = LinkedHashMap<Pair<Int, Int>, PresetCapabilityInfo>(preliminary.size)
         for ((key, info) in preliminary) {
+            if (key.first > verifiedMaxSafeRes) continue
             finalMatrix[key] = if (key == recommendedPair) info.copy(isRecommended = true) else info
         }
 
@@ -206,7 +251,8 @@ object ExportCapabilityResolver {
             recommendedResolution = recommendedPair.first,
             recommendedFps = recommendedPair.second,
             maxHardwareResolution = maxHwRes,
-            presetMatrix = finalMatrix
+            presetMatrix = finalMatrix,
+            maxSafeExportResolution = verifiedMaxSafeRes
         )
     }
 }
@@ -238,23 +284,10 @@ object ExportCapabilitiesCache {
         return withContext(Dispatchers.Default) {
             reportCache[aspect]?.let { return@withContext it }
             val appCtx = context.applicationContext
-            val profile = try {
-                DeviceProfileProbe(appCtx).probe()
-            } catch (_: Throwable) {
-                DeviceProfile(
-                    sdk = android.os.Build.VERSION.SDK_INT,
-                    totalRamMb = 4096L,
-                    isLowRam = false,
-                    mediaPerfClass = 0,
-                    hwAvcEnc1080p60 = true,
-                    hwAvcDecInstances = 4,
-                    cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
-                    is64Bit = android.os.Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
-                )
-            }
+            val matrix = DeviceCapabilityStore.getOrInitialize(appCtx)
             val caps = getCapabilities()
             val candidateMap = LinkedHashMap<Pair<Int, Int>, Pair<List<ExportCapabilities.EncoderCandidateInfo>, List<ExportCapabilities.EncoderCandidateInfo>>>()
-            for (res in ExportCapabilityResolver.STANDARD_RESOLUTIONS) {
+            for (res in matrix.supportedExportResolutions) {
                 for (fps in ExportCapabilityResolver.STANDARD_FPS) {
                     val avcSpec = OutputSpec(aspect, res, fps, Quality.HIGH, OutCodec.AVC)
                     val hevcSpec = OutputSpec(aspect, res, fps, Quality.HIGH, OutCodec.HEVC)
@@ -263,7 +296,7 @@ object ExportCapabilitiesCache {
                     candidateMap[res to fps] = avcList to hevcList
                 }
             }
-            val report = ExportCapabilityResolver.buildReport(profile, candidateMap)
+            val report = ExportCapabilityResolver.buildReport(matrix, candidateMap)
             reportCache[aspect] = report
             report
         }

@@ -1,6 +1,8 @@
 package com.flowcut.app.engine.export
 
 import android.opengl.GLES30
+import com.flowcut.app.engine.gl.GlFrameBufferPool
+import com.flowcut.app.engine.gl.PooledFbo
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -40,8 +42,10 @@ object ExportRotationMath {
 internal class ExportRotationFbo(
     val displayWidth: Int,
     val displayHeight: Int,
-    val orientationHintDegrees: Int
+    val orientationHintDegrees: Int,
+    private val fboPool: GlFrameBufferPool? = null
 ) {
+    private var pooledFbo: PooledFbo? = null
     private var fboId: Int = 0
     private var colorTexId: Int = 0
     private var programId: Int = 0
@@ -57,43 +61,52 @@ internal class ExportRotationFbo(
             error("GPU GL_MAX_TEXTURE_SIZE (${maxTexSize[0]}) is smaller than required rotated export size ($required)")
         }
 
-        val texIds = IntArray(1)
-        GLES30.glGenTextures(1, texIds, 0)
-        colorTexId = texIds[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, colorTexId)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D,
-            0,
-            GLES30.GL_RGBA8,
-            displayWidth,
-            displayHeight,
-            0,
-            GLES30.GL_RGBA,
-            GLES30.GL_UNSIGNED_BYTE,
-            null
-        )
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        val pool = fboPool
+        if (pool != null) {
+            val acquired = pool.acquire(displayWidth, displayHeight)
+                ?: error("ExportRotationFbo pool allocation failed (${displayWidth}x${displayHeight})")
+            pooledFbo = acquired
+            fboId = acquired.fboId
+            colorTexId = acquired.textureId
+        } else {
+            val texIds = IntArray(1)
+            GLES30.glGenTextures(1, texIds, 0)
+            colorTexId = texIds[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, colorTexId)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D,
+                0,
+                GLES30.GL_RGBA8,
+                displayWidth,
+                displayHeight,
+                0,
+                GLES30.GL_RGBA,
+                GLES30.GL_UNSIGNED_BYTE,
+                null
+            )
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
 
-        val fboIds = IntArray(1)
-        GLES30.glGenFramebuffers(1, fboIds, 0)
-        fboId = fboIds[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER,
-            GLES30.GL_COLOR_ATTACHMENT0,
-            GLES30.GL_TEXTURE_2D,
-            colorTexId,
-            0
-        )
-        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
-            release()
-            error("ExportRotationFbo incomplete: 0x${Integer.toHexString(status)}")
+            val fboIds = IntArray(1)
+            GLES30.glGenFramebuffers(1, fboIds, 0)
+            fboId = fboIds[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER,
+                GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D,
+                colorTexId,
+                0
+            )
+            val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                release()
+                error("ExportRotationFbo incomplete: 0x${Integer.toHexString(status)}")
+            }
         }
 
         val vsSrc = """
@@ -206,13 +219,21 @@ internal class ExportRotationFbo(
             try { GLES30.glDeleteProgram(programId) } catch (_: Throwable) {}
             programId = 0
         }
-        if (fboId != 0) {
-            try { GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0) } catch (_: Throwable) {}
+        val leased = pooledFbo
+        if (leased != null && fboPool != null) {
+            pooledFbo = null
             fboId = 0
-        }
-        if (colorTexId != 0) {
-            try { GLES30.glDeleteTextures(1, intArrayOf(colorTexId), 0) } catch (_: Throwable) {}
             colorTexId = 0
+            try { fboPool.release(leased) } catch (_: Throwable) {}
+        } else {
+            if (fboId != 0) {
+                try { GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0) } catch (_: Throwable) {}
+                fboId = 0
+            }
+            if (colorTexId != 0) {
+                try { GLES30.glDeleteTextures(1, intArrayOf(colorTexId), 0) } catch (_: Throwable) {}
+                colorTexId = 0
+            }
         }
     }
 

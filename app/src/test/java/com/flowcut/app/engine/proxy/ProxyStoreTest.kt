@@ -1,5 +1,9 @@
 package com.flowcut.app.engine.proxy
 
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
+import com.flowcut.app.engine.perf.DeviceQuirks
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -12,6 +16,11 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 
 class ProxyStoreTest {
+
+    @After
+    fun tearDown() {
+        DeviceCapabilityStore.resetToDefault()
+    }
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -53,6 +62,34 @@ class ProxyStoreTest {
         // Extreme 1x1 -> coerced to at least 2x2
         val tiny = computeProxyDimensions(1, 1, 0)
         assertEquals(Pair(2, 2), tiny)
+    }
+
+    @Test
+    fun testComputeProxyDimensionsMacroblock16Alignment() {
+        // Explicit flag: 1920x1080 -> 640x360 raw, must align height 360 -> 352 (360 % 16 == 8)
+        val landscape16 = computeProxyDimensions(1920, 1080, 0, requireMacroblock16Alignment = true)
+        assertEquals(Pair(640, 352), landscape16)
+        assertEquals(0, landscape16.first % 16)
+        assertEquals(0, landscape16.second % 16)
+
+        // Portrait 1080x1920 -> 352x640
+        val portrait16 = computeProxyDimensions(1080, 1920, 0, requireMacroblock16Alignment = true)
+        assertEquals(Pair(352, 640), portrait16)
+        assertEquals(0, portrait16.first % 16)
+        assertEquals(0, portrait16.second % 16)
+
+        // Extreme tiny -> coerced to minimum 16x16
+        val tiny16 = computeProxyDimensions(1, 1, 0, requireMacroblock16Alignment = true)
+        assertEquals(Pair(16, 16), tiny16)
+
+        // Driven automatically from DeviceCapabilityStore quirk
+        val quirkMatrix = DeviceCapabilityMatrix.resolve(
+            DeviceCapabilityMatrix.DEFAULT_PROFILE,
+            DeviceQuirks(requireMacroblock16Alignment = true)
+        )
+        DeviceCapabilityStore.overrideMatrixForTesting(quirkMatrix)
+        val autoAligned = ProxyStore.computeProxyDimensions(1920, 1080, 0)
+        assertEquals(Pair(640, 352), autoAligned)
     }
 
     @Test

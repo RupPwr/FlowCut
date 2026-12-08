@@ -24,6 +24,9 @@ import android.os.Process
 import android.view.Surface
 import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.export.FrameGate
+import com.flowcut.app.engine.perf.CodecStallException
+import com.flowcut.app.engine.perf.CodecWatchdog
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +43,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * PipProxyGenerator handles background transcode of PIP videos into max-side-640,
@@ -201,8 +205,33 @@ class PipProxyGenerator(
         isCancelled: () -> Boolean = { Thread.currentThread().isInterrupted }
     ): Boolean {
         if (isCancelled()) return false
+        val quirks = DeviceCapabilityStore.currentQuirks()
+        var forceSwDecoder = quirks.preferSoftwarePipDecode
+        val stalledFlag = AtomicBoolean(false)
+
         // Attempt 1: All-intra via KEY_I_FRAME_INTERVAL = 0
-        var success = transcodeInternal(sourcePath, tempFile, forcePerFrameSync = false, isCancelled = isCancelled)
+        var success = transcodeInternal(
+            sourcePath = sourcePath,
+            tempFile = tempFile,
+            forcePerFrameSync = false,
+            isCancelled = isCancelled,
+            forceSoftwareDecoder = forceSwDecoder,
+            stalledOut = stalledFlag
+        )
+        if (!success && stalledFlag.get() && !forceSwDecoder && !isCancelled()) {
+            // Buggy HW decoder stalled before EOS: release cleanly and retry with SW decoder
+            try { tempFile.delete() } catch (_: Throwable) {}
+            forceSwDecoder = true
+            stalledFlag.set(false)
+            success = transcodeInternal(
+                sourcePath = sourcePath,
+                tempFile = tempFile,
+                forcePerFrameSync = false,
+                isCancelled = isCancelled,
+                forceSoftwareDecoder = true,
+                stalledOut = stalledFlag
+            )
+        }
         if (isCancelled()) {
             try { tempFile.delete() } catch (_: Throwable) {}
             return false
@@ -217,7 +246,27 @@ class PipProxyGenerator(
 
         if (isCancelled()) return false
         // Attempt 2: Fallback with per-frame PARAMETER_KEY_REQUEST_SYNC_FRAME
-        success = transcodeInternal(sourcePath, tempFile, forcePerFrameSync = true, isCancelled = isCancelled)
+        stalledFlag.set(false)
+        success = transcodeInternal(
+            sourcePath = sourcePath,
+            tempFile = tempFile,
+            forcePerFrameSync = true,
+            isCancelled = isCancelled,
+            forceSoftwareDecoder = forceSwDecoder,
+            stalledOut = stalledFlag
+        )
+        if (!success && stalledFlag.get() && !forceSwDecoder && !isCancelled()) {
+            try { tempFile.delete() } catch (_: Throwable) {}
+            stalledFlag.set(false)
+            success = transcodeInternal(
+                sourcePath = sourcePath,
+                tempFile = tempFile,
+                forcePerFrameSync = true,
+                isCancelled = isCancelled,
+                forceSoftwareDecoder = true,
+                stalledOut = stalledFlag
+            )
+        }
         if (isCancelled()) {
             try { tempFile.delete() } catch (_: Throwable) {}
             return false
@@ -293,7 +342,9 @@ class PipProxyGenerator(
         sourcePath: String,
         tempFile: File,
         forcePerFrameSync: Boolean,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        forceSoftwareDecoder: Boolean = false,
+        stalledOut: AtomicBoolean? = null
     ): Boolean {
         if (isCancelled() || sourcePath.isEmpty()) return false
         val srcFile = File(sourcePath)
@@ -316,7 +367,14 @@ class PipProxyGenerator(
         if (srcW <= 0 || srcH <= 0) return false
         if (isCancelled() || BackgroundWorkGate.shouldDeferHeavyWork()) return false
 
-        val (targetW, targetH) = ProxyStore.computeProxyDimensions(srcW, srcH, rotation, maxSide = 640)
+        val quirks = DeviceCapabilityStore.currentQuirks()
+        val (targetW, targetH) = ProxyStore.computeProxyDimensions(
+            srcW = srcW,
+            srcH = srcH,
+            rotationDeg = rotation,
+            maxSide = 640,
+            requireMacroblock16Alignment = quirks.requireMacroblock16Alignment
+        )
 
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
@@ -327,6 +385,7 @@ class PipProxyGenerator(
         var surfaceTexture: SurfaceTexture? = null
         var decoderSurface: Surface? = null
         var renderer: TextureRenderer? = null
+        var watchdog: CodecWatchdog? = null
 
         var eglDisplay: EGLDisplay? = EGL14.EGL_NO_DISPLAY
         var eglContext: EGLContext? = EGL14.EGL_NO_CONTEXT
@@ -488,7 +547,23 @@ class PipProxyGenerator(
             if (rotation != 0 && !videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
                 try { videoFormat.setInteger(MediaFormat.KEY_ROTATION, rotation) } catch (_: Throwable) {}
             }
-            val vDec = createDecoderWithSwFallback(decMime, videoFormat, decSurf) ?: return false
+            if (quirks.disableOperatingRateKey) {
+                try {
+                    if (videoFormat.containsKey(MediaFormat.KEY_OPERATING_RATE)) {
+                        videoFormat.removeKey(MediaFormat.KEY_OPERATING_RATE)
+                    }
+                } catch (_: Throwable) {}
+            }
+            val preferSwDecoder = forceSoftwareDecoder || quirks.preferSoftwarePipDecode
+            val createdDec = createDecoderWithSwFallback(
+                mime = decMime,
+                format = videoFormat,
+                surface = decSurf,
+                preferSoftwareOnly = preferSwDecoder,
+                disableOperatingRateKey = quirks.disableOperatingRateKey
+            ) ?: return false
+            val vDec = createdDec.first
+            val decoderIsHardware = createdDec.second
             decoder = vDec
 
             // 5. Muxer setup (video-only)
@@ -499,7 +574,24 @@ class PipProxyGenerator(
             val mux = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = mux
 
-            // 6. Transcoding loop
+            // 6. Transcoding loop guarded by CodecWatchdog so pre-EOS decoder/encoder hangs
+            // abort cleanly and trigger SW fallback instead of spinning indefinitely.
+            val watchdogThresholdMs = if (decoderIsHardware) {
+                CodecWatchdog.EXPORT_HW_STALL_THRESHOLD_MS
+            } else {
+                CodecWatchdog.EXPORT_SW_LOW_MEM_STALL_THRESHOLD_MS
+            }
+            val activeWatchdog = CodecWatchdog(
+                name = "pip-proxy:${tempFile.name}",
+                initialThresholdMs = watchdogThresholdMs,
+                onStall = {
+                    stalledOut?.set(true)
+                    frameGate.cancel()
+                }
+            )
+            watchdog = activeWatchdog
+            activeWatchdog.start(watchdogThresholdMs)
+
             var inputEos = false
             var decoderEos = false
             var encoderEos = false
@@ -520,6 +612,10 @@ class PipProxyGenerator(
                 // finally block releases the HW decoder, HW encoder, and EGL context at once
                 // instead of parking while holding scarce SoC codec instances.
                 if (isCancelled() || BackgroundWorkGate.shouldDeferHeavyWork()) return false
+                if (activeWatchdog.isStalled || activeWatchdog.evaluateNow()) {
+                    stalledOut?.set(true)
+                    throw CodecStallException("pip_proxy_transcode", activeWatchdog.lastStalledDurationMs)
+                }
                 // A. Feed Extractor -> Decoder
                 if (!inputEos) {
                     val inIdx = vDec.dequeueInputBuffer(10_000L)
@@ -544,6 +640,7 @@ class PipProxyGenerator(
                 if (!decoderEos) {
                     val decStatus = vDec.dequeueOutputBuffer(decBufferInfo, 10_000L)
                     if (decStatus >= 0) {
+                        activeWatchdog.markProgress()
                         val doRender = (decBufferInfo.size != 0)
                         if (doRender) {
                             frameGate.arm()
@@ -585,10 +682,15 @@ class PipProxyGenerator(
                 // C. Drain Encoder -> Muxer
                 while (true) {
                     if (isCancelled()) return false
+                    if (activeWatchdog.isStalled || activeWatchdog.evaluateNow()) {
+                        stalledOut?.set(true)
+                        throw CodecStallException("pip_proxy_encode_drain", activeWatchdog.lastStalledDurationMs)
+                    }
                     val encStatus = activeEnc.dequeueOutputBuffer(encBufferInfo, 5_000L)
                     if (encStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         break
                     } else if (encStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        activeWatchdog.markProgress()
                         if (!muxerStarted) {
                             val newFormat = activeEnc.outputFormat
                             videoTrackIndexInMuxer = mux.addTrack(newFormat)
@@ -596,6 +698,7 @@ class PipProxyGenerator(
                             muxerStarted = true
                         }
                     } else if (encStatus >= 0) {
+                        activeWatchdog.markProgress()
                         val outBuf = activeEnc.getOutputBuffer(encStatus)
                         if (outBuf != null) {
                             if ((encBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
@@ -637,9 +740,13 @@ class PipProxyGenerator(
             mux.stop()
             muxerStarted = false
             return true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CodecStallException) {
+                stalledOut?.set(true)
+            }
             return false
         } finally {
+            try { watchdog?.stop() } catch (_: Throwable) {}
             activeFrameGate = null
             try { extractor.release() } catch (_: Throwable) {}
             try { decoder?.stop() } catch (_: Throwable) {}
@@ -678,31 +785,66 @@ class PipProxyGenerator(
     private fun createDecoderWithSwFallback(
         mime: String,
         format: MediaFormat,
-        surface: Surface
-    ): MediaCodec? {
-        try { format.setInteger(MediaFormat.KEY_PRIORITY, 1) } catch (_: Throwable) {}
+        surface: Surface,
+        preferSoftwareOnly: Boolean = false,
+        disableOperatingRateKey: Boolean = false
+    ): Pair<MediaCodec, Boolean>? {
+        if (disableOperatingRateKey) {
+            try {
+                if (format.containsKey(MediaFormat.KEY_OPERATING_RATE)) {
+                    format.removeKey(MediaFormat.KEY_OPERATING_RATE)
+                }
+            } catch (_: Throwable) {}
+        }
         var dec: MediaCodec? = null
-        try {
-            dec = MediaCodec.createDecoderByType(mime)
-            dec.configure(format, surface, null, 0)
-            dec.start()
-            return dec
-        } catch (_: Throwable) {
-            try { dec?.release() } catch (_: Throwable) {}
-            dec = null
+        if (!preferSoftwareOnly) {
+            try { format.setInteger(MediaFormat.KEY_PRIORITY, 1) } catch (_: Throwable) {}
+            try {
+                dec = MediaCodec.createDecoderByType(mime)
+                dec.configure(format, surface, null, 0)
+                dec.start()
+                val isHw = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) dec.codecInfo.isHardwareAccelerated
+                    else !dec.name.startsWith("c2.android.", ignoreCase = true) &&
+                        !dec.name.startsWith("OMX.google.", ignoreCase = true)
+                } catch (_: Throwable) {
+                    true
+                }
+                return Pair(dec, isHw)
+            } catch (_: Throwable) {
+                try { dec?.release() } catch (_: Throwable) {}
+                dec = null
+            }
         }
 
-        val swName = findSoftwareDecoderName(mime) ?: return null
-        return try {
-            val swDec = MediaCodec.createByCodecName(swName)
-            dec = swDec
-            swDec.configure(format, surface, null, 0)
-            swDec.start()
-            swDec
-        } catch (_: Throwable) {
-            try { dec?.release() } catch (_: Throwable) {}
-            null
+        val swName = findSoftwareDecoderName(mime)
+        if (swName != null) {
+            try {
+                val swDec = MediaCodec.createByCodecName(swName)
+                dec = swDec
+                swDec.configure(format, surface, null, 0)
+                swDec.start()
+                return Pair(swDec, false)
+            } catch (_: Throwable) {
+                try { dec?.release() } catch (_: Throwable) {}
+                dec = null
+            }
         }
+
+        // Last resort when preferSoftwareOnly found no named SW decoder for this MIME
+        if (preferSoftwareOnly) {
+            return try {
+                val fallbackDec = MediaCodec.createDecoderByType(mime)
+                dec = fallbackDec
+                fallbackDec.configure(format, surface, null, 0)
+                fallbackDec.start()
+                Pair(fallbackDec, true)
+            } catch (_: Throwable) {
+                try { dec?.release() } catch (_: Throwable) {}
+                null
+            }
+        }
+        return null
     }
 
     private fun findSoftwareDecoderName(mime: String): String? {

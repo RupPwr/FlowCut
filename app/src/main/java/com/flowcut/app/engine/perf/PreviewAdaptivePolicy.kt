@@ -30,7 +30,8 @@ data class PlaybackFramePacing(
 data class MainCodecConfigHints(
     val priority: Int,
     val operatingRate: Int,
-    val useLowLatency: Boolean
+    val useLowLatency: Boolean,
+    val disableOperatingRateKey: Boolean = false
 )
 
 /**
@@ -105,18 +106,30 @@ object PreviewAdaptivePolicy {
      */
     fun resolvePreviewSurfaceShortSidePx(
         device: DeviceProfile,
-        tier: Tier = TierPolicy.tier(device),
+        tier: Tier = DeviceCapabilityMatrix.resolve(device).tier,
+        hasVideoPips: Boolean = false,
+        governorLevel: Level = Level.FULL
+    ): Int = resolvePreviewSurfaceShortSidePx(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        tierOverride = tier,
+        hasVideoPips = hasVideoPips,
+        governorLevel = governorLevel
+    )
+
+    fun resolvePreviewSurfaceShortSidePx(
+        matrix: DeviceCapabilityMatrix,
+        tierOverride: Tier = matrix.tier,
         hasVideoPips: Boolean = false,
         governorLevel: Level = Level.FULL
     ): Int {
-        if (tier == Tier.LOW || device.isSingleVpuConstrained()) {
-            return if (hasVideoPips || governorLevel != Level.FULL || device.gpuTier == GpuTier.LOW) {
+        if (tierOverride == Tier.LOW || matrix.isSingleVpu) {
+            return if (hasVideoPips || governorLevel != Level.FULL || matrix.gpuTier == GpuTier.LOW) {
                 540
             } else {
                 640
             }
         }
-        if (governorLevel == Level.MINIMAL && hasVideoPips && tier == Tier.MID) {
+        if (governorLevel == Level.MINIMAL && hasVideoPips && tierOverride == Tier.MID) {
             return 600
         }
         return 720
@@ -130,25 +143,39 @@ object PreviewAdaptivePolicy {
      *   (`useLowLatency = false`) to avoid ColorOS/Codec2 operating-rate clamping and bursty stalls.
      * - Constrained single-VPU SoCs (e.g. Helio G80 / Unisoc T700): uses bounded operating rate
      *   and allows VPU pipelining so Main Clip + PIP never deadlock on the shared VPU block.
+     * - Chipsets/OEMs flagged by [DeviceQuirks.disableOperatingRateKey] omit `KEY_OPERATING_RATE`
+     *   entirely so buggy vendor HALs never hang on `configure()`.
      * - Proven Android 11–14 mid/high devices (e.g. Xiaomi Note 11T 5G Android 13): preserves
      *   existing full-speed configuration unchanged.
      */
     fun resolveMainCodecConfigHints(
         device: DeviceProfile,
         clipFps: Int = 30
+    ): MainCodecConfigHints = resolveMainCodecConfigHints(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        clipFps = clipFps
+    )
+
+    fun resolveMainCodecConfigHints(
+        matrix: DeviceCapabilityMatrix,
+        clipFps: Int = 30
     ): MainCodecConfigHints {
+        val device = matrix.profile
         val safeFps = clipFps.coerceIn(24, 60)
-        if (device.sdk >= 35 || device.isSingleVpuConstrained()) {
+        val disableOpRate = matrix.quirks.disableOperatingRateKey
+        if (device.sdk >= 35 || matrix.isSingleVpu || disableOpRate) {
             return MainCodecConfigHints(
                 priority = 0,
                 operatingRate = (safeFps * 2).coerceIn(60, 120),
-                useLowLatency = false
+                useLowLatency = false,
+                disableOperatingRateKey = disableOpRate
             )
         }
         return MainCodecConfigHints(
             priority = 0,
             operatingRate = Short.MAX_VALUE.toInt(),
-            useLowLatency = device.sdk >= 30
+            useLowLatency = device.sdk >= 30,
+            disableOperatingRateKey = false
         )
     }
 
@@ -161,9 +188,17 @@ object PreviewAdaptivePolicy {
      */
     fun computeEffectivePipVpuBudgetPps(
         device: DeviceProfile,
-        tier: Tier = TierPolicy.tier(device)
+        tier: Tier = DeviceCapabilityMatrix.resolve(device).tier
+    ): Long = computeEffectivePipVpuBudgetPps(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        tierOverride = tier
+    )
+
+    fun computeEffectivePipVpuBudgetPps(
+        matrix: DeviceCapabilityMatrix,
+        tierOverride: Tier = matrix.tier
     ): Long {
-        val probedPps = device.hwAvcDecMaxPps
+        val probedPps = matrix.profile.hwAvcDecMaxPps
         if (probedPps > 0L) {
             val mainReservePps = when {
                 probedPps <= 150_000_000L -> 85_000_000L
@@ -172,7 +207,8 @@ object PreviewAdaptivePolicy {
             }
             return (probedPps - mainReservePps).coerceAtLeast(18_000_000L)
         }
-        return when (tier) {
+        if (matrix.isSingleVpu) return 35_000_000L
+        return when (tierOverride) {
             Tier.LOW -> 35_000_000L
             Tier.MID -> 80_000_000L
             Tier.HIGH -> 190_000_000L
@@ -182,21 +218,33 @@ object PreviewAdaptivePolicy {
     /**
      * Computes the maximum hardware PIP decoder instances safe for this SoC's real VPU throughput.
      * Prevents inflated HAL `maxSupportedInstances` (16–32 on Helio G80 / Unisoc T700) from
-     * over-subscribing single-VPU hardware with raw multi-stream decoding.
+     * over-subscribing single-VPU hardware with raw multi-stream decoding, and routes straight to
+     * software decode when [DeviceQuirks.preferSoftwarePipDecode] is active.
      */
     fun computeEffectiveMaxHwPipDecoders(
         device: DeviceProfile,
-        tier: Tier = TierPolicy.tier(device),
+        tier: Tier = DeviceCapabilityMatrix.resolve(device).tier,
+        reservedMainInstances: Int = 3
+    ): Int = computeEffectiveMaxHwPipDecoders(
+        matrix = DeviceCapabilityMatrix.resolve(device),
+        tierOverride = tier,
+        reservedMainInstances = reservedMainInstances
+    )
+
+    fun computeEffectiveMaxHwPipDecoders(
+        matrix: DeviceCapabilityMatrix,
+        tierOverride: Tier = matrix.tier,
         reservedMainInstances: Int = 3
     ): Int {
-        val hwInstances = device.hwAvcDecInstances.coerceAtLeast(1)
+        if (matrix.quirks.preferSoftwarePipDecode) return 0
+        val hwInstances = matrix.profile.hwAvcDecInstances.coerceAtLeast(1)
         val spareHw = (hwInstances - reservedMainInstances).coerceAtLeast(0)
-        if (device.isSingleVpuConstrained()) {
+        if (matrix.isSingleVpu) {
             // Single-VPU SoCs can safely accelerate 1 lightweight proxy PIP in HW alongside Main Clip;
             // raw 1080p PIPs are blocked by the pixel-rate gate so Main Clip never drops frames.
             return if (hwInstances >= 4) 1 else 0
         }
-        return when (tier) {
+        return when (tierOverride) {
             Tier.LOW -> if (hwInstances >= 5) 1 else 0
             Tier.MID -> spareHw.coerceIn(0, 2)
             Tier.HIGH -> spareHw.coerceIn(0, 4)

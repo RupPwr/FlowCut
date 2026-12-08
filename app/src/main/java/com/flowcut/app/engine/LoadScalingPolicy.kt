@@ -1,5 +1,6 @@
 package com.flowcut.app.engine
 
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.Level
 import com.flowcut.app.engine.perf.Tier
 import kotlin.math.abs
@@ -45,6 +46,22 @@ object LoadScalingPolicy {
     const val HEAVY_LOAD_IMAGE_DIM = 512
 
     private const val EPSILON = 0.001f
+
+    /**
+     * Resolves an adaptive preview [HeavyLoadProfile] directly from the unified [DeviceCapabilityMatrix].
+     */
+    fun resolve(
+        matrix: DeviceCapabilityMatrix,
+        governorLevel: Level,
+        activeVisualCount: Int,
+        activePipCount: Int
+    ): HeavyLoadProfile = resolve(
+        tier = matrix.tier,
+        governorLevel = governorLevel,
+        activeVisualCount = activeVisualCount,
+        activePipCount = activePipCount,
+        cpuCores = matrix.profile.cpuCores
+    )
 
     /**
      * Resolves an adaptive preview [HeavyLoadProfile] from hardware tier, runtime governor state,

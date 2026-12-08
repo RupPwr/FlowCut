@@ -65,7 +65,12 @@ class PipMultiLayerScheduler {
 
     private val layerHealth = ConcurrentHashMap<String, MutableLayerHealth>(8)
 
-    fun recordSliceTelemetry(
+    /**
+     * Zero-allocation hot-path telemetry update mutating the per-layer slot in place.
+     * Returns `true` when the layer is currently fault-isolated.
+     * Read updated EMA via [getLayerEmaDecodeMs] without allocating a snapshot object.
+     */
+    fun updateSliceTelemetry(
         itemId: String,
         sliceElapsedMs: Long,
         framesDecoded: Int,
@@ -73,7 +78,7 @@ class PipMultiLayerScheduler {
         nowMs: Long,
         activePipCount: Int,
         isColdStart: Boolean
-    ): PipLayerHealthSnapshot {
+    ): Boolean {
         val slot = layerHealth.computeIfAbsent(itemId) { MutableLayerHealth(it) }
         val safeElapsed = sliceElapsedMs.coerceAtLeast(1L)
         val perFrameMs = if (framesDecoded > 0) {
@@ -123,7 +128,32 @@ class PipMultiLayerScheduler {
             }
         }
 
-        val isolated = nowMs < slot.faultIsolatedUntilMs
+        return nowMs < slot.faultIsolatedUntilMs
+    }
+
+    /**
+     * Updates slice telemetry and returns an immutable [PipLayerHealthSnapshot] (for diagnostics
+     * and tests). Hot render/decode loops should prefer zero-alloc [updateSliceTelemetry].
+     */
+    fun recordSliceTelemetry(
+        itemId: String,
+        sliceElapsedMs: Long,
+        framesDecoded: Int,
+        lagUs: Long,
+        nowMs: Long,
+        activePipCount: Int,
+        isColdStart: Boolean
+    ): PipLayerHealthSnapshot {
+        val isolated = updateSliceTelemetry(
+            itemId = itemId,
+            sliceElapsedMs = sliceElapsedMs,
+            framesDecoded = framesDecoded,
+            lagUs = lagUs,
+            nowMs = nowMs,
+            activePipCount = activePipCount,
+            isColdStart = isColdStart
+        )
+        val slot = layerHealth[itemId]!!
         return PipLayerHealthSnapshot(
             itemId = itemId,
             emaFrameDecodeMs = slot.emaFrameDecodeMs,
@@ -135,6 +165,18 @@ class PipMultiLayerScheduler {
         )
     }
 
+    /**
+     * Immediately places [itemId] into fault-isolation (e.g., when [CodecWatchdog] detects a
+     * stalled OEM MediaCodec) so sibling PiP layers and playback readiness never block on it.
+     */
+    fun forceFaultIsolate(itemId: String, nowMs: Long, durationMs: Long = 3_000L) {
+        val slot = layerHealth.computeIfAbsent(itemId) { MutableLayerHealth(it) }
+        slot.consecutiveSlowSlices = maxOf(slot.consecutiveSlowSlices, 3)
+        slot.consecutiveHealthySlices = 0
+        slot.faultIsolatedUntilMs = maxOf(slot.faultIsolatedUntilMs, nowMs + durationMs.coerceAtLeast(500L))
+        slot.lastSliceAtMs = nowMs
+    }
+
     fun isLayerFaultIsolated(itemId: String, nowMs: Long): Boolean {
         val slot = layerHealth[itemId] ?: return false
         return nowMs < slot.faultIsolatedUntilMs
@@ -143,6 +185,8 @@ class PipMultiLayerScheduler {
     fun getEmaFrameDecodeMs(itemId: String): Long {
         return layerHealth[itemId]?.emaFrameDecodeMs ?: 0L
     }
+
+    fun getLayerEmaDecodeMs(itemId: String): Long = getEmaFrameDecodeMs(itemId)
 
     fun resolvePriority(
         itemId: String,

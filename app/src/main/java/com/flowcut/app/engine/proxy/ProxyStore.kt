@@ -1,6 +1,7 @@
 package com.flowcut.app.engine.proxy
 
 import android.content.Context
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -274,13 +275,15 @@ class ProxyStore(
         /**
          * Computes proxy dimensions scaled down so longest side <= maxSide (default 640),
          * applying 90/270 degree rotation swap, avoiding upscaling for small sources,
-         * and aligning both width and height to even numbers.
+         * and aligning both width and height to 16-pixel macroblocks when
+         * [requireMacroblock16Alignment] is enabled (or 2-byte even multiples otherwise).
          */
         fun computeProxyDimensions(
             srcW: Int,
             srcH: Int,
             rotationDeg: Int,
-            maxSide: Int = 640
+            maxSide: Int = 640,
+            requireMacroblock16Alignment: Boolean = DeviceCapabilityStore.currentQuirks().requireMacroblock16Alignment
         ): Pair<Int, Int> {
             val safeW = srcW.coerceAtLeast(1)
             val safeH = srcH.coerceAtLeast(1)
@@ -300,8 +303,10 @@ class ProxyStore(
             } else {
                 Pair(effW, effH)
             }
-            val finalW = (scaledW and 1.inv()).coerceAtLeast(2)
-            val finalH = (scaledH and 1.inv()).coerceAtLeast(2)
+            val alignMask = if (requireMacroblock16Alignment) 15.inv() else 1.inv()
+            val minDim = if (requireMacroblock16Alignment) 16 else 2
+            val finalW = (scaledW and alignMask).coerceAtLeast(minDim)
+            val finalH = (scaledH and alignMask).coerceAtLeast(minDim)
             return Pair(finalW, finalH)
         }
     }
@@ -310,5 +315,11 @@ class ProxyStore(
 fun computeCacheKey(sourcePath: String, fileSize: Long, lastModifiedMs: Long): String =
     ProxyStore.computeCacheKey(sourcePath, fileSize, lastModifiedMs)
 
-fun computeProxyDimensions(srcW: Int, srcH: Int, rotationDeg: Int, maxSide: Int = 640): Pair<Int, Int> =
-    ProxyStore.computeProxyDimensions(srcW, srcH, rotationDeg, maxSide)
+fun computeProxyDimensions(
+    srcW: Int,
+    srcH: Int,
+    rotationDeg: Int,
+    maxSide: Int = 640,
+    requireMacroblock16Alignment: Boolean = DeviceCapabilityStore.currentQuirks().requireMacroblock16Alignment
+): Pair<Int, Int> =
+    ProxyStore.computeProxyDimensions(srcW, srcH, rotationDeg, maxSide, requireMacroblock16Alignment)

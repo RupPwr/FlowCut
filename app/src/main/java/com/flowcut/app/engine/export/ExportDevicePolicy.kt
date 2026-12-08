@@ -1,8 +1,8 @@
 package com.flowcut.app.engine.export
 
+import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Tier
-import com.flowcut.app.engine.perf.TierPolicy
 import kotlin.math.roundToInt
 
 /**
@@ -76,16 +76,13 @@ object ExportDevicePolicy {
     }
 
     /**
-     * Resolves the effective export device tier, accounting for 32-bit address space limits
-     * and low core counts (<= 4 cores) on Android 11+ Go/entry-level hardware.
+     * Resolves the effective export device tier from [DeviceCapabilityMatrix] (which already
+     * accounts for 32-bit address space limits, <= 4 CPU cores, RAM, and single-VPU quirks).
      */
-    fun resolveEffectiveTier(profile: DeviceProfile): Tier {
-        val baseTier = TierPolicy.tier(profile)
-        if (!profile.is64Bit || profile.cpuCores <= 4) {
-            return if (baseTier == Tier.HIGH) Tier.MID else Tier.LOW
-        }
-        return baseTier
-    }
+    fun resolveEffectiveTier(profile: DeviceProfile): Tier =
+        DeviceCapabilityMatrix.resolve(profile).tier
+
+    fun resolveEffectiveTier(matrix: DeviceCapabilityMatrix): Tier = matrix.tier
 
     /**
      * Builds the initial device-adaptive resource & memory plan for an offline export session.
@@ -295,6 +292,9 @@ object ExportDevicePolicy {
         }
         if (error is OutOfMemoryError || error.cause is OutOfMemoryError) {
             return FailureRecoveryAction.RETRY_LOW_MEMORY_SAME_SPEC
+        }
+        if (error is com.flowcut.app.engine.perf.CodecStallException || error is ExportFrameTimeoutException) {
+            return FailureRecoveryAction.TRY_NEXT_CANDIDATE
         }
         val msg = error.message.orEmpty()
         return when {

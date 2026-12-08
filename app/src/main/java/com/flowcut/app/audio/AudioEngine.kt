@@ -74,8 +74,12 @@ class AudioEngine(
 
     private var currentTimelineFrame: Long = 0L
 
-    // Pre-allocated render block
-    private val outBlock = FloatArray(BLOCK_SAMPLES)
+    // Pre-allocated zero-GC render workspace (Rule R10)
+    private val mixScratch = AudioMixScratchBuffer(
+        blockSamples = BLOCK_SAMPLES,
+        maxScratchSamples = BLOCK_SAMPLES
+    )
+    private val outBlock: FloatArray get() = mixScratch.mainOut
 
     // Dedicated high-priority audio thread
     private val audioThread: Thread
@@ -284,8 +288,8 @@ class AudioEngine(
                     continue
                 }
 
-                // Zero-allocation: fill pre-allocated buffer with 0.0f
-                outBlock.fill(0f)
+                // Zero-allocation: clear pre-allocated mix bus
+                AudioMixScratchBuffer.clear(outBlock, 0, BLOCK_SAMPLES)
 
                 // Render all registered audio contributors with failure isolation
                 val contributors = featureRegistry.getAudioContributors()
