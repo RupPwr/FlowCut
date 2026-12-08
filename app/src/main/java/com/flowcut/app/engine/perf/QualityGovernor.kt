@@ -13,7 +13,9 @@ enum class Level { FULL, REDUCED, MINIMAL }
  */
 class QualityGovernor(
     private val upgradeAfterMs: Long = 30_000L,
-    private val trackGlobal: Boolean = false
+    private val trackGlobal: Boolean = false,
+    private val sustainedSevereJankMs: Long = 12_000L,
+    private val onSustainedSevereJank: (() -> Unit)? = null
 ) {
 
     companion object {
@@ -31,6 +33,8 @@ class QualityGovernor(
     }
 
     private var calmSince: Long = -1L
+    private var severeJankMinimalSince: Long = -1L
+    private var reportedSustainedSevereJank: Boolean = false
 
     /**
      * Updates quality level based on current telemetry signals.
@@ -76,6 +80,21 @@ class QualityGovernor(
             calmSince = -1L
         }
 
+        // Report sustained SEVERE_JANK persisting even after MINIMAL downgrade (at most once per session).
+        if (!reportedSustainedSevereJank &&
+            currentLevel == Level.MINIMAL &&
+            budgetPressure == FrameBudgetPressure.SEVERE_JANK
+        ) {
+            if (severeJankMinimalSince < 0L) {
+                severeJankMinimalSince = nowMs
+            } else if (nowMs - severeJankMinimalSince >= sustainedSevereJankMs) {
+                reportedSustainedSevereJank = true
+                onSustainedSevereJank?.invoke()
+            }
+        } else {
+            severeJankMinimalSince = -1L
+        }
+
         if (trackGlobal) latestLevel = currentLevel
         return currentLevel
     }
@@ -83,6 +102,8 @@ class QualityGovernor(
     fun reset() {
         currentLevel = Level.FULL
         calmSince = -1L
+        severeJankMinimalSince = -1L
+        reportedSustainedSevereJank = false
         if (trackGlobal) latestLevel = Level.FULL
     }
 }

@@ -219,7 +219,10 @@ class PipProxyGenerator(
             stalledOut = stalledFlag
         )
         if (!success && stalledFlag.get() && !forceSwDecoder && !isCancelled()) {
-            // Buggy HW decoder stalled before EOS: release cleanly and retry with SW decoder
+            // Buggy HW decoder/encoder stalled before EOS: report signal and retry with SW decoder
+            DeviceCapabilityStore.recordRuntimeFailure(
+                com.flowcut.app.engine.perf.RuntimeFailureSignal.PROXY_ENCODE_ALIGNMENT_OR_STALL
+            )
             try { tempFile.delete() } catch (_: Throwable) {}
             forceSwDecoder = true
             stalledFlag.set(false)
@@ -434,6 +437,9 @@ class PipProxyGenerator(
                 encoderInputSurface = inputSurface
                 hwEnc.start()
             } catch (_: Throwable) {
+                DeviceCapabilityStore.recordRuntimeFailure(
+                    com.flowcut.app.engine.perf.RuntimeFailureSignal.PROXY_ENCODE_ALIGNMENT_OR_STALL
+                )
                 try { inputSurface?.release() } catch (_: Throwable) {}
                 inputSurface = null
                 encoderInputSurface = null

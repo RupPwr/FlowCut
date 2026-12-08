@@ -211,9 +211,13 @@ class ExportPipDecoderManager(
                 softwareOnly = softwareOnly,
                 lowMemoryMode = lowMemoryMode
             )
+            val baseMaxTotal = if (lowMemoryMode) 2 else DEFAULT_MAX_TOTAL_PIP_DECODERS
+            val maxTotal = matrix.quirks.maxSafeConcurrentPipCap?.let {
+                minOf(baseMaxTotal, it.coerceAtLeast(1))
+            } ?: baseMaxTotal
             return ExportPipDecoderManager(
                 maxHardwarePipDecoders = maxHw,
-                maxTotalPipDecoders = if (lowMemoryMode) 2 else DEFAULT_MAX_TOTAL_PIP_DECODERS,
+                maxTotalPipDecoders = maxTotal,
                 decoderFactory = ExportPipDecoderFactory { item, allowHardware ->
                     ExportPipStreamDecoder(
                         itemId = item.id,

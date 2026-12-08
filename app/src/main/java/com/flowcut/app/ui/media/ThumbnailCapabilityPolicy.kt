@@ -412,6 +412,17 @@ object ThumbnailCapabilityPolicy {
             adapted = adapted.copy(gpuTier = resolvedGpuTier)
         }
 
+        if (matrix.quirks.conservativeThumbnailBudget) {
+            adapted = adapted.copy(
+                maxDecodeWorkers = 1,
+                maxRetrieverSlots = 1,
+                maxMemEntries = minOf(adapted.maxMemEntries, 96),
+                maxMemBytes = minOf(adapted.maxMemBytes, 1_536L * 1024L),
+                maxGpuTextureBytes = minOf(adapted.maxGpuTextureBytes, 1_536L * 1024L),
+                backgroundBatchSize = minOf(adapted.backgroundBatchSize, 4)
+            )
+        }
+
         val effectiveLevel = when {
             isMemoryLow || governorLevel == Level.MINIMAL -> Level.MINIMAL
             isThermalThrottling || governorLevel == Level.REDUCED -> Level.REDUCED

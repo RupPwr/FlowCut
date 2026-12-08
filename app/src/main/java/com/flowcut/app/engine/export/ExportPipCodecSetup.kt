@@ -117,6 +117,9 @@ internal object ExportPipCodecSetup {
             tryStartCodec(extractor, trackIndex, mime, surface, null, 1, disableOperatingRateKey, tag)?.let {
                 return it
             }
+            com.flowcut.app.engine.perf.DeviceCapabilityStore.recordRuntimeFailure(
+                com.flowcut.app.engine.perf.RuntimeFailureSignal.PIP_HW_DECODE_STALL
+            )
         }
         val swName = findSoftwareDecoderName(mime) ?: return null
         return tryStartCodec(extractor, trackIndex, mime, surface, swName, null, disableOperatingRateKey, tag)

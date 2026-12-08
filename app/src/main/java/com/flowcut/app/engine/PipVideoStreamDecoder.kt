@@ -635,6 +635,9 @@ internal class PipVideoStreamDecoder(
         val nowMs = try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.nanoTime() / 1_000_000L }
         scheduler?.forceFaultIsolate(ownerItemId, nowMs)
         if (isUsingHardwareCodec || isOpeningCodec) {
+            DeviceCapabilityStore.recordRuntimeFailure(
+                com.flowcut.app.engine.perf.RuntimeFailureSignal.PIP_HW_DECODE_STALL
+            )
             notifyHardwareResourceExhaustedOnce()
         }
         if (isOpeningCodec) {
@@ -997,6 +1000,9 @@ internal class PipVideoStreamDecoder(
     private fun notifyHardwareResourceExhaustedOnce() {
         if (!hwExhaustionReported) {
             hwExhaustionReported = true
+            DeviceCapabilityStore.recordRuntimeFailure(
+                com.flowcut.app.engine.perf.RuntimeFailureSignal.MULTI_PIP_CONTENTION
+            )
             onHardwareResourceExhausted?.invoke()
         }
     }
@@ -1182,6 +1188,11 @@ internal class PipVideoStreamDecoder(
                     ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
                     dec.configure(cleanFormat, decSurface, null, 0)
                     dec.start()
+                    if (!quirks.disableOperatingRateKey) {
+                        DeviceCapabilityStore.recordRuntimeFailure(
+                            com.flowcut.app.engine.perf.RuntimeFailureSignal.OPERATING_RATE_CONFIGURE_FAILURE
+                        )
+                    }
                     isHw = try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) dec.codecInfo.isHardwareAccelerated
                         else !dec.name.startsWith("c2.android.", ignoreCase = true) &&

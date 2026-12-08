@@ -24,25 +24,36 @@ object DeviceCapabilityStore {
     @Volatile
     private var governorLevel: Level = Level.FULL
 
+    @Volatile
+    private var quirkLearner: RuntimeQuirkLearner? = null
+
     /** Monotonic revision bumped on every matrix update so dependent caches can sync cheaply. */
     val version: Long get() = versionCounter.get()
 
     val isInitialized: Boolean get() = initialized
 
     /**
-     * Initializes the store once from [DeviceProfileProbe] + [DeviceQuirkRegistry].
+     * Initializes the store once from [DeviceProfileProbe] + [DeviceQuirkRegistry] + [RuntimeQuirkLearner].
      * Subsequent calls return the cached matrix immediately unless [forceReprobe] is true.
      */
     fun initialize(context: Context, forceReprobe: Boolean = false): DeviceCapabilityMatrix {
         if (initialized && !forceReprobe) return matrix
         synchronized(initLock) {
             if (initialized && !forceReprobe) return matrix
+            val appCtx = context.applicationContext
+            if (quirkLearner == null) {
+                quirkLearner = try {
+                    RuntimeQuirkLearner(appCtx) { learned -> refreshMatrixWithLearnedQuirks(learned) }
+                } catch (_: Throwable) {
+                    null
+                }
+            }
             val probed = try {
-                DeviceProfileProbe(context.applicationContext).probe()
+                DeviceProfileProbe(appCtx).probe()
             } catch (_: Throwable) {
                 DeviceCapabilityMatrix.DEFAULT_PROFILE
             }
-            val resolved = DeviceCapabilityMatrix.resolve(probed)
+            val resolved = resolveWithLearned(probed)
             matrix = resolved
             initialized = true
             versionCounter.incrementAndGet()
@@ -61,7 +72,10 @@ object DeviceCapabilityStore {
     /** Returns the active [DeviceProfile] once initialized/configured, or null before startup. */
     fun currentProfileOrNull(): DeviceProfile? = if (initialized) matrix.profile else null
 
+    /** Returns the deterministic union of static [DeviceQuirkRegistry] + runtime [LearnedQuirks]. */
     fun currentQuirks(): DeviceQuirks = matrix.quirks
+
+    fun currentLearnedQuirks(): LearnedQuirks = quirkLearner?.currentLearnedQuirks() ?: LearnedQuirks.NONE
 
     fun currentDeviceTier(): DeviceTier = matrix.deviceTier
 
@@ -74,17 +88,51 @@ object DeviceCapabilityStore {
     }
 
     /**
+     * Records a runtime failure [signal] into the active [RuntimeQuirkLearner].
+     * If promoted, refreshes the cached [DeviceCapabilityMatrix] atomically for all subsystems.
+     */
+    fun recordRuntimeFailure(signal: RuntimeFailureSignal): Boolean {
+        val learner = quirkLearner ?: return false
+        val promoted = learner.recordSignal(signal)
+        if (promoted) {
+            refreshMatrixWithLearnedQuirks(learner.currentLearnedQuirks())
+        }
+        return promoted
+    }
+
+    /**
+     * Clears all runtime-learned quirks and immediately refreshes the cached [DeviceCapabilityMatrix]
+     * back to static hardware quirks.
+     */
+    fun resetLearnedQuirks() {
+        val learner = quirkLearner
+        learner?.resetAllLearnedQuirks()
+        refreshMatrixWithLearnedQuirks(LearnedQuirks.NONE)
+    }
+
+    /** Attaches a [RuntimeQuirkLearner] (used in JVM tests or custom harnesses) and refreshes matrix. */
+    fun attachQuirkLearner(learner: RuntimeQuirkLearner): DeviceCapabilityMatrix {
+        synchronized(initLock) {
+            quirkLearner = learner
+            val resolved = resolveWithLearned(matrix.profile, learner.currentLearnedQuirks())
+            matrix = resolved
+            versionCounter.incrementAndGet()
+            return resolved
+        }
+    }
+
+    /**
      * Updates the active store from a [DeviceProfile] (used by legacy backward-compatible setters
      * and deterministic unit tests).
      */
     fun updateProfile(profile: DeviceProfile): DeviceCapabilityMatrix {
-        val resolved = DeviceCapabilityMatrix.resolve(profile)
         synchronized(initLock) {
+            val resolved = resolveWithLearned(profile)
             matrix = resolved
             initialized = true
             versionCounter.incrementAndGet()
+            return resolved
         }
-        return resolved
     }
 
     /**
@@ -116,10 +164,29 @@ object DeviceCapabilityStore {
     /** Resets store back to uninitialized default state (for JVM test isolation). */
     fun resetToDefault() {
         synchronized(initLock) {
+            quirkLearner = null
             matrix = DeviceCapabilityMatrix.DEFAULT
             governorLevel = Level.FULL
             initialized = false
             versionCounter.incrementAndGet()
         }
+    }
+
+    private fun refreshMatrixWithLearnedQuirks(learned: LearnedQuirks) {
+        synchronized(initLock) {
+            val resolved = resolveWithLearned(matrix.profile, learned)
+            if (resolved != matrix) {
+                matrix = resolved
+                versionCounter.incrementAndGet()
+            }
+        }
+    }
+
+    private fun resolveWithLearned(
+        profile: DeviceProfile,
+        learned: LearnedQuirks = quirkLearner?.currentLearnedQuirks() ?: LearnedQuirks.NONE
+    ): DeviceCapabilityMatrix {
+        val mergedQuirks = DeviceQuirkRegistry.resolve(profile).mergeWith(learned)
+        return DeviceCapabilityMatrix.resolve(profile, mergedQuirks)
     }
 }

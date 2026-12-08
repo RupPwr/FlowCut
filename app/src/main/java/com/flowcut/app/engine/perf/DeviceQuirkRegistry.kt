@@ -41,10 +41,42 @@ data class DeviceQuirks(
     /** Enforce 16-pixel macroblock alignment on video encoders to prevent green bars / configure errors. */
     val requireMacroblock16Alignment: Boolean = false,
     /** Optional hard short-side export resolution cap (e.g., 1080 or 1440) for known constrained/buggy encoders. */
-    val maxSafeExportHeight: Int? = null
+    val maxSafeExportHeight: Int? = null,
+    /** Route Main Clip video decode straight to software after repeated HW stalls on unknown devices. */
+    val preferSoftwareMainDecode: Boolean = false,
+    /** Optional preview short-side cap (e.g., 540px) learned after sustained severe preview jank. */
+    val previewResolutionCap: Int? = null,
+    /** Optional concurrent PiP decoder cap learned after repeated multi-PiP VPU exhaustion. */
+    val maxSafeConcurrentPipCap: Int? = null,
+    /** Tighter timeline thumbnail & overlay RAM caps learned after repeated EMERGENCY memory pressure. */
+    val conservativeThumbnailBudget: Boolean = false
 ) {
+    /**
+     * Combines static hardware quirks with runtime [learned] overrides:
+     * booleans combine with logical OR; numeric caps take the safer minimum (`minOfNotNull`).
+     */
+    fun mergeWith(learned: LearnedQuirks): DeviceQuirks {
+        if (!learned.hasAnyActiveOverride) return this
+        return copy(
+            disableOperatingRateKey = disableOperatingRateKey || learned.disableOperatingRateKey,
+            preferSoftwarePipDecode = preferSoftwarePipDecode || learned.preferSoftwarePipDecode,
+            requireMacroblock16Alignment = requireMacroblock16Alignment || learned.requireMacroblock16Alignment,
+            maxSafeExportHeight = minOfNotNull(maxSafeExportHeight, learned.maxSafeExportHeightCap),
+            preferSoftwareMainDecode = preferSoftwareMainDecode || learned.preferSoftwareMainDecode,
+            previewResolutionCap = minOfNotNull(previewResolutionCap, learned.previewResolutionCap),
+            maxSafeConcurrentPipCap = minOfNotNull(maxSafeConcurrentPipCap, learned.maxSafeConcurrentPipCap),
+            conservativeThumbnailBudget = conservativeThumbnailBudget || learned.conservativeThumbnailBudget
+        )
+    }
+
     companion object {
         val NONE = DeviceQuirks()
+
+        private fun minOfNotNull(a: Int?, b: Int?): Int? = when {
+            a != null && b != null -> minOf(a, b)
+            a != null -> a
+            else -> b
+        }
     }
 }
 

@@ -122,17 +122,14 @@ object PreviewAdaptivePolicy {
         hasVideoPips: Boolean = false,
         governorLevel: Level = Level.FULL
     ): Int {
-        if (tierOverride == Tier.LOW || matrix.isSingleVpu) {
-            return if (hasVideoPips || governorLevel != Level.FULL || matrix.gpuTier == GpuTier.LOW) {
-                540
-            } else {
-                640
-            }
+        val baseShortSide = when {
+            tierOverride == Tier.LOW || matrix.isSingleVpu ->
+                if (hasVideoPips || governorLevel != Level.FULL || matrix.gpuTier == GpuTier.LOW) 540 else 640
+            governorLevel == Level.MINIMAL && hasVideoPips && tierOverride == Tier.MID -> 600
+            else -> 720
         }
-        if (governorLevel == Level.MINIMAL && hasVideoPips && tierOverride == Tier.MID) {
-            return 600
-        }
-        return 720
+        val learnedCap = matrix.quirks.previewResolutionCap
+        return if (learnedCap != null && learnedCap >= 360) minOf(baseShortSide, learnedCap) else baseShortSide
     }
 
     /**
@@ -239,16 +236,14 @@ object PreviewAdaptivePolicy {
         if (matrix.quirks.preferSoftwarePipDecode) return 0
         val hwInstances = matrix.profile.hwAvcDecInstances.coerceAtLeast(1)
         val spareHw = (hwInstances - reservedMainInstances).coerceAtLeast(0)
-        if (matrix.isSingleVpu) {
-            // Single-VPU SoCs can safely accelerate 1 lightweight proxy PIP in HW alongside Main Clip;
-            // raw 1080p PIPs are blocked by the pixel-rate gate so Main Clip never drops frames.
-            return if (hwInstances >= 4) 1 else 0
+        val baseMaxHw = when {
+            matrix.isSingleVpu -> if (hwInstances >= 4) 1 else 0
+            tierOverride == Tier.LOW -> if (hwInstances >= 5) 1 else 0
+            tierOverride == Tier.MID -> spareHw.coerceIn(0, 2)
+            else -> spareHw.coerceIn(0, 4)
         }
-        return when (tierOverride) {
-            Tier.LOW -> if (hwInstances >= 5) 1 else 0
-            Tier.MID -> spareHw.coerceIn(0, 2)
-            Tier.HIGH -> spareHw.coerceIn(0, 4)
-        }
+        val learnedPipCap = matrix.quirks.maxSafeConcurrentPipCap
+        return if (learnedPipCap != null) minOf(baseMaxHw, learnedPipCap.coerceAtLeast(0)) else baseMaxHw
     }
 
     /**

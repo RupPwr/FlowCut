@@ -1474,11 +1474,49 @@ fun EditorScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 2. Preview box: weight 1f, minimum 200 dp (claims maximum usable vertical area)
+                val useNativePreviewEngine by com.flowcut.app.engine.nativeengine.NativeEngineConfig
+                    .nativeEngineEnabledFlow
+                    .collectAsState()
+                LaunchedEffect(context) {
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.initialize(context)
+                }
+                val nativePreviewController = remember(useNativePreviewEngine, context) {
+                    if (useNativePreviewEngine) {
+                        com.flowcut.app.engine.nativeengine.NativePreviewController(context)
+                    } else {
+                        null
+                    }
+                }
+                DisposableEffect(nativePreviewController) {
+                    onDispose { nativePreviewController?.release() }
+                }
+                LaunchedEffect(nativePreviewController, timeline.project.clips, currentLayerItems, targetCanvasAspect) {
+                    nativePreviewController?.syncTimeline(
+                        clips = timeline.project.clips,
+                        overlays = currentLayerItems.filterIsInstance<com.flowcut.app.engine.OverlayItem>(),
+                        aspectRatio = targetCanvasAspect
+                    )
+                }
+                LaunchedEffect(nativePreviewController, isPlaying) {
+                    nativePreviewController?.setPlaying(isPlaying)
+                }
+                LaunchedEffect(nativePreviewController, currentMs, isPlaying) {
+                    if (!isPlaying) {
+                        nativePreviewController?.seekToMs(currentMs)
+                    }
+                }
+                val activePreviewSurfaceView = nativePreviewController?.glSurfaceView
+                    ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
+                        previewRenderer.glSurfaceView
+                    } else {
+                        glSurfaceView
+                    }
+
                 EditorPreviewSection(
                     hasClips = hasClips,
                     selectedTransitionName = selectedTransitionName,
                     onAddClipsClick = onAddClipsClick,
-                    glSurfaceView = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) previewRenderer.glSurfaceView else glSurfaceView,
+                    glSurfaceView = activePreviewSurfaceView,
                     targetCanvasAspect = targetCanvasAspect,
                     currentRatioLabel = currentRatioLabel,
                     openAspectRatioSheet = openAspectRatioSheet,

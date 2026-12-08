@@ -232,7 +232,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         Thread(runnable, "FlowCut-PerfGovernor")
     }
     private val thermalMonitor = ThermalMonitor(application, perfExecutor)
-    val qualityGovernor = QualityGovernor(trackGlobal = true)
+    val qualityGovernor = QualityGovernor(
+        trackGlobal = true,
+        onSustainedSevereJank = {
+            DeviceCapabilityStore.recordRuntimeFailure(
+                com.flowcut.app.engine.perf.RuntimeFailureSignal.SUSTAINED_SEVERE_PREVIEW_JANK
+            )
+        }
+    )
 
     private val isMemoryPressureActive = AtomicBoolean(false)
     private var lastLateFrames: Long = 0L
@@ -5617,7 +5624,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 OverlayTextureCache.updateGovernorLevel(level)
 
                 val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
-                    matrix = capabilityMatrix,
+                    matrix = DeviceCapabilityStore.currentMatrix(),
                     governorLevel = level,
                     isThermalThrottling = thermalMonitor.isModerate || thermalMonitor.isSevere,
                     isMemoryLow = isMemoryPressureActive.get()

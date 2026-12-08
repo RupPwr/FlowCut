@@ -475,6 +475,11 @@ class FrameSource(
                 (lastActivePlayCallMs > 0L && (nowMs - lastActivePlayCallMs) < CodecWatchdog.PREVIEW_DECODE_STALL_THRESHOLD_MS)
             if (activelyPlaying) {
                 pendingWatchdogSwPromotion = true
+                if (!isSoftwareDecoderActive) {
+                    com.flowcut.app.engine.perf.DeviceCapabilityStore.recordRuntimeFailure(
+                        com.flowcut.app.engine.perf.RuntimeFailureSignal.MAIN_HW_DECODE_STALL
+                    )
+                }
                 Log.w(
                     "CODEC",
                     "Preview decode watchdog tripped for clip=${clip.id} (codec=$codecName, sw=$isSoftwareDecoderActive, stalledMs=${stalledMs}ms)"
@@ -822,6 +827,8 @@ class FrameSource(
         try {
             surface = Surface(surfaceTexture)
             ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, clip.id)
+            var appliedOperatingRateKey = false
+            val preferSwMainQuirk = com.flowcut.app.engine.perf.DeviceCapabilityStore.currentQuirks().preferSoftwareMainDecode
             try {
                 val matrix = if (com.flowcut.app.engine.perf.DeviceCapabilityStore.isInitialized) {
                     com.flowcut.app.engine.perf.DeviceCapabilityStore.currentMatrix()
@@ -837,6 +844,7 @@ class FrameSource(
                 format.setInteger(MediaFormat.KEY_PRIORITY, hints?.priority ?: 0)
                 if (hints?.disableOperatingRateKey != true) {
                     format.setInteger(MediaFormat.KEY_OPERATING_RATE, hints?.operatingRate ?: Short.MAX_VALUE.toInt())
+                    appliedOperatingRateKey = true
                 }
                 val useLowLatency = hints?.useLowLatency ?: (android.os.Build.VERSION.SDK_INT in 30..34)
                 if (useLowLatency && android.os.Build.VERSION.SDK_INT >= 30) {
@@ -869,8 +877,8 @@ class FrameSource(
                 }
             }
 
-            if (forceSoftwareDecoder) {
-                // Promoted after persistent HW stall or MediaCodec.CodecException: skip broken HW directly.
+            if (forceSoftwareDecoder || preferSwMainQuirk) {
+                // Promoted after persistent HW stall or learned quirk: skip broken HW directly.
                 decoder = tryStartSoftwareDecoder()
             } else {
                 // Pass 1: Try Hardware Decoder
@@ -899,6 +907,11 @@ class FrameSource(
                         ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, clip.id)
                         hwRetry.configure(fallbackFormat, surface, null, 0)
                         hwRetry.start()
+                        if (appliedOperatingRateKey) {
+                            com.flowcut.app.engine.perf.DeviceCapabilityStore.recordRuntimeFailure(
+                                com.flowcut.app.engine.perf.RuntimeFailureSignal.OPERATING_RATE_CONFIGURE_FAILURE
+                            )
+                        }
                     } catch (e2: Exception) {
                         PreviewEventLog.logSwallowedException("FrameSource.startCodec_hwPass2", e2)
                         try {

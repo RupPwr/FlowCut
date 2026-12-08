@@ -47,6 +47,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.MarkEmailUnread
 import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.VideoSettings
@@ -133,6 +134,7 @@ fun SettingsScreen(
     var currentSubScreen by remember { mutableStateOf(SettingsSubScreen.MAIN) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
+    var showResetAdaptiveProfileDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var isCalculatingCache by remember { mutableStateOf(true) }
@@ -193,6 +195,7 @@ fun SettingsScreen(
                             showClearCacheDialog = true
                         }
                     },
+                    onResetAdaptiveProfileClick = { showResetAdaptiveProfileDialog = true },
                     onLegalClick = { currentSubScreen = SettingsSubScreen.LEGAL },
                     onVersionClick = { showAboutDialog = true }
                 )
@@ -349,6 +352,30 @@ fun SettingsScreen(
         )
     }
 
+    // Reset Adaptive Device Profile Confirmation Dialog
+    if (showResetAdaptiveProfileDialog) {
+        FlowCutDialog(
+            onDismissRequest = { showResetAdaptiveProfileDialog = false },
+            title = "Reset Adaptive Device Profile",
+            message = "Clear learned codec adaptations and hardware export exclusions so FlowCut re-evaluates this device from defaults?",
+            confirmAction = FlowCutDialogAction(
+                label = "Reset",
+                role = FlowCutDialogActionRole.DESTRUCTIVE,
+                onClick = {
+                    showResetAdaptiveProfileDialog = false
+                    com.flowcut.app.engine.perf.DeviceCapabilityStore.resetLearnedQuirks()
+                    com.flowcut.app.engine.export.ExportCoordinator.resetSessionGuard(context)
+                    onShowMessage("Adaptive device profile reset")
+                }
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Cancel",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { showResetAdaptiveProfileDialog = false }
+            )
+        )
+    }
+
     // About FlowCut Dialog
     if (showAboutDialog) {
         FlowCutCustomDialog(
@@ -434,6 +461,7 @@ private fun SettingsMainContent(
     onFeedbackClick: () -> Unit,
     onInviteFriendsClick: () -> Unit,
     onClearCacheClick: () -> Unit,
+    onResetAdaptiveProfileClick: () -> Unit,
     onLegalClick: () -> Unit,
     onVersionClick: () -> Unit
 ) {
@@ -498,6 +526,14 @@ private fun SettingsMainContent(
                 title = "Clear Cache",
                 subtitle = cacheLabel,
                 onClick = onClearCacheClick
+            )
+            SettingsRowDivider(dividerColor)
+
+            SettingsRowItem(
+                icon = Icons.Outlined.Refresh,
+                title = "Reset Adaptive Device Profile",
+                subtitle = "Clear learned codec & export safeguards",
+                onClick = onResetAdaptiveProfileClick
             )
             SettingsRowDivider(dividerColor)
 
@@ -686,6 +722,25 @@ private fun VideoSettingsSubScreen(
                 subtitle = "Prevent screen sleep while reviewing long timelines",
                 checked = videoSettings.keepScreenOnPreview,
                 onCheckedChange = { onUpdate(videoSettings.copy(keepScreenOnPreview = it)) }
+            )
+
+            val settingsContext = LocalContext.current
+            var nativeEngineEnabled by remember {
+                mutableStateOf(
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineEnabled(settingsContext)
+                )
+            }
+            SettingsSwitchRow(
+                title = "Native C++ Preview Engine (Beta)",
+                subtitle = "Single-pass GLES 3.0 5-OES compositor & Oboe audio (for field A/B testing)",
+                checked = nativeEngineEnabled,
+                onCheckedChange = { enabled ->
+                    nativeEngineEnabled = enabled
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.setNativeEngineEnabled(
+                        settingsContext,
+                        enabled
+                    )
+                }
             )
 
             Spacer(modifier = Modifier.height(12.dp))

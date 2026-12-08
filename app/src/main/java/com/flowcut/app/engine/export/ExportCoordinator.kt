@@ -380,6 +380,7 @@ object ExportCoordinator {
 
         var lastError: Throwable? = null
         var forceLowMemory = false
+        var hwResolutionFailureReported = false
         val failedCodecNames = LinkedHashSet<String>()
         try {
             for ((attemptIndex, attempt) in attempts.withIndex()) {
@@ -474,6 +475,16 @@ object ExportCoordinator {
                         Log.w(
                             "EXPORT",
                             "Recorded HW stall for ${candidateSpec.key()} (failures=$failCount, excluded=${guard.isExcluded(candidateSpec.key())}): ${e.message}"
+                        )
+                    }
+                    if (hwAttempt && !hwResolutionFailureReported &&
+                        ExportDevicePolicy.classifyFailureAction(e) != FailureRecoveryAction.ABORT_IMMEDIATELY
+                    ) {
+                        hwResolutionFailureReported = true
+                        DeviceCapabilityStore.recordRuntimeFailure(
+                            com.flowcut.app.engine.perf.RuntimeFailureSignal.HW_EXPORT_RESOLUTION_FAILURE(
+                                candidateSpec.shortSide
+                            )
                         )
                     }
                     when (ExportDevicePolicy.classifyFailureAction(e)) {

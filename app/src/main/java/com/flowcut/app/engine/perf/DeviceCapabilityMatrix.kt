@@ -82,7 +82,15 @@ data class DeviceCapabilityMatrix(
                 quirks = quirks
             )
             val supportedResolutions = ALL_EXPORT_RESOLUTIONS.filter { it <= maxSafeExportRes }
-            val budget = buildQualityBudget(legacyTier)
+            val baseBudget = buildQualityBudget(legacyTier)
+            val budget = if (quirks.conservativeThumbnailBudget) {
+                baseBudget.copy(
+                    overlayTexBudgetMb = minOf(baseBudget.overlayTexBudgetMb, 64),
+                    thumbnailMemEntries = minOf(baseBudget.thumbnailMemEntries, 96)
+                )
+            } else {
+                baseBudget
+            }
 
             return DeviceCapabilityMatrix(
                 profile = profile,

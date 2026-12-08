@@ -102,6 +102,9 @@ object MemoryPressureCoordinator {
      * participant failure so remaining subsystems always reclaim memory.
      */
     fun dispatchPressure(level: MemoryPressureLevel) {
+        if (level == MemoryPressureLevel.EMERGENCY) {
+            DeviceCapabilityStore.recordRuntimeFailure(RuntimeFailureSignal.REPEATED_EMERGENCY_MEMORY_PRESSURE)
+        }
         for (participant in participants) {
             try {
                 participant.onMemoryPressure(level)

@@ -27,3 +27,17 @@
     *;
 }
 
+# Keep C++ JNI bridge and models constructed via FlowCutJniBridge.cpp
+-keep class com.flowcut.app.engine.nativeengine.NativeCapabilities { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeMediaMetadata { *; }
+-keepclassmembers class com.flowcut.app.engine.nativeengine.NativeEngineBridge {
+    native <methods>;
+}
+-keepclassmembers class com.flowcut.app.engine.nativeengine.NativeVideoPoolBridge {
+    native <methods>;
+}
+-keepclassmembers class com.flowcut.app.engine.nativeengine.NativePreviewLayoutMath {
+    native <methods>;
+}
+
+
