@@ -363,6 +363,9 @@ class PreviewRenderer(
     override val isSuspended: Boolean get() = isSuspendedForExport || isSuspendedForLifecycle
     override val stateMachineState: String get() = "waiting=$isWaitingForFrame, latched=$isFirstFrameLatched"
 
+    private val glDrawInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isGlDrawInFlight: Boolean get() = glDrawInFlight.get()
+
     private val renderer = TransitionRenderer(context?.cacheDir)
     internal val transitionRenderer: TransitionRenderer get() = renderer
 
@@ -1582,6 +1585,7 @@ class PreviewRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         if (isReleased) return
+        glDrawInFlight.set(true)
         PreviewWatchdog.onDrawFrameStart()
         val startNs = if (com.flowcut.app.BuildConfig.PERF_TELEMETRY) System.nanoTime() else 0L
         val wasWaitingInitial = isWaitingForFrame
@@ -1688,6 +1692,11 @@ class PreviewRenderer(
                 standbyPreparedInUs = -1L
                 standbyFailedClipId = null
             }
+
+            // Prepare & batch-blit active PIP OES->2D textures BEFORE BaseVideoPass renders to FBO 0:
+            // eliminates mid-frame mobile TBDR tile-buffer flushes/reloads, removes glGetIntegerv stalls,
+            // and dispatches PIP target timestamps at the exact start of the frame.
+            preparePipsBeforeBasePass(frame.tUs)
 
             // Case 1: Active transition between Clip A and Clip B
             if (frame.isTransition && frame.clipBIndex >= 0) {
@@ -2936,6 +2945,7 @@ class PreviewRenderer(
             PreviewEventLog.onBlackoutClearBranch("exception_caught_onDrawFrame", e.javaClass.simpleName)
             throw e
         } finally {
+            glDrawInFlight.set(false)
             PreviewWatchdog.onDrawFrameEnd()
             val finalWaiting = isWaitingForFrame
             val activelyCatchingUp =
@@ -3090,6 +3100,22 @@ class PreviewRenderer(
             localUs = localUs,
             clipDurationUs = durUs,
             outTransform = outScratch
+        )
+    }
+
+    private fun preparePipsBeforeBasePass(tUs: Long) {
+        if (viewportWidth <= 0 || viewportHeight <= 0) return
+        val plan = currentLayerPlan
+        if (plan.items.isEmpty()) return
+        val totalUs = msToUs(holder.current.totalMs)
+        val planResolveUs = if (totalUs > 0L && tUs >= totalUs) (totalUs - 1L).coerceAtLeast(0L) else tUs
+        plan.resolveAt(planResolveUs, activeLayerSet)
+        overlayTextureCache.prepareFrameBeforeBasePass(
+            timelineUs = tUs,
+            plan = plan,
+            activeLayerSet = activeLayerSet,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight
         )
     }
 

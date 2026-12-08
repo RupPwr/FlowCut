@@ -583,4 +583,267 @@ class MultiLayerPreviewSyncAuditTest {
             )
         )
     }
+
+    @Test
+    fun swDutyCycleAndConcurrency_preventsMediaSwCodecStarvationWhileKeepingColdStartAndSeekInstant() {
+        // Cold starts, paused convergence, and active scrubbing must have 0ms breathing delay.
+        assertEquals(
+            0L,
+            PipDecodePolicy.computeSwInterSliceCooldownMs(
+                sliceElapsedMs = 24L,
+                activePipCount = 4,
+                isHighResUnproxied = true,
+                isColdStart = true,
+                isPaused = false,
+                isScrubbing = false,
+                governorLevel = Level.FULL
+            )
+        )
+        assertEquals(
+            0L,
+            PipDecodePolicy.computeSwInterSliceCooldownMs(
+                sliceElapsedMs = 20L,
+                activePipCount = 4,
+                isHighResUnproxied = true,
+                isColdStart = false,
+                isPaused = true,
+                isScrubbing = false,
+                governorLevel = Level.FULL
+            )
+        )
+        assertEquals(
+            0L,
+            PipDecodePolicy.computeSwInterSliceCooldownMs(
+                sliceElapsedMs = 20L,
+                activePipCount = 4,
+                isHighResUnproxied = true,
+                isColdStart = false,
+                isPaused = false,
+                isScrubbing = true,
+                governorLevel = Level.FULL
+            )
+        )
+
+        // Active playback with un-proxied 1080p/4K SW PIPs enforces bounded cooperative cooldown (>0ms, <=16ms)
+        // so out-of-process media.swcodec never saturates 100% CPU and freezes Main UI / GL / Audio.
+        val unproxied1Pip = PipDecodePolicy.computeSwInterSliceCooldownMs(
+            sliceElapsedMs = 18L,
+            activePipCount = 1,
+            isHighResUnproxied = true,
+            isColdStart = false,
+            isPaused = false,
+            isScrubbing = false,
+            governorLevel = Level.FULL
+        )
+        val unproxied4Pips = PipDecodePolicy.computeSwInterSliceCooldownMs(
+            sliceElapsedMs = 20L,
+            activePipCount = 4,
+            isHighResUnproxied = true,
+            isColdStart = false,
+            isPaused = false,
+            isScrubbing = false,
+            governorLevel = Level.FULL
+        )
+        val proxied4Pips = PipDecodePolicy.computeSwInterSliceCooldownMs(
+            sliceElapsedMs = 10L,
+            activePipCount = 4,
+            isHighResUnproxied = false,
+            isColdStart = false,
+            isPaused = false,
+            isScrubbing = false,
+            governorLevel = Level.FULL
+        )
+        assertTrue(unproxied1Pip in 6L..16L)
+        assertTrue(unproxied4Pips in 10L..16L)
+        assertTrue(unproxied4Pips > proxied4Pips)
+        assertTrue(proxied4Pips in 4L..16L)
+
+        // Effective SW concurrency caps to 1 whenever any high-res un-proxied SW PIP is active
+        // or on LOW/MID multi-PIP playback, preventing simultaneous media.swcodec SIMD thread storms.
+        assertEquals(
+            1,
+            PipDecodePolicy.resolveEffectiveSwConcurrency(
+                baseMaxConcurrentSw = 3,
+                hasHighResUnproxiedSwPip = true,
+                activePipCount = 2,
+                tier = Tier.HIGH
+            )
+        )
+        assertEquals(
+            1,
+            PipDecodePolicy.resolveEffectiveSwConcurrency(
+                baseMaxConcurrentSw = 2,
+                hasHighResUnproxiedSwPip = false,
+                activePipCount = 2,
+                tier = Tier.MID
+            )
+        )
+        assertEquals(
+            2,
+            PipDecodePolicy.resolveEffectiveSwConcurrency(
+                baseMaxConcurrentSw = 2,
+                hasHighResUnproxiedSwPip = false,
+                activePipCount = 4,
+                tier = Tier.HIGH
+            )
+        )
+    }
+
+    @Test
+    fun holdWindowWakeupSuppression_eliminatesRedundant60HzWorkerUnparks() {
+        val frameDurUs = 41_666L // ~24fps PIP cadence
+
+        // Target advances 16.6ms from lastRenderedPtsUs (still inside HOLD window < 20.8ms): skip unpark!
+        assertFalse(
+            PipDecodePolicy.shouldWakeWorkerForTarget(
+                prevTargetUs = 1_000_000L,
+                newTargetUs = 1_016_666L,
+                lastRenderedPtsUs = 1_000_000L,
+                effectiveFrameDurUs = frameDurUs,
+                isScrubbing = false,
+                isPaused = false,
+                lastRenderWasScrubKeyframeOnly = false
+            )
+        )
+
+        // Target crosses half-frame boundary (+25ms >= +20.8ms): MUST wake worker immediately.
+        assertTrue(
+            PipDecodePolicy.shouldWakeWorkerForTarget(
+                prevTargetUs = 1_016_666L,
+                newTargetUs = 1_025_000L,
+                lastRenderedPtsUs = 1_000_000L,
+                effectiveFrameDurUs = frameDurUs,
+                isScrubbing = false,
+                isPaused = false,
+                lastRenderWasScrubKeyframeOnly = false
+            )
+        )
+
+        // Cold start, scrubbing, or scrub-keyframe-only frame ALWAYS wakes worker.
+        assertTrue(
+            PipDecodePolicy.shouldWakeWorkerForTarget(
+                prevTargetUs = 0L,
+                newTargetUs = 0L,
+                lastRenderedPtsUs = -1L,
+                effectiveFrameDurUs = frameDurUs,
+                isScrubbing = false,
+                isPaused = false,
+                lastRenderWasScrubKeyframeOnly = false
+            )
+        )
+        assertTrue(
+            PipDecodePolicy.shouldWakeWorkerForTarget(
+                prevTargetUs = 1_000_000L,
+                newTargetUs = 1_005_000L,
+                lastRenderedPtsUs = 1_000_000L,
+                effectiveFrameDurUs = frameDurUs,
+                isScrubbing = true,
+                isPaused = false,
+                lastRenderWasScrubKeyframeOnly = false
+            )
+        )
+    }
+
+    @Test
+    fun vpuPixelRateAdmission_allowsProxiesInHwWhilePreventingMultiHighResVpuSaturation() {
+        // Lightweight 640x360@30fps proxies (~6.9M px/s each) easily fit on MID/HIGH HW VPU.
+        assertTrue(
+            PipDecodePolicy.canAdmitHardwarePipDecoder(
+                activeHwPipCount = 1,
+                maxHardwareStreamDecoders = 2,
+                activeHwPixelsPerSec = 640L * 360L * 30L,
+                candidateWidth = 640,
+                candidateHeight = 360,
+                candidateFps = 30,
+                isUsingProxy = true,
+                tier = Tier.MID
+            )
+        )
+
+        // Two raw 1080p30 (~62.2M px/s each = 124M px/s) exceed MID VPU PIP budget (80M px/s)
+        // so the 2nd raw 1080p PIP routes to cooperative SW instead of stalling Main Clip's VPU!
+        assertFalse(
+            PipDecodePolicy.canAdmitHardwarePipDecoder(
+                activeHwPipCount = 1,
+                maxHardwareStreamDecoders = 2,
+                activeHwPixelsPerSec = 1920L * 1080L * 30L,
+                candidateWidth = 1920,
+                candidateHeight = 1080,
+                candidateFps = 30,
+                isUsingProxy = false,
+                tier = Tier.MID
+            )
+        )
+
+        // Multiple raw 4K30 (~248M px/s each) cannot pile onto HIGH VPU simultaneously.
+        assertTrue(
+            PipDecodePolicy.canAdmitHardwarePipDecoder(
+                activeHwPipCount = 0,
+                maxHardwareStreamDecoders = 4,
+                activeHwPixelsPerSec = 0L,
+                candidateWidth = 3840,
+                candidateHeight = 2160,
+                candidateFps = 30,
+                isUsingProxy = false,
+                tier = Tier.HIGH
+            )
+        )
+        assertFalse(
+            PipDecodePolicy.canAdmitHardwarePipDecoder(
+                activeHwPipCount = 1,
+                maxHardwareStreamDecoders = 4,
+                activeHwPixelsPerSec = 3840L * 2160L * 30L,
+                candidateWidth = 3840,
+                candidateHeight = 2160,
+                candidateFps = 30,
+                isUsingProxy = false,
+                tier = Tier.HIGH
+            )
+        )
+    }
+
+    @Test
+    fun thumbnailThrottle_forcesDiskOnlyDuringPlaybackWhenVideoPipOverlaysExist() {
+        val highProfile = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolve(
+            device = highEndAndroid14,
+            governorLevel = Level.FULL
+        )
+        val midProfile = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolve(
+            device = midRangeAndroid12,
+            governorLevel = Level.FULL
+        )
+
+        // Without video PIP overlays, HIGH/MID keep existing LOW_PRIORITY playback behavior.
+        assertEquals(
+            com.flowcut.app.ui.media.ThumbnailService.ThrottleMode.LOW_PRIORITY,
+            com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolveThrottleMode(
+                isFlinging = false,
+                isScrubbing = false,
+                isPlaying = true,
+                scrollSpeedPxPerSec = 0f,
+                backgroundWorkDeferred = false,
+                profile = highProfile,
+                isExplicitlyPaused = false,
+                hasActiveVideoOverlays = false
+            )
+        )
+
+        // With video PIP overlays active, playback strictly forces DISK_ONLY across ALL tiers
+        // so ThumbnailService never steals VPU/CPU or posts invalidations during PIP playback.
+        for (profile in listOf(highProfile, midProfile)) {
+            assertEquals(
+                com.flowcut.app.ui.media.ThumbnailService.ThrottleMode.DISK_ONLY,
+                com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.resolveThrottleMode(
+                    isFlinging = false,
+                    isScrubbing = false,
+                    isPlaying = true,
+                    scrollSpeedPxPerSec = 0f,
+                    backgroundWorkDeferred = false,
+                    profile = profile,
+                    isExplicitlyPaused = false,
+                    hasActiveVideoOverlays = true
+                )
+            )
+        }
+    }
 }

@@ -130,7 +130,8 @@ internal class PipVideoStreamDecoder(
     private val swDecodeGate: CooperativeSwDecodeGate? = null,
     private val pendingSurfaceFrames: AtomicInteger? = null,
     private val onHardwareResourceExhausted: (() -> Unit)? = null,
-    private val onPermanentlyFailed: (() -> Unit)? = null
+    private val onPermanentlyFailed: (() -> Unit)? = null,
+    val isUsingProxy: Boolean = false
 ) {
     private val requestedTargetUs = AtomicLong(-1L)
     private val workerParked = AtomicBoolean(false)
@@ -161,6 +162,12 @@ internal class PipVideoStreamDecoder(
     private var runtimeForwardSeekThresholdUs: Long = PipDecodePolicy.DEFAULT_FORWARD_SEEK_THRESHOLD_US
 
     @Volatile
+    private var runtimeActivePipCount: Int = 1
+
+    @Volatile
+    private var runtimeGovernorLevel: com.flowcut.app.engine.perf.Level = com.flowcut.app.engine.perf.Level.FULL
+
+    @Volatile
     var isUsingHardwareCodec: Boolean = false
         private set
 
@@ -169,6 +176,17 @@ internal class PipVideoStreamDecoder(
 
     val countsTowardHardwareBudget: Boolean
         get() = !isFailed && !released.get() && (isUsingHardwareCodec || (allowHardware && !codecInitialized))
+
+    val isHighResUnproxiedSw: Boolean
+        get() = !isFailed && !released.get() && codecInitialized && !isUsingHardwareCodec &&
+            !isUsingProxy && maxOf(displayWidth, displayHeight) >= 1080
+
+    val estimatedPixelsPerSec: Long
+        get() {
+            val w = if (displayWidth > 0) displayWidth else 640
+            val h = if (displayHeight > 0) displayHeight else 360
+            return w.toLong() * h.toLong() * nativeVideoFps.coerceIn(15, 60).toLong()
+        }
 
     @Volatile
     var displayWidth: Int = 0
@@ -315,12 +333,16 @@ internal class PipVideoStreamDecoder(
         maxStreamFps: Int,
         previewMaxDim: Int,
         swSliceBudgetMs: Long,
-        forwardSeekThresholdUs: Long
+        forwardSeekThresholdUs: Long,
+        activePipCount: Int = runtimeActivePipCount,
+        governorLevel: com.flowcut.app.engine.perf.Level = runtimeGovernorLevel
     ) {
         runtimeMaxStreamFps = maxStreamFps.coerceIn(10, 60)
         runtimePreviewMaxDim = previewMaxDim.coerceIn(320, 1080)
         runtimeSwSliceBudgetMs = swSliceBudgetMs.coerceIn(10L, 40L)
         runtimeForwardSeekThresholdUs = forwardSeekThresholdUs.coerceAtLeast(500_000L)
+        runtimeActivePipCount = activePipCount.coerceIn(1, PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+        runtimeGovernorLevel = governorLevel
     }
 
     /**
@@ -354,20 +376,28 @@ internal class PipVideoStreamDecoder(
             noForwardSeekUntilUs = -1L
             requestGeneration.incrementAndGet()
         }
+        val effectiveFrameDurUs = computeEffectiveFrameDurationUs()
         val prev = requestedTargetUs.getAndSet(safeUs)
         if (PipDecodePolicy.shouldPreemptOnTargetUpdate(
                 prevTargetUs = prev,
                 newTargetUs = safeUs,
-                frameDurationUs = computeEffectiveFrameDurationUs(),
+                frameDurationUs = effectiveFrameDurUs,
                 forwardSeekThresholdUs = runtimeForwardSeekThresholdUs,
                 isScrubbing = scrubMode
             )
         ) {
             requestGeneration.incrementAndGet()
         }
-        if (prev != safeUs || lastRenderedPtsUs < 0L || wasScrubbing != scrubMode ||
-            (!scrubMode && lastRenderWasScrubKeyframeOnly)
-        ) {
+        val shouldWake = (wasScrubbing != scrubMode) || PipDecodePolicy.shouldWakeWorkerForTarget(
+            prevTargetUs = prev,
+            newTargetUs = safeUs,
+            lastRenderedPtsUs = lastRenderedPtsUs,
+            effectiveFrameDurUs = effectiveFrameDurUs,
+            isScrubbing = scrubMode,
+            isPaused = isPaused,
+            lastRenderWasScrubKeyframeOnly = lastRenderWasScrubKeyframeOnly
+        )
+        if (shouldWake) {
             if (workerParked.compareAndSet(true, false)) {
                 LockSupport.unpark(workerThread)
             }
@@ -650,11 +680,31 @@ internal class PipVideoStreamDecoder(
             // Another SW PIP is currently in its bounded slice; loop will re-read latest timeline clock.
             return
         }
+        val sliceStartMs = SystemClock.elapsedRealtime()
+        var ranSlice = false
         try {
             if (isPaused && isFrozenAtPausedTarget && !isScrubbing) return
+            ranSlice = true
             block()
         } finally {
             gate.release()
+        }
+        if (ranSlice && !released.get() && !isFailed) {
+            val sliceElapsedMs = (SystemClock.elapsedRealtime() - sliceStartMs).coerceAtLeast(0L)
+            val cooldownMs = PipDecodePolicy.computeSwInterSliceCooldownMs(
+                sliceElapsedMs = sliceElapsedMs,
+                activePipCount = runtimeActivePipCount,
+                isHighResUnproxied = !isUsingProxy && maxOf(displayWidth, displayHeight) >= 1080,
+                isColdStart = isColdStart || lastRenderedPtsUs < 0L,
+                isPaused = isPaused,
+                isScrubbing = isScrubbing,
+                governorLevel = runtimeGovernorLevel
+            )
+            if (cooldownMs > 0L) {
+                // Cooperative duty-cycle breather AFTER releasing swDecodeGate so out-of-process
+                // media.swcodec SIMD threads never saturate 100% CPU and freeze Main UI / GL / Audio.
+                LockSupport.parkNanos(cooldownMs * 1_000_000L)
+            }
         }
     }
 
@@ -833,9 +883,9 @@ internal class PipVideoStreamDecoder(
                         MediaFormat.KEY_OPERATING_RATE,
                         PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps, runtimeMaxStreamFps)
                     )
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        hwFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    }
+                    // Intentionally omit KEY_LOW_LATENCY=1 on secondary PIP HW decoders: enabling
+                    // low-latency mode on 2–4 concurrent PIPs disables SoC VPU frame pipelining and
+                    // stalls Main Clip's priority-0 decoder on Qualcomm/MediaTek/Exynos drivers.
                 } catch (_: Throwable) {}
                 val dec = MediaCodec.createDecoderByType(targetMime)
                 createdCodec = dec

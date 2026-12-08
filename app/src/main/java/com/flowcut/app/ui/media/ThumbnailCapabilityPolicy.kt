@@ -469,7 +469,8 @@ object ThumbnailCapabilityPolicy {
         scrollSpeedPxPerSec: Float,
         backgroundWorkDeferred: Boolean,
         profile: ThumbnailProfile,
-        isExplicitlyPaused: Boolean = false
+        isExplicitlyPaused: Boolean = false,
+        hasActiveVideoOverlays: Boolean = false
     ): ThumbnailService.ThrottleMode {
         if (isExplicitlyPaused) {
             return ThumbnailService.ThrottleMode.DISK_ONLY
@@ -488,6 +489,9 @@ object ThumbnailCapabilityPolicy {
             }
         }
         if (isPlaying) {
+            if (hasActiveVideoOverlays) {
+                return ThumbnailService.ThrottleMode.DISK_ONLY
+            }
             return if (profile.allowLiveSingleLaneWhilePlaying && profile.governorLevel == Level.FULL) {
                 ThumbnailService.ThrottleMode.LOW_PRIORITY
             } else {

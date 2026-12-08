@@ -961,7 +961,8 @@ fun TimelineCanvas(
                 scrollSpeedPxPerSec = scrollSpeedPxPerSecRef[0],
                 backgroundWorkDeferred = com.flowcut.app.shared.BackgroundWorkGate.shouldDeferHeavyWork(),
                 profile = ThumbnailService.activeProfile,
-                isExplicitlyPaused = thumbnailService.isProcessingPaused()
+                isExplicitlyPaused = thumbnailService.isProcessingPaused(),
+                hasActiveVideoOverlays = currentOverlayIndex.hasVideoPipItems
             )
         }
         thumbnailService.onVisualChanged = {
@@ -3947,7 +3948,10 @@ fun TimelineCanvas(
                     )
                 }
 
-                val pipUseRectClip = (sX < -cornerRadiusPx && eX > pipCanvasW + cornerRadiusPx)
+                val isTimelineInMotion = playhead.mode == PlayMode.PLAYING ||
+                    playhead.mode == PlayMode.SCRUBBING ||
+                    playhead.mode == PlayMode.FLINGING
+                val pipUseRectClip = isTimelineInMotion || (sX < -cornerRadiusPx && eX > pipCanvasW + cornerRadiusPx)
                 if (!pipUseRectClip) {
                     buildClipCornerPath(
                         path = pipLaneCardPath,
@@ -3972,9 +3976,9 @@ fun TimelineCanvas(
 
                 clipRectOrPath(
                     useRectClip = pipUseRectClip,
-                    rectLeft = 0f,
+                    rectLeft = maxOf(sX, 0f),
                     rectTop = laneTop,
-                    rectRight = pipCanvasW,
+                    rectRight = minOf(eX, pipCanvasW),
                     rectBottom = laneBottom,
                     path = pipLaneCardPath
                 ) {

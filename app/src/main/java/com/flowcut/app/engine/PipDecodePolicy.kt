@@ -588,6 +588,141 @@ object PipDecodePolicy {
     }
 
     /**
+     * Computes a short cooperative duty-cycle breathing cooldown (in ms) after a software
+     * MediaCodec decode slice during active playback.
+     *
+     * On Android 11+, `c2.android.*` runs out-of-process inside `media.swcodec` at standard OS
+     * priority — lowering the Java worker thread priority does not throttle `media.swcodec`'s
+     * native SIMD pool. Without an inter-slice breathing pause, 1–4 un-proxied 1080p/4K SW PIPs
+     * saturate 100% CPU continuously and freeze the Compose Main Thread, HWUI RenderThread,
+     * Main Video GL Thread, and Audio.
+     *
+     * Cold starts (first frame), paused exact-seek convergence, and scrubbing return 0ms so
+     * initial appearance and seek responsiveness stay instantaneous.
+     */
+    fun computeSwInterSliceCooldownMs(
+        sliceElapsedMs: Long,
+        activePipCount: Int,
+        isHighResUnproxied: Boolean,
+        isColdStart: Boolean,
+        isPaused: Boolean,
+        isScrubbing: Boolean,
+        governorLevel: Level = Level.FULL
+    ): Long {
+        if (isColdStart || isPaused || isScrubbing) return 0L
+        val safeActive = activePipCount.coerceIn(1, MAX_CONCURRENT_PIP_LAYERS)
+        var cooldown = if (isHighResUnproxied) {
+            when {
+                safeActive >= 3 -> 14L
+                safeActive == 2 -> 10L
+                else -> 6L
+            }
+        } else {
+            when {
+                safeActive >= 4 -> 8L
+                safeActive == 3 -> 6L
+                safeActive == 2 -> 4L
+                else -> 2L
+            }
+        }
+        when (governorLevel) {
+            Level.MINIMAL -> cooldown += 4L
+            Level.REDUCED -> cooldown += 2L
+            Level.FULL -> Unit
+        }
+        if (sliceElapsedMs >= 16L) {
+            cooldown = maxOf(cooldown, (sliceElapsedMs / 3L).coerceAtMost(14L))
+        }
+        return cooldown.coerceIn(0L, 16L)
+    }
+
+    /**
+     * Resolves the effective concurrent software MediaCodec permit count for [CooperativeSwDecodeGate].
+     *
+     * Drops concurrency to 1 whenever any active un-proxied >=1080p PIP is decoding in SW (or on
+     * LOW/MID devices with 2+ active PIPs), preventing multiple simultaneous `media.swcodec` SIMD
+     * thread pools from freezing the entire Editor UI and Preview.
+     */
+    fun resolveEffectiveSwConcurrency(
+        baseMaxConcurrentSw: Int,
+        hasHighResUnproxiedSwPip: Boolean,
+        activePipCount: Int,
+        tier: Tier
+    ): Int {
+        if (hasHighResUnproxiedSwPip) return 1
+        if (tier == Tier.LOW) return 1
+        if (tier == Tier.MID && activePipCount >= 2) return 1
+        return baseMaxConcurrentSw.coerceAtLeast(1)
+    }
+
+    /**
+     * Returns true only when [newTargetUs] actually requires waking the PIP decoder worker thread.
+     *
+     * Suppresses redundant 60Hz `LockSupport.unpark()` wakeups while [newTargetUs] remains strictly
+     * inside the `PipStreamAction.HOLD` window of [lastRenderedPtsUs], cutting worker context
+     * switching by 50–75% across 4 concurrent PIP layers without ever delaying cold starts,
+     * scrubs, pauses, or frame advances.
+     */
+    fun shouldWakeWorkerForTarget(
+        prevTargetUs: Long,
+        newTargetUs: Long,
+        lastRenderedPtsUs: Long,
+        effectiveFrameDurUs: Long,
+        isScrubbing: Boolean,
+        isPaused: Boolean,
+        lastRenderWasScrubKeyframeOnly: Boolean
+    ): Boolean {
+        if (lastRenderedPtsUs < 0L || isScrubbing || isPaused || lastRenderWasScrubKeyframeOnly || prevTargetUs < 0L) {
+            return true
+        }
+        if (newTargetUs == prevTargetUs) return false
+        val safeFrameUs = if (effectiveFrameDurUs > 0L) effectiveFrameDurUs else 33_333L
+        val halfFrameUs = (safeFrameUs / 2L).coerceAtLeast(8_000L)
+        val backwardSeekTolUs = maxOf(safeFrameUs * 3L, 120_000L)
+        val deltaFromRenderedUs = newTargetUs - lastRenderedPtsUs
+        if (deltaFromRenderedUs >= -backwardSeekTolUs && deltaFromRenderedUs < halfFrameUs) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Resolution- and pixel-rate-aware hardware VPU admission gate for secondary PIP decoders.
+     *
+     * Prevents multiple raw 4K/1080p60 PIP layers from over-subscribing the SoC VPU macroblock
+     * bandwidth shared with Main Clip (`FrameSource`), while allowing lightweight 640px proxies
+     * to run in hardware smoothly.
+     */
+    fun canAdmitHardwarePipDecoder(
+        activeHwPipCount: Int,
+        maxHardwareStreamDecoders: Int,
+        activeHwPixelsPerSec: Long,
+        candidateWidth: Int,
+        candidateHeight: Int,
+        candidateFps: Int,
+        isUsingProxy: Boolean,
+        tier: Tier
+    ): Boolean {
+        if (maxHardwareStreamDecoders <= 0 || activeHwPipCount >= maxHardwareStreamDecoders) return false
+        val safeW = if (candidateWidth > 0) candidateWidth else 640
+        val safeH = if (candidateHeight > 0) candidateHeight else 360
+        val safeFps = candidateFps.coerceIn(15, 60)
+        val candidatePps = safeW.toLong() * safeH.toLong() * safeFps.toLong()
+        val vpuBudgetPps = when (tier) {
+            Tier.LOW -> 35_000_000L
+            Tier.MID -> 80_000_000L
+            Tier.HIGH -> 190_000_000L
+        }
+        val currentPps = activeHwPixelsPerSec.coerceAtLeast(0L)
+        if (isUsingProxy) {
+            return currentPps + candidatePps <= vpuBudgetPps * 2L
+        }
+        if (currentPps + candidatePps <= vpuBudgetPps) return true
+        // Allow at least 1 un-proxied 4K30/1080p60 HW PIP on HIGH-tier devices when no other HW PIP is active.
+        return activeHwPipCount == 0 && tier == Tier.HIGH && candidatePps <= 260_000_000L
+    }
+
+    /**
      * Returns true when an inactive off-screen PIP decoder should release its MediaCodec
      * while preserving its last blitted GL texture.
      */

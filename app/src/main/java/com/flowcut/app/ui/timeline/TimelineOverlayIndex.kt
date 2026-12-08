@@ -20,6 +20,7 @@ class TimelineOverlayIndex private constructor(
     private val pipLanes: Array<List<OverlayItem>>,
     val activePipLaneCount: Int,
     val maxPipDurationUs: Long,
+    val hasVideoPipItems: Boolean,
     private val byId: Map<String, OverlayItem>,
     private val singleLineTexts: Map<String, String>,
     private val audioDisplayLabels: Map<String, String>
@@ -62,6 +63,7 @@ class TimelineOverlayIndex private constructor(
             pipLanes = Array(MAX_PIP_LANES) { emptyList() },
             activePipLaneCount = 0,
             maxPipDurationUs = 0L,
+            hasVideoPipItems = false,
             byId = emptyMap(),
             singleLineTexts = emptyMap(),
             audioDisplayLabels = emptyMap()
@@ -101,6 +103,7 @@ class TimelineOverlayIndex private constructor(
 
             var maxPipLaneIdx = -1
             var maxPipDurationUs = 0L
+            var hasVideoPipItems = false
 
             for (i in items.indices) {
                 val item = items[i]
@@ -130,6 +133,9 @@ class TimelineOverlayIndex private constructor(
                     }
                     LayerType.VIDEO, LayerType.IMAGE -> {
                         pipItems.add(item)
+                        if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty()) {
+                            hasVideoPipItems = true
+                        }
                         val lane = item.laneIndex.coerceIn(0, MAX_PIP_LANES - 1)
                         pipLaneBuckets[lane].add(item)
                         if (lane > maxPipLaneIdx) maxPipLaneIdx = lane
@@ -160,6 +166,7 @@ class TimelineOverlayIndex private constructor(
                 pipLanes = pipLanes,
                 activePipLaneCount = activePipLaneCount,
                 maxPipDurationUs = maxPipDurationUs,
+                hasVideoPipItems = hasVideoPipItems,
                 byId = byId,
                 singleLineTexts = singleLineTexts,
                 audioDisplayLabels = audioDisplayLabels

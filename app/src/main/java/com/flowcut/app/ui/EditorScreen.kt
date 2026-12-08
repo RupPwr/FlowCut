@@ -492,7 +492,8 @@ fun EditorScreen(
                         )
                     }
                     val nowRenderNs = if (minIntervalNs > 0L) System.nanoTime() else 0L
-                    if (minIntervalNs == 0L || (nowRenderNs - lastGlRenderRequestNs) >= minIntervalNs) {
+                    val skipQueuedPlayRender = !isUrgentRender && mode == PlayMode.PLAYING && previewRenderer.isGlDrawInFlight
+                    if (!skipQueuedPlayRender && (minIntervalNs == 0L || (nowRenderNs - lastGlRenderRequestNs) >= minIntervalNs)) {
                         lastGlRenderRequestNs = if (nowRenderNs != 0L) nowRenderNs else System.nanoTime()
                         lastRequestedTimeUs = tUs
                         lastRequestedTrimPreviewUs = currentTrimPreviewUs

@@ -133,14 +133,67 @@ class OverlayTextureCache(
     private var lastIdleStreamSweepMs: Long = 0L
     private var accessCounter = 0L
     private var currentFrameSeq = 0L
+    private var lastPreBatchedPlan: CompiledLayerPlan? = null
+    private var lastPreBatchedTimeUs: Long = Long.MIN_VALUE
+    private var lastEffectiveSwPermits: Int = 1
     private val pendingPruneRequested = AtomicBoolean(false)
     private val pendingRemoveIds = ConcurrentLinkedQueue<String>()
     @Volatile
     private var isReleased = false
     private var cachedMaxGlTextureSize = 0
 
+    /**
+     * Runs PIP stream preparation, lockstep target dispatch, and batched OES->2D blits BEFORE
+     * BaseVideoPass draws to FBO 0, eliminating mid-frame mobile TBDR tile-buffer flushes and
+     * skipping synchronous `glGetIntegerv` queries by passing the known viewport directly.
+     */
+    fun prepareFrameBeforeBasePass(
+        timelineUs: Long,
+        plan: CompiledLayerPlan,
+        activeLayerSet: ActiveLayerSet,
+        viewportWidth: Int,
+        viewportHeight: Int
+    ) {
+        if (isReleased) return
+        beginFrameInternal(
+            timelineUs = timelineUs,
+            plan = plan,
+            activeLayerSet = activeLayerSet,
+            knownFboId = 0,
+            knownViewportW = viewportWidth,
+            knownViewportH = viewportHeight
+        )
+        lastPreBatchedPlan = plan
+        lastPreBatchedTimeUs = timelineUs
+    }
+
     override fun beginFrame(timelineUs: Long, plan: CompiledLayerPlan, activeLayerSet: ActiveLayerSet) {
         if (isReleased) return
+        if (lastPreBatchedPlan === plan && lastPreBatchedTimeUs == timelineUs) {
+            lastPreBatchedPlan = null
+            lastPreBatchedTimeUs = Long.MIN_VALUE
+            return
+        }
+        lastPreBatchedPlan = null
+        lastPreBatchedTimeUs = Long.MIN_VALUE
+        beginFrameInternal(
+            timelineUs = timelineUs,
+            plan = plan,
+            activeLayerSet = activeLayerSet,
+            knownFboId = -1,
+            knownViewportW = 0,
+            knownViewportH = 0
+        )
+    }
+
+    private fun beginFrameInternal(
+        timelineUs: Long,
+        plan: CompiledLayerPlan,
+        activeLayerSet: ActiveLayerSet,
+        knownFboId: Int,
+        knownViewportW: Int,
+        knownViewportH: Int
+    ) {
         currentFrameSeq++
         activeFramePipIds.clear()
         activeFrameProtectedIds.clear()
@@ -197,12 +250,25 @@ class OverlayTextureCache(
             // for ALL active PIP layers (1..4). Eliminates cold-start missed frames, 4x redundant
             // FBO/program/VAO switches, and 32x per-frame glGetIntegerv GPU pipeline stalls.
             if (batchItemCount > 0) {
-                batchUpdateAndBlitActivePips(timelineUs, batchItemCount, nowMs)
+                batchUpdateAndBlitActivePips(
+                    timelineUs = timelineUs,
+                    itemCount = batchItemCount,
+                    nowMs = nowMs,
+                    knownFboId = knownFboId,
+                    knownViewportW = knownViewportW,
+                    knownViewportH = knownViewportH
+                )
             }
 
             // Proactive lookahead pre-warming of upcoming PIP layers entering within 1.2s during playback
-            // so incoming PIPs display frame 0 immediately without cold-start pop-in.
-            if (isActivelyPlayingFrame && activeFrameBudget.maxOffscreenWarmDecoders > 0 && itemCount > 0) {
+            // ONLY when <=1 PIP is already active and thermal/governor headroom is FULL so we never
+            // open extra codecs mid-playback while 2–4 PIPs are actively decoding.
+            if (isActivelyPlayingFrame &&
+                activeFramePipCount <= 1 &&
+                defaultGovernorLevel == Level.FULL &&
+                activeFrameBudget.maxOffscreenWarmDecoders > 0 &&
+                itemCount > 0
+            ) {
                 warmUpcomingPipsInLookahead(timelineUs, items, nowMs)
             }
         }
@@ -345,7 +411,23 @@ class OverlayTextureCache(
                 if (!evictLruInactiveStream(item.id, glActive = true)) break
             }
 
-            val allowHw = activeHardwareStreamCount() < budget.maxHardwareStreamDecoders
+            val isUsingProxy = readyProxyPath != null && desiredStreamPath == readyProxyPath
+            val explicitFpsPre = explicitPipUpdateFps
+            val targetFps = if (explicitFpsPre > 0) {
+                minOf(explicitFpsPre, budget.targetStreamFps).coerceAtLeast(10)
+            } else {
+                budget.targetStreamFps
+            }
+            val allowHw = PipDecodePolicy.canAdmitHardwarePipDecoder(
+                activeHwPipCount = activeHardwareStreamCount(),
+                maxHardwareStreamDecoders = budget.maxHardwareStreamDecoders,
+                activeHwPixelsPerSec = activeHardwarePixelsPerSec(),
+                candidateWidth = if (isUsingProxy) 640 else item.intrinsicWidth,
+                candidateHeight = if (isUsingProxy) 360 else item.intrinsicHeight,
+                candidateFps = targetFps,
+                isUsingProxy = isUsingProxy,
+                tier = defaultTier
+            )
             GLES20.glGenTextures(1, tempTexIds, 0)
             val oesId = tempTexIds[0]
             if (oesId > 0) {
@@ -397,12 +479,6 @@ class OverlayTextureCache(
                         st.setOnFrameAvailableListener(frameListener)
                     }
 
-                    val explicitFps = explicitPipUpdateFps
-                    val targetFps = if (explicitFps > 0) {
-                        minOf(explicitFps, budget.targetStreamFps).coerceAtLeast(10)
-                    } else {
-                        budget.targetStreamFps
-                    }
                     val forwardThresholdUs = PipDecodePolicy.computeForwardSeekThresholdUs(
                         isUsingHardwareCodec = allowHw,
                         activePipCount = activeFramePipCount.coerceAtLeast(1),
@@ -418,13 +494,16 @@ class OverlayTextureCache(
                         swDecodeGate = swDecodeGate,
                         pendingSurfaceFrames = state.pendingSurfaceFrames,
                         onHardwareResourceExhausted = { onHardwareDecoderExhausted() },
-                        onPermanentlyFailed = { onFrameReady?.invoke() }
+                        onPermanentlyFailed = { onFrameReady?.invoke() },
+                        isUsingProxy = isUsingProxy
                     )
                     decoder.updateRuntimeParams(
                         maxStreamFps = targetFps,
                         previewMaxDim = budget.previewMaxDim,
                         swSliceBudgetMs = budget.swSliceBudgetMs,
-                        forwardSeekThresholdUs = forwardThresholdUs
+                        forwardSeekThresholdUs = forwardThresholdUs,
+                        activePipCount = activeFramePipCount.coerceAtLeast(1),
+                        governorLevel = defaultGovernorLevel
                     )
                     state.oesTexId = oesId
                     state.surfaceTexture = st
@@ -490,7 +569,14 @@ class OverlayTextureCache(
      * streams upfront) and blits all newly decoded SurfaceTexture frames in ONE single OpenGL
      * FBO/shader batch pass. Zero heap allocations (Rule R10).
      */
-    private fun batchUpdateAndBlitActivePips(timelineUs: Long, itemCount: Int, nowMs: Long) {
+    private fun batchUpdateAndBlitActivePips(
+        timelineUs: Long,
+        itemCount: Int,
+        nowMs: Long,
+        knownFboId: Int = -1,
+        knownViewportW: Int = 0,
+        knownViewportH: Int = 0
+    ) {
         val budget = activeFrameBudget
         val effectiveFps = pipUpdateFps.coerceIn(10, 30)
         val bucketStepUs = 1_000_000L / effectiveFps.toLong()
@@ -526,8 +612,8 @@ class OverlayTextureCache(
             if (oesId <= 0) continue
 
             try {
-                // Drain queued SurfaceTexture frames so the newest Master-Clock-aligned frame latches.
-                val drainCount = pending.coerceAtMost(4)
+                // Drain at most 2 queued SurfaceTexture frames (matching BufferQueue backpressure < 2).
+                val drainCount = pending.coerceAtMost(2)
                 var d = 0
                 while (d < drainCount) {
                     st.updateTexImage()
@@ -562,9 +648,12 @@ class OverlayTextureCache(
             }
         }
 
+        // Tighten SW decode gate dynamically if any active un-proxied >=1080p PIP initialized in SW.
+        syncEffectiveSwConcurrency(budget.maxConcurrentSwDecodes, activeFramePipCount.coerceAtLeast(1))
+
         if (readyCount <= 0) return
 
-        if (oesBlitter.beginBatch()) {
+        if (oesBlitter.beginBatch(knownFboId, knownViewportW, knownViewportH)) {
             try {
                 var b = 0
                 while (b < readyCount) {
@@ -809,7 +898,7 @@ class OverlayTextureCache(
             baseResolved
         }
         activeFrameBudget = resolved
-        swDecodeGate.updateMaxPermits(resolved.maxConcurrentSwDecodes)
+        syncEffectiveSwConcurrency(resolved.maxConcurrentSwDecodes, effectivePipCount)
 
         // Push updated adaptive cadence & slice budgets lock-free to all open PIP stream decoders.
         val explicitFps = explicitPipUpdateFps
@@ -827,7 +916,9 @@ class OverlayTextureCache(
                     maxStreamFps = cappedFps,
                     previewMaxDim = resolved.previewMaxDim,
                     swSliceBudgetMs = resolved.swSliceBudgetMs,
-                    forwardSeekThresholdUs = forwardThresholdUs
+                    forwardSeekThresholdUs = forwardThresholdUs,
+                    activePipCount = effectivePipCount,
+                    governorLevel = gov
                 )
             }
         }
@@ -888,6 +979,38 @@ class OverlayTextureCache(
             if (dec != null && dec.countsTowardHardwareBudget) count++
         }
         return count
+    }
+
+    private fun activeHardwarePixelsPerSec(): Long {
+        var total = 0L
+        for (v in videoStates.values) {
+            val dec = v.streamDecoder
+            if (dec != null && dec.countsTowardHardwareBudget) {
+                total += dec.estimatedPixelsPerSec
+            }
+        }
+        return total
+    }
+
+    private fun hasAnyHighResUnproxiedSwPip(): Boolean {
+        for (v in videoStates.values) {
+            val dec = v.streamDecoder
+            if (dec != null && dec.isHighResUnproxiedSw) return true
+        }
+        return false
+    }
+
+    private fun syncEffectiveSwConcurrency(baseMaxConcurrentSw: Int, activePipCount: Int) {
+        val effectivePermits = PipDecodePolicy.resolveEffectiveSwConcurrency(
+            baseMaxConcurrentSw = baseMaxConcurrentSw,
+            hasHighResUnproxiedSwPip = hasAnyHighResUnproxiedSwPip(),
+            activePipCount = activePipCount,
+            tier = defaultTier
+        )
+        if (effectivePermits != lastEffectiveSwPermits) {
+            lastEffectiveSwPermits = effectivePermits
+            swDecodeGate.updateMaxPermits(effectivePermits)
+        }
     }
 
     /**
@@ -2059,7 +2182,7 @@ class OverlayTextureCache(
                     val oesId = state.oesTexId
                     if (st != null && oesId > 0) {
                         try {
-                            val drainCount = pending.coerceAtMost(4)
+                            val drainCount = pending.coerceAtMost(2)
                             var d = 0
                             while (d < drainCount) {
                                 st.updateTexImage()
@@ -2592,6 +2715,8 @@ private class PipOesBlitter {
         validatedCursor = 0
     }
 
+    private val invalidateAttachments = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
+
     // NDC (x, y) -> OES pre-stMatrix (u, v)
     // FBO row v=0 (NDC y=-1) maps to Screen TOP in TransitionRenderer overlay shader (1.0 - aUV.y),
     // so NDC y=-1 samples OES v=1 (video TOP) and NDC y=+1 samples OES v=0 (video BOTTOM).
@@ -2743,10 +2868,22 @@ private class PipOesBlitter {
      * Performs only 2 state saves total for ALL 4 PIPs (instead of 32 per-frame GL queries)
      * and binds FBO, shader program, texture unit, and VAO once.
      */
-    fun beginBatch(): Boolean {
+    fun beginBatch(
+        knownFboId: Int = -1,
+        knownViewportW: Int = 0,
+        knownViewportH: Int = 0
+    ): Boolean {
         if (!ensureInitialized()) return false
-        GLES30.glGetIntegerv(GLES30.GL_FRAMEBUFFER_BINDING, savedFbo, 0)
-        GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, savedViewport, 0)
+        if (knownFboId >= 0 && knownViewportW > 0 && knownViewportH > 0) {
+            savedFbo[0] = knownFboId
+            savedViewport[0] = 0
+            savedViewport[1] = 0
+            savedViewport[2] = knownViewportW
+            savedViewport[3] = knownViewportH
+        } else {
+            GLES30.glGetIntegerv(GLES30.GL_FRAMEBUFFER_BINDING, savedFbo, 0)
+            GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, savedViewport, 0)
+        }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
         GLES30.glDisable(GLES30.GL_BLEND)
@@ -2783,6 +2920,9 @@ private class PipOesBlitter {
         }
         if (!fboComplete) return false
 
+        // Hint mobile TBDR GPUs (Adreno/Mali/PowerVR) to discard previous texture contents before
+        // overwriting the full opaque quad, eliminating a DRAM tile load per PIP blit.
+        GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateAttachments, 0)
         GLES30.glViewport(0, 0, dstW, dstH)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glUniformMatrix4fv(uSTMatrixLoc, 1, false, stMatrix, 0)

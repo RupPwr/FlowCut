@@ -2428,7 +2428,7 @@ class FrameSource(
                 val isInitial = lastRenderedPtsUs == -1L
                 val backwardJumpTolUs = maxOf(frameDurationUs, 40_000L)
                 val isBackwardJump = currentPtsUs != -1L && localUs < currentPtsUs - backwardJumpTolUs
-                val forwardJumpThresholdUs = maxOf(400_000L, (350_000L * effSpeed).toLong())
+                val forwardJumpThresholdUs = maxOf(900_000L, (650_000L * effSpeed).toLong())
                 val isForwardJump = currentPtsUs != -1L && (localUs > currentPtsUs + forwardJumpThresholdUs)
 
                 if ((isCatchingUpFromSeek || isForwardJump) && !isInitial && !isBackwardJump) {
