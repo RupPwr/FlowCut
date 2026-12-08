@@ -1454,8 +1454,7 @@ class PreviewRenderer(
             }
             pausedCatchUpAttempts++
             if (pausedCatchUpAttempts > 120) {
-                frameSourceA?.isAccuratePausedFrameLatched = true
-                frameSourceB?.isAccuratePausedFrameLatched = true
+                markPausedFrameSettled()
                 false
             } else {
                 val activeFs = if (primarySlot == 0) frameSourceA else frameSourceB

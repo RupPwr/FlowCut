@@ -317,6 +317,10 @@ internal class PipVideoStreamDecoder(
         if (released.get() || isFailed) return
         val safeUs = targetSourceUs.coerceAtLeast(0L)
         isScrubbing = false
+        if (!lastRenderWasScrubKeyframeOnly && isReadyForPlaybackAt(safeUs)) {
+            requestedTargetUs.set(safeUs)
+            return
+        }
         noForwardSeekUntilUs = -1L
         requestGeneration.incrementAndGet()
         requestedTargetUs.set(safeUs)

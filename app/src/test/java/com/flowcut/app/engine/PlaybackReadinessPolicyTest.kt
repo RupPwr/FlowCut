@@ -286,6 +286,82 @@ class PlaybackReadinessPolicyTest {
     }
 
     @Test
+    fun shouldMonitorPostScrubProcessing_monitorsOnlyWhenHeavyMultiLayerStreamsNeedPrep() {
+        // Lightweight single-clip tracks stay covered by Main seek monitoring; zero post-scrub PIP/audio poll
+        assertFalse(
+            PlaybackReadinessPolicy.shouldMonitorPostScrubProcessing(
+                hasMainClips = true,
+                isHeavyMultiLayer = false,
+                isMainVideoReady = false,
+                areActivePipsReady = true,
+                isAudioReady = false
+            )
+        )
+
+        // Heavy multi-layer tracks where all streams are already ready do not trigger loading monitoring
+        assertFalse(
+            PlaybackReadinessPolicy.shouldMonitorPostScrubProcessing(
+                hasMainClips = true,
+                isHeavyMultiLayer = true,
+                isMainVideoReady = true,
+                areActivePipsReady = true,
+                isAudioReady = true
+            )
+        )
+
+        // Heavy multi-layer tracks with pending PIP or audio decoding trigger automatic pre-Play monitoring
+        assertTrue(
+            PlaybackReadinessPolicy.shouldMonitorPostScrubProcessing(
+                hasMainClips = true,
+                isHeavyMultiLayer = true,
+                isMainVideoReady = true,
+                areActivePipsReady = false,
+                isAudioReady = true
+            )
+        )
+        assertTrue(
+            PlaybackReadinessPolicy.shouldMonitorPostScrubProcessing(
+                hasMainClips = true,
+                isHeavyMultiLayer = true,
+                isMainVideoReady = true,
+                areActivePipsReady = true,
+                isAudioReady = false
+            )
+        )
+    }
+
+    @Test
+    fun loadingStateManager_postScrubAndPlaybackPrepHonorAntiFlickerAndSeamlessHandoff() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val manager = LoadingStateManager(scope, delayMs = 80L)
+
+            // Fast post-scrub/play prep (< delayMs) never shows loader at all
+            manager.startLoading(LoadingSources.PLAYBACK_PREP, "Processing...", immediate = false)
+            assertFalse("Short PLAYBACK_PREP must not show loader before delayMs", manager.isLoadingVisible.value)
+            delay(30L)
+            manager.stopLoading(LoadingSources.PLAYBACK_PREP)
+            delay(80L)
+            assertFalse("Completed fast prep must never flash loader", manager.isLoadingVisible.value)
+
+            // Heavy post-scrub processing shows loader automatically before Play after delayMs,
+            // hands off to PLAYBACK_PREP without flickering, and hides immediately once complete.
+            manager.startLoading(LoadingSources.POST_SCRUB_PREP, "Processing...", immediate = false)
+            delay(110L)
+            assertTrue("Heavy post-scrub prep becomes visible after delayMs", manager.isLoadingVisible.value)
+
+            manager.startLoading(LoadingSources.PLAYBACK_PREP, "Processing...", immediate = false)
+            manager.stopLoading(LoadingSources.POST_SCRUB_PREP)
+            assertTrue("Seamless handoff to PLAYBACK_PREP keeps loader visible", manager.isLoadingVisible.value)
+
+            manager.stopLoading(LoadingSources.PLAYBACK_PREP)
+            assertFalse("Completion immediately hides loader at 0ms", manager.isLoadingVisible.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun loadingStateManager_immediateModeShowsExistingLoaderWithoutDelayAndHidesInstantly() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {

@@ -20,6 +20,7 @@ import com.flowcut.app.engine.perf.PreviewEventType
 object LoadingSources {
     const val SCRUBBING = "SCRUBBING"
     const val SEEKING = "SEEKING"
+    const val POST_SCRUB_PREP = "POST_SCRUB_PREP"
     const val PLAYBACK_PREP = "PLAYBACK_PREP"
     const val THUMBNAIL_GEN = "THUMBNAIL_GEN"
     const val WAVEFORM_GEN = "WAVEFORM_GEN"

@@ -208,6 +208,24 @@ object PlaybackReadinessPolicy {
     }
 
     /**
+     * Returns true when post-scrub multi-layer background decoding/buffering (active PIPs or
+     * audible overlays) genuinely needs readiness tracking while paused, so the existing Preview
+     * progress indicator appears automatically if preparation exceeds the anti-flicker delay.
+     * Lightweight single-clip tracks stay covered by Main seek monitoring alone (never flash).
+     */
+    fun shouldMonitorPostScrubProcessing(
+        hasMainClips: Boolean,
+        isHeavyMultiLayer: Boolean,
+        isMainVideoReady: Boolean,
+        areActivePipsReady: Boolean,
+        isAudioReady: Boolean
+    ): Boolean {
+        if (!isHeavyMultiLayer) return false
+        val mainOk = !hasMainClips || isMainVideoReady
+        return !(mainOk && areActivePipsReady && isAudioReady)
+    }
+
+    /**
      * Helper to identify active scrub/fling/timeline-scroll states that leave decoders
      * in fast-keyframe preview mode until settled.
      */
