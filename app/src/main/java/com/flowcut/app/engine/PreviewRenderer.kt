@@ -582,8 +582,20 @@ class PreviewRenderer(
                 }
             }
         }
+        overlayTextureCache.onPausedFromPlayback(playhead.timeUs, currentLayerPlan)
         pausedCatchUpAttempts = 0
         isWaitingForFrame = false
+    }
+
+    /**
+     * Called when transitioning into PLAYING so all active PIP stream decoders unfreeze and
+     * resume lockstep with Main Clip and Audio on the single Master Timeline Clock.
+     */
+    fun onPlaybackStarted(timelineUs: Long = playhead.timeUs) {
+        forceAccurateSeekPending = false
+        isWaitingForFrame = false
+        pausedCatchUpAttempts = 0
+        overlayTextureCache.onPlaybackStarted(timelineUs, currentLayerPlan)
     }
 
     val owesFrame: Boolean

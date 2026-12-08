@@ -615,6 +615,22 @@ fun EditorScreen(
         onDispose { cancelPostScrubPrep() }
     }
 
+    val startPlaybackLockstep: (Long) -> Unit = { startUs ->
+        previewRenderer.onPlaybackStarted(startUs)
+        playbackController.play()
+        previewLoadingCoordinator.onModeChanged(
+            mode = PlayMode.PLAYING,
+            targetTimeUs = startUs,
+            isTimelineScrolling = false
+        )
+        previewRenderer.isWaitingForFrame = false
+        localLoadingManager.setLoading(LoadingSources.SEEKING, false)
+        localLoadingManager.stopLoading(LoadingSources.PLAYBACK_PREP)
+        previewRenderer.requestRender()
+        frameDriver.wake()
+        onPlaybackStateChange(true)
+    }
+
     val handlePlayPauseRequest: () -> Unit = {
         if (!USE_NEW_CORE) {
             onPlayPauseClick()
@@ -641,20 +657,106 @@ fun EditorScreen(
                 isTimelineScrolling = false
             }
             val totalMs = snapshotHolder.current.totalMs
-            if (totalMs > 0L && playbackController.playhead.timeUs >= msToUs(totalMs)) {
+            val didWrapToStart = totalMs > 0L && playbackController.playhead.timeUs >= msToUs(totalMs)
+            if (didWrapToStart) {
                 playbackController.seekTo(0L)
             }
-            playbackController.play()
-            previewLoadingCoordinator.onModeChanged(
-                mode = PlayMode.PLAYING,
-                targetTimeUs = playbackController.playhead.timeUs,
-                isTimelineScrolling = false
+            val startUs = playbackController.playhead.timeUs
+            val snapshot = snapshotHolder.current
+            val hasMainClips = snapshot.project.clips.isNotEmpty()
+            val layerPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
+            val activePipCount = previewRenderer.overlayTextureCache.countActivePipsAt(startUs, layerPlan)
+            val activeAudioOverlayCount = audioContributor.countActiveAudibleOverlaysAt(startUs)
+            val isHeavyMultiLayer = (activePipCount > 0 || activeAudioOverlayCount > 0)
+            val readinessBudget = com.flowcut.app.engine.PlaybackReadinessPolicy.resolveBudget(
+                tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
+                activePipCount = activePipCount,
+                governorLevel = com.flowcut.app.engine.OverlayTextureCache.defaultGovernorLevel
             )
-            previewRenderer.isWaitingForFrame = false
-            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-            previewRenderer.requestRender()
-            frameDriver.wake()
-            onPlaybackStateChange(true)
+            val mainReadyNow = !hasMainClips || (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
+            val pipsReadyNow = activePipCount == 0 ||
+                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, layerPlan)
+            val audioReadyNow = audioContributor.isAudioReadyForPlayback(startUs, readinessBudget.minAudioBufferedMs)
+            val decision = com.flowcut.app.engine.PlaybackReadinessPolicy.decidePlayStart(
+                hasMainClips = hasMainClips,
+                wasScrubbingOrFlinging = wasScrubbingOrFlinging,
+                didWrapToStart = didWrapToStart,
+                isMainVideoReady = mainReadyNow,
+                areActivePipsReady = pipsReadyNow,
+                isAudioReady = audioReadyNow,
+                isHeavyMultiLayer = isHeavyMultiLayer
+            )
+            if (decision == com.flowcut.app.engine.PlayStartDecision.START_IMMEDIATELY ||
+                previewRenderer.glSurfaceView == null
+            ) {
+                startPlaybackLockstep(startUs)
+            } else {
+                // Synchronized bounded pre-roll so Main Clip + Active PIPs + Audio begin on exact frame 0.
+                val myGen = postScrubPrepState.gen.incrementAndGet()
+                if (wasScrubbingOrFlinging || didWrapToStart || !mainReadyNow) {
+                    previewRenderer.requestAccurateSeek()
+                }
+                previewRenderer.overlayTextureCache.prepareActivePipsForPlayback(startUs, layerPlan)
+                audioContributor.prewarmForScrubEnd(startUs)
+                previewRenderer.requestRender()
+                localLoadingManager.startLoading(
+                    source = LoadingSources.PLAYBACK_PREP,
+                    message = "Processing...",
+                    immediate = false
+                )
+                postScrubPrepState.job = coroutineScope.launch {
+                    val startMs = android.os.SystemClock.elapsedRealtime()
+                    var shouldStart = false
+                    try {
+                        while (isActive &&
+                            postScrubPrepState.gen.get() == myGen &&
+                            !isTimelineScrollingState.value &&
+                            playbackController.playhead.mode == PlayMode.PAUSED
+                        ) {
+                            val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                            val curSnapshot = snapshotHolder.current
+                            val curPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
+                            val curHasClips = curSnapshot.project.clips.isNotEmpty()
+                            val curMainReady = !curHasClips ||
+                                (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
+                            val curPipsReady = activePipCount == 0 ||
+                                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, curPlan)
+                            val curAudioReady = audioContributor.isAudioReadyForPlayback(
+                                startUs,
+                                readinessBudget.minAudioBufferedMs
+                            )
+                            val keepWaiting = com.flowcut.app.engine.PlaybackReadinessPolicy.shouldKeepWaiting(
+                                hasMainClips = curHasClips,
+                                isMainVideoReady = curMainReady,
+                                areActivePipsReady = curPipsReady,
+                                isAudioReady = curAudioReady,
+                                elapsedMs = elapsedMs,
+                                maxWaitMs = readinessBudget.maxWaitMs
+                            )
+                            if (!keepWaiting) {
+                                shouldStart = true
+                                break
+                            }
+                            if (!curMainReady || !curPipsReady) {
+                                previewRenderer.requestRender()
+                            }
+                            delay(readinessBudget.pollIntervalMs)
+                        }
+                    } finally {
+                        if (postScrubPrepState.gen.get() == myGen) {
+                            postScrubPrepState.job = null
+                            localLoadingManager.stopLoading(LoadingSources.PLAYBACK_PREP)
+                        }
+                    }
+                    if (shouldStart &&
+                        postScrubPrepState.gen.get() == myGen &&
+                        !isTimelineScrollingState.value &&
+                        playbackController.playhead.mode == PlayMode.PAUSED
+                    ) {
+                        startPlaybackLockstep(playbackController.playhead.timeUs)
+                    }
+                }
+            }
         }
     }
 

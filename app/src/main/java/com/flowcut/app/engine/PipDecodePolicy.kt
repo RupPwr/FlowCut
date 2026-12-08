@@ -451,6 +451,143 @@ object PipDecodePolicy {
     }
 
     /**
+     * Codec- and cold-start-aware stall check using active decode time (excluding time spent
+     * cooperatively waiting in line on [CooperativeSwDecodeGate]). Prevents Low-End software
+     * PIP cold starts from falsely failing and degrading to slow MediaMetadataRetriever fallback.
+     */
+    fun isStreamStalledForCodec(
+        consecutiveZeroOutputPasses: Int,
+        activeNoOutputMs: Long,
+        isUsingHardwareCodec: Boolean,
+        hasDisplayedFrame: Boolean
+    ): Boolean {
+        if (isUsingHardwareCodec) {
+            return isStreamStalled(consecutiveZeroOutputPasses, activeNoOutputMs)
+        }
+        return if (!hasDisplayedFrame) {
+            consecutiveZeroOutputPasses >= 45 && activeNoOutputMs >= 1_800L
+        } else {
+            consecutiveZeroOutputPasses >= 28 && activeNoOutputMs >= 1_100L
+        }
+    }
+
+    /**
+     * Decides whether a PIP stream decoder should freeze instantaneously when playback pauses
+     * at [targetSourceUs] instead of continuing to decode/present frames after Pause.
+     *
+     * Returns true when an exact (non-scrub-keyframe) frame is already displayed within 2 frames
+     * of [targetSourceUs], at/past [targetSourceUs], or at clip end — guaranteeing zero late-stopping PIPs.
+     * Returns false only when the PIP is blank (cold start), scrub-keyframe-only, or visibly lagging
+     * far behind [targetSourceUs] (in which case it converges silently without intermediate renders).
+     */
+    fun shouldFreezeImmediatelyOnPause(
+        lastRenderedPtsUs: Long,
+        targetSourceUs: Long,
+        frameDurationUs: Long,
+        outputEos: Boolean,
+        mediaDurationUs: Long = -1L,
+        lastRenderWasScrubKeyframeOnly: Boolean = false
+    ): Boolean {
+        if (lastRenderedPtsUs < 0L || lastRenderWasScrubKeyframeOnly) return false
+        val safeFrameUs = frameDurationUs.coerceIn(16_000L, 120_000L)
+        if (outputEos && targetSourceUs >= lastRenderedPtsUs - safeFrameUs) return true
+        if (mediaDurationUs > 0L &&
+            targetSourceUs >= mediaDurationUs - safeFrameUs * 2L &&
+            lastRenderedPtsUs >= mediaDurationUs - maxOf(safeFrameUs * 4L, 200_000L)
+        ) {
+            return true
+        }
+        val lagTolUs = maxOf(safeFrameUs * 2L, 85_000L)
+        return lastRenderedPtsUs >= targetSourceUs - lagTolUs
+    }
+
+    /**
+     * Decides whether updating a PIP decoder's requested timestamp should bump [requestGeneration]
+     * and preempt an in-flight decode pass.
+     *
+     * CRITICAL: Monotonic forward playback advances within [forwardSeekThresholdUs] NEVER preempt,
+     * eliminating the Low-End frame-drop livelock spiral where >160ms vsync hiccups previously
+     * caused PIP decoders to cancel themselves before ever presenting a frame.
+     */
+    fun shouldPreemptOnTargetUpdate(
+        prevTargetUs: Long,
+        newTargetUs: Long,
+        frameDurationUs: Long,
+        forwardSeekThresholdUs: Long,
+        isScrubbing: Boolean
+    ): Boolean {
+        if (prevTargetUs < 0L || newTargetUs == prevTargetUs) return false
+        val safeFrameUs = frameDurationUs.coerceIn(16_000L, 120_000L)
+        if (isScrubbing) {
+            return abs(newTargetUs - prevTargetUs) > maxOf(safeFrameUs * 4L, 160_000L)
+        }
+        val backwardTolUs = maxOf(safeFrameUs * 2L, 80_000L)
+        if (newTargetUs < prevTargetUs - backwardTolUs) return true
+        if (newTargetUs - prevTargetUs > forwardSeekThresholdUs) return true
+        return false
+    }
+
+    /**
+     * Governs whether an intermediate (not-yet-at-target) decoded frame held in `pendingOutIdx`
+     * at the end of a bounded decode slice should be presented to the SurfaceTexture.
+     *
+     * - While paused: NEVER present intermediate catch-up frames (eliminates slow-motion post-pause
+     *   stepping; only the single final converged target frame is ever presented).
+     * - During playback: Always present cold-start first frames and EOS tails so no PIP stays blank;
+     *   otherwise enforce SurfaceTexture BufferQueue backpressure ([pendingUnconsumedFrames] < 2).
+     */
+    fun shouldPresentIntermediatePipFrame(
+        isPaused: Boolean,
+        isColdStart: Boolean,
+        isOutputEos: Boolean,
+        pendingUnconsumedFrames: Int,
+        pendingPtsUs: Long,
+        lastRenderedPtsUs: Long
+    ): Boolean {
+        if (isPaused) {
+            return isColdStart && isOutputEos
+        }
+        if (isColdStart || isOutputEos) return true
+        if (pendingUnconsumedFrames >= 2) return false
+        return pendingPtsUs > lastRenderedPtsUs
+    }
+
+    /**
+     * Prevents destructive mid-playback decoder teardown when a background proxy finishes encoding.
+     * Allows immediate swap when paused/scrubbing, before first frame, or when a software decoder
+     * is struggling with >=1080p original media.
+     */
+    fun shouldHotSwapToProxyNow(
+        isActivelyPlaying: Boolean,
+        hasDisplayedFrame: Boolean,
+        isUsingHardwareCodec: Boolean,
+        currentWidth: Int,
+        currentHeight: Int
+    ): Boolean {
+        if (!isActivelyPlaying || !hasDisplayedFrame) return true
+        if (!isUsingHardwareCodec && maxOf(currentWidth, currentHeight) >= 1080) return true
+        return false
+    }
+
+    /**
+     * Decides whether an upcoming PIP entering within [lookaheadUs] should be pre-opened
+     * off-screen during playback so its first frame is ready on frame 0 without cold-start pop-in.
+     */
+    fun shouldLookaheadWarmPip(
+        timelineUs: Long,
+        pipStartUs: Long,
+        pipEndUs: Long,
+        lookaheadUs: Long,
+        activeStreamCount: Int,
+        maxTotalStreams: Int
+    ): Boolean {
+        if (pipEndUs <= pipStartUs || lookaheadUs <= 0L) return false
+        if (activeStreamCount >= maxTotalStreams) return false
+        val timeUntilStartUs = pipStartUs - timelineUs
+        return timeUntilStartUs in 1L..lookaheadUs
+    }
+
+    /**
      * Returns true when an inactive off-screen PIP decoder should release its MediaCodec
      * while preserving its last blitted GL texture.
      */

@@ -152,6 +152,7 @@ internal fun EditorLifecycleEffect(
                     savedLifecyclePlayheadUs = savedUs
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
                         playbackController.pause()
+                        previewRenderer.onPausedFromPlayback()
                         onPlaybackStateChangeState.value.invoke(false)
                     }
                     audioEngine.clock.stop()
