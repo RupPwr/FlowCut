@@ -318,14 +318,56 @@ class ClipAudioDecoder(val filePath: String) {
      * Non-blocking async seek & prefill safe to invoke from Main, Audio, or playback-start threads.
      * Pre-buffers 1.0 s of 48kHz stereo PCM starting cleanly at [targetFrame] on the shared
      * background audio decoder pool.
+     *
+     * Idempotent: if the ring buffer ALREADY covers [targetFrame .. targetFrame + 2400] (e.g.
+     * pre-buffered during Play-readiness wait or scrub-end prewarm), preserves the existing PCM
+     * buffer without flushing the codec and only tops up lookahead frames.
      */
     fun seekAndPrefillAsync(targetFrame: Long) {
         if (wavPcmData != null || released || !hasAudio || !isPrepared) return
         val clamped = maxOf(0L, targetFrame)
+        val alreadyBufferedAtTarget: Boolean
+        ringLock.lock()
+        try {
+            val curStart = bufferStartFrame
+            val curEnd = curStart + bufferedFrames
+            alreadyBufferedAtTarget = !desiredSeekPending.get() &&
+                clamped >= curStart &&
+                (curEnd >= clamped + 2400L || (outputEos && clamped <= curEnd))
+        } finally {
+            ringLock.unlock()
+        }
         desiredTargetFrame.set(clamped)
         desiredFillEndFrame.set(clamped + PREFILL_FRAMES)
-        desiredSeekPending.set(true)
+        if (!alreadyBufferedAtTarget) {
+            desiredSeekPending.set(true)
+        }
         scheduleBackgroundFill()
+    }
+
+    /**
+     * Fast readiness query callable from Main thread before starting synchronized playback.
+     * Returns true when this stream has at least [minBufferedFrames] of 48kHz PCM buffered
+     * at [targetFrame] (or has reached EOF / has no audio / is an in-memory WAV).
+     */
+    fun isReadyForPlaybackAt(targetFrame: Long, minBufferedFrames: Int = 2400): Boolean {
+        if (released || !hasAudio) return true
+        if (!isPrepared) return false
+        if (wavPcmData != null) return true
+        if (desiredSeekPending.get()) return false
+        val clamped = maxOf(0L, targetFrame)
+        val safeMin = minBufferedFrames.coerceIn(480, PREFILL_FRAMES).toLong()
+        ringLock.lock()
+        try {
+            val curStart = bufferStartFrame
+            val curEnd = curStart + bufferedFrames
+            if (clamped < curStart) return false
+            if (curEnd >= clamped + safeMin) return true
+            if (outputEos && curEnd >= curStart) return true
+            return false
+        } finally {
+            ringLock.unlock()
+        }
     }
 
     private fun scheduleBackgroundFill() {
@@ -377,7 +419,8 @@ class ClipAudioDecoder(val filePath: String) {
                             maxIterations = 240,
                             targetMinFrames = minPrefill,
                             timeoutUs = BG_DECODE_TIMEOUT_US,
-                            maxWallMs = 160L
+                            maxWallMs = 160L,
+                            abortOnNewerSeek = true
                         )
                     } else {
                         val cappedEnd = minOf(fillEnd, target + (BUFFER_FRAMES - 8192).toLong())
@@ -447,7 +490,8 @@ class ClipAudioDecoder(val filePath: String) {
         maxIterations: Int = 80,
         targetMinFrames: Int = PREFILL_FRAMES,
         timeoutUs: Long = BG_DECODE_TIMEOUT_US,
-        maxWallMs: Long = 0L
+        maxWallMs: Long = 0L,
+        abortOnNewerSeek: Boolean = false
     ) {
         if (!hasAudio || !isPrepared || released) return
 
@@ -484,6 +528,7 @@ class ClipAudioDecoder(val filePath: String) {
 
                 var iterations = 0
                 while (bufferedFrames < safeMinFrames && !outputEos && !released && iterations < maxIterations) {
+                    if (abortOnNewerSeek && desiredSeekPending.get()) break
                     if (!internalDecodeChunk(timeoutUs)) break
                     iterations++
                 }
@@ -526,6 +571,7 @@ class ClipAudioDecoder(val filePath: String) {
             } else 0L
 
             while (!released && !outputEos && iterations < maxIterations && noProgressRetries < maxNoProgress) {
+                if (abortOnNewerSeek && desiredSeekPending.get()) break
                 if (decodeCursorFrame >= desiredEndFrame && !awaitingFirstKeptFrame) {
                     val curBuf = bufferedFrames
                     if (curBuf >= safeMinFrames || writeFrame >= desiredEndFrame) break

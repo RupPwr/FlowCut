@@ -29,7 +29,7 @@ class MultiTrackAudioMixingTest {
         durationSeconds: Float = 1.0f,
         frequencyHz: Double = 440.0
     ): File {
-        val file = tempFolder.newFile("test_${sampleRate}_${channels}ch.wav")
+        val file = tempFolder.newFile("test_${sampleRate}_${channels}ch_${frequencyHz.toInt()}hz.wav")
         val numFrames = (sampleRate * durationSeconds).toInt()
         val dataSize = numFrames * channels * 2
 
@@ -355,5 +355,75 @@ class MultiTrackAudioMixingTest {
         assertTrue("readTracked must return true when decoding active WAV frames", decoder.readTracked(0L, 480, out, 0, 1.0f))
         assertFalse("readTracked must return false past WAV EOF", decoder.readTracked(48000L, 480, out, 0, 1.0f))
         decoder.release()
+    }
+
+    @Test
+    fun testScrubEndPrewarmAndAudioReadinessAcrossMainPlusFourPips() {
+        val wavs = (0..4).map { idx ->
+            createTestWav(
+                sampleRate = 48000,
+                channels = 2,
+                durationSeconds = 1.0f,
+                frequencyHz = 220.0 + idx * 110.0
+            )
+        }
+        val mainClip = com.flowcut.app.core.model.Clip(
+            id = "main_ready_0",
+            path = wavs[0].absolutePath,
+            durationMs = 1000L,
+            width = 1280,
+            height = 720,
+            rotation = 0
+        )
+        val project = Project(clips = listOf(mainClip))
+        val snapshotHolder = SnapshotHolder(TimelineSnapshot(version = 1L, project = project))
+        val contributor = ClipAudioContributor(snapshotHolder)
+
+        val pipOverlays = (1..4).map { idx ->
+            OverlayItem(
+                id = "pip_ready_$idx",
+                type = LayerType.VIDEO,
+                laneIndex = idx,
+                zIndex = idx,
+                startUs = 0L,
+                endUs = 1_000_000L,
+                mediaPath = wavs[idx].absolutePath,
+                volume = 1.0f,
+                speed = 1.0f,
+                sourceInUs = 0L
+            )
+        }
+        ClipAudioContributor.isMainTrackMuted = false
+        ClipAudioContributor.syncAudioOverlays(pipOverlays)
+
+        // Prewarm at 400ms after scrub-end (decoders open asynchronously on loaderPool)
+        contributor.prewarmForScrubEnd(400_000L)
+        val deadlineMs = System.currentTimeMillis() + 1_500L
+        var becameReady = false
+        while (System.currentTimeMillis() < deadlineMs) {
+            if (contributor.isAudioReadyForPlayback(timelineUs = 400_000L, minBufferedMs = 80)) {
+                becameReady = true
+                break
+            }
+            Thread.sleep(10L)
+        }
+        assertTrue(
+            "Main + 4 PIP WAV streams must become audio-ready after scrub-end prewarm",
+            becameReady
+        )
+
+        // Subsequent immediate check at the same position must remain ready (0ms)
+        assertTrue(
+            "Already-prewarmed Main + 4 PIP streams must report ready immediately",
+            contributor.isAudioReadyForPlayback(timelineUs = 400_000L, minBufferedMs = 80)
+        )
+
+        // Verify ClipAudioDecoder readiness check directly
+        val directDec = ClipAudioDecoder(wavs[0].absolutePath)
+        assertTrue(directDec.isReadyForPlaybackAt(targetFrame = 19200L, minBufferedFrames = 2400))
+        directDec.release()
+
+        ClipAudioContributor.syncAudioOverlays(emptyList())
+        contributor.release()
     }
 }

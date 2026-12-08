@@ -284,6 +284,7 @@ class FrameSource(
                 acceptedTargetUs = -1L
                 lastRenderedPtsUs = -1L
                 lastFastSeekKeyframeUs = -1L
+                extractorRewoundSinceDecode = false
                 lastVideoPtsUs = -1L
                 lastRenderedLocalUs = -1L
                 lastKeyframePtsUs = -1L
@@ -340,6 +341,7 @@ class FrameSource(
     @Volatile private var fastStampNs: Long = 0L
     private var lastHopKfUs: Long = -1L
     private var lastFastSeekKeyframeUs: Long = -1L
+    private var extractorRewoundSinceDecode: Boolean = false
     private var lastVideoPtsUs: Long = -1L
     var isWaitingForFrame: Boolean = false
     var onSeekAcceptedLastFrame: (() -> Unit)? = null
@@ -1367,41 +1369,71 @@ class FrameSource(
                 }
             }
 
-            ext.seekTo(seekTimeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val syncSampleTimeUs = ext.sampleTime
-            val resolvedSyncUs = if (syncSampleTimeUs >= 0L) syncSampleTimeUs else seekTimeUs
-            if (fastKeyframeOnly && !outputEos && !inputEos && syncSampleTimeUs >= 0L &&
-                lastRenderedPtsUs != -1L && lastFastSeekKeyframeUs == syncSampleTimeUs &&
-                abs(lastRenderedPtsUs - syncSampleTimeUs) <= maxOf(250_000L, frameDurationUs * 8)
+            val sameGopForward = if (!isExport && !fastKeyframeOnly && !outputEos && !inputEos &&
+                !extractorRewoundSinceDecode && currentPtsUs >= 0L && localUs >= currentPtsUs
             ) {
-                // Even without an .idx file or with B-frame reordering offsets, MediaExtractor
-                // resolved to the exact same sync frame already displayed. Skip dec.flush()
-                // so hardware MediaCodec is never hammered at 60Hz.
-                isCatchingUpFromSeek = false
-                lastRenderedLocalUs = localUs
-                return true
-            }
-            val framesToDecode = if (frameDurationUs > 0L) (localUs - syncSampleTimeUs).coerceAtLeast(0L) / frameDurationUs else 0L
-            PreviewEventLog.log(PreviewEventType.SEEK_SYNC, slot = slot, clipId = clip.id, arg0 = syncSampleTimeUs, arg1 = localUs, reason = "frames=$framesToDecode")
-            try {
-                dec.flush()
-                val flushDurMs = SystemClock.elapsedRealtime() - t0
-                PreviewEventLog.log(PreviewEventType.FRAMESOURCE_FLUSH, slot = slot, clipId = clip.id, arg0 = flushDurMs, arg1 = localUs, reason = "seekTo(fast=$fastKeyframeOnly)")
-                PreviewEventLog.flushCounter.recordFlush("seekTo_fast$fastKeyframeOnly")
-            } catch (e: Exception) {
-                PreviewEventLog.logSwallowedException("FrameSource.seekTo_flush", e)
-                val recovered = recoverCodec(localUs)
-                val renderedNow = if (recovered) {
-                    stepPrewarmTo(localUs, budgetNs = 22_000_000L) || didReleaseOutputBuffer
+                val keyframes = getKeyframes()
+                val syncFramePtsUs = if (keyframes != null && keyframes.isNotEmpty()) {
+                    com.flowcut.app.storage.KeyframeIndex.findClosestKeyframeAtOrBefore(keyframes, localUs / 1000L) * 1000L
                 } else {
-                    false
+                    null
                 }
-                if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-6 rendered=$renderedNow target=$localUs")
-                return renderedNow
+                shouldContinueSameGopDuringPlay(
+                    localUs = localUs,
+                    currentPtsUs = currentPtsUs,
+                    lastSeekTargetUs = lastSeekTargetUs,
+                    lastFastSeekKeyframeUs = lastFastSeekKeyframeUs,
+                    isCatchingUpFromSeek = false,
+                    outputEos = outputEos,
+                    inputEos = inputEos,
+                    syncFramePtsUs = syncFramePtsUs,
+                    keyframeIntervalUs = keyframeIntervalUs
+                )
+            } else {
+                false
             }
-            inputEos = false
-            outputEos = false
-            currentPtsUs = -1L
+
+            var resolvedSyncUs = if (lastFastSeekKeyframeUs >= 0L) lastFastSeekKeyframeUs else seekTimeUs
+            if (!sameGopForward) {
+                ext.seekTo(seekTimeUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val syncSampleTimeUs = ext.sampleTime
+                resolvedSyncUs = if (syncSampleTimeUs >= 0L) syncSampleTimeUs else seekTimeUs
+                if (fastKeyframeOnly && !outputEos && !inputEos && syncSampleTimeUs >= 0L &&
+                    lastRenderedPtsUs != -1L && lastFastSeekKeyframeUs == syncSampleTimeUs &&
+                    abs(lastRenderedPtsUs - syncSampleTimeUs) <= maxOf(250_000L, frameDurationUs * 8)
+                ) {
+                    // Even without an .idx file or with B-frame reordering offsets, MediaExtractor
+                    // resolved to the exact same sync frame already displayed. Skip dec.flush()
+                    // so hardware MediaCodec is never hammered at 60Hz, and mark extractor rewound
+                    // so a subsequent non-flush exact seek does not feed duplicate packets.
+                    extractorRewoundSinceDecode = true
+                    isCatchingUpFromSeek = false
+                    lastRenderedLocalUs = localUs
+                    return true
+                }
+                val framesToDecode = if (frameDurationUs > 0L) (localUs - syncSampleTimeUs).coerceAtLeast(0L) / frameDurationUs else 0L
+                PreviewEventLog.log(PreviewEventType.SEEK_SYNC, slot = slot, clipId = clip.id, arg0 = syncSampleTimeUs, arg1 = localUs, reason = "frames=$framesToDecode")
+                try {
+                    dec.flush()
+                    extractorRewoundSinceDecode = false
+                    val flushDurMs = SystemClock.elapsedRealtime() - t0
+                    PreviewEventLog.log(PreviewEventType.FRAMESOURCE_FLUSH, slot = slot, clipId = clip.id, arg0 = flushDurMs, arg1 = localUs, reason = "seekTo(fast=$fastKeyframeOnly)")
+                    PreviewEventLog.flushCounter.recordFlush("seekTo_fast$fastKeyframeOnly")
+                } catch (e: Exception) {
+                    PreviewEventLog.logSwallowedException("FrameSource.seekTo_flush", e)
+                    val recovered = recoverCodec(localUs)
+                    val renderedNow = if (recovered) {
+                        stepPrewarmTo(localUs, budgetNs = 22_000_000L) || didReleaseOutputBuffer
+                    } else {
+                        false
+                    }
+                    if (BuildConfig.DEBUG) android.util.Log.w("SEEKTRACE", "EXIT-6 rendered=$renderedNow target=$localUs")
+                    return renderedNow
+                }
+                inputEos = false
+                outputEos = false
+                currentPtsUs = -1L
+            }
 
             val bufferInfo = reusableBufferInfo
             var rendered = false
@@ -2814,6 +2846,7 @@ class FrameSource(
         currentPtsUs = -1L
         lastRenderedPtsUs = -1L
         lastFastSeekKeyframeUs = -1L
+        extractorRewoundSinceDecode = false
         lastVideoPtsUs = -1L
         lastSeekTargetUs = -1L
         prewarmSeekSyncUs = -1L

@@ -133,18 +133,21 @@ internal fun EditorLifecycleEffect(
     vmPlayheadMs: Long,
     coroutineScope: CoroutineScope,
     onPlaybackStateChangeState: State<(Boolean) -> Unit>,
-    onPlayheadUpdateState: State<(Long) -> Unit>
+    onPlayheadUpdateState: State<(Long) -> Unit>,
+    onCancelPlayPrep: () -> Unit = {}
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var savedLifecyclePlayheadUs by rememberSaveable { mutableLongStateOf(-1L) }
     var suspendedByLifecycle by remember { mutableStateOf(false) }
     var glPausedByLifecycle by remember { mutableStateOf(false) }
     val currentVmPlayheadMs by rememberUpdatedState(vmPlayheadMs)
+    val currentOnCancelPlayPrep by rememberUpdatedState(onCancelPlayPrep)
 
     DisposableEffect(lifecycleOwner, playbackController, audioEngine, frameDriver, previewRenderer) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
+                    currentOnCancelPlayPrep()
                     val savedUs = playbackController.playhead.timeUs
                     savedLifecyclePlayheadUs = savedUs
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {

@@ -89,6 +89,7 @@ class OverlayTextureCache(
     private val bakedDimensions = ConcurrentHashMap<String, BakedDimensions>()
     private val videoStates = HashMap<String, VideoPipState>()
     private val activeStreamDecoders = ConcurrentHashMap<String, PipVideoStreamDecoder>()
+    private val failedStreamPipIds = ConcurrentHashMap.newKeySet<String>()
     private val swDecodeGate = CooperativeSwDecodeGate(initialMaxPermits = 1)
     // Pre-allocated frame-level active sets & batch blit scratch buffers (Rule R10: zero allocation on 60fps GL draw loop)
     private val activeFramePipIds = HashSet<String>(8)
@@ -110,6 +111,8 @@ class OverlayTextureCache(
     private var lastBudgetFingerprint: Int = Int.MIN_VALUE
     @Volatile
     private var isActivelyPlayingFrame: Boolean = false
+    @Volatile
+    private var isScrubOrFlingFrame: Boolean = false
     private val tempTexIds = IntArray(1)
     private val retrieverPool = RetrieverPool(maxEntries = 4)
     private val oesBlitter = PipOesBlitter()
@@ -152,7 +155,9 @@ class OverlayTextureCache(
             i++
         }
         activeFramePipCount = activeFramePipIds.size
-        isActivelyPlayingFrame = (PreviewRenderer.activeInstance?.playhead?.mode == PlayMode.PLAYING)
+        val modeNow = PreviewRenderer.activeInstance?.playhead?.mode
+        isActivelyPlayingFrame = (modeNow == PlayMode.PLAYING)
+        isScrubOrFlingFrame = (modeNow == PlayMode.SCRUBBING || modeNow == PlayMode.FLINGING)
 
         refreshActiveFrameBudgetIfNeeded(activeFramePipCount.coerceAtLeast(1))
 
@@ -219,7 +224,7 @@ class OverlayTextureCache(
             }
 
             // Issue lockstep target update for all active PIPs at the exact start of the frame
-            dec.requestTarget(targetSourceUs)
+            dec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
             val pending = state.pendingSurfaceFrames.getAndSet(0)
             if (pending <= 0) continue
@@ -273,6 +278,9 @@ class OverlayTextureCache(
                             state.texEntry.width = dstW
                             state.texEntry.height = dstH
                             state.currentBucket = batchReadyBuckets[b]
+                            state.streamDecoder?.let { dec ->
+                                dec.lastBlittedPtsUs = dec.lastRenderedPtsUs
+                            }
                             pruneProtectingActiveFrame(state.itemId)
                         }
                     }
@@ -288,6 +296,7 @@ class OverlayTextureCache(
                 if (state != null) {
                     releaseVideoStreamForState(state, glActive = true)
                     state.streamDisabled = true
+                    failedStreamPipIds.add(state.itemId)
                 }
                 b++
             }
@@ -298,6 +307,99 @@ class OverlayTextureCache(
             batchReadyStates[r] = null
             r++
         }
+    }
+
+    private fun computePipSourceTargetUs(item: OverlayItem, timelineUs: Long): Long {
+        val localUs = (timelineUs - item.startUs).coerceAtLeast(0L)
+        val speedVal = if (item.speed > 0f) item.speed.toDouble() else 1.0
+        val rawSourceUs = item.sourceInUs + (localUs.toDouble() * speedVal).toLong()
+        return if (item.naturalDurationUs > 0L) {
+            rawSourceUs.coerceIn(0L, (item.naturalDurationUs - 1_000L).coerceAtLeast(0L))
+        } else {
+            rawSourceUs.coerceAtLeast(0L)
+        }
+    }
+
+    /**
+     * Thread-safe count of active visible PIP video layers at [timelineUs].
+     */
+    fun countActivePipsAt(timelineUs: Long, plan: CompiledLayerPlan): Int {
+        val items = plan.items
+        var count = 0
+        var i = 0
+        while (i < items.size) {
+            val item = items[i]
+            if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty() &&
+                timelineUs >= item.startUs && timelineUs < item.endUs
+            ) {
+                count++
+                if (count >= PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS) break
+            }
+            i++
+        }
+        return count
+    }
+
+    /**
+     * Thread-safe preparation trigger called when Fast Scrubbing ends or Play is pressed:
+     * cancels stale scrub-mode work on all active PIP decoders and wakes them immediately
+     * to decode exact frames at [timelineUs] in parallel.
+     */
+    fun prepareActivePipsForPlayback(timelineUs: Long, plan: CompiledLayerPlan) {
+        if (isReleased) return
+        val items = plan.items
+        var i = 0
+        while (i < items.size) {
+            val item = items[i]
+            if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty() &&
+                timelineUs >= item.startUs && timelineUs < item.endUs
+            ) {
+                val dec = activeStreamDecoders[item.id]
+                if (dec != null && !dec.isFailed) {
+                    dec.prepareForPlayback(computePipSourceTargetUs(item, timelineUs))
+                }
+            }
+            i++
+        }
+    }
+
+    /**
+     * Lock-free, thread-safe readiness check callable from the Main thread before starting playback.
+     * Returns true when every active PIP video layer at [timelineUs] has decoded AND blitted
+     * its synchronized frame onto the GPU (failed/unsupported PIPs never hang playback).
+     */
+    fun areActivePipsReadyForPlayback(timelineUs: Long, plan: CompiledLayerPlan): Boolean {
+        if (isReleased) return true
+        val items = plan.items
+        var checked = 0
+        var i = 0
+        while (i < items.size) {
+            val item = items[i]
+            if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty() &&
+                timelineUs >= item.startUs && timelineUs < item.endUs
+            ) {
+                checked++
+                if (item.id !in failedStreamPipIds) {
+                    val dec = activeStreamDecoders[item.id] ?: return false
+                    if (!dec.isFailed) {
+                        val targetSourceUs = computePipSourceTargetUs(item, timelineUs)
+                        if (!dec.isReadyForPlaybackAt(targetSourceUs)) return false
+                        val blittedPts = dec.lastBlittedPtsUs
+                        if (blittedPts < 0L) return false
+                        val blittedMatchesDecoded = (blittedPts == dec.lastRenderedPtsUs) ||
+                            PlaybackReadinessPolicy.isPipFrameReadyForPlayback(
+                                renderedOrBlittedPtsUs = blittedPts,
+                                targetSourceUs = targetSourceUs,
+                                frameDurationUs = dec.effectiveFrameDurationUs
+                            )
+                        if (!blittedMatchesDecoded) return false
+                    }
+                }
+                if (checked >= PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS) break
+            }
+            i++
+        }
+        return true
     }
 
     private fun refreshActiveFrameBudgetIfNeeded(effectivePipCount: Int) {
@@ -1560,6 +1662,7 @@ class OverlayTextureCache(
             releaseVideoStreamForState(state, glActive)
             state.mediaPath = item.mediaPath
             state.streamDisabled = false
+            failedStreamPipIds.remove(item.id)
             state.currentBucket = -1L
             state.lastFailedBucket = -1L
             state.lastDecodeDurationMs = 0L
@@ -1587,6 +1690,7 @@ class OverlayTextureCache(
                 if (existingDec.isFailed) {
                     releaseVideoStreamForState(state, glActive = true)
                     state.streamDisabled = true
+                    failedStreamPipIds.add(item.id)
                 } else if (externallyDetached || proxyBecameReady) {
                     // Seamless flicker-free swap: state.texEntry stays intact on screen while new proxy warms up.
                     releaseVideoStreamForState(state, glActive = true)
@@ -1677,19 +1781,22 @@ class OverlayTextureCache(
                         state.surfaceTexture = st
                         state.streamDecoder = decoder
                         state.activeStreamPath = desiredStreamPath
+                        failedStreamPipIds.remove(item.id)
                         activeStreamDecoders[item.id] = decoder
                     } else {
                         state.streamDisabled = true
+                        failedStreamPipIds.add(item.id)
                     }
                 } else {
                     state.streamDisabled = true
+                    failedStreamPipIds.add(item.id)
                 }
             }
 
             val streamDec = state.streamDecoder
             if (streamDec != null && !streamDec.isFailed) {
                 // Lock-free target timestamp update (zero allocations, zero GL stall)
-                streamDec.requestTarget(targetSourceUs)
+                streamDec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
                 // Latch newest decoded GPU frame via fast OES -> GL_TEXTURE_2D FBO blit
                 val pending = state.pendingSurfaceFrames.getAndSet(0)
@@ -1719,10 +1826,12 @@ class OverlayTextureCache(
                                 state.texEntry.width = dstW
                                 state.texEntry.height = dstH
                                 state.currentBucket = frameBucket
+                                streamDec.lastBlittedPtsUs = streamDec.lastRenderedPtsUs
                                 pruneProtectingActiveFrame(item.id)
                             } else if (oesBlitter.isFailed) {
                                 releaseVideoStreamForState(state, glActive = true)
                                 state.streamDisabled = true
+                                failedStreamPipIds.add(item.id)
                             }
                         } catch (_: Throwable) {
                             // Ignore transient SurfaceTexture latch glitches; next frame recovers cleanly
@@ -1961,6 +2070,7 @@ class OverlayTextureCache(
             }
         }
         videoStates.clear()
+        failedStreamPipIds.clear()
         releaseDetachedStreamDecoders()
     }
 
@@ -2005,6 +2115,7 @@ class OverlayTextureCache(
      */
     fun suspendVideoDecoders() {
         releaseDetachedStreamDecoders()
+        failedStreamPipIds.clear()
         if (isMainThread()) {
             releaseCleanupExecutor.execute {
                 try { retrieverPool.clearPool() } catch (_: Throwable) {}

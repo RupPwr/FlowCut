@@ -20,6 +20,7 @@ import com.flowcut.app.engine.perf.PreviewEventType
 object LoadingSources {
     const val SCRUBBING = "SCRUBBING"
     const val SEEKING = "SEEKING"
+    const val PLAYBACK_PREP = "PLAYBACK_PREP"
     const val THUMBNAIL_GEN = "THUMBNAIL_GEN"
     const val WAVEFORM_GEN = "WAVEFORM_GEN"
     const val HEAVY_PROCESSING = "HEAVY_PROCESSING"
@@ -145,8 +146,11 @@ class LoadingStateManager(
 
     /**
      * Registers a heavy operation as active.
+     *
+     * @param immediate When true (e.g. Play pressed while decoders are catching up from fast scrub),
+     *   shows the existing loader immediately with 0ms delay instead of waiting [delayMs].
      */
-    fun startLoading(source: String, message: String = "Processing...") {
+    fun startLoading(source: String, message: String = "Processing...", immediate: Boolean = false) {
         synchronized(lock) {
             _loadingMessage.value = message
             val now = getElapsedRealtime()
@@ -159,7 +163,11 @@ class LoadingStateManager(
 
             startWatchdogLocked()
 
-            if (!_isLoadingVisible.value && delayJob == null) {
+            if (immediate) {
+                delayJob?.cancel()
+                delayJob = null
+                setLoadingVisibleLocked(true, reason = source)
+            } else if (!_isLoadingVisible.value && delayJob == null) {
                 delayJob = scope.launch {
                     delay(delayMs)
                     synchronized(lock) {
@@ -206,9 +214,14 @@ class LoadingStateManager(
     /**
      * Convenience method to update a source's loading state.
      */
-    fun setLoading(source: String, isLoading: Boolean, message: String = "Processing...") {
+    fun setLoading(
+        source: String,
+        isLoading: Boolean,
+        message: String = "Processing...",
+        immediate: Boolean = false
+    ) {
         if (isLoading) {
-            startLoading(source, message)
+            startLoading(source, message, immediate = immediate)
         } else {
             stopLoading(source)
         }

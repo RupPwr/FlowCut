@@ -1033,6 +1033,125 @@ class ClipAudioContributor(
         }
     }
 
+    /**
+     * Lightweight background pre-seek triggered when Fast Scrubbing / Flinging settles to PAUSED,
+     * so Main Clip and active PIP audio ring buffers are often already ready when the user taps Play.
+     */
+    fun prewarmForScrubEnd(timelineUs: Long) {
+        if (isReleased) return
+        val safeUs = timelineUs.coerceAtLeast(0L)
+        val snapshot = snapshotHolder.current
+        val clips = snapshot.project.clips
+        if (!isMainTrackMuted && clips.isNotEmpty()) {
+            try {
+                synchronized(prewarmActiveSet) {
+                    snapshot.resolve(safeUs, prewarmActiveSet)
+                    val aIdx = prewarmActiveSet.aIndex
+                    val bIdx = prewarmActiveSet.bIndex
+                    if (aIdx in clips.indices) {
+                        val clipA = clips[aIdx]
+                        if (!clipA.isStill && clipA.path.isNotEmpty()) {
+                            val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                            prewarmMainAt(clipA, usToAudioFrames(srcUsA.coerceAtLeast(0L)))
+                        }
+                    }
+                    if (bIdx in clips.indices) {
+                        val clipB = clips[bIdx]
+                        if (!clipB.isStill && clipB.path.isNotEmpty()) {
+                            val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                            prewarmMainAt(clipB, usToAudioFrames(srcUsB.coerceAtLeast(0L)))
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        val overlays = if (hasSyncedAudioOverlays) activeAudioOverlays else PreviewRenderer.currentLayerPlan.items
+        for (i in overlays.indices) {
+            val item = overlays[i]
+            if (item.type != LayerType.AUDIO && item.type != LayerType.VIDEO) continue
+            if (item.volume <= 0.001f || item.mediaPath.isEmpty()) continue
+            if (safeUs < item.startUs || safeUs >= item.endUs) continue
+            val key = if (item.id.isNotEmpty()) item.id else item.mediaPath
+            val localItemUs = (safeUs - item.startUs).coerceAtLeast(0L)
+            val srcUs = item.sourceInUs + (localItemUs.toDouble() * item.speed.toDouble()).toLong()
+            prewarmOverlayAt(key, item.mediaPath, usToAudioFrames(srcUs.coerceAtLeast(0L)))
+        }
+    }
+
+    /**
+     * Fast, thread-safe readiness check callable from Main thread before starting AudioClock.
+     * Returns true when Main Clip(s) and all audible active PIP/Audio overlays at [timelineUs]
+     * have at least [minBufferedMs] of 48kHz stereo PCM buffered (or have no audio track).
+     */
+    fun isAudioReadyForPlayback(timelineUs: Long, minBufferedMs: Int = 50): Boolean {
+        if (isReleased) return true
+        val safeUs = timelineUs.coerceAtLeast(0L)
+        val minFrames = minBufferedMs.coerceIn(10, 300) * 48
+        val snapshot = snapshotHolder.current
+        val clips = snapshot.project.clips
+
+        if (!isMainTrackMuted && clips.isNotEmpty()) {
+            val mainReady = try {
+                synchronized(prewarmActiveSet) {
+                    snapshot.resolve(safeUs, prewarmActiveSet)
+                    var ok = true
+                    val aIdx = prewarmActiveSet.aIndex
+                    if (aIdx in clips.indices) {
+                        val clipA = clips[aIdx]
+                        if (!clipA.isStill && clipA.path.isNotEmpty()) {
+                            val decA = decoders[clipDecoderKey(clipA)]
+                            if (decA == null || decA.filePath != clipA.path) {
+                                ok = false
+                            } else {
+                                val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                                if (!decA.isReadyForPlaybackAt(usToAudioFrames(srcUsA.coerceAtLeast(0L)), minFrames)) {
+                                    ok = false
+                                }
+                            }
+                        }
+                    }
+                    val bIdx = prewarmActiveSet.bIndex
+                    if (ok && bIdx in clips.indices) {
+                        val clipB = clips[bIdx]
+                        if (!clipB.isStill && clipB.path.isNotEmpty()) {
+                            val decB = decoders[clipDecoderKey(clipB)]
+                            if (decB == null || decB.filePath != clipB.path) {
+                                ok = false
+                            } else {
+                                val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                                if (!decB.isReadyForPlaybackAt(usToAudioFrames(srcUsB.coerceAtLeast(0L)), minFrames)) {
+                                    ok = false
+                                }
+                            }
+                        }
+                    }
+                    ok
+                }
+            } catch (_: Throwable) {
+                true
+            }
+            if (!mainReady) return false
+        }
+
+        val overlays = if (hasSyncedAudioOverlays) activeAudioOverlays else PreviewRenderer.currentLayerPlan.items
+        for (i in overlays.indices) {
+            val item = overlays[i]
+            if (item.type != LayerType.AUDIO && item.type != LayerType.VIDEO) continue
+            if (item.volume <= 0.001f || item.mediaPath.isEmpty()) continue
+            if (safeUs < item.startUs || safeUs >= item.endUs) continue
+            val key = if (item.id.isNotEmpty()) item.id else item.mediaPath
+            val dec = overlayDecoders[key] ?: return false
+            if (dec.filePath != item.mediaPath) return false
+            val localItemUs = (safeUs - item.startUs).coerceAtLeast(0L)
+            val srcUs = item.sourceInUs + (localItemUs.toDouble() * item.speed.toDouble()).toLong()
+            if (!dec.isReadyForPlaybackAt(usToAudioFrames(srcUs.coerceAtLeast(0L)), minFrames)) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun prewarmMainAt(clip: Clip, targetFrame: Long) {
         if (isReleased) return
         val key = clipDecoderKey(clip)
