@@ -91,6 +91,10 @@ class OverlayTextureCache(
     private val activeStreamDecoders = ConcurrentHashMap<String, PipVideoStreamDecoder>()
     private val failedStreamPipIds = ConcurrentHashMap.newKeySet<String>()
     private val swDecodeGate = CooperativeSwDecodeGate(initialMaxPermits = 1)
+    private val pipScheduler = PipMultiLayerScheduler()
+    // OES texture IDs retired strictly AFTER PipVideoStreamDecoder.closeAllNativeResources() finishes
+    // releasing codec -> surface -> surfaceTexture, eliminating GL/EGL use-after-free texture races.
+    private val retiredOesTexIds = ConcurrentLinkedQueue<Int>()
     // Pre-allocated frame-level active sets & batch blit scratch buffers (Rule R10: zero allocation on 60fps GL draw loop)
     private val activeFramePipIds = HashSet<String>(8)
     private val activeFrameProtectedIds = HashSet<String>(128)
@@ -141,6 +145,136 @@ class OverlayTextureCache(
     @Volatile
     private var isReleased = false
     private var cachedMaxGlTextureSize = 0
+
+    private fun canUseDirectOesCompositing(): Boolean {
+        val tr = PreviewRenderer.activeInstance?.transitionRenderer ?: return false
+        return tr.supportsDirectOesOverlay
+    }
+
+    private fun drainRetiredOesTexturesOnGlThread(glActive: Boolean) {
+        if (!glActive) {
+            retiredOesTexIds.clear()
+            return
+        }
+        while (true) {
+            val id = retiredOesTexIds.poll() ?: break
+            if (id > 0) {
+                tempTexIds[0] = id
+                GLES20.glDeleteTextures(1, tempTexIds, 0)
+            }
+        }
+    }
+
+    private fun drainPendingSurfaceFrames(state: VideoPipState, st: SurfaceTexture): Int {
+        val pending = state.pendingSurfaceFrames.get()
+        if (pending <= 0) return 0
+        val drainCount = pending.coerceAtMost(MAX_SURFACE_DRAIN_PER_FRAME)
+        var drained = 0
+        while (drained < drainCount) {
+            st.updateTexImage()
+            drained++
+        }
+        // Subtract strictly the exact drained count (floor 0) so frames arriving concurrently
+        // or beyond MAX_SURFACE_DRAIN_PER_FRAME are NEVER stranded inside Android's BufferQueue.
+        while (true) {
+            val cur = state.pendingSurfaceFrames.get()
+            val next = (cur - drained).coerceAtLeast(0)
+            if (state.pendingSurfaceFrames.compareAndSet(cur, next)) break
+        }
+        return drained
+    }
+
+    private fun createFrameListener(pipState: VideoPipState): SurfaceTexture.OnFrameAvailableListener {
+        return SurfaceTexture.OnFrameAvailableListener {
+            if (!isReleased && !pipState.removed) {
+                // ALWAYS record pending frame arrival so SurfaceTexture BufferQueue counters never drift
+                // or strand buffers across pause/resume transitions; only suppress redundant GL render wakes.
+                pipState.pendingSurfaceFrames.incrementAndGet()
+                val decRef = pipState.streamDecoder
+                if (!isActivelyPlayingFrame && decRef != null &&
+                    decRef.isPaused && decRef.isFrozenAtPausedTarget &&
+                    pipState.hasDisplayedAnyFrame &&
+                    decRef.lastBlittedPtsUs == decRef.lastRenderedPtsUs
+                ) {
+                    return@OnFrameAvailableListener
+                }
+                if (PipDecodePolicy.shouldNotifyFrameReadyOnGl(
+                        isActivelyPlaying = isActivelyPlayingFrame,
+                        hasDisplayedFirstFrame = pipState.hasDisplayedAnyFrame
+                    )
+                ) {
+                    onFrameReady?.invoke()
+                }
+            }
+        }
+    }
+
+    /**
+     * Reuses a healthy, already-open MediaCodec + SurfaceTexture from an inactive sibling PIP
+     * sharing the exact same media path (e.g. across a split-PIP timeline cut), eliminating
+     * 150-300ms decoder teardown/reopen freezes at split boundaries.
+     */
+    private fun tryHandoffStreamFromInactiveSibling(
+        targetState: VideoPipState,
+        desiredStreamPath: String
+    ): Boolean {
+        if (desiredStreamPath.isEmpty()) return false
+        var donor: VideoPipState? = null
+        var mostRecentAccess = Long.MIN_VALUE
+        for (candidate in videoStates.values) {
+            if (candidate === targetState) continue
+            if (candidate.itemId in activeFramePipIds) continue
+            val dec = candidate.streamDecoder ?: continue
+            if (dec.isFailed) continue
+            if (candidate.activeStreamPath != desiredStreamPath) continue
+            if (candidate.oesTexId <= 0 || candidate.surfaceTexture == null) continue
+            if (candidate.lastAccessMs >= mostRecentAccess) {
+                mostRecentAccess = candidate.lastAccessMs
+                donor = candidate
+            }
+        }
+        val src = donor ?: return false
+        val dec = src.streamDecoder ?: return false
+        val st = src.surfaceTexture ?: return false
+        val oesId = src.oesTexId
+
+        // Transfer ownership cleanly without touching native MediaCodec or GL texture IDs.
+        targetState.oesTexId = oesId
+        targetState.surfaceTexture = st
+        targetState.streamDecoder = dec
+        targetState.activeStreamPath = src.activeStreamPath
+        targetState.pendingSurfaceFrames = src.pendingSurfaceFrames
+        targetState.hasLatchedOesFrame = src.hasLatchedOesFrame
+        targetState.oesLayerTex.texId = if (src.hasLatchedOesFrame) oesId else 0
+        targetState.oesLayerTex.width = src.oesLayerTex.width
+        targetState.oesLayerTex.height = src.oesLayerTex.height
+        System.arraycopy(src.oesLayerTex.stMatrix, 0, targetState.oesLayerTex.stMatrix, 0, 16)
+        System.arraycopy(src.stMatrix, 0, targetState.stMatrix, 0, 16)
+
+        src.streamDecoder = null
+        src.surfaceTexture = null
+        src.oesTexId = 0
+        src.activeStreamPath = ""
+        src.hasLatchedOesFrame = false
+        src.oesLayerTex.texId = 0
+        src.pendingSurfaceFrames = AtomicInteger(0)
+
+        activeStreamDecoders.remove(src.itemId, dec)
+        activeStreamDecoders[targetState.itemId] = dec
+        dec.rebindOwnerItemId(targetState.itemId)
+        failedStreamPipIds.remove(targetState.itemId)
+
+        val stHandler = getOrCreatePipStHandler()
+        val listener = createFrameListener(targetState)
+        try {
+            if (stHandler != null) {
+                st.setOnFrameAvailableListener(listener, stHandler)
+            } else {
+                st.setOnFrameAvailableListener(listener)
+            }
+        } catch (_: Throwable) {}
+        return true
+    }
 
     /**
      * Runs PIP stream preparation, lockstep target dispatch, and batched OES->2D blits BEFORE
@@ -231,6 +365,7 @@ class OverlayTextureCache(
 
         val glActive = hasCurrentGlContext()
         if (glActive) {
+            drainRetiredOesTexturesOnGlThread(glActive = true)
             val nowMs = SystemClock.elapsedRealtime()
             if (videoStates.isNotEmpty()) {
                 reclaimIdleStreamsIfNeeded(nowMs, activeFrameBudget.idleReleaseMs, glActive = true)
@@ -400,6 +535,12 @@ class OverlayTextureCache(
         }
 
         if (state.streamDecoder == null && !state.streamDisabled) {
+            // Fast path for split-PIP cuts: seamlessly hand off an already-open healthy stream
+            // from an inactive sibling sharing the exact same media path (zero codec teardown!).
+            if (tryHandoffStreamFromInactiveSibling(state, desiredStreamPath)) {
+                return state
+            }
+
             // Only evict off-screen inactive decoders; active visible PIP layers (up to 4) are NEVER evicted.
             val maxAllowedStreams = maxOf(
                 budget.maxActiveStreamDecoders,
@@ -448,31 +589,8 @@ class OverlayTextureCache(
                     null
                 }
                 if (st != null) {
-                    val pipState = state
                     val stHandler = getOrCreatePipStHandler()
-                    val frameListener = SurfaceTexture.OnFrameAvailableListener {
-                        if (!isReleased && !pipState.removed) {
-                            val decRef = pipState.streamDecoder
-                            // Suppress stale post-pause notifications once a paused PIP is already frozen and blitted.
-                            if (!isActivelyPlayingFrame && decRef != null &&
-                                decRef.isPaused && decRef.isFrozenAtPausedTarget &&
-                                pipState.texEntry.texId > 0 &&
-                                decRef.lastBlittedPtsUs == decRef.lastRenderedPtsUs
-                            ) {
-                                return@OnFrameAvailableListener
-                            }
-                            pipState.pendingSurfaceFrames.incrementAndGet()
-                            // Suppress redundant 120–240Hz requestRender() storms during active playback;
-                            // FrameDriver already drives vsync continuously. Always render first frame immediately!
-                            if (PipDecodePolicy.shouldNotifyFrameReadyOnGl(
-                                    isActivelyPlaying = isActivelyPlayingFrame,
-                                    hasDisplayedFirstFrame = pipState.texEntry.texId > 0
-                                )
-                            ) {
-                                onFrameReady?.invoke()
-                            }
-                        }
-                    }
+                    val frameListener = createFrameListener(state)
                     if (stHandler != null) {
                         st.setOnFrameAvailableListener(frameListener, stHandler)
                     } else {
@@ -495,7 +613,13 @@ class OverlayTextureCache(
                         pendingSurfaceFrames = state.pendingSurfaceFrames,
                         onHardwareResourceExhausted = { onHardwareDecoderExhausted() },
                         onPermanentlyFailed = { onFrameReady?.invoke() },
-                        isUsingProxy = isUsingProxy
+                        isUsingProxy = isUsingProxy,
+                        scheduler = pipScheduler,
+                        onResourcesClosed = {
+                            if (oesId > 0) {
+                                retiredOesTexIds.offer(oesId)
+                            }
+                        }
                     )
                     decoder.updateRuntimeParams(
                         maxStreamFps = targetFps,
@@ -509,6 +633,8 @@ class OverlayTextureCache(
                     state.surfaceTexture = st
                     state.streamDecoder = decoder
                     state.activeStreamPath = desiredStreamPath
+                    state.hasLatchedOesFrame = false
+                    state.oesLayerTex.texId = 0
                     failedStreamPipIds.remove(item.id)
                     activeStreamDecoders[item.id] = decoder
                 } else {
@@ -581,6 +707,7 @@ class OverlayTextureCache(
         val effectiveFps = pipUpdateFps.coerceIn(10, 30)
         val bucketStepUs = 1_000_000L / effectiveFps.toLong()
         val maxTexSize = maxSupportedTextureSize()
+        val useDirectOes = canUseDirectOesCompositing()
         var readyCount = 0
         var anyTextureResizedOrCreated = false
 
@@ -600,10 +727,9 @@ class OverlayTextureCache(
             // Issue lockstep target update for all active PIPs at the exact start of the frame
             dec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
-            val pending = state.pendingSurfaceFrames.getAndSet(0)
-            if (pending <= 0) continue
+            if (state.pendingSurfaceFrames.get() <= 0) continue
             if (!isActivelyPlayingFrame && dec.isPaused && dec.isFrozenAtPausedTarget &&
-                state.texEntry.texId > 0 && dec.lastBlittedPtsUs == dec.lastRenderedPtsUs
+                state.hasDisplayedAnyFrame && dec.lastBlittedPtsUs == dec.lastRenderedPtsUs
             ) {
                 continue
             }
@@ -612,16 +738,29 @@ class OverlayTextureCache(
             if (oesId <= 0) continue
 
             try {
-                // Drain at most 2 queued SurfaceTexture frames (matching BufferQueue backpressure < 2).
-                val drainCount = pending.coerceAtMost(2)
-                var d = 0
-                while (d < drainCount) {
-                    st.updateTexImage()
-                    d++
-                }
-                st.getTransformMatrix(state.stMatrix)
+                val drained = drainPendingSurfaceFrames(state, st)
+                if (drained <= 0) continue
+
                 val srcW = if (dec.displayWidth > 0) dec.displayWidth else item.intrinsicWidth
                 val srcH = if (dec.displayHeight > 0) dec.displayHeight else item.intrinsicHeight
+
+                if (useDirectOes) {
+                    // ZERO-COPY DIRECT OES PATH:
+                    // Latch SurfaceTexture directly for TransitionRenderer's OES overlay shader.
+                    // Eliminates 1-4 offscreen FBO attachment switches, RGBA8888 texture allocations,
+                    // tile-buffer flushes, and DRAM bandwidth writes/reads on mobile TBDR GPUs.
+                    st.getTransformMatrix(state.oesLayerTex.stMatrix)
+                    state.oesLayerTex.texId = oesId
+                    state.oesLayerTex.width = if (srcW > 0) srcW else 640
+                    state.oesLayerTex.height = if (srcH > 0) srcH else 360
+                    state.hasLatchedOesFrame = true
+                    state.currentBucket = targetSourceUs / bucketStepUs
+                    dec.lastBlittedPtsUs = dec.lastRenderedPtsUs
+                    continue
+                }
+
+                // Fallback 2D Blit Path (only if GPU rejected direct OES overlay shaders)
+                st.getTransformMatrix(state.stMatrix)
                 val (dstW, dstH) = PipDecodePolicy.computeAdaptivePreviewDims(
                     intrinsicWidth = srcW,
                     intrinsicHeight = srcH,
@@ -836,7 +975,12 @@ class OverlayTextureCache(
                 checked++
                 if (item.id !in failedStreamPipIds) {
                     val dec = activeStreamDecoders[item.id] ?: return false
-                    if (!dec.isFailed) {
+                    if (PipMultiLayerScheduler.isLayerEligibleForReadinessWait(
+                            isFailed = dec.isFailed,
+                            isFaultIsolated = dec.isFaultIsolated,
+                            streamDisabled = false
+                        )
+                    ) {
                         val targetSourceUs = computePipSourceTargetUs(item, timelineUs)
                         if (!dec.isReadyForPlaybackAt(targetSourceUs)) return false
                         val blittedPts = dec.lastBlittedPtsUs
@@ -946,20 +1090,23 @@ class OverlayTextureCache(
 
     private fun releaseVideoStreamForState(state: VideoPipState, glActive: Boolean) {
         val dec = state.streamDecoder
+        val oldOesId = state.oesTexId
         state.streamDecoder = null
         state.surfaceTexture = null
         state.activeStreamPath = ""
+        state.oesTexId = 0
+        state.hasLatchedOesFrame = false
+        state.oesLayerTex.texId = 0
         state.pendingSurfaceFrames.set(0)
+        pipScheduler.removeLayer(state.itemId)
         if (dec != null) {
             activeStreamDecoders.remove(state.itemId, dec)
+            // Defer glDeleteTextures(oldOesId) strictly until dec.closeAllNativeResources()
+            // finishes releasing MediaCodec -> Surface -> SurfaceTexture (via onResourcesClosed).
             dec.releaseAsync()
-        }
-        if (state.oesTexId > 0) {
-            if (glActive) {
-                tempTexIds[0] = state.oesTexId
-                GLES20.glDeleteTextures(1, tempTexIds, 0)
-            }
-            state.oesTexId = 0
+        } else if (oldOesId > 0 && glActive) {
+            tempTexIds[0] = oldOesId
+            GLES20.glDeleteTextures(1, tempTexIds, 0)
         }
     }
 
@@ -2160,6 +2307,7 @@ class OverlayTextureCache(
         val budget = activeFrameBudget
         val nowElapsedMs = SystemClock.elapsedRealtime()
         if (glActive) {
+            drainRetiredOesTexturesOnGlThread(glActive = true)
             reclaimIdleStreamsIfNeeded(nowElapsedMs, budget.idleReleaseMs, glActive = true, protectedItemId = item.id)
         }
         val state = ensureVideoPipStateAndStream(item, budget, nowElapsedMs, glActive)
@@ -2171,49 +2319,45 @@ class OverlayTextureCache(
                 // Lock-free target timestamp update (zero allocations, zero GL stall)
                 streamDec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
-                // Latch newest decoded GPU frame via fast OES -> GL_TEXTURE_2D FBO blit
-                val pending = state.pendingSurfaceFrames.getAndSet(0)
-                if (pending > 0 && !(
+                // Latch newest decoded GPU frame via fast OES -> GL_TEXTURE_2D FBO blit (when 2D is requested)
+                if (state.pendingSurfaceFrames.get() > 0 && !(
                         !isActivelyPlayingFrame && streamDec.isPaused && streamDec.isFrozenAtPausedTarget &&
-                            state.texEntry.texId > 0 && streamDec.lastBlittedPtsUs == streamDec.lastRenderedPtsUs
+                            state.hasDisplayedAnyFrame && streamDec.lastBlittedPtsUs == streamDec.lastRenderedPtsUs
                         )
                 ) {
                     val st = state.surfaceTexture
                     val oesId = state.oesTexId
                     if (st != null && oesId > 0) {
                         try {
-                            val drainCount = pending.coerceAtMost(2)
-                            var d = 0
-                            while (d < drainCount) {
-                                st.updateTexImage()
-                                d++
-                            }
-                            st.getTransformMatrix(state.stMatrix)
-                            val srcW = if (streamDec.displayWidth > 0) streamDec.displayWidth else item.intrinsicWidth
-                            val srcH = if (streamDec.displayHeight > 0) streamDec.displayHeight else item.intrinsicHeight
-                            val (dstW, dstH) = PipDecodePolicy.computeAdaptivePreviewDims(
-                                intrinsicWidth = srcW,
-                                intrinsicHeight = srcH,
-                                maxDimCap = budget.previewMaxDim,
-                                maxGlTextureSize = maxSupportedTextureSize()
-                            )
-                            val prevTexId = state.texEntry.texId
-                            val prevW = state.texEntry.width
-                            val prevH = state.texEntry.height
-                            val targetTexId = ensureReusable2dTexture(state.texEntry, dstW, dstH)
-                            if (targetTexId > 0 && oesBlitter.blit(oesId, state.stMatrix, targetTexId, dstW, dstH)) {
-                                state.texEntry.texId = targetTexId
-                                state.texEntry.width = dstW
-                                state.texEntry.height = dstH
-                                state.currentBucket = frameBucket
-                                streamDec.lastBlittedPtsUs = streamDec.lastRenderedPtsUs
-                                if (prevTexId != targetTexId || prevW != dstW || prevH != dstH) {
-                                    pruneProtectingActiveFrame(item.id)
+                            val drained = drainPendingSurfaceFrames(state, st)
+                            if (drained > 0) {
+                                st.getTransformMatrix(state.stMatrix)
+                                val srcW = if (streamDec.displayWidth > 0) streamDec.displayWidth else item.intrinsicWidth
+                                val srcH = if (streamDec.displayHeight > 0) streamDec.displayHeight else item.intrinsicHeight
+                                val (dstW, dstH) = PipDecodePolicy.computeAdaptivePreviewDims(
+                                    intrinsicWidth = srcW,
+                                    intrinsicHeight = srcH,
+                                    maxDimCap = budget.previewMaxDim,
+                                    maxGlTextureSize = maxSupportedTextureSize()
+                                )
+                                val prevTexId = state.texEntry.texId
+                                val prevW = state.texEntry.width
+                                val prevH = state.texEntry.height
+                                val targetTexId = ensureReusable2dTexture(state.texEntry, dstW, dstH)
+                                if (targetTexId > 0 && oesBlitter.blit(oesId, state.stMatrix, targetTexId, dstW, dstH)) {
+                                    state.texEntry.texId = targetTexId
+                                    state.texEntry.width = dstW
+                                    state.texEntry.height = dstH
+                                    state.currentBucket = frameBucket
+                                    streamDec.lastBlittedPtsUs = streamDec.lastRenderedPtsUs
+                                    if (prevTexId != targetTexId || prevW != dstW || prevH != dstH) {
+                                        pruneProtectingActiveFrame(item.id)
+                                    }
+                                } else if (oesBlitter.isFailed) {
+                                    releaseVideoStreamForState(state, glActive = true)
+                                    state.streamDisabled = true
+                                    failedStreamPipIds.add(item.id)
                                 }
-                            } else if (oesBlitter.isFailed) {
-                                releaseVideoStreamForState(state, glActive = true)
-                                state.streamDisabled = true
-                                failedStreamPipIds.add(item.id)
                             }
                         } catch (_: Throwable) {
                             // Ignore transient SurfaceTexture latch glitches; next frame recovers cleanly
@@ -2366,8 +2510,63 @@ class OverlayTextureCache(
         displayHeight = displayHeight
     )
 
-    override fun getVideoTexture(item: OverlayItem, timelineUs: Long): LayerTexture? =
-        getOrUpdateVideoTexture(item, timelineUs, isSynchronous = false)
+    override fun getVideoTexture(item: OverlayItem, timelineUs: Long): LayerTexture? {
+        if (isReleased || item.mediaPath.isEmpty()) return null
+        if (canUseDirectOesCompositing()) {
+            val fastState = videoStates[item.id]
+            if (fastState != null &&
+                !fastState.streamDisabled &&
+                fastState.mediaPath == item.mediaPath &&
+                fastState.streamDecoder != null &&
+                !fastState.streamDecoder!!.isFailed
+            ) {
+                if (fastState.lastBatchedFrameSeq == currentFrameSeq) {
+                    if (fastState.hasLatchedOesFrame && fastState.oesLayerTex.texId > 0) {
+                        return fastState.oesLayerTex
+                    }
+                    // During proxy hot-swap before first new OES frame arrives, hold previous 2D if any.
+                    if (fastState.texEntry.texId > 0) {
+                        fastState.texEntry.lastUsedNs = ++accessCounter
+                        return fastState.texEntry
+                    }
+                    return null
+                }
+                // Non-batched live preview call: latch directly into OES without FBO blit.
+                val glActive = hasCurrentGlContext()
+                if (glActive) {
+                    val dec = fastState.streamDecoder
+                    val st = fastState.surfaceTexture
+                    val oesId = fastState.oesTexId
+                    if (dec != null && st != null && oesId > 0) {
+                        val targetSourceUs = computePipSourceTargetUs(item, timelineUs)
+                        dec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
+                        if (fastState.pendingSurfaceFrames.get() > 0 && !(
+                                !isActivelyPlayingFrame && dec.isPaused && dec.isFrozenAtPausedTarget &&
+                                    fastState.hasDisplayedAnyFrame && dec.lastBlittedPtsUs == dec.lastRenderedPtsUs
+                                )
+                        ) {
+                            try {
+                                if (drainPendingSurfaceFrames(fastState, st) > 0) {
+                                    st.getTransformMatrix(fastState.oesLayerTex.stMatrix)
+                                    val srcW = if (dec.displayWidth > 0) dec.displayWidth else item.intrinsicWidth
+                                    val srcH = if (dec.displayHeight > 0) dec.displayHeight else item.intrinsicHeight
+                                    fastState.oesLayerTex.texId = oesId
+                                    fastState.oesLayerTex.width = if (srcW > 0) srcW else 640
+                                    fastState.oesLayerTex.height = if (srcH > 0) srcH else 360
+                                    fastState.hasLatchedOesFrame = true
+                                    dec.lastBlittedPtsUs = dec.lastRenderedPtsUs
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                        if (fastState.hasLatchedOesFrame && fastState.oesLayerTex.texId > 0) {
+                            return fastState.oesLayerTex
+                        }
+                    }
+                }
+            }
+        }
+        return getOrUpdateVideoTexture(item, timelineUs, isSynchronous = false)
+    }
 
     override fun releaseTexture(itemId: String) = remove(itemId)
 
@@ -2453,7 +2652,9 @@ class OverlayTextureCache(
         }
         videoStates.clear()
         failedStreamPipIds.clear()
+        pipScheduler.clear()
         releaseDetachedStreamDecoders()
+        drainRetiredOesTexturesOnGlThread(glActive)
     }
 
     /**
@@ -2524,6 +2725,8 @@ class OverlayTextureCache(
             }
         }
         videoStates.clear()
+        pipScheduler.clear()
+        drainRetiredOesTexturesOnGlThread(glActive)
     }
 
     fun release() {
@@ -2556,6 +2759,7 @@ class OverlayTextureCache(
 
     companion object {
         private const val LOOKAHEAD_WARM_WINDOW_US = 1_200_000L
+        private const val MAX_SURFACE_DRAIN_PER_FRAME = 8
 
         private val DEFAULT_DEVICE_PROFILE = DeviceProfile(
             sdk = 30,
@@ -3049,9 +3253,23 @@ private class PipOesBlitter {
     }
 }
 
+/**
+ * Zero-allocation LayerTexture wrapper exposing a live PIP `GL_TEXTURE_EXTERNAL_OES` texture
+ * and its 4x4 `SurfaceTexture.getTransformMatrix()` directly to `PipLayerRenderer` / `TransitionRenderer`.
+ */
+private class OesPipLayerTexture(
+    override var texId: Int = 0,
+    override var width: Int = 0,
+    override var height: Int = 0,
+    override val stMatrix: FloatArray = FloatArray(16)
+) : LayerTexture {
+    override val isExternalOes: Boolean get() = true
+}
+
 private class VideoPipState(
     val itemId: String,
     val texEntry: CachedOverlayTex = CachedOverlayTex(),
+    val oesLayerTex: OesPipLayerTexture = OesPipLayerTexture(),
     @Volatile var mediaPath: String = "",
     @Volatile var intrinsicWidth: Int = 640,
     @Volatile var intrinsicHeight: Int = 360,
@@ -3074,13 +3292,16 @@ private class VideoPipState(
     var surfaceTexture: SurfaceTexture? = null,
     var streamDecoder: PipVideoStreamDecoder? = null,
     var activeStreamPath: String = "",
-    val pendingSurfaceFrames: AtomicInteger = AtomicInteger(0),
+    @Volatile var pendingSurfaceFrames: AtomicInteger = AtomicInteger(0),
     val stMatrix: FloatArray = FloatArray(16),
+    @Volatile var hasLatchedOesFrame: Boolean = false,
     var lastAccessMs: Long = 0L,
     var lastBatchedFrameSeq: Long = -1L,
     var streamDisabled: Boolean = false
 ) {
     var decodeTask: Runnable? = null
+    val hasDisplayedAnyFrame: Boolean
+        get() = hasLatchedOesFrame || texEntry.texId > 0
 }
 
 private class RetrieverPool(private val maxEntries: Int = 4) {

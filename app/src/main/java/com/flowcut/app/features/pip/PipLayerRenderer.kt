@@ -53,6 +53,37 @@ class PipLayerRenderer(
         val cached = s.pipTextureProvider.getVideoTexture(item, ctx.tUs) ?: return
 
         if (cached.texId > 0) {
+            val stMat = if (cached.isExternalOes) cached.stMatrix else null
+            if (stMat != null && s.quadDrawer.supportsDirectOesOverlay) {
+                val drawn = s.quadDrawer.drawOverlayOesQuadWithClipAdjust(
+                    oesTexId = cached.texId,
+                    stMatrix = stMat,
+                    texWidth = cached.width,
+                    texHeight = cached.height,
+                    transform = effTransform,
+                    opacity = effTransform.opacity,
+                    displayWidth = ctx.outputWidth,
+                    displayHeight = ctx.outputHeight,
+                    cropLeft = item.cropLeft,
+                    cropTop = item.cropTop,
+                    cropRight = item.cropRight,
+                    cropBottom = item.cropBottom,
+                    maskType = item.maskType,
+                    maskFeather = item.maskFeather,
+                    maskInvert = item.maskInvert,
+                    chromaEnabled = item.chromaEnabled,
+                    chromaColorArgb = item.chromaColorArgb,
+                    chromaThreshold = item.chromaThreshold,
+                    chromaBlend = item.chromaBlend,
+                    colorAdjust = item.colorAdjust,
+                    legacyBrightness = item.adjustBrightness,
+                    legacyContrast = item.adjustContrast,
+                    legacySaturation = item.adjustSaturation,
+                    legacyClarity = item.adjustClarity,
+                    legacyUhd = item.adjustUhd
+                )
+                if (drawn) return
+            }
             s.quadDrawer.drawOverlayQuadWithClipAdjust(
                 texId = cached.texId,
                 texWidth = cached.width,

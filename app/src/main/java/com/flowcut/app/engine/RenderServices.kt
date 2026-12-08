@@ -1,12 +1,16 @@
 package com.flowcut.app.engine
 
 /**
- * Holder for a baked OpenGL texture.
+ * Holder for a baked OpenGL texture or a zero-copy external OES SurfaceTexture.
  */
 interface LayerTexture {
     val texId: Int
     val width: Int
     val height: Int
+    /** True when [texId] is bound to `GL_TEXTURE_EXTERNAL_OES` instead of `GL_TEXTURE_2D`. */
+    val isExternalOes: Boolean get() = false
+    /** 4x4 `SurfaceTexture.getTransformMatrix()` array when [isExternalOes] is true. */
+    val stMatrix: FloatArray? get() = null
 }
 
 /**
@@ -45,6 +49,12 @@ interface PipTextureProvider {
  * without accessing TransitionRenderer or PreviewRenderer directly.
  */
 interface QuadDrawer {
+    /**
+     * True when this QuadDrawer supports zero-copy compositing of `GL_TEXTURE_EXTERNAL_OES`
+     * video textures directly onto the output framebuffer without an intermediate FBO blit.
+     */
+    val supportsDirectOesOverlay: Boolean get() = false
+
     /**
      * Optional zero-allocation batch scope invoked once per frame around all overlay quad draws
      * in OverlayStagePass, eliminating per-quad GL_BLEND, VAO, program, and uniform state churn
@@ -131,6 +141,39 @@ interface QuadDrawer {
             adjustUhd = legacyUhd
         )
     }
+
+    /**
+     * Zero-copy direct compositing of an external OES `SurfaceTexture` onto the active framebuffer.
+     * Eliminates per-PIP offscreen FBO attachment switches, RGBA8888 texture allocations, and
+     * intermediate DRAM bandwidth on mobile TBDR GPUs. Returns true when drawn directly.
+     */
+    fun drawOverlayOesQuadWithClipAdjust(
+        oesTexId: Int,
+        stMatrix: FloatArray,
+        texWidth: Int,
+        texHeight: Int,
+        transform: ClipTransform,
+        opacity: Float = 1.0f,
+        displayWidth: Int = 1080,
+        displayHeight: Int = 1920,
+        cropLeft: Float = 0.0f,
+        cropTop: Float = 0.0f,
+        cropRight: Float = 1.0f,
+        cropBottom: Float = 1.0f,
+        maskType: Int = 0,
+        maskFeather: Float = 0.05f,
+        maskInvert: Boolean = false,
+        chromaEnabled: Boolean = false,
+        chromaColorArgb: Int = 0xFF00FF00.toInt(),
+        chromaThreshold: Float = 0.25f,
+        chromaBlend: Float = 0.10f,
+        colorAdjust: ClipColorAdjust = ClipColorAdjust.DEFAULT,
+        legacyBrightness: Float = 0.0f,
+        legacyContrast: Float = 1.0f,
+        legacySaturation: Float = 1.0f,
+        legacyClarity: Float = 0.0f,
+        legacyUhd: Float = 0.0f
+    ): Boolean = false
 }
 
 /**

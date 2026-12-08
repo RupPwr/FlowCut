@@ -1272,7 +1272,8 @@ class FrameSource(
         localUs: Long,
         fastKeyframeOnly: Boolean = false,
         isExport: Boolean = false,
-        exportFps: Int = 30
+        exportFps: Int = 30,
+        maxSliceMs: Long = 28L
     ): Boolean {
         if (isDirectStillSource) {
             acceptedTargetUs = -1L
@@ -1439,7 +1440,8 @@ class FrameSource(
             var rendered = false
             var attempts = 0
             val maxAttempts = if (isExport) 2000 else 100
-            val deadlineNs = System.nanoTime() + (if (isExport) 60_000_000L else 28_000_000L) // 28ms max per tick
+            val sliceNs = if (isExport) 60_000_000L else maxSliceMs.coerceIn(10L, 28L) * 1_000_000L
+            val deadlineNs = System.nanoTime() + sliceNs
             val exportTolUs = if (isExport) ExportDecodePolicy.prerollToleranceUs(frameDurationUs, exportFps) else 25_000L
             var pendingPts = -1L
 
@@ -2474,7 +2476,9 @@ class FrameSource(
                     PreviewEventLog.log(PreviewEventType.SEEK_ENTER, slot = slot, clipId = clip.id, arg0 = localUs, arg1 = currentPtsUs, reason = "frameAt_needsSeek_$reasonStr")
                     stopFast()
                     lastForwardKeyframeHopUs = -1L
-                    val didRender = seekTo(localUs, fastKeyframeOnly = false)
+                    // Keep GL-thread seek slice under 1 vsync (14ms) during active PLAYING so multi-layer PIP
+                    // compositing never stalls; any remaining GOP frames finish via resumable catch-up.
+                    val didRender = seekTo(localUs, fastKeyframeOnly = false, maxSliceMs = 14L)
                     if (didRender) {
                         lastRenderedLocalUs = localUs
                         isAccuratePausedFrameLatched = true

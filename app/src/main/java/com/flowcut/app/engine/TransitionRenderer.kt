@@ -189,11 +189,51 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
     private var inOverlayBatch = false
     private var batchBoundProgramId = 0
     private var batchBoundTexId = 0
+    private var batchBoundOesTexId = 0
     private var batchFastCropL = Float.NaN
     private var batchFastCropT = Float.NaN
     private var batchFastCropR = Float.NaN
     private var batchFastCropB = Float.NaN
     private var batchFastOpacity = Float.NaN
+    private var batchFastOesCropL = Float.NaN
+    private var batchFastOesCropT = Float.NaN
+    private var batchFastOesCropR = Float.NaN
+    private var batchFastOesCropB = Float.NaN
+    private var batchFastOesOpacity = Float.NaN
+
+    // Zero-copy Direct External OES PIP overlay programs (eliminates per-PIP offscreen FBO blit pass)
+    @Volatile
+    private var oesOverlayFailed = false
+    private var overlayFastOesProgramId = 0
+    private var uFastOesOverlayMatLoc = -1
+    private var uFastOesSTMatrixLoc = -1
+    private var uFastOesOverlayTexLoc = -1
+    private var uFastOesOverlayOpacityLoc = -1
+    private var uFastOesCropBoundsLoc = -1
+
+    private var overlayOesProgramId = 0
+    private var uOesOverlayMatLoc = -1
+    private var uOesSTMatrixLoc = -1
+    private var uOesOverlayTexLoc = -1
+    private var uOesOverlayOpacityLoc = -1
+    private var uOesCropBoundsLoc = -1
+    private var uOesMaskTypeLoc = -1
+    private var uOesMaskFeatherLoc = -1
+    private var uOesMaskInvertLoc = -1
+    private var uOesChromaEnabledLoc = -1
+    private var uOesChromaKeyRgbLoc = -1
+    private var uOesChromaThresholdLoc = -1
+    private var uOesChromaBlendLoc = -1
+    private var uOesAdjustBrightnessLoc = -1
+    private var uOesAdjustContrastLoc = -1
+    private var uOesAdjustSaturationLoc = -1
+    private var uOesAdjustClarityLoc = -1
+    private var uOesAdjustUhdLoc = -1
+    private var uOesUseClipColorAdjustLoc = -1
+    private var uOesClipAdj0Loc = -1
+    private var uOesClipAdj1Loc = -1
+    private var uOesClipAdj2Loc = -1
+    private var uOesOverlayTexelSizeLoc = -1
 
     // Full overlay compositor program and uniforms (masks, chroma key, clip color adjustments)
     private var overlayProgramId = 0
@@ -1478,6 +1518,320 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         }
     """.trimIndent()
 
+    // Zero-copy direct OES fast overlay program: samples MediaCodec SurfaceTexture directly on FBO 0
+    // with SurfaceTexture's transform matrix (uSTMatrix), avoiding intermediate FBO blits & VRAM allocations.
+    private val overlayFastOesVertexShaderSource = """
+        #version 300 es
+        layout(location = 0) in vec4 aPos;
+        layout(location = 1) in vec2 aUV;
+        uniform mat4 uOverlayMat;
+        uniform mat4 uSTMatrix;
+        uniform vec4 uCropBounds;
+        out vec2 vTexUV;
+        void main() {
+            gl_Position = uOverlayMat * aPos;
+            float topDownU = mix(uCropBounds.x, uCropBounds.z, aUV.x);
+            float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUV.y);
+            vec2 oesPreUv = vec2(topDownU, 1.0 - topDownV);
+            vTexUV = (uSTMatrix * vec4(oesPreUv, 0.0, 1.0)).xy;
+        }
+    """.trimIndent()
+
+    private val overlayFastOesFragmentShaderSource = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision mediump float;
+        uniform samplerExternalOES uOverlayTex;
+        uniform float uOverlayOpacity;
+        in vec2 vTexUV;
+        out vec4 outColor;
+        void main() {
+            vec4 texColor = texture(uOverlayTex, vTexUV);
+            float finalAlpha = texColor.a * uOverlayOpacity;
+            if (finalAlpha <= 0.001) {
+                discard;
+            }
+            outColor = vec4(texColor.rgb, finalAlpha);
+        }
+    """.trimIndent()
+
+    // Zero-copy direct OES full overlay program (masks, chroma key, clip color adjustments).
+    // Neighbor taps clamp inside crop bounds in pre-STMatrix space before applying uSTMatrix so
+    // rotated (90/180/270 deg) or cropped hardware SurfaceTextures sample cleanly.
+    private val overlayOesVertexShaderSource = """
+        #version 300 es
+        layout(location = 0) in vec4 aPos;
+        layout(location = 1) in vec2 aUV;
+        uniform mat4 uOverlayMat;
+        uniform mat4 uSTMatrix;
+        uniform vec4 uCropBounds;
+        out vec2 vTexUV;
+        out vec2 vPreUV;
+        out vec2 vLocalUV;
+        void main() {
+            gl_Position = uOverlayMat * aPos;
+            vLocalUV = aUV;
+            float topDownU = mix(uCropBounds.x, uCropBounds.z, aUV.x);
+            float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUV.y);
+            vec2 oesPreUv = vec2(topDownU, 1.0 - topDownV);
+            vPreUV = oesPreUv;
+            vTexUV = (uSTMatrix * vec4(oesPreUv, 0.0, 1.0)).xy;
+        }
+    """.trimIndent()
+
+    private val overlayOesFragmentShaderSource = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision highp float;
+        uniform samplerExternalOES uOverlayTex;
+        uniform mat4 uSTMatrix;
+        uniform float uOverlayOpacity;
+
+        uniform int uChromaEnabled;
+        uniform vec3 uChromaKeyRgb;
+        uniform float uChromaThreshold;
+        uniform float uChromaBlend;
+
+        uniform int uMaskType;
+        uniform float uMaskFeather;
+        uniform int uMaskInvert;
+
+        uniform float uAdjustBrightness;
+        uniform float uAdjustContrast;
+        uniform float uAdjustSaturation;
+        uniform float uAdjustClarity;
+        uniform float uAdjustUhd;
+        uniform int uUseClipColorAdjust;
+        uniform vec4 uClipAdj0;
+        uniform vec4 uClipAdj1;
+        uniform vec4 uClipAdj2;
+        uniform vec2 uOverlayTexelSize;
+        uniform vec4 uCropBounds;
+
+        in vec2 vTexUV;
+        in vec2 vPreUV;
+        in vec2 vLocalUV;
+        out vec4 outColor;
+
+        vec3 sampleOesClamped(vec2 preUv, vec2 preMin, vec2 preMax) {
+            vec2 clamped = clamp(preUv, preMin, preMax);
+            vec2 mapped = (uSTMatrix * vec4(clamped, 0.0, 1.0)).xy;
+            return texture(uOverlayTex, mapped).rgb;
+        }
+
+        float sdHeart(vec2 p) {
+            p.y = -p.y + 0.25;
+            p.x = abs(p.x) * 1.15;
+            if (p.y + p.x > 1.0) {
+                return sqrt(dot(p - vec2(0.25, 0.75), p - vec2(0.25, 0.75))) - 0.35355;
+            }
+            return sqrt(min(dot(p - vec2(0.0, 1.0), p - vec2(0.0, 1.0)),
+                            dot(p - 0.5 * max(p.x + p.y, 0.0), p - 0.5 * max(p.x + p.y, 0.0)))) * sign(p.x - p.y);
+        }
+
+        float sdStar5(vec2 p, float r, float rf) {
+            const vec2 k1 = vec2(0.809016994375, -0.587785252292);
+            const vec2 k2 = vec2(-k1.x, k1.y);
+            p.x = abs(p.x);
+            p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+            p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+            p.x = abs(p.x);
+            p.y -= r;
+            vec2 ba = rf * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
+            float h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+            return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+        }
+
+        void main() {
+            vec4 texColor = texture(uOverlayTex, vTexUV);
+
+            float chromaAlpha = 1.0;
+            if (uChromaEnabled == 1 && uChromaThreshold > 0.001) {
+                float y1 = dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
+                float cb1 = (texColor.b - y1) * 0.564;
+                float cr1 = (texColor.r - y1) * 0.713;
+                float yKey = dot(uChromaKeyRgb, vec3(0.299, 0.587, 0.114));
+                float cbKey = (uChromaKeyRgb.b - yKey) * 0.564;
+                float crKey = (uChromaKeyRgb.r - yKey) * 0.713;
+                float chromaDist = length(vec2(cb1 - cbKey, cr1 - crKey));
+                float lumaDiff = abs(y1 - yKey);
+                float shadowNorm = clamp(uChromaBlend / 0.40, 0.0, 1.0);
+                float lumaWeight = mix(0.55, 0.18, shadowNorm);
+                float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+                float feather = mix(0.02, 0.14, shadowNorm);
+                chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
+            }
+
+            float maskAlpha = 1.0;
+            if (uMaskType > 0) {
+                vec2 p = (vLocalUV - 0.5) * 2.0;
+                float d = 0.0;
+                if (uMaskType == 1) {
+                    d = length(p) - 0.85;
+                } else if (uMaskType == 2) {
+                    vec2 q = abs(p) - vec2(0.70);
+                    d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
+                } else if (uMaskType == 3) {
+                    d = sdHeart(p);
+                } else if (uMaskType == 4) {
+                    d = sdStar5(p, 0.85, 0.45);
+                } else if (uMaskType == 5) {
+                    d = p.y;
+                } else if (uMaskType == 6) {
+                    d = abs(p.y) - 0.45;
+                }
+                float feather = max(uMaskFeather, 0.001);
+                maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
+                if (uMaskInvert == 1) {
+                    maskAlpha = 1.0 - maskAlpha;
+                }
+            }
+
+            float finalAlpha = texColor.a * clamp(uOverlayOpacity, 0.0, 1.0) * chromaAlpha * maskAlpha;
+
+            vec3 rgb = texColor.rgb;
+            vec2 preMin = vec2(uCropBounds.x, 1.0 - uCropBounds.w);
+            vec2 preMax = vec2(uCropBounds.z, 1.0 - uCropBounds.y);
+
+            if (uUseClipColorAdjust == 1) {
+                float cBrightness = uClipAdj0.x;
+                float cContrast   = uClipAdj0.y;
+                float cSaturation = uClipAdj0.z;
+                float cExposure   = uClipAdj0.w;
+
+                float cWarmth     = uClipAdj1.x;
+                float cTint       = uClipAdj1.y;
+                float cHighlights = uClipAdj1.z;
+                float cShadows    = uClipAdj1.w;
+
+                float cSharpness  = uClipAdj2.x;
+                float cVignette   = uClipAdj2.y;
+                float cClarity    = uClipAdj2.z;
+                float cUhd        = uClipAdj2.w;
+
+                if (cSharpness > 0.001) {
+                    vec3 nLeft  = sampleOesClamped(vPreUV - vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 nRight = sampleOesClamped(vPreUV + vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 nDown  = sampleOesClamped(vPreUV - vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 nUp    = sampleOesClamped(vPreUV + vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 neighbors = nLeft + nRight + nDown + nUp;
+                    rgb += (rgb * 4.0 - neighbors) * (cSharpness * 1.2);
+                }
+
+                if (abs(cClarity) > 0.001) {
+                    vec2 cStep = uOverlayTexelSize * 2.2;
+                    vec3 cAvg = (
+                        sampleOesClamped(vPreUV + vec2( cStep.x,  cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-cStep.x,  cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2( cStep.x, -cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-cStep.x, -cStep.y), preMin, preMax)
+                    ) * 0.25;
+                    float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                    vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
+                    rgb += localDetail * (cClarity * 0.85 * midWeight);
+                }
+
+                if (cUhd > 0.001) {
+                    vec3 uL = sampleOesClamped(vPreUV - vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 uR = sampleOesClamped(vPreUV + vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 uD = sampleOesClamped(vPreUV - vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 uU = sampleOesClamped(vPreUV + vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                    vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+
+                    vec2 uStep2 = uOverlayTexelSize * 2.0;
+                    vec3 wideAvg = (
+                        sampleOesClamped(vPreUV + vec2( uStep2.x,  uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-uStep2.x,  uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2( uStep2.x, -uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-uStep2.x, -uStep2.y), preMin, preMax)
+                    ) * 0.25;
+                    vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+
+                    rgb += fineDetail * (cUhd * 1.15) + structDetail * (cUhd * 0.42);
+                    rgb = (rgb - 0.5) * (1.0 + cUhd * 0.14) + 0.5;
+                    float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    rgb = mix(vec3(uLuma), rgb, 1.0 + cUhd * 0.12);
+                }
+
+                rgb *= exp2(cExposure * 1.2);
+                rgb += cBrightness * 0.35;
+
+                float cLuma2 = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                float shadowWeight = (1.0 - clamp(cLuma2, 0.0, 1.0)) * (1.0 - clamp(cLuma2, 0.0, 1.0));
+                float highlightWeight = clamp(cLuma2, 0.0, 1.0) * clamp(cLuma2, 0.0, 1.0);
+                rgb += (cShadows * shadowWeight + cHighlights * highlightWeight) * 0.35;
+
+                rgb = (rgb - 0.5) * (1.0 + cContrast * 0.85) + 0.5;
+
+                float lumaAfter = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                rgb = mix(vec3(lumaAfter), rgb, max(0.0, 1.0 + cSaturation));
+
+                rgb.r += cWarmth * 0.12;
+                rgb.b -= cWarmth * 0.12;
+                rgb.g -= cTint * 0.10;
+                rgb.r += cTint * 0.05;
+                rgb.b += cTint * 0.05;
+
+                float dist = length(vLocalUV - vec2(0.5, 0.5));
+                float vigFactor = smoothstep(0.25, 0.85, dist);
+                if (cVignette > 0.0) {
+                    rgb *= max(0.0, 1.0 - cVignette * vigFactor);
+                } else if (cVignette < 0.0) {
+                    rgb *= (1.0 + cVignette * vigFactor);
+                }
+
+                rgb = clamp(rgb, 0.0, 1.0);
+            } else {
+                if (abs(uAdjustClarity) > 0.001) {
+                    vec2 cStep = uOverlayTexelSize * 2.2;
+                    vec3 cAvg = (
+                        sampleOesClamped(vPreUV + vec2( cStep.x,  cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-cStep.x,  cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2( cStep.x, -cStep.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-cStep.x, -cStep.y), preMin, preMax)
+                    ) * 0.25;
+                    float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+                    vec3 localDetail = clamp(rgb - cAvg, -0.35, 0.35);
+                    rgb += localDetail * (uAdjustClarity * 0.85 * midWeight);
+                }
+
+                if (uAdjustUhd > 0.001) {
+                    vec3 uL = sampleOesClamped(vPreUV - vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 uR = sampleOesClamped(vPreUV + vec2(uOverlayTexelSize.x, 0.0), preMin, preMax);
+                    vec3 uD = sampleOesClamped(vPreUV - vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 uU = sampleOesClamped(vPreUV + vec2(0.0, uOverlayTexelSize.y), preMin, preMax);
+                    vec3 fineAvg = (uL + uR + uD + uU) * 0.25;
+                    vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+
+                    vec2 uStep2 = uOverlayTexelSize * 2.0;
+                    vec3 wideAvg = (
+                        sampleOesClamped(vPreUV + vec2( uStep2.x,  uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-uStep2.x,  uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2( uStep2.x, -uStep2.y), preMin, preMax) +
+                        sampleOesClamped(vPreUV + vec2(-uStep2.x, -uStep2.y), preMin, preMax)
+                    ) * 0.25;
+                    vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+
+                    rgb += fineDetail * (uAdjustUhd * 1.15) + structDetail * (uAdjustUhd * 0.42);
+                    rgb = (rgb - 0.5) * (1.0 + uAdjustUhd * 0.14) + 0.5;
+                    float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                    rgb = mix(vec3(uLuma), rgb, 1.0 + uAdjustUhd * 0.12);
+                }
+
+                rgb += uAdjustBrightness;
+                rgb = (rgb - 0.5) * uAdjustContrast + 0.5;
+                float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+                rgb = mix(vec3(luma), rgb, uAdjustSaturation);
+                rgb = clamp(rgb, 0.0, 1.0);
+            }
+
+            outColor = vec4(rgb, finalAlpha);
+        }
+    """.trimIndent()
+
     private val mosaicVertexShaderSource = """
         #version 300 es
         layout(location = 0) in vec4 aPos;
@@ -1597,10 +1951,14 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         transitionUniforms.programId = 0
         overlayFastProgramId = 0
         overlayProgramId = 0
+        overlayFastOesProgramId = 0
+        overlayOesProgramId = 0
+        oesOverlayFailed = false
         mosaicProgramId = 0
         inOverlayBatch = false
         batchBoundProgramId = 0
         batchBoundTexId = 0
+        batchBoundOesTexId = 0
         vaoId = 0
         vboId = 0
         texAId = 0
@@ -1849,6 +2207,64 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         uClipAdj2Loc = GLES30.glGetUniformLocation(overlayProgramId, "uClipAdj2")
         uOverlayTexelSizeLoc = GLES30.glGetUniformLocation(overlayProgramId, "uOverlayTexelSize")
         return overlayProgramId
+    }
+
+    override val supportsDirectOesOverlay: Boolean
+        get() = !oesOverlayFailed && vaoId != 0
+
+    private fun getOrCompileOverlayFastOesProgram(): Int {
+        if (overlayFastOesProgramId != 0) return overlayFastOesProgramId
+        if (oesOverlayFailed) return 0
+        return try {
+            val prog = buildProgram("OverlayFastOes", overlayFastOesVertexShaderSource, overlayFastOesFragmentShaderSource)
+            overlayFastOesProgramId = prog
+            uFastOesOverlayMatLoc = GLES30.glGetUniformLocation(prog, "uOverlayMat")
+            uFastOesSTMatrixLoc = GLES30.glGetUniformLocation(prog, "uSTMatrix")
+            uFastOesOverlayTexLoc = GLES30.glGetUniformLocation(prog, "uOverlayTex")
+            uFastOesOverlayOpacityLoc = GLES30.glGetUniformLocation(prog, "uOverlayOpacity")
+            uFastOesCropBoundsLoc = GLES30.glGetUniformLocation(prog, "uCropBounds")
+            prog
+        } catch (_: Throwable) {
+            oesOverlayFailed = true
+            0
+        }
+    }
+
+    private fun getOrCompileOverlayOesProgram(): Int {
+        if (overlayOesProgramId != 0) return overlayOesProgramId
+        if (oesOverlayFailed) return 0
+        if (lazyCompileBudgetRemaining <= 0) return 0
+        lazyCompileBudgetRemaining--
+        return try {
+            val prog = buildProgram("OverlayOes", overlayOesVertexShaderSource, overlayOesFragmentShaderSource)
+            overlayOesProgramId = prog
+            uOesOverlayMatLoc = GLES30.glGetUniformLocation(prog, "uOverlayMat")
+            uOesSTMatrixLoc = GLES30.glGetUniformLocation(prog, "uSTMatrix")
+            uOesOverlayTexLoc = GLES30.glGetUniformLocation(prog, "uOverlayTex")
+            uOesOverlayOpacityLoc = GLES30.glGetUniformLocation(prog, "uOverlayOpacity")
+            uOesCropBoundsLoc = GLES30.glGetUniformLocation(prog, "uCropBounds")
+            uOesMaskTypeLoc = GLES30.glGetUniformLocation(prog, "uMaskType")
+            uOesMaskFeatherLoc = GLES30.glGetUniformLocation(prog, "uMaskFeather")
+            uOesMaskInvertLoc = GLES30.glGetUniformLocation(prog, "uMaskInvert")
+            uOesChromaEnabledLoc = GLES30.glGetUniformLocation(prog, "uChromaEnabled")
+            uOesChromaKeyRgbLoc = GLES30.glGetUniformLocation(prog, "uChromaKeyRgb")
+            uOesChromaThresholdLoc = GLES30.glGetUniformLocation(prog, "uChromaThreshold")
+            uOesChromaBlendLoc = GLES30.glGetUniformLocation(prog, "uChromaBlend")
+            uOesAdjustBrightnessLoc = GLES30.glGetUniformLocation(prog, "uAdjustBrightness")
+            uOesAdjustContrastLoc = GLES30.glGetUniformLocation(prog, "uAdjustContrast")
+            uOesAdjustSaturationLoc = GLES30.glGetUniformLocation(prog, "uAdjustSaturation")
+            uOesAdjustClarityLoc = GLES30.glGetUniformLocation(prog, "uAdjustClarity")
+            uOesAdjustUhdLoc = GLES30.glGetUniformLocation(prog, "uAdjustUhd")
+            uOesUseClipColorAdjustLoc = GLES30.glGetUniformLocation(prog, "uUseClipColorAdjust")
+            uOesClipAdj0Loc = GLES30.glGetUniformLocation(prog, "uClipAdj0")
+            uOesClipAdj1Loc = GLES30.glGetUniformLocation(prog, "uClipAdj1")
+            uOesClipAdj2Loc = GLES30.glGetUniformLocation(prog, "uClipAdj2")
+            uOesOverlayTexelSizeLoc = GLES30.glGetUniformLocation(prog, "uOverlayTexelSize")
+            prog
+        } catch (_: Throwable) {
+            oesOverlayFailed = true
+            0
+        }
     }
 
     private fun getOrCompileMosaicProgram(): Int {
@@ -2306,11 +2722,17 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         inOverlayBatch = true
         batchBoundProgramId = 0
         batchBoundTexId = 0
+        batchBoundOesTexId = 0
         batchFastCropL = Float.NaN
         batchFastCropT = Float.NaN
         batchFastCropR = Float.NaN
         batchFastCropB = Float.NaN
         batchFastOpacity = Float.NaN
+        batchFastOesCropL = Float.NaN
+        batchFastOesCropT = Float.NaN
+        batchFastOesCropR = Float.NaN
+        batchFastOesCropB = Float.NaN
+        batchFastOesOpacity = Float.NaN
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -2319,13 +2741,245 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
 
     override fun endOverlayBatch() {
         if (!inOverlayBatch) return
+        val hadOesBind = batchBoundOesTexId != 0
         inOverlayBatch = false
         batchBoundProgramId = 0
         batchBoundTexId = 0
+        batchBoundOesTexId = 0
         GLES30.glBindVertexArray(0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        if (hadOesBind) {
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        }
         GLES30.glUseProgram(0)
         GLES30.glDisable(GLES30.GL_BLEND)
+    }
+
+    override fun drawOverlayOesQuadWithClipAdjust(
+        oesTexId: Int,
+        stMatrix: FloatArray,
+        texWidth: Int,
+        texHeight: Int,
+        transform: ClipTransform,
+        opacity: Float,
+        displayWidth: Int,
+        displayHeight: Int,
+        cropLeft: Float,
+        cropTop: Float,
+        cropRight: Float,
+        cropBottom: Float,
+        maskType: Int,
+        maskFeather: Float,
+        maskInvert: Boolean,
+        chromaEnabled: Boolean,
+        chromaColorArgb: Int,
+        chromaThreshold: Float,
+        chromaBlend: Float,
+        colorAdjust: ClipColorAdjust,
+        legacyBrightness: Float,
+        legacyContrast: Float,
+        legacySaturation: Float,
+        legacyClarity: Float,
+        legacyUhd: Float
+    ): Boolean {
+        if (oesTexId <= 0 || oesOverlayFailed || vaoId == 0) return false
+        val effectiveOpacity = (if (kotlin.math.abs(opacity - transform.opacity) < 0.0001f) opacity else transform.opacity * opacity).coerceIn(0f, 1f)
+        if (effectiveOpacity <= 0.001f) return true
+
+        if (isOverlayOffScreen(transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)) {
+            return true
+        }
+
+        val effOverlayChroma = chromaEnabled && !forceDisableOverlayChroma
+        val useFastPath = LoadScalingPolicy.isFastOverlayQuadEligible(
+            maskType = maskType,
+            chromaEnabled = effOverlayChroma,
+            colorAdjustIsIdentity = colorAdjust.isIdentity,
+            legacyBrightness = legacyBrightness,
+            legacyContrast = legacyContrast,
+            legacySaturation = legacySaturation,
+            legacyClarity = legacyClarity,
+            legacyUhd = legacyUhd
+        )
+
+        if (useFastPath) {
+            val fastProg = getOrCompileOverlayFastOesProgram()
+            if (fastProg == 0) return false
+            computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
+            if (inOverlayBatch) {
+                if (batchBoundProgramId != fastProg) {
+                    GLES30.glUseProgram(fastProg)
+                    GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
+                    batchBoundProgramId = fastProg
+                    batchFastOesCropL = Float.NaN
+                    batchFastOesOpacity = Float.NaN
+                }
+                if (batchBoundOesTexId != oesTexId) {
+                    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                    batchBoundOesTexId = oesTexId
+                }
+                if (batchFastOesOpacity != effectiveOpacity) {
+                    GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
+                    batchFastOesOpacity = effectiveOpacity
+                }
+                if (batchFastOesCropL != cropLeft || batchFastOesCropT != cropTop ||
+                    batchFastOesCropR != cropRight || batchFastOesCropB != cropBottom
+                ) {
+                    GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                    batchFastOesCropL = cropLeft
+                    batchFastOesCropT = cropTop
+                    batchFastOesCropR = cropRight
+                    batchFastOesCropB = cropBottom
+                }
+                GLES30.glUniformMatrix4fv(uFastOesSTMatrixLoc, 1, false, stMatrix, 0)
+                GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            } else {
+                GLES30.glEnable(GLES30.GL_BLEND)
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                GLES30.glUseProgram(fastProg)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
+                GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
+                GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                GLES30.glUniformMatrix4fv(uFastOesSTMatrixLoc, 1, false, stMatrix, 0)
+                GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
+                GLES30.glBindVertexArray(vaoId)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                GLES30.glBindVertexArray(0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                GLES30.glUseProgram(0)
+                GLES30.glDisable(GLES30.GL_BLEND)
+            }
+            return true
+        }
+
+        val prog = getOrCompileOverlayOesProgram()
+        if (prog == 0) {
+            // If lazy compile budget was consumed this frame, fall back for 1 frame to fast OES
+            // rather than dropping the PIP layer completely.
+            val fastProg = getOrCompileOverlayFastOesProgram()
+            if (fastProg == 0) return false
+            computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
+            if (inOverlayBatch) {
+                if (batchBoundProgramId != fastProg) {
+                    GLES30.glUseProgram(fastProg)
+                    GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
+                    batchBoundProgramId = fastProg
+                    batchFastOesCropL = Float.NaN
+                    batchFastOesOpacity = Float.NaN
+                }
+                if (batchBoundOesTexId != oesTexId) {
+                    GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                    batchBoundOesTexId = oesTexId
+                }
+                GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
+                GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                GLES30.glUniformMatrix4fv(uFastOesSTMatrixLoc, 1, false, stMatrix, 0)
+                GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            } else {
+                GLES30.glEnable(GLES30.GL_BLEND)
+                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                GLES30.glUseProgram(fastProg)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
+                GLES30.glUniform1f(uFastOesOverlayOpacityLoc, effectiveOpacity)
+                GLES30.glUniform4f(uFastOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+                GLES30.glUniformMatrix4fv(uFastOesSTMatrixLoc, 1, false, stMatrix, 0)
+                GLES30.glUniformMatrix4fv(uFastOesOverlayMatLoc, 1, false, overlayMvp, 0)
+                GLES30.glBindVertexArray(vaoId)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                GLES30.glBindVertexArray(0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                GLES30.glUseProgram(0)
+                GLES30.glDisable(GLES30.GL_BLEND)
+            }
+            return true
+        }
+
+        if (inOverlayBatch) {
+            if (batchBoundProgramId != prog) {
+                GLES30.glUseProgram(prog)
+                GLES30.glUniform1i(uOesOverlayTexLoc, 0)
+                batchBoundProgramId = prog
+            }
+            if (batchBoundOesTexId != oesTexId) {
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+                batchBoundOesTexId = oesTexId
+            }
+        } else {
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glUseProgram(prog)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+            GLES30.glUniform1i(uOesOverlayTexLoc, 0)
+        }
+        GLES30.glUniformMatrix4fv(uOesSTMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glUniform1f(uOesOverlayOpacityLoc, effectiveOpacity)
+
+        GLES30.glUniform4f(uOesCropBoundsLoc, cropLeft, cropTop, cropRight, cropBottom)
+        GLES30.glUniform1i(uOesMaskTypeLoc, maskType)
+        GLES30.glUniform1f(uOesMaskFeatherLoc, maskFeather)
+        GLES30.glUniform1i(uOesMaskInvertLoc, if (maskInvert) 1 else 0)
+
+        GLES30.glUniform1i(uOesChromaEnabledLoc, if (effOverlayChroma) 1 else 0)
+        val r = ((chromaColorArgb shr 16) and 0xFF) / 255.0f
+        val g = ((chromaColorArgb shr 8) and 0xFF) / 255.0f
+        val b = (chromaColorArgb and 0xFF) / 255.0f
+        GLES30.glUniform3f(uOesChromaKeyRgbLoc, r, g, b)
+        GLES30.glUniform1f(uOesChromaThresholdLoc, chromaThreshold)
+        GLES30.glUniform1f(uOesChromaBlendLoc, chromaBlend)
+
+        GLES30.glUniform1f(uOesAdjustBrightnessLoc, legacyBrightness)
+        GLES30.glUniform1f(uOesAdjustContrastLoc, legacyContrast)
+        GLES30.glUniform1f(uOesAdjustSaturationLoc, legacySaturation)
+        GLES30.glUniform1f(uOesAdjustClarityLoc, legacyClarity)
+        GLES30.glUniform1f(uOesAdjustUhdLoc, legacyUhd)
+        val useClipAdjust = !colorAdjust.isIdentity
+        GLES30.glUniform1i(uOesUseClipColorAdjustLoc, if (useClipAdjust) 1 else 0)
+        GLES30.glUniform4f(
+            uOesClipAdj0Loc,
+            colorAdjust.brightness,
+            colorAdjust.contrast,
+            colorAdjust.saturation,
+            colorAdjust.exposure
+        )
+        GLES30.glUniform4f(
+            uOesClipAdj1Loc,
+            colorAdjust.warmth,
+            colorAdjust.tint,
+            colorAdjust.highlights,
+            colorAdjust.shadows
+        )
+        GLES30.glUniform4f(
+            uOesClipAdj2Loc,
+            colorAdjust.sharpness,
+            colorAdjust.vignette,
+            colorAdjust.clarity,
+            colorAdjust.sharpPlus
+        )
+        val invTexW = 1.0f / texWidth.coerceAtLeast(1).toFloat()
+        val invTexH = 1.0f / texHeight.coerceAtLeast(1).toFloat()
+        GLES30.glUniform2f(uOesOverlayTexelSizeLoc, invTexW, invTexH)
+
+        computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
+        GLES30.glUniformMatrix4fv(uOesOverlayMatLoc, 1, false, overlayMvp, 0)
+
+        if (inOverlayBatch) {
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        } else {
+            GLES30.glBindVertexArray(vaoId)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindVertexArray(0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+            GLES30.glUseProgram(0)
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
+        return true
     }
 
     private fun drawOverlayQuadInternal(
@@ -2600,6 +3254,7 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             // Restore active overlay batch invariants so subsequent overlays in the same pass keep valid GL state
             batchBoundProgramId = 0
             batchBoundTexId = 0
+            batchBoundOesTexId = 0
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             GLES30.glBindVertexArray(vaoId)
@@ -2663,9 +3318,19 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (hasGl) GLES30.glDeleteProgram(overlayProgramId)
             overlayProgramId = 0
         }
+        if (overlayFastOesProgramId != 0) {
+            if (hasGl) GLES30.glDeleteProgram(overlayFastOesProgramId)
+            overlayFastOesProgramId = 0
+        }
+        if (overlayOesProgramId != 0) {
+            if (hasGl) GLES30.glDeleteProgram(overlayOesProgramId)
+            overlayOesProgramId = 0
+        }
+        oesOverlayFailed = false
         inOverlayBatch = false
         batchBoundProgramId = 0
         batchBoundTexId = 0
+        batchBoundOesTexId = 0
         if (mosaicProgramId != 0) {
             if (hasGl) GLES30.glDeleteProgram(mosaicProgramId)
             mosaicProgramId = 0

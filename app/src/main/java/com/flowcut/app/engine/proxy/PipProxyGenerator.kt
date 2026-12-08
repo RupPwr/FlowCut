@@ -189,7 +189,11 @@ class PipProxyGenerator(
         getOrGenerateProxy(sourcePath).await()
 
     /**
-     * Transcodes source video to tempFile with all-intra verification and fallback.
+     * Transcodes source video to tempFile with short-GOP / all-intra verification and fallback.
+     *
+     * Many MediaTek/Exynos/Qualcomm hardware encoders ignore `KEY_I_FRAME_INTERVAL = 0` or emit
+     * occasional short-GOP P-frames (~0.25-0.5s). Accepting valid short-GOP proxies (<=15 frames)
+     * eliminates wasteful full-file deletion and double-transcoding while keeping seek & streaming fast.
      */
     fun transcodeWithFallback(
         sourcePath: String,
@@ -204,11 +208,10 @@ class PipProxyGenerator(
             return false
         }
         if (success && tempFile.exists() && tempFile.length() > 0L) {
-            val allSync = verifyAllSamplesSync(tempFile)
-            if (allSync) {
+            if (verifyShortGopProxy(tempFile, MAX_ACCEPTABLE_PROXY_GOP_FRAMES)) {
                 return true
             }
-            // If encoder ignored interval=0, delete temp and retry with per-frame sync request
+            // Encoder ignored interval=0 and produced a long GOP: delete temp and retry with per-frame sync request
             try { tempFile.delete() } catch (_: Throwable) {}
         }
 
@@ -225,7 +228,14 @@ class PipProxyGenerator(
     /**
      * Verifies that all samples in the video track have SAMPLE_FLAG_SYNC set.
      */
-    fun verifyAllSamplesSync(proxyFile: File): Boolean {
+    fun verifyAllSamplesSync(proxyFile: File): Boolean =
+        verifyShortGopProxy(proxyFile, maxGopFrames = 1)
+
+    /**
+     * Verifies that the video track has at least one sample, begins with a sync frame, and never
+     * exceeds [maxGopFrames] frames between keyframes (maxGopFrames = 1 requires strict all-intra).
+     */
+    fun verifyShortGopProxy(proxyFile: File, maxGopFrames: Int = MAX_ACCEPTABLE_PROXY_GOP_FRAMES): Boolean {
         if (!proxyFile.exists() || proxyFile.length() <= 0L) return false
         val extractor = MediaExtractor()
         try {
@@ -243,16 +253,35 @@ class PipProxyGenerator(
             extractor.selectTrack(videoTrackIdx)
 
             var sampleCount = 0
+            var currentNonSyncRun = 0
+            var maxNonSyncRun = 0
+            var firstIsSync = false
             while (true) {
                 val flags = extractor.sampleFlags
                 if (flags < 0) break
-                if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) == 0) {
-                    return false
+                val isSync = (flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                if (sampleCount == 0) {
+                    firstIsSync = isSync
+                }
+                if (isSync) {
+                    currentNonSyncRun = 0
+                } else {
+                    currentNonSyncRun++
+                    if (currentNonSyncRun > maxNonSyncRun) {
+                        maxNonSyncRun = currentNonSyncRun
+                    }
+                    if (maxNonSyncRun >= maxGopFrames.coerceAtLeast(1)) {
+                        return false
+                    }
                 }
                 sampleCount++
                 if (!extractor.advance()) break
             }
-            return sampleCount > 0
+            return firstIsSync && isAcceptableProxyGop(
+                maxNonSyncRun = maxNonSyncRun,
+                totalSamples = sampleCount,
+                maxGopFrames = maxGopFrames
+            )
         } catch (_: Throwable) {
             return false
         } finally {
@@ -811,6 +840,17 @@ class PipProxyGenerator(
 
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        const val MAX_ACCEPTABLE_PROXY_GOP_FRAMES: Int = 15
+
+        internal fun isAcceptableProxyGop(
+            maxNonSyncRun: Int,
+            totalSamples: Int,
+            maxGopFrames: Int = MAX_ACCEPTABLE_PROXY_GOP_FRAMES
+        ): Boolean {
+            if (totalSamples <= 0) return false
+            val limit = maxGopFrames.coerceAtLeast(1)
+            return maxNonSyncRun in 0 until limit
+        }
 
         internal fun mapExtractorFlagsToCodecFlags(extractorFlags: Int): Int {
             var codecFlags = 0

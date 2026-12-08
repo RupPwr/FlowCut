@@ -34,7 +34,8 @@ internal class CooperativeSwDecodeGate(initialMaxPermits: Int = 1) {
     @Volatile
     private var maxPermits: Int = initialMaxPermits.coerceAtLeast(1)
     private var activePermits: Int = 0
-    private var highPriorityWaiters: Int = 0
+    // Waiter count per PipSchedulePriority.rank (0=FAULT_ISOLATED, 1=STEADY, 2=LAGGING, 3=COLD_START)
+    private val waitersByRank = IntArray(4)
     private var consecutivePriorityGrants: Int = 0
 
     fun updateMaxPermits(newMax: Int) {
@@ -50,26 +51,51 @@ internal class CooperativeSwDecodeGate(initialMaxPermits: Int = 1) {
     }
 
     fun tryAcquire(timeoutMs: Long, isCancelled: () -> Boolean): Boolean =
-        tryAcquire(timeoutMs = timeoutMs, highPriority = false, isCancelled = isCancelled)
+        tryAcquire(timeoutMs = timeoutMs, priority = PipSchedulePriority.STEADY_HEALTHY, isCancelled = isCancelled)
 
-    fun tryAcquire(timeoutMs: Long, highPriority: Boolean, isCancelled: () -> Boolean): Boolean {
+    fun tryAcquire(timeoutMs: Long, highPriority: Boolean, isCancelled: () -> Boolean): Boolean =
+        tryAcquire(
+            timeoutMs = timeoutMs,
+            priority = if (highPriority) PipSchedulePriority.COLD_START else PipSchedulePriority.STEADY_HEALTHY,
+            isCancelled = isCancelled
+        )
+
+    private fun hasHigherPriorityWaiter(rank: Int): Boolean {
+        var r = rank + 1
+        while (r < waitersByRank.size) {
+            if (waitersByRank[r] > 0) return true
+            r++
+        }
+        return false
+    }
+
+    private fun hasAnyHigherThanLowestWaiter(): Boolean {
+        return waitersByRank[1] > 0 || waitersByRank[2] > 0 || waitersByRank[3] > 0
+    }
+
+    fun tryAcquire(
+        timeoutMs: Long,
+        priority: PipSchedulePriority,
+        isCancelled: () -> Boolean
+    ): Boolean {
+        val rank = priority.rank.coerceIn(0, waitersByRank.size - 1)
         var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
         lock.lock()
-        var registeredHighPriority = false
+        waitersByRank[rank]++
         try {
-            if (highPriority) {
-                highPriorityWaiters++
-                registeredHighPriority = true
-            }
             while (activePermits >= maxPermits ||
-                (!highPriority && highPriorityWaiters > 0 && consecutivePriorityGrants < PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+                (hasHigherPriorityWaiter(rank) && consecutivePriorityGrants < PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
             ) {
                 if (isCancelled() || remainingNanos <= 0L) return false
                 remainingNanos = slotAvailable.awaitNanos(remainingNanos)
             }
             if (isCancelled()) return false
             activePermits++
-            if (highPriority) {
+            if (rank >= PipSchedulePriority.LAGGING_HEALTHY.rank) {
+                consecutivePriorityGrants++
+            } else if (rank == PipSchedulePriority.STEADY_HEALTHY.rank && waitersByRank[0] > 0) {
+                // Count steady healthy grants ahead of fault-isolated waiters so fault-isolated
+                // layers still get periodic recovery turns without starving healthy layers.
                 consecutivePriorityGrants++
             } else {
                 consecutivePriorityGrants = 0
@@ -79,8 +105,8 @@ internal class CooperativeSwDecodeGate(initialMaxPermits: Int = 1) {
             Thread.currentThread().interrupt()
             return false
         } finally {
-            if (registeredHighPriority && highPriorityWaiters > 0) {
-                highPriorityWaiters--
+            if (waitersByRank[rank] > 0) {
+                waitersByRank[rank]--
             }
             lock.unlock()
         }
@@ -90,7 +116,7 @@ internal class CooperativeSwDecodeGate(initialMaxPermits: Int = 1) {
         lock.lock()
         try {
             if (activePermits > 0) activePermits--
-            if (highPriorityWaiters > 0) {
+            if (hasAnyHigherThanLowestWaiter()) {
                 slotAvailable.signalAll()
             } else {
                 slotAvailable.signal()
@@ -131,7 +157,9 @@ internal class PipVideoStreamDecoder(
     private val pendingSurfaceFrames: AtomicInteger? = null,
     private val onHardwareResourceExhausted: (() -> Unit)? = null,
     private val onPermanentlyFailed: (() -> Unit)? = null,
-    val isUsingProxy: Boolean = false
+    val isUsingProxy: Boolean = false,
+    private val scheduler: PipMultiLayerScheduler? = null,
+    private val onResourcesClosed: (() -> Unit)? = null
 ) {
     private val requestedTargetUs = AtomicLong(-1L)
     private val workerParked = AtomicBoolean(false)
@@ -224,6 +252,21 @@ internal class PipVideoStreamDecoder(
     var isFailed: Boolean = false
         private set
 
+    /** True while this single PIP layer is isolated due to chronic decode overload/stall. */
+    @Volatile
+    var isFaultIsolated: Boolean = false
+        private set
+
+    /** Lock-free EMA per-frame decode time (ms) reported by [PipMultiLayerScheduler]. */
+    @Volatile
+    var lastEmaFrameDecodeMs: Long = 0L
+        private set
+
+    /** Owner overlay item ID (updated on split-segment stream handoff without tearing down codec). */
+    @Volatile
+    var ownerItemId: String = itemId
+        private set
+
     private val requestGeneration = AtomicLong(0L)
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
@@ -241,6 +284,7 @@ internal class PipVideoStreamDecoder(
     private var lastSeenSyncPtsUs: Long = -1L
     private var lastScrubKeyframeSyncUs: Long = -1L
     private var estimatedGopUs: Long = 2_500_000L
+    private var observedRealGop: Boolean = false
     private var noForwardSeekUntilUs: Long = -1L
     private var swFallbackUsed: Boolean = !allowHardware
     private var hwExhaustionReported: Boolean = false
@@ -248,6 +292,7 @@ internal class PipVideoStreamDecoder(
     private var consecutiveZeroOutputPasses: Int = 0
     private var activeDecodeNoOutputMs: Long = 0L
     private var lastOutputProgressMs: Long = 0L
+    private var lastSliceDecodedFrames: Int = 0
 
     private val bufferInfo = MediaCodec.BufferInfo()
     private val workerThread: Thread
@@ -483,11 +528,31 @@ internal class PipVideoStreamDecoder(
     }
 
     /**
+     * Transfers logical ownership of a live healthy decoder stream across a split-segment cut
+     * sharing the exact same media path, avoiding 150-300ms codec teardown/reopen glitches.
+     */
+    fun rebindOwnerItemId(newOwnerItemId: String) {
+        if (newOwnerItemId.isEmpty() || newOwnerItemId == ownerItemId) return
+        val oldId = ownerItemId
+        ownerItemId = newOwnerItemId
+        scheduler?.removeLayer(oldId)
+    }
+
+    /**
      * Lock-free readiness query: returns true when this PIP stream has decoded an exact
-     * (non-scrub-keyframe) frame matching [targetSourceUs] (or has permanently failed/released).
+     * (non-scrub-keyframe) frame matching [targetSourceUs], or when this single layer is
+     * permanently failed/fault-isolated so it NEVER blocks Main Clip + sibling PIP playback.
      */
     fun isReadyForPlaybackAt(targetSourceUs: Long): Boolean {
         if (released.get() || isFailed) return true
+        if (!PipMultiLayerScheduler.isLayerEligibleForReadinessWait(
+                isFailed = isFailed,
+                isFaultIsolated = isFaultIsolated,
+                streamDisabled = false
+            )
+        ) {
+            return true
+        }
         if (!codecInitialized || lastRenderedPtsUs < 0L || lastRenderWasScrubKeyframeOnly) return false
         return PlaybackReadinessPolicy.isPipFrameReadyForPlayback(
             renderedOrBlittedPtsUs = lastRenderedPtsUs,
@@ -650,8 +715,31 @@ internal class PipVideoStreamDecoder(
                         }
                     }
                     PipStreamAction.DECODE_FORWARD -> {
-                        runWithCooperativeGateIfSw {
-                            decodeUntilTarget(initialTargetUs = targetUs, fromSeek = false)
+                        val shouldLeapForward = observedRealGop &&
+                            PipMultiLayerScheduler.shouldAttemptForwardSyncLeap(
+                                targetUs = targetUs,
+                                currentDecoderPtsUs = currentDecoderPtsUs,
+                                lastSeenSyncPtsUs = lastSeenSyncPtsUs,
+                                estimatedGopUs = estimatedGopUs,
+                                noForwardSeekUntilUs = noForwardSeekUntilUs,
+                                isUsingHardwareCodec = isUsingHardwareCodec,
+                                isFaultIsolated = isFaultIsolated,
+                                isPaused = isPaused,
+                                isScrubbing = isScrubbing
+                            )
+                        if (shouldLeapForward) {
+                            val prevDecoderPtsUs = currentDecoderPtsUs
+                            runWithCooperativeGateIfSw {
+                                if (seekAndFlush(targetUs, prevDecoderPtsUs, effectiveFrameDurUs)) {
+                                    decodeUntilTarget(initialTargetUs = targetUs, fromSeek = true)
+                                } else if (!attemptCodecRecovery(targetUs)) {
+                                    markPermanentlyFailed()
+                                }
+                            }
+                        } else {
+                            runWithCooperativeGateIfSw {
+                                decodeUntilTarget(initialTargetUs = targetUs, fromSeek = false)
+                            }
                         }
                     }
                 }
@@ -661,19 +749,45 @@ internal class PipVideoStreamDecoder(
                 markPermanentlyFailed()
             }
         } finally {
+            scheduler?.removeLayer(ownerItemId)
             closeAllNativeResources()
         }
     }
 
     private inline fun runWithCooperativeGateIfSw(block: () -> Unit) {
         val gate = if (!isUsingHardwareCodec) swDecodeGate else null
+        val isColdStart = lastRenderedPtsUs < 0L
+        val targetAtEntry = requestedTargetUs.get()
+        val lagAtEntryUs = if (targetAtEntry >= 0L && currentDecoderPtsUs >= 0L) {
+            (targetAtEntry - currentDecoderPtsUs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val nowBeforeWaitMs = SystemClock.elapsedRealtime()
+        val priority = scheduler?.resolvePriority(
+            itemId = ownerItemId,
+            isColdStart = isColdStart,
+            isPaused = isPaused,
+            isScrubbing = isScrubbing,
+            lagUs = lagAtEntryUs,
+            frameDurationUs = computeEffectiveFrameDurationUs(),
+            nowMs = nowBeforeWaitMs
+        ) ?: if (isColdStart) PipSchedulePriority.COLD_START else PipSchedulePriority.STEADY_HEALTHY
+
         if (gate == null) {
+            val sliceStartMs = nowBeforeWaitMs
+            lastSliceDecodedFrames = 0
             block()
+            recordLayerSliceTelemetry(sliceStartMs, isColdStart)
             return
         }
-        val isColdStart = lastRenderedPtsUs < 0L
-        val waitTimeoutMs = if (isColdStart) 90L else 45L
-        if (!gate.tryAcquire(waitTimeoutMs, highPriority = isColdStart) {
+        val waitTimeoutMs = when (priority) {
+            PipSchedulePriority.COLD_START -> 90L
+            PipSchedulePriority.LAGGING_HEALTHY -> 55L
+            PipSchedulePriority.STEADY_HEALTHY -> 45L
+            PipSchedulePriority.FAULT_ISOLATED -> 30L
+        }
+        if (!gate.tryAcquire(waitTimeoutMs, priority = priority) {
                 released.get() || isFailed || (isPaused && isFrozenAtPausedTarget && !isScrubbing)
             }
         ) {
@@ -682,6 +796,7 @@ internal class PipVideoStreamDecoder(
         }
         val sliceStartMs = SystemClock.elapsedRealtime()
         var ranSlice = false
+        lastSliceDecodedFrames = 0
         try {
             if (isPaused && isFrozenAtPausedTarget && !isScrubbing) return
             ranSlice = true
@@ -691,7 +806,8 @@ internal class PipVideoStreamDecoder(
         }
         if (ranSlice && !released.get() && !isFailed) {
             val sliceElapsedMs = (SystemClock.elapsedRealtime() - sliceStartMs).coerceAtLeast(0L)
-            val cooldownMs = PipDecodePolicy.computeSwInterSliceCooldownMs(
+            recordLayerSliceTelemetry(sliceStartMs, isColdStart)
+            var cooldownMs = PipDecodePolicy.computeSwInterSliceCooldownMs(
                 sliceElapsedMs = sliceElapsedMs,
                 activePipCount = runtimeActivePipCount,
                 isHighResUnproxied = !isUsingProxy && maxOf(displayWidth, displayHeight) >= 1080,
@@ -700,12 +816,40 @@ internal class PipVideoStreamDecoder(
                 isScrubbing = isScrubbing,
                 governorLevel = runtimeGovernorLevel
             )
+            if (isFaultIsolated && !isPaused && !isScrubbing && runtimeActivePipCount > 1) {
+                // Fault-isolated layer yields extra breathing room so sibling healthy PIPs stay smooth.
+                cooldownMs = maxOf(cooldownMs, 14L)
+            }
             if (cooldownMs > 0L) {
                 // Cooperative duty-cycle breather AFTER releasing swDecodeGate so out-of-process
                 // media.swcodec SIMD threads never saturate 100% CPU and freeze Main UI / GL / Audio.
                 LockSupport.parkNanos(cooldownMs * 1_000_000L)
             }
         }
+    }
+
+    private fun recordLayerSliceTelemetry(sliceStartMs: Long, wasColdStart: Boolean) {
+        val sched = scheduler ?: return
+        if (isPaused || isScrubbing || released.get()) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val elapsedMs = (nowMs - sliceStartMs).coerceAtLeast(1L)
+        val liveTarget = requestedTargetUs.get()
+        val lagUs = if (liveTarget >= 0L && lastRenderedPtsUs >= 0L) {
+            (liveTarget - lastRenderedPtsUs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val snap = sched.recordSliceTelemetry(
+            itemId = ownerItemId,
+            sliceElapsedMs = elapsedMs,
+            framesDecoded = lastSliceDecodedFrames,
+            lagUs = lagUs,
+            nowMs = nowMs,
+            activePipCount = runtimeActivePipCount,
+            isColdStart = wasColdStart
+        )
+        isFaultIsolated = snap.isFaultIsolated
+        lastEmaFrameDecodeMs = snap.emaFrameDecodeMs
     }
 
     private fun computeEffectiveFrameDurationUs(): Long {
@@ -1160,16 +1304,27 @@ internal class PipVideoStreamDecoder(
         val passStartMs = SystemClock.elapsedRealtime()
         val passPauseGen = pauseGeneration.get()
         var preemptedByNewTarget = false
-        // Software decoders yield after a tight slice budget so all 4 PIPs rotate fairly.
-        // Cold start (no displayed frame yet) gets a slightly wider slice to appear immediately.
+        // Software decoders yield after a tight adaptive slice budget so all 4 PIPs rotate fairly,
+        // and fault-isolated layers receive tighter slices so they never monopolize the SW gate.
         val maxPassSliceMs = when {
             isUsingHardwareCodec -> 28L
-            lastRenderedPtsUs < 0L -> maxOf(runtimeSwSliceBudgetMs, 36L)
-            else -> runtimeSwSliceBudgetMs
+            else -> scheduler?.computeAdaptiveSliceBudgetMs(
+                baseSwSliceBudgetMs = runtimeSwSliceBudgetMs,
+                itemId = ownerItemId,
+                activePipCount = runtimeActivePipCount,
+                isColdStart = lastRenderedPtsUs < 0L,
+                isPaused = isPaused,
+                governorLevel = runtimeGovernorLevel,
+                nowMs = passStartMs
+            ) ?: if (lastRenderedPtsUs < 0L) maxOf(runtimeSwSliceBudgetMs, 36L) else runtimeSwSliceBudgetMs
         }
         // When a SW slice has not yet produced any frame, allow completing the in-flight frame
         // up to this hard cap so a cooperative turn is never wasted with zero output progress.
-        val swFirstFrameGraceMs = maxOf(maxPassSliceMs, 36L)
+        val swFirstFrameGraceMs = if (isFaultIsolated && lastRenderedPtsUs >= 0L) {
+            maxOf(maxPassSliceMs, 18L)
+        } else {
+            maxOf(maxPassSliceMs, 36L)
+        }
         var pendingOutIdx = -1
         var pendingOutPtsUs = -1L
         var eosEmptyRetries = 0
@@ -1220,9 +1375,46 @@ internal class PipVideoStreamDecoder(
                             if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                                 if (lastSeenSyncPtsUs >= 0L && sampleTimeUs > lastSeenSyncPtsUs) {
                                     estimatedGopUs = (sampleTimeUs - lastSeenSyncPtsUs)
-                                        .coerceIn(500_000L, 10_000_000L)
+                                        .coerceIn(33_333L, 10_000_000L)
+                                    observedRealGop = true
                                 }
                                 lastSeenSyncPtsUs = sampleTimeUs
+                                // In-stream forward keyframe leap: if the decoder is visibly lagging behind
+                                // targetUs and the extractor just reached a fresh sync keyframe <= targetUs,
+                                // drop stale queued frames in the codec pipeline and jump straight to it!
+                                if (!isPaused && !isScrubbing && currentDecoderPtsUs >= 0L &&
+                                    sampleTimeUs <= targetUs &&
+                                    sampleTimeUs - currentDecoderPtsUs >= 200_000L &&
+                                    targetUs - currentDecoderPtsUs >= 250_000L
+                                ) {
+                                    if (pendingOutIdx >= 0) {
+                                        dec.releaseOutputBuffer(pendingOutIdx, false)
+                                        pendingOutIdx = -1
+                                    }
+                                    dec.flush()
+                                    val freshIdx = dec.dequeueInputBuffer(2_000L)
+                                    if (freshIdx >= 0) {
+                                        val freshBuf = dec.getInputBuffer(freshIdx)
+                                        if (freshBuf != null) {
+                                            freshBuf.clear()
+                                            val freshSize = ext.readSampleData(freshBuf, 0)
+                                            if (freshSize >= 0) {
+                                                dec.queueInputBuffer(
+                                                    freshIdx,
+                                                    0,
+                                                    freshSize,
+                                                    sampleTimeUs,
+                                                    FrameSource.mapExtractorFlagsToCodecFlags(sampleFlags)
+                                                )
+                                                ext.advance()
+                                                currentDecoderPtsUs = sampleTimeUs
+                                                fed++
+                                                break
+                                            }
+                                        }
+                                    }
+                                    break
+                                }
                             }
                             val flags = FrameSource.mapExtractorFlagsToCodecFlags(sampleFlags)
                             dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, flags)
@@ -1232,18 +1424,19 @@ internal class PipVideoStreamDecoder(
                     fed++
                 }
 
-                // 2. Burst-drain all ready decoded output frames (wait once, then non-blocking 0us drain)
+                // 2. Burst-drain all ready decoded output frames (tight wait once, then non-blocking 0us drain)
                 var drainedCount = 0
                 var shouldBreakOuter = false
                 while (drainedCount < 8 && !released.get() && !outputEos) {
                     val waitUs = if (drainedCount == 0) {
-                        if (inputEos) 3_000L else if (isUsingHardwareCodec) 3_500L else 2_500L
+                        if (inputEos) 2_000L else if (isUsingHardwareCodec) 2_500L else 1_000L
                     } else {
                         0L
                     }
                     val outIdx = dec.dequeueOutputBuffer(bufferInfo, waitUs)
                     if (outIdx >= 0) {
                         drainedCount++
+                        lastSliceDecodedFrames++
                         eosEmptyRetries = 0
                         producedAnyOutput = true
                         consecutiveZeroOutputPasses = 0
@@ -1502,6 +1695,12 @@ internal class PipVideoStreamDecoder(
             surfaceTexture.setOnFrameAvailableListener(null)
             surfaceTexture.release()
             ResourceTracker.onReleased(ResourceTracker.ResourceType.SURFACE_TEXTURE, "pip:$itemId")
+        } catch (_: Throwable) {}
+
+        // Notify cache ONLY after codec, surface, and surfaceTexture are completely released
+        // so the backing GL_TEXTURE_EXTERNAL_OES ID can be safely deleted on the GL thread.
+        try {
+            onResourcesClosed?.invoke()
         } catch (_: Throwable) {}
     }
 }
