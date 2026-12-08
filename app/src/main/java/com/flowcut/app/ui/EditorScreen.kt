@@ -476,6 +476,10 @@ fun EditorScreen(
                         previewRenderer.isWaitingForFrame
                     val minIntervalNs = if (isUrgentRender) {
                         0L
+                    } else if (mode == PlayMode.PLAYING) {
+                        com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolvePlaybackRenderIntervalNs(
+                            displayRefreshHz = com.flowcut.app.engine.OverlayTextureCache.defaultDeviceProfile.displayRefreshHz
+                        )
                     } else {
                         com.flowcut.app.ui.timeline.TimelineAdaptivePolicy.minPreviewRenderIntervalNsDuringMotion(
                             tier = com.flowcut.app.ui.media.ThumbnailService.activeProfile.tier,
@@ -1343,13 +1347,29 @@ fun EditorScreen(
                     }
                 }
 
-                LaunchedEffect(targetCanvasAspect, currentAspectRatioMode, timeline.project.clips.firstOrNull()?.id) {
+                val currentLayerItems = resolvedViewModel?.layerItems ?: emptyList()
+                val hasVideoPipsInTimeline = remember(currentLayerItems) {
+                    currentLayerItems.any { it.type == com.flowcut.app.engine.LayerType.VIDEO }
+                }
+
+                LaunchedEffect(
+                    targetCanvasAspect,
+                    currentAspectRatioMode,
+                    timeline.project.clips.firstOrNull()?.id,
+                    hasVideoPipsInTimeline
+                ) {
                     val firstClip = timeline.project.clips.firstOrNull()
                     previewRenderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
                     if (firstClip != null) {
+                        val adaptiveShortSide = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolvePreviewSurfaceShortSidePx(
+                            device = com.flowcut.app.engine.OverlayTextureCache.defaultDeviceProfile,
+                            tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
+                            hasVideoPips = hasVideoPipsInTimeline,
+                            governorLevel = com.flowcut.app.engine.perf.QualityGovernor.latestLevel
+                        )
                         val bufferSize = com.flowcut.app.engine.PreviewAspectFitMath.computePreviewBufferSize(
                             targetAspect = targetCanvasAspect,
-                            shortSidePx = 720
+                            shortSidePx = adaptiveShortSide
                         )
                         val activeSurface = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
                             previewRenderer.glSurfaceView
@@ -1363,6 +1383,43 @@ fun EditorScreen(
                     }
                     previewRenderer.glSurfaceView?.requestRender()
                     frameDriver.wake()
+                }
+
+                // Android 11-16 (API 30-36) seamless preview Surface frame-rate voting:
+                // Prevents Android 15/16 Adaptive Refresh Rate (ARR) from hunting between
+                // 60Hz/90Hz/120Hz mid-playback on high-refresh devices (e.g. OPPO K14x 5G),
+                // while leaving Android 11-14 60Hz/90Hz devices (e.g. Xiaomi Note 11T 5G) untouched.
+                LaunchedEffect(isPlaying) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        val activeSurface = (if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
+                            previewRenderer.glSurfaceView
+                        } else {
+                            glSurfaceView
+                        }) as? android.view.SurfaceView
+                        val surface = activeSurface?.holder?.surface
+                        if (surface != null && surface.isValid) {
+                            val profile = com.flowcut.app.engine.OverlayTextureCache.defaultDeviceProfile
+                            val pacing = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolvePlaybackFramePacing(
+                                displayRefreshHz = profile.displayRefreshHz,
+                                sdk = android.os.Build.VERSION.SDK_INT
+                            )
+                            val targetHz = if (isPlaying) pacing.preferredSurfaceFrameRateHz else 0f
+                            try {
+                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                                    surface.setFrameRate(
+                                        targetHz,
+                                        android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                        android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                                    )
+                                } else if (targetHz > 0f || pacing.preferredSurfaceFrameRateHz > 0f) {
+                                    surface.setFrameRate(
+                                        targetHz,
+                                        android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                    )
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    }
                 }
 
                 val openAspectRatioSheet = {

@@ -224,6 +224,9 @@ internal class PipVideoStreamDecoder(
     var displayHeight: Int = 0
         private set
 
+    private var codedWidth: Int = 0
+    private var codedHeight: Int = 0
+
     @Volatile
     var lastRenderedPtsUs: Long = -1L
         private set
@@ -348,7 +351,7 @@ internal class PipVideoStreamDecoder(
                             hwMaxInstancesByMimeCache.putIfAbsent(mime, caps.maxSupportedInstances)
                         }
                         val vCaps = caps.videoCapabilities ?: return true
-                        if (vCaps.isSizeSupported(width, height)) return true
+                        if (vCaps.isSizeSupported(width, height) || vCaps.isSizeSupported(height, width)) return true
                     }
                 }
                 false
@@ -640,9 +643,11 @@ internal class PipVideoStreamDecoder(
                 return
             }
 
-            // Respect per-MIME hardware support and instance limits before opening HW codec.
+            // Respect per-MIME hardware support (using unrotated coded dimensions) and instance limits.
+            val checkW = if (codedWidth > 0) codedWidth else displayWidth
+            val checkH = if (codedHeight > 0) codedHeight else displayHeight
             val canTryHardware = allowHardware && !swFallbackUsed &&
-                isHardwareSizeSupported(currentMime, displayWidth, displayHeight) &&
+                isHardwareSizeSupported(currentMime, checkW, checkH) &&
                 getCachedHwInstancesForMime(currentMime) > PipDecodePolicy.RESERVED_MAIN_HW_DECODERS
 
             if (!openCodec(preferHardware = canTryHardware)) {
@@ -984,6 +989,8 @@ internal class PipVideoStreamDecoder(
                 0
             }
             if (rawW > 0 && rawH > 0) {
+                codedWidth = rawW
+                codedHeight = rawH
                 if (rot == 90 || rot == 270) {
                     displayWidth = rawH
                     displayHeight = rawW
@@ -1027,14 +1034,10 @@ internal class PipVideoStreamDecoder(
         val targetMime = currentMime.ifEmpty { MediaFormat.MIMETYPE_VIDEO_AVC }
 
         if (surface == null) {
-            try {
-                val (bufW, bufH) = PipDecodePolicy.computeAdaptivePreviewDims(
-                    intrinsicWidth = displayWidth,
-                    intrinsicHeight = displayHeight,
-                    maxDimCap = runtimePreviewMaxDim
-                )
-                surfaceTexture.setDefaultBufferSize(bufW, bufH)
-            } catch (_: Throwable) {}
+            // Do NOT call surfaceTexture.setDefaultBufferSize() before MediaCodec.configure():
+            // MediaCodec is a native ANativeWindow producer that sets coded dimensions itself;
+            // overriding default buffer size to downscaled/rotated dims causes blank OES frames
+            // on Android 11 Unisoc/Mali OMX/C2 drivers.
             surface = try {
                 Surface(surfaceTexture).also {
                     ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, "pip:$itemId")
@@ -1118,20 +1121,15 @@ internal class PipVideoStreamDecoder(
             }
         }
 
-        // Pass 3: Software MediaCodec fallback (c2.android.* / OMX.google.*)
-        // Cooperatively paced via CooperativeSwDecodeGate so 4 concurrent PIPs never cause ANRs.
+        // Pass 3: Clean Software MediaCodec fallback (c2.android.* / OMX.google.*)
+        // Omit KEY_LOW_LATENCY and KEY_PRIORITY: Android 11 (API 30) SW codecs on Unisoc/Mali
+        // devices reject vendor/low-latency keys and throw IllegalArgumentException in configure().
         if (createdCodec == null) {
             val swName = lookupSoftwareDecoderName(targetMime)
             if (swName != null) {
                 try {
                     val swFormat = ext.getTrackFormat(videoTrackIndex)
                     swFormat.setString(MediaFormat.KEY_MIME, targetMime)
-                    try {
-                        swFormat.setInteger(MediaFormat.KEY_PRIORITY, 1)
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            swFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                        }
-                    } catch (_: Throwable) {}
                     val dec = MediaCodec.createByCodecName(swName)
                     createdCodec = dec
                     ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
@@ -1145,6 +1143,39 @@ internal class PipVideoStreamDecoder(
                         ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
                     }
                     createdCodec = null
+                }
+
+                // Pass 4: Bare minimum MediaFormat SW retry (strips profile/level/vendor keys
+                // that strict Android 11 C2 software decoders can reject on camera/WhatsApp clips).
+                if (createdCodec == null) {
+                    try {
+                        val trackFmt = ext.getTrackFormat(videoTrackIndex)
+                        val bareW = if (codedWidth > 0) codedWidth else displayWidth.coerceAtLeast(320)
+                        val bareH = if (codedHeight > 0) codedHeight else displayHeight.coerceAtLeast(240)
+                        val bareFormat = MediaFormat.createVideoFormat(targetMime, bareW, bareH)
+                        if (trackFmt.containsKey("csd-0")) {
+                            trackFmt.getByteBuffer("csd-0")?.let { bareFormat.setByteBuffer("csd-0", it) }
+                        }
+                        if (trackFmt.containsKey("csd-1")) {
+                            trackFmt.getByteBuffer("csd-1")?.let { bareFormat.setByteBuffer("csd-1", it) }
+                        }
+                        if (trackFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                            bareFormat.setInteger(MediaFormat.KEY_ROTATION, trackFmt.getInteger(MediaFormat.KEY_ROTATION))
+                        }
+                        val dec = MediaCodec.createByCodecName(swName)
+                        createdCodec = dec
+                        ResourceTracker.onCreated(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
+                        dec.configure(bareFormat, decSurface, null, 0)
+                        dec.start()
+                        isHw = false
+                        swFallbackUsed = true
+                    } catch (_: Throwable) {
+                        createdCodec?.let {
+                            try { it.release() } catch (_: Throwable) {}
+                            ResourceTracker.onReleased(ResourceTracker.ResourceType.MEDIA_CODEC, "pip:$itemId")
+                        }
+                        createdCodec = null
+                    }
                 }
             }
         }

@@ -12,6 +12,13 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object UiPerfMonitor {
 
+    /**
+     * Minimum UI frame duration (18.5ms) before a JankStats flag counts toward preview quality
+     * downgrade. On 90Hz/120Hz Android 13-16 displays (e.g. OPPO K14x 5G), JankStats flags
+     * smooth 9ms-15ms frames as jank relative to the 8.33ms 120Hz budget even though 60fps
+     * video preview has plenty of headroom.
+     */
+    const val EFFECTIVE_JANK_NS: Long = 18_500_000L
     private const val SEVERE_JANK_NS: Long = 32_000_000L
     private const val SEVERE_BURST_COUNT: Int = 3
     private const val TRANSIENT_PRESSURE_HOLD_NS: Long = 2_000_000_000L
@@ -27,10 +34,11 @@ object UiPerfMonitor {
         nowNs: Long = System.nanoTime()
     ) {
         windowTotalFrames.incrementAndGet()
-        if (isJank) {
+        val effectiveJank = isJank && (frameDurationUiNanos <= 0L || frameDurationUiNanos >= EFFECTIVE_JANK_NS)
+        if (effectiveJank) {
             windowJankFrames.incrementAndGet()
         }
-        if (isJank && frameDurationUiNanos >= SEVERE_JANK_NS) {
+        if (effectiveJank && frameDurationUiNanos >= SEVERE_JANK_NS) {
             val streak = consecutiveSevereJanks.incrementAndGet()
             if (streak >= SEVERE_BURST_COUNT) {
                 val targetUntil = nowNs + TRANSIENT_PRESSURE_HOLD_NS

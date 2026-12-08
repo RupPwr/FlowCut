@@ -25,6 +25,7 @@ import android.text.TextPaint
 import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Level
+import com.flowcut.app.engine.perf.PreviewAdaptivePolicy
 import com.flowcut.app.engine.perf.QualityBudget
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.engine.perf.Tier
@@ -496,6 +497,9 @@ class OverlayTextureCache(
             releaseVideoStreamForState(state, glActive)
             state.mediaPath = item.mediaPath
             state.streamDisabled = false
+            state.streamFailedAtMs = 0L
+            state.streamRecoveryAttempts = 0
+            state.forceSoftwareStream = false
             failedStreamPipIds.remove(item.id)
             state.currentBucket = -1L
             state.lastFailedBucket = -1L
@@ -504,7 +508,24 @@ class OverlayTextureCache(
         state.intrinsicWidth = item.intrinsicWidth
         state.intrinsicHeight = item.intrinsicHeight
 
-        if (!glActive || state.streamDisabled) return state
+        if (!glActive) return state
+        if (state.streamDisabled) {
+            // Bounded automatic recovery after transient Android 11 codec reclaim / cold-start failure:
+            // retry cleanly in software mode after cooldown so a PIP never stays permanently invisible.
+            if (!oesBlitter.isFailed && PreviewAdaptivePolicy.shouldAllowStreamRecoveryRetry(
+                    failedAtMs = state.streamFailedAtMs,
+                    nowMs = nowElapsedMs,
+                    retryCount = state.streamRecoveryAttempts
+                )
+            ) {
+                state.streamRecoveryAttempts++
+                state.streamDisabled = false
+                state.forceSoftwareStream = true
+                failedStreamPipIds.remove(item.id)
+            } else {
+                return state
+            }
+        }
 
         // Lock-free proxy lookup (zero disk I/O / zero SHA-256 on GL draw thread - Rule R10).
         val store = proxyStore ?: defaultProxyStore
@@ -527,6 +548,8 @@ class OverlayTextureCache(
             if (existingDec.isFailed) {
                 releaseVideoStreamForState(state, glActive = true)
                 state.streamDisabled = true
+                state.streamFailedAtMs = nowElapsedMs
+                state.forceSoftwareStream = true
                 failedStreamPipIds.add(item.id)
             } else if (externallyDetached || proxyBecameReady) {
                 // Seamless flicker-free swap: state.texEntry stays intact on screen while new proxy warms up.
@@ -559,7 +582,11 @@ class OverlayTextureCache(
             } else {
                 budget.targetStreamFps
             }
-            val allowHw = PipDecodePolicy.canAdmitHardwarePipDecoder(
+            val effectiveVpuBudgetPps = PreviewAdaptivePolicy.computeEffectivePipVpuBudgetPps(
+                device = defaultDeviceProfile,
+                tier = defaultTier
+            )
+            val allowHw = !state.forceSoftwareStream && PipDecodePolicy.canAdmitHardwarePipDecoder(
                 activeHwPipCount = activeHardwareStreamCount(),
                 maxHardwareStreamDecoders = budget.maxHardwareStreamDecoders,
                 activeHwPixelsPerSec = activeHardwarePixelsPerSec(),
@@ -567,7 +594,8 @@ class OverlayTextureCache(
                 candidateHeight = if (isUsingProxy) 360 else item.intrinsicHeight,
                 candidateFps = targetFps,
                 isUsingProxy = isUsingProxy,
-                tier = defaultTier
+                tier = defaultTier,
+                vpuBudgetPpsOverride = effectiveVpuBudgetPps
             )
             GLES20.glGenTextures(1, tempTexIds, 0)
             val oesId = tempTexIds[0]
@@ -727,8 +755,10 @@ class OverlayTextureCache(
             // Issue lockstep target update for all active PIPs at the exact start of the frame
             dec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
-            if (state.pendingSurfaceFrames.get() <= 0) continue
-            if (!isActivelyPlayingFrame && dec.isPaused && dec.isFrozenAtPausedTarget &&
+            val pendingCount = state.pendingSurfaceFrames.get()
+            val needsInitial2dFallbackBlit = !useDirectOes && state.hasLatchedOesFrame && state.texEntry.texId <= 0
+            if (pendingCount <= 0 && !needsInitial2dFallbackBlit) continue
+            if (!needsInitial2dFallbackBlit && !isActivelyPlayingFrame && dec.isPaused && dec.isFrozenAtPausedTarget &&
                 state.hasDisplayedAnyFrame && dec.lastBlittedPtsUs == dec.lastRenderedPtsUs
             ) {
                 continue
@@ -738,8 +768,8 @@ class OverlayTextureCache(
             if (oesId <= 0) continue
 
             try {
-                val drained = drainPendingSurfaceFrames(state, st)
-                if (drained <= 0) continue
+                val drained = if (pendingCount > 0) drainPendingSurfaceFrames(state, st) else 0
+                if (drained <= 0 && !needsInitial2dFallbackBlit) continue
 
                 val srcW = if (dec.displayWidth > 0) dec.displayWidth else item.intrinsicWidth
                 val srcH = if (dec.displayHeight > 0) dec.displayHeight else item.intrinsicHeight
@@ -2299,13 +2329,16 @@ class OverlayTextureCache(
 
         // O(1) Fast Path: beginFrame() already created/dispatched/batched-blitted this PIP for
         // the current frame — skip duplicate requestTarget() and avoid mid-pass glGetIntegerv stalls.
+        // Exception: if Direct OES just disabled mid-frame while a latched OES frame has no 2D texture
+        // yet, fall through so we blit it into a real GL_TEXTURE_2D immediately (zero blank frames).
         val existingFastState = videoStates[item.id]
         if (existingFastState != null &&
             existingFastState.lastBatchedFrameSeq == currentFrameSeq &&
             !existingFastState.streamDisabled &&
             existingFastState.mediaPath == item.mediaPath &&
             existingFastState.streamDecoder != null &&
-            !existingFastState.streamDecoder!!.isFailed
+            !existingFastState.streamDecoder!!.isFailed &&
+            !(existingFastState.hasLatchedOesFrame && existingFastState.texEntry.texId <= 0)
         ) {
             if (existingFastState.texEntry.texId > 0) {
                 existingFastState.texEntry.lastUsedNs = ++accessCounter
@@ -2332,17 +2365,19 @@ class OverlayTextureCache(
                 streamDec.requestTarget(targetSourceUs, scrubMode = isScrubOrFlingFrame)
 
                 // Latch newest decoded GPU frame via fast OES -> GL_TEXTURE_2D FBO blit (when 2D is requested)
-                if (state.pendingSurfaceFrames.get() > 0 && !(
+                val pendingCount = state.pendingSurfaceFrames.get()
+                val needsInitial2dFallbackBlit = state.hasLatchedOesFrame && state.texEntry.texId <= 0
+                if ((pendingCount > 0 || needsInitial2dFallbackBlit) && (needsInitial2dFallbackBlit || !(
                         !isActivelyPlayingFrame && streamDec.isPaused && streamDec.isFrozenAtPausedTarget &&
                             state.hasDisplayedAnyFrame && streamDec.lastBlittedPtsUs == streamDec.lastRenderedPtsUs
-                        )
+                        ))
                 ) {
                     val st = state.surfaceTexture
                     val oesId = state.oesTexId
                     if (st != null && oesId > 0) {
                         try {
-                            val drained = drainPendingSurfaceFrames(state, st)
-                            if (drained > 0) {
+                            val drained = if (pendingCount > 0) drainPendingSurfaceFrames(state, st) else 0
+                            if (drained > 0 || needsInitial2dFallbackBlit) {
                                 st.getTransformMatrix(state.stMatrix)
                                 val srcW = if (streamDec.displayWidth > 0) streamDec.displayWidth else item.intrinsicWidth
                                 val srcH = if (streamDec.displayHeight > 0) streamDec.displayHeight else item.intrinsicHeight
@@ -3309,7 +3344,10 @@ private class VideoPipState(
     @Volatile var hasLatchedOesFrame: Boolean = false,
     var lastAccessMs: Long = 0L,
     var lastBatchedFrameSeq: Long = -1L,
-    var streamDisabled: Boolean = false
+    var streamDisabled: Boolean = false,
+    var streamFailedAtMs: Long = 0L,
+    var streamRecoveryAttempts: Int = 0,
+    var forceSoftwareStream: Boolean = false
 ) {
     var decodeTask: Runnable? = null
     val hasDisplayedAnyFrame: Boolean

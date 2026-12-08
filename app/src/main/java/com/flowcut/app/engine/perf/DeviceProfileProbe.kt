@@ -3,9 +3,12 @@ package com.flowcut.app.engine.perf
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.view.Display
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.OutCodec
@@ -20,7 +23,7 @@ class DeviceProfileProbe(private val context: Context) {
 
     companion object {
         private const val PREFS_NAME = "flowcut_device_profile"
-        private const val PROBE_SCHEMA_VERSION = 4
+        private const val PROBE_SCHEMA_VERSION = 5
         private const val KEY_PROBE_VERSION = "probe_version"
         private const val KEY_FINGERPRINT = "fingerprint"
         private const val KEY_SDK = "sdk"
@@ -38,18 +41,34 @@ class DeviceProfileProbe(private val context: Context) {
         private const val KEY_GLES_MAJOR = "gles_major"
         private const val KEY_GLES_MINOR = "gles_minor"
         private const val KEY_MEMORY_CLASS_MB = "memory_class_mb"
+        private const val KEY_HW_AVC_DEC_MAX_PPS = "hw_avc_dec_max_pps"
+        private const val KEY_HW_AVC_DEC_4K = "hw_avc_dec_4k"
+        private const val KEY_HW_HEVC_DEC_SUPPORTED = "hw_hevc_dec_supported"
+        private const val KEY_HW_HEVC_DEC_INSTANCES = "hw_hevc_dec_instances"
+        private const val KEY_DISPLAY_REFRESH_HZ = "display_refresh_hz"
         private const val VULKAN_VERSION_1_1 = 0x401000
     }
+
+    private data class HwDecoderMetrics(
+        val avcInstances: Int,
+        val avcMaxPps: Long,
+        val avc4k: Boolean,
+        val hevcSupported: Boolean,
+        val hevcInstances: Int
+    )
 
     /**
      * Returns cached profile if Build.FINGERPRINT and probe schema version match, otherwise
      * performs full hardware probe and persists the result.
+     * Display refresh rate is always read live (cheap < 0.2ms query) because users can
+     * switch 60Hz/90Hz/120Hz in Android Display Settings without changing Build.FINGERPRINT.
      */
     fun probe(): DeviceProfile {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cachedFingerprint = prefs.getString(KEY_FINGERPRINT, null)
         val cachedVersion = prefs.getInt(KEY_PROBE_VERSION, 0)
         val currentFingerprint = Build.FINGERPRINT
+        val liveRefreshHz = queryDisplayRefreshHz()
 
         if (cachedVersion == PROBE_SCHEMA_VERSION &&
             cachedFingerprint == currentFingerprint &&
@@ -60,13 +79,14 @@ class DeviceProfileProbe(private val context: Context) {
             } catch (_: Throwable) {
                 GpuTier.MID
             }
+            val avcInstances = prefs.getInt(KEY_HW_AVC_DEC_INSTANCES, 1)
             return DeviceProfile(
                 sdk = prefs.getInt(KEY_SDK, Build.VERSION.SDK_INT),
                 totalRamMb = prefs.getLong(KEY_TOTAL_RAM_MB, 0L),
                 isLowRam = prefs.getBoolean(KEY_IS_LOW_RAM, false),
                 mediaPerfClass = prefs.getInt(KEY_MEDIA_PERF_CLASS, 0),
                 hwAvcEnc1080p60 = prefs.getBoolean(KEY_HW_AVC_ENC_1080P60, false),
-                hwAvcDecInstances = prefs.getInt(KEY_HW_AVC_DEC_INSTANCES, 1),
+                hwAvcDecInstances = avcInstances,
                 cpuCores = prefs.getInt(KEY_CPU_CORES, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
                 is64Bit = prefs.getBoolean(KEY_IS_64_BIT, Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()),
                 hwHevcEnc1080p = prefs.getBoolean(KEY_HW_HEVC_ENC_1080P, false),
@@ -75,11 +95,16 @@ class DeviceProfileProbe(private val context: Context) {
                 hasVulkan11 = prefs.getBoolean(KEY_HAS_VULKAN_11, false),
                 glEsVersionMajor = prefs.getInt(KEY_GLES_MAJOR, 3),
                 glEsVersionMinor = prefs.getInt(KEY_GLES_MINOR, 0),
-                memoryClassMb = prefs.getInt(KEY_MEMORY_CLASS_MB, 256)
+                memoryClassMb = prefs.getInt(KEY_MEMORY_CLASS_MB, 256),
+                hwAvcDecMaxPps = prefs.getLong(KEY_HW_AVC_DEC_MAX_PPS, 0L),
+                hwAvcDec4k = prefs.getBoolean(KEY_HW_AVC_DEC_4K, false),
+                hwHevcDecSupported = prefs.getBoolean(KEY_HW_HEVC_DEC_SUPPORTED, true),
+                hwHevcDecInstances = prefs.getInt(KEY_HW_HEVC_DEC_INSTANCES, avcInstances),
+                displayRefreshHz = liveRefreshHz
             )
         }
 
-        val probed = runProbe()
+        val probed = runProbe(liveRefreshHz)
 
         prefs.edit()
             .putInt(KEY_PROBE_VERSION, PROBE_SCHEMA_VERSION)
@@ -99,12 +124,17 @@ class DeviceProfileProbe(private val context: Context) {
             .putInt(KEY_GLES_MAJOR, probed.glEsVersionMajor)
             .putInt(KEY_GLES_MINOR, probed.glEsVersionMinor)
             .putInt(KEY_MEMORY_CLASS_MB, probed.memoryClassMb)
+            .putLong(KEY_HW_AVC_DEC_MAX_PPS, probed.hwAvcDecMaxPps)
+            .putBoolean(KEY_HW_AVC_DEC_4K, probed.hwAvcDec4k)
+            .putBoolean(KEY_HW_HEVC_DEC_SUPPORTED, probed.hwHevcDecSupported)
+            .putInt(KEY_HW_HEVC_DEC_INSTANCES, probed.hwHevcDecInstances)
+            .putFloat(KEY_DISPLAY_REFRESH_HZ, probed.displayRefreshHz)
             .apply()
 
         return probed
     }
 
-    private fun runProbe(): DeviceProfile {
+    private fun runProbe(displayRefreshHz: Float): DeviceProfile {
         val sdk = Build.VERSION.SDK_INT
 
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -180,7 +210,7 @@ class DeviceProfileProbe(private val context: Context) {
             false
         }
 
-        val hwAvcDecInstances = queryHwAvcDecInstances()
+        val hwDecMetrics = queryHwDecoderMetrics()
         val cpuCores = try {
             Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         } catch (_: Throwable) {
@@ -209,7 +239,7 @@ class DeviceProfileProbe(private val context: Context) {
             isLowRam = isLowRam,
             mediaPerfClass = mediaPerfClass,
             hwAvcEnc1080p60 = hwAvcEnc1080p60,
-            hwAvcDecInstances = hwAvcDecInstances,
+            hwAvcDecInstances = hwDecMetrics.avcInstances,
             cpuCores = cpuCores,
             is64Bit = is64Bit,
             hwHevcEnc1080p = hwHevcEnc1080p,
@@ -218,41 +248,150 @@ class DeviceProfileProbe(private val context: Context) {
             hasVulkan11 = hasVulkan11,
             glEsVersionMajor = glEsMajor,
             glEsVersionMinor = glEsMinor,
-            memoryClassMb = memoryClassMb
+            memoryClassMb = memoryClassMb,
+            hwAvcDecMaxPps = hwDecMetrics.avcMaxPps,
+            hwAvcDec4k = hwDecMetrics.avc4k,
+            hwHevcDecSupported = hwDecMetrics.hevcSupported,
+            hwHevcDecInstances = hwDecMetrics.hevcInstances,
+            displayRefreshHz = displayRefreshHz
         )
     }
 
-    private fun queryHwAvcDecInstances(): Int {
+    private fun queryDisplayRefreshHz(): Float {
+        return try {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val hz = display?.mode?.refreshRate ?: display?.refreshRate ?: 60f
+            if (hz.isFinite() && hz >= 45f) hz.coerceIn(50f, 240f) else 60f
+        } catch (_: Throwable) {
+            60f
+        }
+    }
+
+    private fun queryHwDecoderMetrics(): HwDecoderMetrics {
         return try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            var bestInstances = 1
+            var bestAvcInstances = 1
+            var bestAvcPps = 0L
+            var avc4k = false
+            var hevcSupported = false
+            var bestHevcInstances = 0
+
             for (info in list) {
                 if (info.isEncoder) continue
-                val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-                if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
                 val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated
                 } else {
                     !info.name.startsWith("omx.google.", ignoreCase = true) &&
-                            !info.name.startsWith("c2.android.", ignoreCase = true)
+                        !info.name.startsWith("c2.android.", ignoreCase = true)
                 }
                 if (!hw) continue
-                val caps = try {
-                    info.getCapabilitiesForType(mime)
-                } catch (_: Throwable) {
-                    null
-                } ?: continue
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val instances = caps.maxSupportedInstances
-                    if (instances > bestInstances) {
-                        bestInstances = instances
+                if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                    val caps = try {
+                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (caps != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val instances = caps.maxSupportedInstances
+                            if (instances > bestAvcInstances) bestAvcInstances = instances
+                        }
+                        val vCaps = caps.videoCapabilities
+                        if (vCaps != null) {
+                            val probedPps = probeVideoCapabilitiesMaxPps(vCaps)
+                            if (probedPps > bestAvcPps) bestAvcPps = probedPps
+                            if (probedPps >= 240_000_000L || is4k30Supported(vCaps)) {
+                                avc4k = true
+                            }
+                        }
+                    }
+                }
+
+                if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
+                    hevcSupported = true
+                    val caps = try {
+                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (caps != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val instances = caps.maxSupportedInstances
+                        if (instances > bestHevcInstances) bestHevcInstances = instances
                     }
                 }
             }
-            bestInstances
+            HwDecoderMetrics(
+                avcInstances = bestAvcInstances,
+                avcMaxPps = bestAvcPps,
+                avc4k = avc4k,
+                hevcSupported = hevcSupported,
+                hevcInstances = if (hevcSupported) bestHevcInstances.coerceAtLeast(1) else 0
+            )
         } catch (_: Throwable) {
-            1
+            HwDecoderMetrics(
+                avcInstances = 1,
+                avcMaxPps = 0L,
+                avc4k = false,
+                hevcSupported = true,
+                hevcInstances = 1
+            )
+        }
+    }
+
+    private fun is4k30Supported(vCaps: MediaCodecInfo.VideoCapabilities): Boolean {
+        return try {
+            vCaps.areSizeAndRateSupported(3840, 2160, 30.0) ||
+                vCaps.areSizeAndRateSupported(2160, 3840, 30.0)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Measures real sustained hardware decoder pixel throughput (pixels/sec) using Android 10+
+     * [MediaCodecInfo.VideoCapabilities.PerformancePoint] (or rate-capability fallback).
+     * Unlike [MediaCodecInfo.CodecCapabilities.maxSupportedInstances] (which entry-level MTK/Unisoc
+     * HALs inflate to 16–32), PerformancePoints reflect real VPU silicon capacity.
+     */
+    private fun probeVideoCapabilitiesMaxPps(vCaps: MediaCodecInfo.VideoCapabilities): Long {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val points = try {
+                vCaps.supportedPerformancePoints
+            } catch (_: Throwable) {
+                null
+            }
+            if (!points.isNullOrEmpty()) {
+                val ladder = arrayOf(
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(7680, 4320, 30) to 995_328_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(3840, 2160, 60) to 497_664_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(3840, 2160, 30) to 248_832_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 120) to 248_832_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 60) to 124_416_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 30) to 62_208_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(1280, 720, 60) to 55_296_000L,
+                    MediaCodecInfo.VideoCapabilities.PerformancePoint(1280, 720, 30) to 27_648_000L
+                )
+                for ((probePoint, pps) in ladder) {
+                    if (points.any { it.covers(probePoint) }) {
+                        return pps
+                    }
+                }
+            }
+        }
+        return try {
+            when {
+                vCaps.areSizeAndRateSupported(3840, 2160, 60.0) -> 497_664_000L
+                vCaps.areSizeAndRateSupported(3840, 2160, 30.0) -> 248_832_000L
+                vCaps.areSizeAndRateSupported(1920, 1080, 120.0) -> 248_832_000L
+                vCaps.areSizeAndRateSupported(1920, 1080, 60.0) -> 124_416_000L
+                vCaps.areSizeAndRateSupported(1920, 1080, 30.0) -> 62_208_000L
+                vCaps.areSizeAndRateSupported(1280, 720, 60.0) -> 55_296_000L
+                else -> 30_000_000L
+            }
+        } catch (_: Throwable) {
+            0L
         }
     }
 }

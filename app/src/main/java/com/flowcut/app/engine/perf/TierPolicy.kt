@@ -11,7 +11,11 @@ object TierPolicy {
      * Note: "3GB" phones typically report totalMem around 2700-2900 MB, hence the 3300 MB threshold.
      */
     fun tier(p: DeviceProfile): Tier = when {
-        p.isLowRam || p.totalRamMb < 3300 || !p.hwAvcEnc1080p60 || p.hwAvcDecInstances <= 2 -> Tier.LOW
+        p.isLowRam ||
+            p.totalRamMb < 3300 ||
+            !p.hwAvcEnc1080p60 ||
+            p.hwAvcDecInstances <= 2 ||
+            (p.isSingleVpuConstrained() && p.totalRamMb < 5000L) -> Tier.LOW
         p.totalRamMb < 6000 -> Tier.MID
         else -> Tier.HIGH
     }

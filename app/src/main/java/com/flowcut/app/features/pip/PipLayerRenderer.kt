@@ -83,6 +83,38 @@ class PipLayerRenderer(
                     legacyUhd = item.adjustUhd
                 )
                 if (drawn) return
+                // Direct OES failed mid-frame: re-query provider so OverlayTextureCache can immediately
+                // blit the latched OES SurfaceTexture into a real GL_TEXTURE_2D on this exact frame.
+                val fallback = s.pipTextureProvider.getVideoTexture(item, ctx.tUs) ?: cached
+                if (fallback.texId > 0) {
+                    s.quadDrawer.drawOverlayQuadWithClipAdjust(
+                        texId = fallback.texId,
+                        texWidth = fallback.width,
+                        texHeight = fallback.height,
+                        transform = effTransform,
+                        opacity = effTransform.opacity,
+                        displayWidth = ctx.outputWidth,
+                        displayHeight = ctx.outputHeight,
+                        cropLeft = item.cropLeft,
+                        cropTop = item.cropTop,
+                        cropRight = item.cropRight,
+                        cropBottom = item.cropBottom,
+                        maskType = item.maskType,
+                        maskFeather = item.maskFeather,
+                        maskInvert = item.maskInvert,
+                        chromaEnabled = item.chromaEnabled,
+                        chromaColorArgb = item.chromaColorArgb,
+                        chromaThreshold = item.chromaThreshold,
+                        chromaBlend = item.chromaBlend,
+                        colorAdjust = item.colorAdjust,
+                        legacyBrightness = item.adjustBrightness,
+                        legacyContrast = item.adjustContrast,
+                        legacySaturation = item.adjustSaturation,
+                        legacyClarity = item.adjustClarity,
+                        legacyUhd = item.adjustUhd
+                    )
+                }
+                return
             }
             s.quadDrawer.drawOverlayQuadWithClipAdjust(
                 texId = cached.texId,

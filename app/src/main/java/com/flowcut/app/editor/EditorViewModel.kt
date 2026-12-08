@@ -5543,6 +5543,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
         OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
         OverlayTextureCache.configureAdaptivePipProfile(deviceProfile, qualityBudget)
+        com.flowcut.app.engine.FrameSource.activeDeviceProfile = deviceProfile
         ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
         val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(deviceProfile)
         ThumbnailService.applyGlobalProfile(initialThumbProfile)
@@ -5586,7 +5587,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 lastLateFrames = currentLate
                 lastRenderedFrames = currentRendered
 
-                val glLatePct = if (dRendered > 0L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
+                val glLatePct = if (dRendered >= 12L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
                 val uiJankPct = UiPerfMonitor.sampleWindowJankPct()
                 val latePct = maxOf(glLatePct, uiJankPct)
                 val level = qualityGovernor.update(
@@ -5598,11 +5599,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     memLow = isMemoryPressureActive.get()
                 )
 
-                val targetFps = when (level) {
-                    Level.FULL -> qualityBudget.pipUpdateFps
-                    Level.REDUCED -> 15
-                    Level.MINIMAL -> 10
-                }
+                val targetFps = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolveGovernorPipUpdateFps(
+                    tier = qualityBudget.tier,
+                    baseBudgetFps = qualityBudget.pipUpdateFps,
+                    governorLevel = level
+                )
                 OverlayTextureCache.defaultPipUpdateFps = targetFps
                 OverlayTextureCache.updateGovernorLevel(level)
 

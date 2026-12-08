@@ -21,8 +21,25 @@ data class DeviceProfile(
     val hasVulkan11: Boolean = false,
     val glEsVersionMajor: Int = 3,
     val glEsVersionMinor: Int = 0,
-    val memoryClassMb: Int = 256
+    val memoryClassMb: Int = 256,
+    val hwAvcDecMaxPps: Long = 0L,  // API 29+ VideoCapabilities real decode throughput (pixels/sec); 0 = unknown
+    val hwAvcDec4k: Boolean = false,
+    val hwHevcDecSupported: Boolean = true,
+    val hwHevcDecInstances: Int = hwAvcDecInstances,
+    val displayRefreshHz: Float = 60f
 ) {
+    /**
+     * True when the probed hardware video decoder is a single-VPU entry-level block
+     * (sustained decode ceiling <= ~1080p60 / 150M pps, no 4K decode/encode) such as
+     * MediaTek Helio G80 (Redmi 9 Prime) or Unisoc T700 (Moto E40).
+     *
+     * Returns false when [hwAvcDecMaxPps] was not probed (0L) so legacy callers remain unaffected.
+     */
+    fun isSingleVpuConstrained(): Boolean {
+        if (hwAvcDecMaxPps <= 0L) return false
+        return hwAvcDecMaxPps <= 150_000_000L && !hwAvcDec4k && !hw4kEnc
+    }
+
     companion object {
         /**
          * Classifies device GPU / HWUI texture upload headroom using OpenGL ES version,

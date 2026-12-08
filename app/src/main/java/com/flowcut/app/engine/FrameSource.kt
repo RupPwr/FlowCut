@@ -31,6 +31,10 @@ class FrameSource(
     private val surfaceTexture: SurfaceTexture
 ) {
     companion object {
+        /** Active device profile configured at Editor startup for Android 11-16 / VPU-aware codec hints. */
+        @Volatile
+        var activeDeviceProfile: com.flowcut.app.engine.perf.DeviceProfile? = null
+
         private val releaseExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "FlowCut-CodecRelease").apply { isDaemon = true }
         }
@@ -746,9 +750,16 @@ class FrameSource(
             surface = Surface(surfaceTexture)
             ResourceTracker.onCreated(ResourceTracker.ResourceType.SURFACE, clip.id)
             try {
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val hints = activeDeviceProfile?.let { profile ->
+                    com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolveMainCodecConfigHints(
+                        device = profile,
+                        clipFps = clip.frameRate
+                    )
+                }
+                format.setInteger(MediaFormat.KEY_PRIORITY, hints?.priority ?: 0)
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, hints?.operatingRate ?: Short.MAX_VALUE.toInt())
+                val useLowLatency = hints?.useLowLatency ?: (android.os.Build.VERSION.SDK_INT in 30..34)
+                if (useLowLatency && android.os.Build.VERSION.SDK_INT >= 30) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             } catch (_: Exception) {}

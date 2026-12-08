@@ -2,6 +2,7 @@ package com.flowcut.app.engine
 
 import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Level
+import com.flowcut.app.engine.perf.PreviewAdaptivePolicy
 import com.flowcut.app.engine.perf.Tier
 import com.flowcut.app.engine.perf.TierPolicy
 import kotlin.math.abs
@@ -113,26 +114,29 @@ object PipDecodePolicy {
         device: DeviceProfile,
         tier: Tier = TierPolicy.tier(device)
     ): PipPlaybackProfile {
-        val hwInstances = device.hwAvcDecInstances.coerceAtLeast(1)
-        val spareHw = (hwInstances - RESERVED_MAIN_HW_DECODERS).coerceAtLeast(0)
+        val maxHwDecoders = PreviewAdaptivePolicy.computeEffectiveMaxHwPipDecoders(
+            device = device,
+            tier = tier,
+            reservedMainInstances = RESERVED_MAIN_HW_DECODERS
+        )
         return when (tier) {
             Tier.LOW -> PipPlaybackProfile(
                 maxConcurrentStreamDecoders = 2,
-                maxHardwareStreamDecoders = if (hwInstances >= 5) 1 else 0,
+                maxHardwareStreamDecoders = maxHwDecoders,
                 previewMaxDim = 540,
                 maxStreamFps = 30,
                 idleReleaseMs = 2_000L
             )
             Tier.MID -> PipPlaybackProfile(
                 maxConcurrentStreamDecoders = 3,
-                maxHardwareStreamDecoders = spareHw.coerceIn(0, 2),
+                maxHardwareStreamDecoders = maxHwDecoders,
                 previewMaxDim = 640,
                 maxStreamFps = 30,
                 idleReleaseMs = 3_000L
             )
             Tier.HIGH -> PipPlaybackProfile(
                 maxConcurrentStreamDecoders = 4,
-                maxHardwareStreamDecoders = spareHw.coerceIn(0, 4),
+                maxHardwareStreamDecoders = maxHwDecoders,
                 previewMaxDim = 720,
                 maxStreamFps = 60,
                 idleReleaseMs = 4_000L
@@ -701,17 +705,22 @@ object PipDecodePolicy {
         candidateHeight: Int,
         candidateFps: Int,
         isUsingProxy: Boolean,
-        tier: Tier
+        tier: Tier,
+        vpuBudgetPpsOverride: Long = 0L
     ): Boolean {
         if (maxHardwareStreamDecoders <= 0 || activeHwPipCount >= maxHardwareStreamDecoders) return false
         val safeW = if (candidateWidth > 0) candidateWidth else 640
         val safeH = if (candidateHeight > 0) candidateHeight else 360
         val safeFps = candidateFps.coerceIn(15, 60)
         val candidatePps = safeW.toLong() * safeH.toLong() * safeFps.toLong()
-        val vpuBudgetPps = when (tier) {
-            Tier.LOW -> 35_000_000L
-            Tier.MID -> 80_000_000L
-            Tier.HIGH -> 190_000_000L
+        val vpuBudgetPps = if (vpuBudgetPpsOverride > 0L) {
+            vpuBudgetPpsOverride
+        } else {
+            when (tier) {
+                Tier.LOW -> 35_000_000L
+                Tier.MID -> 80_000_000L
+                Tier.HIGH -> 190_000_000L
+            }
         }
         val currentPps = activeHwPixelsPerSec.coerceAtLeast(0L)
         if (isUsingProxy) {
@@ -719,7 +728,7 @@ object PipDecodePolicy {
         }
         if (currentPps + candidatePps <= vpuBudgetPps) return true
         // Allow at least 1 un-proxied 4K30/1080p60 HW PIP on HIGH-tier devices when no other HW PIP is active.
-        return activeHwPipCount == 0 && tier == Tier.HIGH && candidatePps <= 260_000_000L
+        return activeHwPipCount == 0 && tier == Tier.HIGH && vpuBudgetPps >= 150_000_000L && candidatePps <= 260_000_000L
     }
 
     /**

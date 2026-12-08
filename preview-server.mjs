@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.APP_PORT || 3000);
+const PORT = Number(process.env.APP_PORT || process.env.DEFAULT_APP_PORT || 3000);
 
 const APK_CANDIDATES = [
   path.join(__dirname, '.build-outputs', 'app-debug.apk'),

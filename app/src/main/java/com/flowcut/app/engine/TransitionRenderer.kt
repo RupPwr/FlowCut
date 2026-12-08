@@ -1972,6 +1972,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         baseUniforms.programId = buildProgram("BasePassthrough", vertexShaderSource, baseFragmentShaderSource)
         initBaseUniforms()
 
+        // Eagerly probe/compile the tiny Direct OES fast overlay program (< 2ms) so
+        // supportsDirectOesOverlay is 100% accurate BEFORE frame 0 on Mali-G52 (Android 11)
+        // and ANGLE (Android 16) GPUs, preventing first-frame invisible PIPs.
+        getOrCompileOverlayFastOesProgram()
+
         // Load Transition program during init() only if its binary is already cached on disk (~2ms);
         // never synchronously invoke mali-compiler for the full transition shader on surface init.
         tryPreloadTransitionProgramFromDisk()
@@ -2807,6 +2812,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg == 0) return false
             computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
             if (inOverlayBatch) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                if (batchBoundTexId != 0) {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    batchBoundTexId = 0
+                }
                 if (batchBoundProgramId != fastProg) {
                     GLES30.glUseProgram(fastProg)
                     GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
@@ -2863,6 +2873,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg == 0) return false
             computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
             if (inOverlayBatch) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                if (batchBoundTexId != 0) {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                    batchBoundTexId = 0
+                }
                 if (batchBoundProgramId != fastProg) {
                     GLES30.glUseProgram(fastProg)
                     GLES30.glUniform1i(uFastOesOverlayTexLoc, 0)
@@ -2901,6 +2916,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         }
 
         if (inOverlayBatch) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            if (batchBoundTexId != 0) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+                batchBoundTexId = 0
+            }
             if (batchBoundProgramId != prog) {
                 GLES30.glUseProgram(prog)
                 GLES30.glUniform1i(uOesOverlayTexLoc, 0)
@@ -3034,6 +3054,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
             if (fastProg != 0) {
                 computeOverlayMvp(overlayMvp, transform, texWidth, texHeight, displayWidth, displayHeight, cropLeft, cropTop, cropRight, cropBottom)
                 if (inOverlayBatch) {
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    if (batchBoundOesTexId != 0) {
+                        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                        batchBoundOesTexId = 0
+                    }
                     if (batchBoundProgramId != fastProg) {
                         GLES30.glUseProgram(fastProg)
                         GLES30.glUniform1i(uFastOverlayTexLoc, 0)
@@ -3085,6 +3110,11 @@ class TransitionRenderer(private val cacheDir: File? = null) : QuadDrawer, Mosai
         if (prog == 0) return
 
         if (inOverlayBatch) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            if (batchBoundOesTexId != 0) {
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+                batchBoundOesTexId = 0
+            }
             if (batchBoundProgramId != prog) {
                 GLES30.glUseProgram(prog)
                 GLES30.glUniform1i(uOverlayTexLoc, 0)
