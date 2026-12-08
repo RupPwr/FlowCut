@@ -90,9 +90,15 @@ class OverlayTextureCache(
     private val videoStates = HashMap<String, VideoPipState>()
     private val activeStreamDecoders = ConcurrentHashMap<String, PipVideoStreamDecoder>()
     private val swDecodeGate = CooperativeSwDecodeGate(initialMaxPermits = 1)
-    // Pre-allocated frame-level active sets (Rule R10: zero allocation on 60fps GL draw loop)
+    // Pre-allocated frame-level active sets & batch blit scratch buffers (Rule R10: zero allocation on 60fps GL draw loop)
     private val activeFramePipIds = HashSet<String>(8)
     private val activeFrameProtectedIds = HashSet<String>(32)
+    private val batchPipItems = arrayOfNulls<OverlayItem>(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+    private val batchReadyStates = arrayOfNulls<VideoPipState>(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+    private val batchReadyTexIds = IntArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+    private val batchReadyDstW = IntArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+    private val batchReadyDstH = IntArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
+    private val batchReadyBuckets = LongArray(PipDecodePolicy.MAX_CONCURRENT_PIP_LAYERS)
     private var activeFramePipCount: Int = 0
     private var activeFrameBudget: PipMultiLayerBudget = PipDecodePolicy.resolveActiveMultiLayerBudget(
         device = defaultDeviceProfile,
@@ -127,6 +133,7 @@ class OverlayTextureCache(
         val safeVisualCount = activeLayerSet.visualCount.coerceAtMost(activeLayerSet.activeVisualIndices.size)
         val items = plan.items
         val itemCount = items.size
+        var batchItemCount = 0
         var i = 0
         while (i < safeVisualCount) {
             val idx = activeLayerSet.activeVisualIndices[i]
@@ -136,7 +143,10 @@ class OverlayTextureCache(
                 if (item.type == LayerType.VIDEO && item.mediaPath.isNotEmpty() &&
                     timelineUs >= item.startUs && timelineUs < item.endUs
                 ) {
-                    activeFramePipIds.add(item.id)
+                    if (activeFramePipIds.add(item.id) && batchItemCount < batchPipItems.size) {
+                        batchPipItems[batchItemCount] = item
+                        batchItemCount++
+                    }
                 }
             }
             i++
@@ -160,6 +170,133 @@ class OverlayTextureCache(
                 guard++
                 if (!evictLruInactiveStream(protectedItemId = "", glActive = true)) break
             }
+
+            // Lockstep target dispatch + single-pass batched GPU OES->2D blit for all ready PIP streams.
+            // Eliminates 4x redundant FBO/program/VAO switches and 32x per-frame glGetIntegerv stalls.
+            if (batchItemCount > 0) {
+                batchUpdateAndBlitActivePips(timelineUs, batchItemCount, nowMs)
+            }
+        }
+
+        // Clear scratch item references so OverlayTextureCache never retains stale plan items
+        var c = 0
+        while (c < batchItemCount) {
+            batchPipItems[c] = null
+            c++
+        }
+    }
+
+    /**
+     * Dispatches lockstep timeline targets to all active PIP stream decoders and blits all
+     * newly decoded SurfaceTexture frames in ONE single OpenGL FBO/shader batch pass.
+     * Zero heap allocations (Rule R10).
+     */
+    private fun batchUpdateAndBlitActivePips(timelineUs: Long, itemCount: Int, nowMs: Long) {
+        val budget = activeFrameBudget
+        val effectiveFps = pipUpdateFps.coerceIn(10, 30)
+        val bucketStepUs = 1_000_000L / effectiveFps.toLong()
+        val maxTexSize = maxSupportedTextureSize()
+        var readyCount = 0
+
+        var k = 0
+        while (k < itemCount) {
+            val item = batchPipItems[k]
+            k++
+            if (item == null) continue
+            val state = videoStates[item.id] ?: continue
+            if (state.streamDisabled || state.removed || state.mediaPath != item.mediaPath) continue
+            val dec = state.streamDecoder ?: continue
+            if (dec.isFailed || activeStreamDecoders[item.id] !== dec) continue
+
+            state.lastAccessMs = nowMs
+            val localUs = (timelineUs - item.startUs).coerceAtLeast(0L)
+            val speedVal = if (item.speed > 0f) item.speed.toDouble() else 1.0
+            val rawSourceUs = item.sourceInUs + (localUs.toDouble() * speedVal).toLong()
+            val targetSourceUs = if (item.naturalDurationUs > 0L) {
+                rawSourceUs.coerceIn(0L, (item.naturalDurationUs - 1_000L).coerceAtLeast(0L))
+            } else {
+                rawSourceUs.coerceAtLeast(0L)
+            }
+
+            // Issue lockstep target update for all active PIPs at the exact start of the frame
+            dec.requestTarget(targetSourceUs)
+
+            val pending = state.pendingSurfaceFrames.getAndSet(0)
+            if (pending <= 0) continue
+            val st = state.surfaceTexture ?: continue
+            val oesId = state.oesTexId
+            if (oesId <= 0) continue
+
+            try {
+                val drainCount = pending.coerceAtMost(3)
+                var d = 0
+                while (d < drainCount) {
+                    st.updateTexImage()
+                    d++
+                }
+                st.getTransformMatrix(state.stMatrix)
+                val srcW = if (dec.displayWidth > 0) dec.displayWidth else item.intrinsicWidth
+                val srcH = if (dec.displayHeight > 0) dec.displayHeight else item.intrinsicHeight
+                val (dstW, dstH) = PipDecodePolicy.computeAdaptivePreviewDims(
+                    intrinsicWidth = srcW,
+                    intrinsicHeight = srcH,
+                    maxDimCap = budget.previewMaxDim,
+                    maxGlTextureSize = maxTexSize
+                )
+                val targetTexId = ensureReusable2dTexture(state.texEntry, dstW, dstH)
+                if (targetTexId > 0 && readyCount < batchReadyStates.size) {
+                    batchReadyStates[readyCount] = state
+                    batchReadyTexIds[readyCount] = targetTexId
+                    batchReadyDstW[readyCount] = dstW
+                    batchReadyDstH[readyCount] = dstH
+                    batchReadyBuckets[readyCount] = targetSourceUs / bucketStepUs
+                    readyCount++
+                }
+            } catch (_: Throwable) {
+                // Ignore transient SurfaceTexture latch glitch; next frame recovers cleanly
+            }
+        }
+
+        if (readyCount <= 0) return
+
+        if (oesBlitter.beginBatch()) {
+            try {
+                var b = 0
+                while (b < readyCount) {
+                    val state = batchReadyStates[b]
+                    if (state != null) {
+                        val dstTexId = batchReadyTexIds[b]
+                        val dstW = batchReadyDstW[b]
+                        val dstH = batchReadyDstH[b]
+                        if (oesBlitter.blitInBatch(state.oesTexId, state.stMatrix, dstTexId, dstW, dstH)) {
+                            state.texEntry.texId = dstTexId
+                            state.texEntry.width = dstW
+                            state.texEntry.height = dstH
+                            state.currentBucket = batchReadyBuckets[b]
+                            pruneProtectingActiveFrame(state.itemId)
+                        }
+                    }
+                    b++
+                }
+            } finally {
+                oesBlitter.endBatch()
+            }
+        } else if (oesBlitter.isFailed) {
+            var b = 0
+            while (b < readyCount) {
+                val state = batchReadyStates[b]
+                if (state != null) {
+                    releaseVideoStreamForState(state, glActive = true)
+                    state.streamDisabled = true
+                }
+                b++
+            }
+        }
+
+        var r = 0
+        while (r < readyCount) {
+            batchReadyStates[r] = null
+            r++
         }
     }
 
@@ -2027,10 +2164,13 @@ private class PipOesBlitter {
     private var vaoId = 0
     private var vboId = 0
     private var fboId = 0
-    // Cache last validated FBO attachment so we avoid synchronous glCheckFramebufferStatus stalls every frame.
-    private var lastValidatedTexId = 0
-    private var lastValidatedW = 0
-    private var lastValidatedH = 0
+    // 8-slot validated FBO attachment ring cache so up to 4+ simultaneous PIP textures achieve
+    // a 100% cache hit rate after frame 1 and NEVER trigger synchronous glCheckFramebufferStatus
+    // tile-GPU pipeline flushes on Mali/Adreno drivers.
+    private val validatedTexIds = IntArray(8)
+    private val validatedWs = IntArray(8)
+    private val validatedHs = IntArray(8)
+    private var validatedCursor = 0
 
     // Pre-allocated state save/restore buffers (Rule R10: zero allocation on hot draw path)
     private val savedFbo = IntArray(1)
@@ -2040,6 +2180,45 @@ private class PipOesBlitter {
     private val savedTex2D = IntArray(1)
     private val savedVao = IntArray(1)
     private val tempIds = IntArray(1)
+    private var batchActive = false
+
+    private fun isAttachmentValidated(texId: Int, w: Int, h: Int): Boolean {
+        var i = 0
+        while (i < validatedTexIds.size) {
+            if (validatedTexIds[i] == texId && validatedWs[i] == w && validatedHs[i] == h) {
+                return true
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun recordValidatedAttachment(texId: Int, w: Int, h: Int) {
+        var i = 0
+        while (i < validatedTexIds.size) {
+            if (validatedTexIds[i] == texId) {
+                validatedWs[i] = w
+                validatedHs[i] = h
+                return
+            }
+            i++
+        }
+        validatedTexIds[validatedCursor] = texId
+        validatedWs[validatedCursor] = w
+        validatedHs[validatedCursor] = h
+        validatedCursor = (validatedCursor + 1) and 7
+    }
+
+    private fun clearValidatedAttachments() {
+        var i = 0
+        while (i < validatedTexIds.size) {
+            validatedTexIds[i] = 0
+            validatedWs[i] = 0
+            validatedHs[i] = 0
+            i++
+        }
+        validatedCursor = 0
+    }
 
     // NDC (x, y) -> OES pre-stMatrix (u, v)
     // FBO row v=0 (NDC y=-1) maps to Screen TOP in TransitionRenderer overlay shader (1.0 - aUV.y),
@@ -2185,6 +2364,80 @@ private class PipOesBlitter {
         return shader
     }
 
+    /**
+     * Begins a multi-PIP batched GPU blit pass (called from [OverlayTextureCache.beginFrame]
+     * immediately before [GlPassScope.runPass]).
+     *
+     * Performs only 2 state saves total for ALL 4 PIPs (instead of 32 per-frame GL queries)
+     * and binds FBO, shader program, texture unit, and VAO once.
+     */
+    fun beginBatch(): Boolean {
+        if (!ensureInitialized()) return false
+        GLES30.glGetIntegerv(GLES30.GL_FRAMEBUFFER_BINDING, savedFbo, 0)
+        GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, savedViewport, 0)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glUseProgram(program)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(uOesTexLoc, 0)
+        GLES30.glBindVertexArray(vaoId)
+        batchActive = true
+        return true
+    }
+
+    /**
+     * Blits one PIP OES texture into its target 2D texture inside an active [beginBatch]/[endBatch]
+     * pair with zero GL state queries and zero redundant shader/VAO/FBO switches.
+     */
+    fun blitInBatch(oesTexId: Int, stMatrix: FloatArray, dstTex2dId: Int, dstW: Int, dstH: Int): Boolean {
+        if (!batchActive || oesTexId <= 0 || dstTex2dId <= 0 || dstW <= 0 || dstH <= 0) return false
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            dstTex2dId,
+            0
+        )
+        val fboComplete = if (isAttachmentValidated(dstTex2dId, dstW, dstH)) {
+            true
+        } else {
+            val complete = (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE)
+            if (complete) {
+                recordValidatedAttachment(dstTex2dId, dstW, dstH)
+            }
+            complete
+        }
+        if (!fboComplete) return false
+
+        GLES30.glViewport(0, 0, dstW, dstH)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glUniformMatrix4fv(uSTMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        return true
+    }
+
+    /**
+     * Finishes a batched multi-PIP blit pass and cleanly restores FBO and viewport bindings.
+     */
+    fun endBatch() {
+        if (!batchActive) return
+        batchActive = false
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            0,
+            0
+        )
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        GLES30.glBindVertexArray(0)
+        GLES30.glUseProgram(0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, savedFbo[0])
+        GLES30.glViewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3])
+    }
+
     fun blit(oesTexId: Int, stMatrix: FloatArray, dstTex2dId: Int, dstW: Int, dstH: Int): Boolean {
         if (oesTexId <= 0 || dstTex2dId <= 0 || dstW <= 0 || dstH <= 0) return false
         if (!ensureInitialized()) return false
@@ -2208,16 +2461,13 @@ private class PipOesBlitter {
                 dstTex2dId,
                 0
             )
-            // Validate FBO completeness only when target texture or dimensions change to avoid
-            // per-frame synchronous tile-GPU pipeline flushes on Mali/Adreno drivers.
-            val fboComplete = if (dstTex2dId == lastValidatedTexId && dstW == lastValidatedW && dstH == lastValidatedH) {
+            // Validate FBO completeness only when a texture or its dimensions are first seen.
+            val fboComplete = if (isAttachmentValidated(dstTex2dId, dstW, dstH)) {
                 true
             } else {
                 val complete = (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE)
                 if (complete) {
-                    lastValidatedTexId = dstTex2dId
-                    lastValidatedW = dstW
-                    lastValidatedH = dstH
+                    recordValidatedAttachment(dstTex2dId, dstW, dstH)
                 }
                 complete
             }
@@ -2280,9 +2530,8 @@ private class PipOesBlitter {
         vboId = 0
         uSTMatrixLoc = -1
         uOesTexLoc = -1
-        lastValidatedTexId = 0
-        lastValidatedW = 0
-        lastValidatedH = 0
+        batchActive = false
+        clearValidatedAttachments()
         initialized = false
         failed = false
     }

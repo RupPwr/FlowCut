@@ -79,11 +79,11 @@ object PipDecodePolicy {
     const val FAILURE_RETRY_COOLDOWN_MS: Long = 500L
 
     /**
-     * Maximum forward gap (2.5s) where sequential forward decoding is preferred over
-     * flushing and re-seeking to a keyframe. Covers normal 1x–4x playback and short jumps
-     * without inducing GOP re-seek stalls.
+     * Maximum forward gap (3.2s) where sequential forward decoding is preferred over
+     * flushing and re-seeking to a keyframe. Covers typical 2–3s mobile H.264/HEVC GOPs
+     * without inducing forward-lag flush/rewind loops.
      */
-    const val DEFAULT_FORWARD_SEEK_THRESHOLD_US: Long = 2_500_000L
+    const val DEFAULT_FORWARD_SEEK_THRESHOLD_US: Long = 3_200_000L
 
     /**
      * Hardware decoder instances reserved for Main Video Preview (Slot A + Slot B standby)
@@ -229,12 +229,12 @@ object PipDecodePolicy {
         // Adaptive per-layer cadence (always uses minOf with governor pressure, never maxOf).
         val baseFpsForCount = when (tier) {
             Tier.LOW -> when {
-                safeActive >= 4 -> 15
-                safeActive == 3 -> 20
+                safeActive >= 4 -> 20
+                safeActive == 3 -> 24
                 else -> 24
             }
             Tier.MID -> when {
-                safeActive >= 4 -> 20
+                safeActive >= 4 -> 24
                 safeActive == 3 -> 24
                 else -> 30
             }
@@ -254,9 +254,11 @@ object PipDecodePolicy {
         }
         val targetStreamFps = minOf(baseFpsForCount, governorFpsCap).coerceAtLeast(12)
 
-        // Shorter SW slices when 3–4 layers compete ensure fair round-robin updates & responsive UI.
+        // Balanced SW slices ensure each turn completes at least 1 decoded frame without starving
+        // sibling PIPs or saturating CPU cores.
         val swSliceBudgetMs = when {
-            safeActive >= 3 || governorLevel != Level.FULL -> 16L
+            governorLevel == Level.MINIMAL -> 18L
+            safeActive >= 3 || governorLevel != Level.FULL -> 20L
             else -> 24L
         }
 
@@ -317,10 +319,46 @@ object PipDecodePolicy {
     }
 
     /**
+     * Computes the `MediaFormat.KEY_OPERATING_RATE` hint for a hardware PIP decoder.
+     *
+     * Never throttles the hardware VPU below 30fps (setting operating rate to 15–20fps on
+     * Qualcomm/MediaTek/Exynos Codec2 drivers artificially downclocks the VPU and adds 50–100ms
+     * frame latency), while capping at 60fps so Main Video (`Short.MAX_VALUE`) keeps priority.
+     */
+    fun computeEffectiveHardwareOperatingRate(
+        nativeVideoFps: Int,
+        targetStreamFps: Int
+    ): Int {
+        val safeNative = nativeVideoFps.coerceIn(24, 60)
+        val safeTarget = targetStreamFps.coerceIn(30, 60)
+        return maxOf(safeNative, safeTarget).coerceIn(30, 60)
+    }
+
+    /**
+     * Returns true when a forward-lag `SEEK_AND_FLUSH` should be suppressed in favor of
+     * continuing sequential `DECODE_FORWARD`, preventing infinite same-GOP flush/rewind loops
+     * when `SEEK_TO_PREVIOUS_SYNC` would jump backward to a keyframe earlier than the decoder's
+     * current position.
+     */
+    fun shouldSuppressForwardLagSeek(
+        targetUs: Long,
+        currentDecoderPtsUs: Long,
+        lastSeenSyncPtsUs: Long,
+        estimatedGopUs: Long,
+        noForwardSeekUntilUs: Long
+    ): Boolean {
+        if (currentDecoderPtsUs < 0L || targetUs <= currentDecoderPtsUs) return false
+        if (noForwardSeekUntilUs > 0L && targetUs < noForwardSeekUntilUs) return true
+        if (lastSeenSyncPtsUs >= 0L && estimatedGopUs > 0L && targetUs < lastSeenSyncPtsUs + estimatedGopUs) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Computes the maximum acceptable forward catch-up delta before jumping to a keyframe seek
-     * for a PIP stream. Under heavy multi-layer SW load, a tighter forward jump threshold lets
-     * a lagging SW decoder leap straight to the live timeline clock instead of decoding dozens
-     * of stale intermediate frames.
+     * for a PIP stream. Thresholds remain wide enough (>= 2.2s) to avoid rewinding inside typical
+     * mobile H.264/HEVC GOPs, while still allowing lagging SW streams to jump sooner than HW.
      */
     fun computeForwardSeekThresholdUs(
         isUsingHardwareCodec: Boolean,
@@ -331,8 +369,8 @@ object PipDecodePolicy {
             return DEFAULT_FORWARD_SEEK_THRESHOLD_US
         }
         return when {
-            governorLevel == Level.MINIMAL || activePipCount >= 4 -> 1_000_000L
-            activePipCount >= 3 || governorLevel == Level.REDUCED -> 1_500_000L
+            governorLevel == Level.MINIMAL || activePipCount >= 4 -> 2_200_000L
+            activePipCount >= 3 || governorLevel == Level.REDUCED -> 2_600_000L
             else -> DEFAULT_FORWARD_SEEK_THRESHOLD_US
         }
     }
@@ -368,11 +406,11 @@ object PipDecodePolicy {
             return PipStreamAction.SEEK_AND_FLUSH
         }
 
-        // 2. Current rendered frame already covers targetUs (normal hold between video frames
-        // or paused on exact frame, plus tolerance for slightly-ahead VFR/24fps/30fps frames).
+        // 2. Current rendered frame already covers targetUs within +/- half-frame nearest-vsync window.
+        // Starting decode at +halfFrameUs (instead of +0.75*frameDur) lets frames land right on vsync.
         if (lastRenderedPtsUs >= 0L) {
             val deltaFromRenderedUs = targetUs - lastRenderedPtsUs
-            if (deltaFromRenderedUs >= -backwardSeekTolUs && deltaFromRenderedUs < safeFrameUs - (halfFrameUs / 2L)) {
+            if (deltaFromRenderedUs >= -backwardSeekTolUs && deltaFromRenderedUs < halfFrameUs) {
                 return PipStreamAction.HOLD
             }
             if (deltaFromRenderedUs < -backwardSeekTolUs) {

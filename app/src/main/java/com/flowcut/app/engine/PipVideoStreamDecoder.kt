@@ -158,11 +158,15 @@ internal class PipVideoStreamDecoder(
     private var videoFormat: MediaFormat? = null
     private var currentMime: String = ""
     private var frameDurationUs: Long = 33_333L
+    private var nativeVideoFps: Int = 30
     private var mediaDurationUs: Long = -1L
     private var inputEos: Boolean = false
     private var outputEos: Boolean = false
     private var currentDecoderPtsUs: Long = -1L
     private var lastVideoPtsUs: Long = -1L
+    private var lastSeenSyncPtsUs: Long = -1L
+    private var estimatedGopUs: Long = 2_500_000L
+    private var noForwardSeekUntilUs: Long = -1L
     private var swFallbackUsed: Boolean = !allowHardware
     private var hwExhaustionReported: Boolean = false
     private var recoveryAttempts: Int = 0
@@ -352,13 +356,31 @@ internal class PipVideoStreamDecoder(
                         parkUntilSignal()
                     }
                     PipStreamAction.SEEK_AND_FLUSH -> {
-                        runWithCooperativeGateIfSw {
-                            if (!seekAndFlush(targetUs)) {
-                                if (!attemptCodecRecovery(targetUs)) {
-                                    markPermanentlyFailed()
+                        val prevDecoderPtsUs = currentDecoderPtsUs
+                        val isForwardLagSeek = prevDecoderPtsUs >= 0L && targetUs > prevDecoderPtsUs
+                        if (isForwardLagSeek && PipDecodePolicy.shouldSuppressForwardLagSeek(
+                                targetUs = targetUs,
+                                currentDecoderPtsUs = prevDecoderPtsUs,
+                                lastSeenSyncPtsUs = lastSeenSyncPtsUs,
+                                estimatedGopUs = estimatedGopUs,
+                                noForwardSeekUntilUs = noForwardSeekUntilUs
+                            )
+                        ) {
+                            runWithCooperativeGateIfSw {
+                                decodeUntilTarget(initialTargetUs = targetUs, fromSeek = false)
+                            }
+                        } else {
+                            if (!isForwardLagSeek) {
+                                noForwardSeekUntilUs = -1L
+                            }
+                            runWithCooperativeGateIfSw {
+                                if (!seekAndFlush(targetUs, prevDecoderPtsUs, effectiveFrameDurUs)) {
+                                    if (!attemptCodecRecovery(targetUs)) {
+                                        markPermanentlyFailed()
+                                    }
+                                } else {
+                                    decodeUntilTarget(initialTargetUs = targetUs, fromSeek = true)
                                 }
-                            } else {
-                                decodeUntilTarget(initialTargetUs = targetUs, fromSeek = true)
                             }
                         }
                     }
@@ -509,6 +531,7 @@ internal class PipVideoStreamDecoder(
                     try { format.getFloat(MediaFormat.KEY_FRAME_RATE).toInt() } catch (_: Throwable) { 0 }
                 }
                 if (fps in 1..240) {
+                    nativeVideoFps = fps.coerceIn(15, 60)
                     frameDurationUs = 1_000_000L / fps.toLong()
                 }
             }
@@ -565,7 +588,10 @@ internal class PipVideoStreamDecoder(
                 hwFormat.setString(MediaFormat.KEY_MIME, targetMime)
                 try {
                     hwFormat.setInteger(MediaFormat.KEY_PRIORITY, 1)
-                    hwFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, runtimeMaxStreamFps.coerceIn(15, 60))
+                    hwFormat.setInteger(
+                        MediaFormat.KEY_OPERATING_RATE,
+                        PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps, runtimeMaxStreamFps)
+                    )
                     if (Build.VERSION.SDK_INT >= 30) {
                         hwFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
@@ -663,11 +689,26 @@ internal class PipVideoStreamDecoder(
         return true
     }
 
-    private fun seekAndFlush(targetUs: Long): Boolean {
+    private fun seekAndFlush(
+        targetUs: Long,
+        previousDecoderPtsUs: Long = -1L,
+        effectiveFrameDurUs: Long = 33_333L
+    ): Boolean {
         val ext = extractor ?: return false
         val dec = codec ?: return false
         return try {
             ext.seekTo(targetUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val landedSyncUs = ext.sampleTime
+            if (landedSyncUs >= 0L) {
+                lastSeenSyncPtsUs = landedSyncUs
+                if (previousDecoderPtsUs >= 0L && targetUs > previousDecoderPtsUs &&
+                    landedSyncUs <= previousDecoderPtsUs + effectiveFrameDurUs
+                ) {
+                    // Forward-lag seek landed on the same or earlier GOP sync frame: suppress
+                    // further forward flushes until playhead crosses into the next GOP.
+                    noForwardSeekUntilUs = targetUs + maxOf(estimatedGopUs, 2_500_000L)
+                }
+            }
             dec.flush()
             inputEos = false
             outputEos = false
@@ -695,9 +736,12 @@ internal class PipVideoStreamDecoder(
         // Cold start (no displayed frame yet) gets a slightly wider slice to appear immediately.
         val maxPassSliceMs = when {
             isUsingHardwareCodec -> 28L
-            lastRenderedPtsUs < 0L -> maxOf(runtimeSwSliceBudgetMs, 32L)
+            lastRenderedPtsUs < 0L -> maxOf(runtimeSwSliceBudgetMs, 36L)
             else -> runtimeSwSliceBudgetMs
         }
+        // When a SW slice has not yet produced any frame, allow completing the in-flight frame
+        // up to this hard cap so a cooperative turn is never wasted with zero output progress.
+        val swFirstFrameGraceMs = maxOf(maxPassSliceMs, 36L)
         var pendingOutIdx = -1
         var pendingOutPtsUs = -1L
         var eosEmptyRetries = 0
@@ -718,7 +762,7 @@ internal class PipVideoStreamDecoder(
                 }
 
                 // 1. Burst-feed input samples without blocking
-                val maxFeedBatch = if (isUsingHardwareCodec) 8 else 4
+                val maxFeedBatch = if (isUsingHardwareCodec) 8 else 6
                 var fed = 0
                 while (fed < maxFeedBatch && !inputEos && !released.get()) {
                     val inIdx = dec.dequeueInputBuffer(0L)
@@ -732,7 +776,15 @@ internal class PipVideoStreamDecoder(
                             inputEos = true
                         } else {
                             val sampleTimeUs = ext.sampleTime.coerceAtLeast(0L)
-                            val flags = FrameSource.mapExtractorFlagsToCodecFlags(ext.sampleFlags)
+                            val sampleFlags = ext.sampleFlags
+                            if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                if (lastSeenSyncPtsUs >= 0L && sampleTimeUs > lastSeenSyncPtsUs) {
+                                    estimatedGopUs = (sampleTimeUs - lastSeenSyncPtsUs)
+                                        .coerceIn(500_000L, 10_000_000L)
+                                }
+                                lastSeenSyncPtsUs = sampleTimeUs
+                            }
+                            val flags = FrameSource.mapExtractorFlagsToCodecFlags(sampleFlags)
                             dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, flags)
                             ext.advance()
                         }
@@ -740,119 +792,140 @@ internal class PipVideoStreamDecoder(
                     fed++
                 }
 
-                // 2. Drain decoded output frames
-                val waitUs = if (inputEos) 3_000L else if (isUsingHardwareCodec) 4_000L else 2_500L
-                val outIdx = dec.dequeueOutputBuffer(bufferInfo, waitUs)
-                if (outIdx >= 0) {
-                    eosEmptyRetries = 0
-                    producedAnyOutput = true
-                    consecutiveZeroOutputPasses = 0
-                    lastOutputProgressMs = SystemClock.elapsedRealtime()
-
-                    val ptsUs = bufferInfo.presentationTimeUs
-                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    val hasPayload = bufferInfo.size > 0
-                    if (isEos) {
-                        outputEos = true
-                        if (hasPayload && ptsUs > lastVideoPtsUs) {
-                            lastVideoPtsUs = ptsUs
-                        } else if (pendingOutPtsUs > lastVideoPtsUs) {
-                            lastVideoPtsUs = pendingOutPtsUs
-                        }
-                    }
-
-                    if (isEos && !hasPayload) {
-                        dec.releaseOutputBuffer(outIdx, false)
-                        break
-                    }
-
-                    currentDecoderPtsUs = ptsUs
-                    if (ptsUs > lastVideoPtsUs) {
-                        lastVideoPtsUs = ptsUs
-                    }
-
-                    val latestTarget = requestedTargetUs.get().let { if (it >= 0L) it else targetUs }
-                    targetUs = latestTarget
-
-                    val atClipEnd = outputEos ||
-                        (mediaDurationUs > 0L && ptsUs >= mediaDurationUs - effectiveFrameDurUs)
-
-                    if (ptsUs >= targetUs - halfFrameUs || atClipEnd) {
-                        // Discard any older queued intermediate frame and present the synchronized target frame.
-                        if (pendingOutIdx >= 0) {
-                            dec.releaseOutputBuffer(pendingOutIdx, false)
-                            pendingOutIdx = -1
-                        }
-                        dec.releaseOutputBuffer(outIdx, true)
-                        lastRenderedPtsUs = ptsUs
-                        return
+                // 2. Burst-drain all ready decoded output frames (wait once, then non-blocking 0us drain)
+                var drainedCount = 0
+                var shouldBreakOuter = false
+                while (drainedCount < 8 && !released.get() && !outputEos) {
+                    val waitUs = if (drainedCount == 0) {
+                        if (inputEos) 3_000L else if (isUsingHardwareCodec) 3_500L else 2_500L
                     } else {
-                        // Intermediate frame during seek catch-up or >1x playback:
-                        // Present the very first frame immediately on cold start so no PIP stays blank.
-                        val nowMs = SystemClock.elapsedRealtime()
-                        val shouldShowPreviewKeyframe =
-                            (lastRenderedPtsUs < 0L) ||
-                            (fromSeek && !renderedIntermediateForSeek && (nowMs - passStartMs) >= 20L)
-                        if (shouldShowPreviewKeyframe) {
+                        0L
+                    }
+                    val outIdx = dec.dequeueOutputBuffer(bufferInfo, waitUs)
+                    if (outIdx >= 0) {
+                        drainedCount++
+                        eosEmptyRetries = 0
+                        producedAnyOutput = true
+                        consecutiveZeroOutputPasses = 0
+                        lastOutputProgressMs = SystemClock.elapsedRealtime()
+
+                        val ptsUs = bufferInfo.presentationTimeUs
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val hasPayload = bufferInfo.size > 0
+                        if (isEos) {
+                            outputEos = true
+                            if (hasPayload && ptsUs > lastVideoPtsUs) {
+                                lastVideoPtsUs = ptsUs
+                            } else if (pendingOutPtsUs > lastVideoPtsUs) {
+                                lastVideoPtsUs = pendingOutPtsUs
+                            }
+                        }
+
+                        if (isEos && !hasPayload) {
+                            dec.releaseOutputBuffer(outIdx, false)
+                            shouldBreakOuter = true
+                            break
+                        }
+
+                        currentDecoderPtsUs = ptsUs
+                        if (ptsUs > lastVideoPtsUs) {
+                            lastVideoPtsUs = ptsUs
+                        }
+
+                        val latestTarget = requestedTargetUs.get().let { if (it >= 0L) it else targetUs }
+                        targetUs = latestTarget
+
+                        val atClipEnd = outputEos ||
+                            (mediaDurationUs > 0L && ptsUs >= mediaDurationUs - effectiveFrameDurUs)
+
+                        if (ptsUs >= targetUs - halfFrameUs || atClipEnd) {
+                            // Discard any older queued intermediate frame and present the synchronized target frame.
                             if (pendingOutIdx >= 0) {
                                 dec.releaseOutputBuffer(pendingOutIdx, false)
                                 pendingOutIdx = -1
                             }
                             dec.releaseOutputBuffer(outIdx, true)
                             lastRenderedPtsUs = ptsUs
-                            renderedIntermediateForSeek = true
-                        } else {
-                            if (pendingOutIdx >= 0) {
-                                dec.releaseOutputBuffer(pendingOutIdx, false)
-                            }
-                            pendingOutIdx = outIdx
-                            pendingOutPtsUs = ptsUs
-                        }
-
-                        // Yield bounded SW slice even while draining fast frames so other PIPs rotate fairly.
-                        if (!isUsingHardwareCodec && (nowMs - passStartMs) >= maxPassSliceMs) {
-                            break
-                        }
-                    }
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    try {
-                        val outFmt = dec.outputFormat
-                        updateDisplayDimensionsFromOutputFormat(outFmt)
-                    } catch (_: Throwable) {}
-                } else if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
-                    continue
-                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    val elapsedMs = SystemClock.elapsedRealtime() - passStartMs
-                    if (inputEos) {
-                        eosEmptyRetries++
-                        if (eosEmptyRetries >= 15) {
-                            outputEos = true
-                            break
-                        }
-                    } else if (!producedAnyOutput) {
-                        consecutiveZeroOutputPasses++
-                        val stalledMs = SystemClock.elapsedRealtime() - lastOutputProgressMs
-                        if (PipDecodePolicy.isStreamStalled(consecutiveZeroOutputPasses, stalledMs)) {
-                            if (pendingOutIdx >= 0) {
-                                dec.releaseOutputBuffer(pendingOutIdx, false)
-                                pendingOutIdx = -1
-                            }
-                            if (isUsingHardwareCodec) {
-                                notifyHardwareResourceExhaustedOnce()
-                            }
-                            if (!attemptCodecRecovery(targetUs)) {
-                                markPermanentlyFailed()
-                            }
                             return
+                        } else {
+                            // Intermediate frame during seek catch-up or >1x playback:
+                            // Present the very first frame immediately on cold start so no PIP stays blank.
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val shouldShowPreviewKeyframe =
+                                (lastRenderedPtsUs < 0L) ||
+                                (fromSeek && !renderedIntermediateForSeek && (nowMs - passStartMs) >= 20L)
+                            if (shouldShowPreviewKeyframe) {
+                                if (pendingOutIdx >= 0) {
+                                    dec.releaseOutputBuffer(pendingOutIdx, false)
+                                    pendingOutIdx = -1
+                                }
+                                dec.releaseOutputBuffer(outIdx, true)
+                                lastRenderedPtsUs = ptsUs
+                                renderedIntermediateForSeek = true
+                            } else {
+                                if (pendingOutIdx >= 0) {
+                                    dec.releaseOutputBuffer(pendingOutIdx, false)
+                                }
+                                pendingOutIdx = outIdx
+                                pendingOutPtsUs = ptsUs
+                            }
+
+                            // Yield bounded SW slice even while draining fast frames so other PIPs rotate fairly.
+                            if (!isUsingHardwareCodec && (nowMs - passStartMs) >= maxPassSliceMs) {
+                                shouldBreakOuter = true
+                                break
+                            }
                         }
-                        // During post-seek warmup on HW, keep feeding briefly; on SW, respect bounded slice.
-                        if ((currentDecoderPtsUs >= 0L || !isUsingHardwareCodec) && elapsedMs >= maxPassSliceMs) {
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        try {
+                            val outFmt = dec.outputFormat
+                            updateDisplayDimensionsFromOutputFormat(outFmt)
+                        } catch (_: Throwable) {}
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
+                        continue
+                    } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        if (drainedCount > 0) {
+                            // Drained all currently ready outputs; check slice budget before next feed cycle.
+                            val elapsedMs = SystemClock.elapsedRealtime() - passStartMs
+                            if (currentDecoderPtsUs >= 0L && elapsedMs >= maxPassSliceMs) {
+                                shouldBreakOuter = true
+                            }
                             break
                         }
-                    } else if (currentDecoderPtsUs >= 0L && elapsedMs >= maxPassSliceMs) {
+                        val elapsedMs = SystemClock.elapsedRealtime() - passStartMs
+                        if (inputEos) {
+                            eosEmptyRetries++
+                            if (eosEmptyRetries >= 15) {
+                                outputEos = true
+                                shouldBreakOuter = true
+                            }
+                        } else if (!producedAnyOutput) {
+                            consecutiveZeroOutputPasses++
+                            val stalledMs = SystemClock.elapsedRealtime() - lastOutputProgressMs
+                            if (PipDecodePolicy.isStreamStalled(consecutiveZeroOutputPasses, stalledMs)) {
+                                if (pendingOutIdx >= 0) {
+                                    dec.releaseOutputBuffer(pendingOutIdx, false)
+                                    pendingOutIdx = -1
+                                }
+                                if (isUsingHardwareCodec) {
+                                    notifyHardwareResourceExhaustedOnce()
+                                }
+                                if (!attemptCodecRecovery(targetUs)) {
+                                    markPermanentlyFailed()
+                                }
+                                return
+                            }
+                            val zeroOutLimitMs = if (isUsingHardwareCodec) maxPassSliceMs else swFirstFrameGraceMs
+                            if ((currentDecoderPtsUs >= 0L || !isUsingHardwareCodec) && elapsedMs >= zeroOutLimitMs) {
+                                shouldBreakOuter = true
+                            }
+                        } else if (currentDecoderPtsUs >= 0L && elapsedMs >= maxPassSliceMs) {
+                            shouldBreakOuter = true
+                        }
                         break
                     }
                 }
+                if (shouldBreakOuter) break
             }
 
             // Present newest decoded frame held in pendingOutIdx so playback stays visually advancing.
@@ -903,6 +976,7 @@ internal class PipVideoStreamDecoder(
         codec = null
         isUsingHardwareCodec = false
         swFallbackUsed = true
+        noForwardSeekUntilUs = -1L
 
         if (!openCodec(preferHardware = false)) {
             return false

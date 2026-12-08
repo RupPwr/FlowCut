@@ -240,4 +240,120 @@ class MultiTrackAudioMixingTest {
         ClipAudioContributor.syncAudioOverlays(emptyList())
         contributor.release()
     }
+
+    @Test
+    fun testFiveSimultaneousStreamsHeadroomAndSmoothLimiting() {
+        // Single-stream headroom MUST be 1.0f (unity transparent)
+        assertEquals(1.0f, ClipAudioContributor.computeMultiStreamHeadroomGain(0), 0.0001f)
+        assertEquals(1.0f, ClipAudioContributor.computeMultiStreamHeadroomGain(1), 0.0001f)
+        // Multi-stream equal-power headroom scales as 1/sqrt(N)
+        assertEquals(1.0f / kotlin.math.sqrt(5.0f), ClipAudioContributor.computeMultiStreamHeadroomGain(5), 0.001f)
+
+        // Create 5 distinct WAV sources: Main Clip + 4 PIP Video Audio streams at 100% volume
+        val freqs = doubleArrayOf(220.0, 330.0, 440.0, 550.0, 660.0)
+        val wavs = freqs.mapIndexed { idx, hz ->
+            val file = tempFolder.newFile("mix5_${idx}.wav")
+            val sr = 48000
+            val ch = 2
+            val numFrames = sr // 1.0s
+            val dataSize = numFrames * ch * 2
+            val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+            buf.putInt(36 + dataSize)
+            buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+            buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+            buf.putInt(16)
+            buf.putShort(1.toShort())
+            buf.putShort(ch.toShort())
+            buf.putInt(sr)
+            buf.putInt(sr * ch * 2)
+            buf.putShort((ch * 2).toShort())
+            buf.putShort(16.toShort())
+            buf.put("data".toByteArray(Charsets.US_ASCII))
+            buf.putInt(dataSize)
+            for (i in 0 until numFrames) {
+                val t = i.toDouble() / sr.toDouble()
+                val s = (kotlin.math.sin(2.0 * Math.PI * hz * t) * 0.85 * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                buf.putShort(s)
+                buf.putShort(s)
+            }
+            file.writeBytes(buf.array())
+            file
+        }
+
+        val mainClip = com.flowcut.app.core.model.Clip(
+            id = "main_clip_1",
+            path = wavs[0].absolutePath,
+            durationMs = 1000L,
+            width = 1280,
+            height = 720,
+            rotation = 0
+        )
+        val project = Project(clips = listOf(mainClip))
+        val snapshotHolder = SnapshotHolder(TimelineSnapshot(version = 1L, project = project))
+        val contributor = ClipAudioContributor(snapshotHolder)
+
+        val pipOverlays = (1..4).map { idx ->
+            OverlayItem(
+                id = "pip_video_$idx",
+                type = LayerType.VIDEO,
+                laneIndex = idx,
+                zIndex = idx,
+                startUs = 0L,
+                endUs = 1_000_000L,
+                mediaPath = wavs[idx].absolutePath,
+                volume = 1.0f,
+                speed = 1.0f,
+                sourceInUs = 0L
+            )
+        }
+        ClipAudioContributor.isMainTrackMuted = false
+        ClipAudioContributor.syncAudioOverlays(pipOverlays)
+        contributor.onPlaybackStarting(0L)
+
+        // Render 20 consecutive 10ms live blocks (200ms) across all 5 simultaneous streams
+        val block = FloatArray(480 * 2)
+        var overallPeak = 0f
+        var nonZeroBlocks = 0
+        for (b in 0 until 20) {
+            block.fill(0f)
+            contributor.render(startFrame = b * 480L, frames = 480, out = block)
+            var blockPeak = 0f
+            for (sample in block) {
+                val a = kotlin.math.abs(sample)
+                assertFalse("Mixed 5-stream output must never contain NaN", sample.isNaN())
+                assertTrue("Smooth master bus dynamics must keep 5-stream peaks bounded < 1.0", a < 1.0f)
+                if (a > blockPeak) blockPeak = a
+            }
+            if (blockPeak > 0.05f) nonZeroBlocks++
+            if (blockPeak > overallPeak) overallPeak = blockPeak
+        }
+        assertEquals("All 20 blocks across 5 simultaneous streams should produce clean audio", 20, nonZeroBlocks)
+        assertTrue("5-stream mix should have healthy audible output (> 0.25f)", overallPeak > 0.25f)
+
+        // Verify synchronous export path also bounds 5-stream peaks cleanly
+        val syncBlock = FloatArray(480 * 2)
+        contributor.renderSynchronous(startFrame = 4800L, frames = 480, out = syncBlock)
+        var syncPeak = 0f
+        for (s in syncBlock) {
+            val a = kotlin.math.abs(s)
+            assertTrue("Offline synchronous 5-stream export must remain bounded < 1.0", a < 1.0f)
+            if (a > syncPeak) syncPeak = a
+        }
+        assertTrue("Offline synchronous 5-stream export should produce audible audio", syncPeak > 0.2f)
+
+        ClipAudioContributor.syncAudioOverlays(emptyList())
+        contributor.release()
+    }
+
+    @Test
+    fun testReadTrackedReportsActiveFramesAndEofAccurately() {
+        val wavFile = createTestWav(sampleRate = 48000, channels = 2, durationSeconds = 0.25f, frequencyHz = 440.0)
+        val decoder = ClipAudioDecoder(wavFile.absolutePath)
+        val out = FloatArray(480 * 2)
+
+        assertTrue("readTracked must return true when decoding active WAV frames", decoder.readTracked(0L, 480, out, 0, 1.0f))
+        assertFalse("readTracked must return false past WAV EOF", decoder.readTracked(48000L, 480, out, 0, 1.0f))
+        decoder.release()
+    }
 }

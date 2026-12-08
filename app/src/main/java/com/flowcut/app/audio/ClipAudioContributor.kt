@@ -52,11 +52,15 @@ class ClipAudioContributor(
     private val overlayDecoders = ConcurrentHashMap<String, ClipAudioDecoder>()
     private val overlayDecoderLastUsedBlock = ConcurrentHashMap<String, Long>()
     private val inFlightOverlayPreps = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightMainPreps = ConcurrentHashMap.newKeySet<String>()
+    private val overlayReadyRamped = ConcurrentHashMap.newKeySet<String>()
+    private val mainReadyRamped = ConcurrentHashMap.newKeySet<String>()
     private var renderBlockSeq: Long = 0L
 
-    // Dedicated single-thread background worker for pre-warming next clips
-    private val prewarmExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "FlowCut-AudioPrewarm").apply { isDaemon = true }
+    // Bounded parallel background pool for pre-warming Main + 4 PIP audio decoders concurrently
+    private val prewarmThreadSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    private val prewarmExecutor = Executors.newFixedThreadPool(3) { runnable ->
+        Thread(runnable, "FlowCut-AudioPrewarm-${prewarmThreadSeq.getAndIncrement()}").apply { isDaemon = true }
     }
 
     @Volatile
@@ -66,18 +70,29 @@ class ClipAudioContributor(
     private val overlayScratch = FloatArray(MAX_SCRATCH_SAMPLES)
     private val syncScratch = FloatArray(MAX_SCRATCH_SAMPLES)
     private val transitionMixScratch = FloatArray(MAX_SCRATCH_SAMPLES)
+    // Dedicated ActiveSet for background playback-start prewarming (never touches audio-thread activeSet)
+    private val prewarmActiveSet = ActiveSet(laneCount = 16)
 
-    // De-click state tracking (~3 ms = 144 frames at 48 kHz)
+    // De-click & master-bus dynamics state (Rule R10: zero allocations on FlowCut-Audio)
     private var isFirstBlockAfterStop: Boolean = true
     private var lastAIndex: Int = -1
     private var lastBIndex: Int = -1
     private var lastPrewarmedClipKey: String? = null
     private var lastPrewarmedInUs: Long = Long.MIN_VALUE
+    private var liveBusHeadroomGain: Float = 1.0f
+    private var liveLimiterGain: Float = 1.0f
+    private var syncBusHeadroomGain: Float = 1.0f
+    private var syncLimiterGain: Float = 1.0f
 
     companion object {
         const val DECLICK_RAMP_FRAMES = 144 // 3 ms at 48,000 Hz
+        const val ASYNC_ENTRY_RAMP_FRAMES = 240 // 5 ms seamless fade-in when an async stream becomes ready
         const val LOOKAHEAD_PREWARM_US = 1_000_000L // 1 second lookahead
         const val MAX_SCRATCH_SAMPLES = 19200 // 9600 frames * 2 channels (200 ms at 48 kHz)
+        private const val HEADROOM_SMOOTH_ALPHA = 0.002f // ~10 ms glide at 48 kHz
+        private const val LIMITER_CEILING = 0.94f
+        private const val LIMITER_ATTACK_ALPHA = 0.06f // ~0.35 ms fast peak catch
+        private const val LIMITER_RELEASE_ALPHA = 0.0005f // ~42 ms smooth transparent release
 
         // Shared lock-free state delegated to unified RenderStateStore
         var isMainTrackMuted: Boolean
@@ -241,6 +256,16 @@ class ClipAudioContributor(
             val p = progress.coerceIn(0f, 1f)
             return kotlin.math.sin(p.toDouble() * (Math.PI * 0.5)).toFloat()
         }
+
+        /**
+         * Equal-power multi-stream headroom factor so 2..5 simultaneous audio streams (e.g.
+         * Main Clip + 4 PIP Video Clips) sum cleanly without harsh clipping or intermodulation
+         * distortion while preserving exact 1.0f unity gain for single-stream playback.
+         */
+        fun computeMultiStreamHeadroomGain(activeStreamCount: Int): Float {
+            if (activeStreamCount <= 1) return 1.0f
+            return (1.0 / kotlin.math.sqrt(activeStreamCount.toDouble())).toFloat()
+        }
     }
 
     override fun render(startFrame: Long, frames: Int, out: FloatArray) {
@@ -250,6 +275,7 @@ class ClipAudioContributor(
             val startTimelineUs = ClipAudioDecoder.framesToUs(startFrame)
             val snapshot = snapshotHolder.current
             val clips = snapshot.project.clips
+            var mainContributed = false
 
             if (isMainTrackMuted || clips.isEmpty()) {
                 out.fill(0f, 0, frames * 2)
@@ -270,8 +296,6 @@ class ClipAudioContributor(
                     val clipA = clips[aIndex]
 
                     // Lookahead Pre-Warming: Trigger background decoding of upcoming clip within 1s.
-                    // Always include immediate next clip when an active transition exists at aIndex,
-                    // even if both clips are split from the same media file.
                     val hasActiveTransitionAhead = (aIndex in snapshot.main.dMs.indices) && snapshot.main.dMs[aIndex] > 0L
                     var m = aIndex + 1
                     if (!hasActiveTransitionAhead) {
@@ -294,7 +318,7 @@ class ClipAudioContributor(
                         }
                     }
 
-                    // Prune excess decoders to prevent hardware codec exhaustion (Rule R10: zero allocations)
+                    // Prune excess decoders to prevent codec exhaustion (Rule R10: zero allocations)
                     val keyA = clipDecoderKey(clipA)
                     val keyB = if (bIndex in clips.indices) clipDecoderKey(clips[bIndex]) else null
                     val keyNext = if (m in clips.indices) clipDecoderKey(clips[m]) else null
@@ -324,11 +348,16 @@ class ClipAudioContributor(
                                     if (mapA.speedNum > 0) {
                                         val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
                                         if (speedA <= 10.0f) {
-                                            val decoderA = getOrCreateDecoder(clipA)
                                             val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
                                             val srcFrameA = usToAudioFrames(srcUsA)
-                                            val volA = computeEffectiveGain(getClipVolume(clipA.id))
-                                            decoderA.readResampled(srcFrameA, framesBeforeCut, speedA, out, 0, volA)
+                                            val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
+                                            if (decoderA != null) {
+                                                val volA = computeEffectiveGain(getClipVolume(clipA.id))
+                                                if (decoderA.readResampledTracked(srcFrameA, framesBeforeCut, speedA, out, 0, volA)) {
+                                                    mainContributed = true
+                                                    mainReadyRamped.add(keyA)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -339,11 +368,16 @@ class ClipAudioContributor(
                                     if (mapNext.speedNum > 0) {
                                         val speedNext = if (mapNext.speedDen > 0) mapNext.speedNum.toFloat() / mapNext.speedDen.toFloat() else 1.0f
                                         if (speedNext <= 10.0f) {
-                                            val decoderNext = getOrCreateDecoder(nextClip)
                                             val srcUsNext = mapNext.sourceUs(0L)
                                             val srcFrameNext = usToAudioFrames(srcUsNext)
-                                            val volNext = computeEffectiveGain(getClipVolume(nextClip.id))
-                                            decoderNext.readResampled(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)
+                                            val decoderNext = getOrCreateLiveDecoder(nextClip, srcFrameNext)
+                                            if (decoderNext != null) {
+                                                val volNext = computeEffectiveGain(getClipVolume(nextClip.id))
+                                                if (decoderNext.readResampledTracked(srcFrameNext, framesAfterCut, speedNext, out, framesBeforeCut * 2, volNext)) {
+                                                    mainContributed = true
+                                                    mainReadyRamped.add(clipDecoderKey(nextClip))
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -371,15 +405,19 @@ class ClipAudioContributor(
                             if (mapA.speedNum > 0) {
                                 val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
                                 if (speedA <= 10.0f) {
-                                    val decoderA = getOrCreateDecoder(clipA)
                                     val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
-                                    val volA = computeEffectiveGain(getClipVolume(clipA.id))
-
-                                    decoderA.readResampled(srcFrameA, frames, speedA, out, 0, volA)
-
-                                    if (needsDeclick) {
-                                        applyDeclickRamp(out, 0, frames)
+                                    val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
+                                    if (decoderA != null) {
+                                        val volA = computeEffectiveGain(getClipVolume(clipA.id))
+                                        val readOk = decoderA.readResampledTracked(srcFrameA, frames, speedA, out, 0, volA)
+                                        if (readOk) {
+                                            mainContributed = true
+                                            val firstEntry = mainReadyRamped.add(keyA)
+                                            if (needsDeclick || firstEntry) {
+                                                applyDeclickRamp(out, 0, frames, if (firstEntry && !needsDeclick) ASYNC_ENTRY_RAMP_FRAMES else DECLICK_RAMP_FRAMES)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -407,20 +445,28 @@ class ClipAudioContributor(
                             if (mapA.speedNum > 0) {
                                 val speedA = if (mapA.speedDen > 0) mapA.speedNum.toFloat() / mapA.speedDen.toFloat() else 1.0f
                                 if (speedA <= 10.0f) {
-                                    val decoderA = getOrCreateDecoder(clipA)
                                     val srcUsA = mapA.sourceUs(activeSet.aLocalUs)
                                     val srcFrameA = usToAudioFrames(srcUsA)
-                                    if (canRamp) {
-                                        transitionMixScratch.fill(0f, 0, sampleCount)
-                                        decoderA.readResampled(srcFrameA, frames, speedA, transitionMixScratch, 0, 1.0f)
-                                        com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
-                                            transitionMixScratch, frames, gainAStart, gainAEnd
-                                        )
-                                        for (si in 0 until sampleCount) {
-                                            out[si] += transitionMixScratch[si]
+                                    val decoderA = getOrCreateLiveDecoder(clipA, srcFrameA)
+                                    if (decoderA != null) {
+                                        if (canRamp) {
+                                            transitionMixScratch.fill(0f, 0, sampleCount)
+                                            if (decoderA.readResampledTracked(srcFrameA, frames, speedA, transitionMixScratch, 0, 1.0f)) {
+                                                mainContributed = true
+                                                mainReadyRamped.add(keyA)
+                                            }
+                                            com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
+                                                transitionMixScratch, frames, gainAStart, gainAEnd
+                                            )
+                                            for (si in 0 until sampleCount) {
+                                                out[si] += transitionMixScratch[si]
+                                            }
+                                        } else {
+                                            if (decoderA.readResampledTracked(srcFrameA, frames, speedA, out, 0, 0.5f * (gainAStart + gainAEnd))) {
+                                                mainContributed = true
+                                                mainReadyRamped.add(keyA)
+                                            }
                                         }
-                                    } else {
-                                        decoderA.readResampled(srcFrameA, frames, speedA, out, 0, 0.5f * (gainAStart + gainAEnd))
                                     }
                                 }
                             }
@@ -429,25 +475,33 @@ class ClipAudioContributor(
                             if (mapB.speedNum > 0) {
                                 val speedB = if (mapB.speedDen > 0) mapB.speedNum.toFloat() / mapB.speedDen.toFloat() else 1.0f
                                 if (speedB <= 10.0f) {
-                                    val decoderB = getOrCreateDecoder(clipB)
                                     val srcUsB = mapB.sourceUs(activeSet.bLocalUs)
                                     val srcFrameB = usToAudioFrames(srcUsB)
-                                    if (canRamp) {
-                                        transitionMixScratch.fill(0f, 0, sampleCount)
-                                        decoderB.readResampled(srcFrameB, frames, speedB, transitionMixScratch, 0, 1.0f)
-                                        com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
-                                            transitionMixScratch, frames, gainBStart, gainBEnd
-                                        )
-                                        for (si in 0 until sampleCount) {
-                                            out[si] += transitionMixScratch[si]
+                                    val decoderB = getOrCreateLiveDecoder(clipB, srcFrameB)
+                                    if (decoderB != null) {
+                                        if (canRamp) {
+                                            transitionMixScratch.fill(0f, 0, sampleCount)
+                                            if (decoderB.readResampledTracked(srcFrameB, frames, speedB, transitionMixScratch, 0, 1.0f)) {
+                                                mainContributed = true
+                                                keyB?.let { mainReadyRamped.add(it) }
+                                            }
+                                            com.flowcut.app.engine.TransitionSyncPolicy.applyStereoGainRamp(
+                                                transitionMixScratch, frames, gainBStart, gainBEnd
+                                            )
+                                            for (si in 0 until sampleCount) {
+                                                out[si] += transitionMixScratch[si]
+                                            }
+                                        } else {
+                                            if (decoderB.readResampledTracked(srcFrameB, frames, speedB, out, 0, 0.5f * (gainBStart + gainBEnd))) {
+                                                mainContributed = true
+                                                keyB?.let { mainReadyRamped.add(it) }
+                                            }
                                         }
-                                    } else {
-                                        decoderB.readResampled(srcFrameB, frames, speedB, out, 0, 0.5f * (gainBStart + gainBEnd))
                                     }
                                 }
                             }
 
-                            if (isFirstBlockAfterStop) {
+                            if (isFirstBlockAfterStop && mainContributed) {
                                 applyDeclickRamp(out, 0, frames)
                             }
                         }
@@ -459,14 +513,12 @@ class ClipAudioContributor(
                 }
             }
 
-            // Mix active LayerType.AUDIO overlay items across rows 0..3
-            mixAudioOverlays(startTimelineUs, frames, out, isSynchronous = false)
+            // Mix active LayerType.AUDIO and PIP LayerType.VIDEO overlay items across rows 0..3
+            val activeOverlaysMixed = mixAudioOverlays(startTimelineUs, frames, out, isSynchronous = false)
+            val totalActiveStreams = (if (mainContributed) 1 else 0) + activeOverlaysMixed
 
-            // Soft limit boosted/mixed audio cleanly (Rule R10: zero allocations)
-            val sampleCount = frames * 2
-            for (si in 0 until sampleCount) {
-                out[si] = softLimit(out[si])
-            }
+            // Smooth equal-power multi-stream headroom + transparent envelope peak limiter (Rule R10)
+            applyMasterBusDynamics(out, frames, totalActiveStreams, isSynchronous = false)
         } catch (_: Throwable) {
             // Failure isolation: never bubble exceptions to AudioEngine
         }
@@ -666,27 +718,28 @@ class ClipAudioContributor(
             }
 
             // Mix active LayerType.AUDIO and PIP LayerType.VIDEO overlay items across rows 0..3
-            mixAudioOverlays(startTimelineUs, frames, out, isSynchronous = true)
+            val mainHasAudioInBlock = !mainMuted && clips.isNotEmpty() && lastAIndex >= 0
+            val activeOverlaysMixed = mixAudioOverlays(startTimelineUs, frames, out, isSynchronous = true)
+            val totalActiveStreams = (if (mainHasAudioInBlock) 1 else 0) + activeOverlaysMixed
 
-            // Soft limit boosted/mixed audio cleanly (Rule R10: zero allocations)
-            val sampleCount = frames * 2
-            for (si in 0 until sampleCount) {
-                out[si] = softLimit(out[si])
-            }
+            // Smooth equal-power multi-stream headroom + transparent envelope peak limiter
+            applyMasterBusDynamics(out, frames, totalActiveStreams, isSynchronous = true)
         } catch (_: Throwable) {
             // Failure isolation
         }
     }
 
     /**
-     * Zero-allocation additive audio mixing for LayerType.AUDIO overlay items across rows 0..3 (Rule R10).
+     * Zero-allocation additive audio mixing for LayerType.AUDIO and PIP LayerType.VIDEO overlay items
+     * across rows 0..3 (Rule R10). Returns the number of overlay streams that actually contributed audio
+     * in this block so master-bus headroom scales smoothly without distortion.
      */
     private fun mixAudioOverlays(
         startTimelineUs: Long,
         frames: Int,
         out: FloatArray,
         isSynchronous: Boolean
-    ) {
+    ): Int {
         renderBlockSeq++
         val overlays = if (isSynchronous && exportRenderState != null) {
             exportRenderState.audioOverlays
@@ -696,11 +749,28 @@ class ClipAudioContributor(
             PreviewRenderer.currentLayerPlan.items
         }
         val overlayCount = overlays.size
-        if (overlayCount == 0) return
+        if (overlayCount == 0) return 0
 
         val blockDurationUs = (frames.toLong() * 1_000_000L) / 48000L
         val endTimelineUs = startTimelineUs + blockDurationUs
         val scratch = if (isSynchronous) syncScratch else overlayScratch
+
+        // Count active overlays in this block upfront so LRU eviction NEVER drops an active PIP audio decoder.
+        var activeInBlockCount = 0
+        for (k in 0 until overlayCount) {
+            val item = overlays[k]
+            if ((item.type == LayerType.AUDIO || item.type == LayerType.VIDEO) &&
+                item.volume > 0.001f &&
+                item.mediaPath.isNotEmpty() &&
+                item.startUs < endTimelineUs &&
+                item.endUs > startTimelineUs
+            ) {
+                activeInBlockCount++
+            }
+        }
+        if (activeInBlockCount == 0) return 0
+
+        var contributedOverlayStreams = 0
 
         for (k in 0 until overlayCount) {
             val item = overlays[k]
@@ -733,15 +803,26 @@ class ClipAudioContributor(
                 key = decoderKey,
                 path = path,
                 isSynchronous = isSynchronous,
-                initialSourceFrame = sourceStartFrame
+                initialSourceFrame = sourceStartFrame,
+                minActiveCap = activeInBlockCount
             ) ?: continue
             val neededSamples = framesToRender * 2
             if (neededSamples <= scratch.size) {
                 scratch.fill(0f, 0, neededSamples)
+                val hadSamples: Boolean
                 if (isSynchronous) {
                     decoder.readResampledSynchronous(sourceStartFrame, framesToRender, item.speed, scratch, 0, 1.0f)
+                    hadSamples = decoder.hasAudio
                 } else {
-                    decoder.readResampled(sourceStartFrame, framesToRender, item.speed, scratch, 0, 1.0f)
+                    hadSamples = decoder.readResampledTracked(sourceStartFrame, framesToRender, item.speed, scratch, 0, 1.0f)
+                }
+                if (!hadSamples) continue
+                contributedOverlayStreams++
+
+                // Smooth 5 ms fade-in on the very first live block an async-prepared overlay outputs PCM
+                val needsAsyncEntryRamp = !isSynchronous && overlayReadyRamped.add(decoderKey)
+                if (needsAsyncEntryRamp) {
+                    applyDeclickRamp(scratch, 0, framesToRender, ASYNC_ENTRY_RAMP_FRAMES)
                 }
 
                 // Check touching adjacent split segments AND sourceInUs continuity to prevent micro-ramping
@@ -825,19 +906,202 @@ class ClipAudioContributor(
                 }
             }
         }
+        return contributedOverlayStreams
     }
 
     /**
-     * Applies a 2-5ms (144 frames) linear gain ramp to smooth out abrupt audio starts or cuts.
+     * Zero-allocation equal-power multi-stream headroom normalization + smooth stereo peak-envelope
+     * limiter followed by softLimit safety ceiling (Rule R10).
+     *
+     * - Single stream (activeStreams <= 1): unity headroom gain (1.0f) & transparent pass-through
+     *   below LIMITER_CEILING, preserving 100% existing single-track loudness and unit-test fidelity.
+     * - Multiple simultaneous streams (2..5, e.g. Main + 4 PIPs): glides smoothly to 1/sqrt(N)
+     *   headroom and catches transient peaks via smooth envelope limiting instead of harsh clipping.
      */
-    private fun applyDeclickRamp(out: FloatArray, offset: Int, frames: Int) {
-        val rampCount = minOf(frames, DECLICK_RAMP_FRAMES)
+    private fun applyMasterBusDynamics(
+        out: FloatArray,
+        frames: Int,
+        activeStreams: Int,
+        isSynchronous: Boolean
+    ) {
+        val targetHeadroom = computeMultiStreamHeadroomGain(activeStreams)
+        var busGain = if (isSynchronous) syncBusHeadroomGain else liveBusHeadroomGain
+        var limGain = if (isSynchronous) syncLimiterGain else liveLimiterGain
+
+        for (f in 0 until frames) {
+            busGain += (targetHeadroom - busGain) * HEADROOM_SMOOTH_ALPHA
+
+            val lIdx = f shl 1
+            val rIdx = lIdx + 1
+            val sL = out[lIdx] * busGain
+            val sR = out[rIdx] * busGain
+
+            val peak = maxOf(kotlin.math.abs(sL), kotlin.math.abs(sR))
+            val desiredLim = if (peak > LIMITER_CEILING) LIMITER_CEILING / peak else 1.0f
+            val alpha = if (desiredLim < limGain) LIMITER_ATTACK_ALPHA else LIMITER_RELEASE_ALPHA
+            limGain += (desiredLim - limGain) * alpha
+
+            out[lIdx] = softLimit(sL * limGain)
+            out[rIdx] = softLimit(sR * limGain)
+        }
+
+        if (isSynchronous) {
+            syncBusHeadroomGain = busGain
+            syncLimiterGain = limGain
+        } else {
+            liveBusHeadroomGain = busGain
+            liveLimiterGain = limGain
+        }
+    }
+
+    /**
+     * Applies a smooth linear fade-in ramp (default 3 ms = 144 frames) to eliminate clicks/pops.
+     */
+    private fun applyDeclickRamp(
+        out: FloatArray,
+        offset: Int,
+        frames: Int,
+        rampLen: Int = DECLICK_RAMP_FRAMES
+    ) {
+        val safeLen = rampLen.coerceAtLeast(1)
+        val rampCount = minOf(frames, safeLen)
+        val denom = safeLen.toFloat()
         for (f in 0 until rampCount) {
-            val factor = f.toFloat() / DECLICK_RAMP_FRAMES.toFloat()
+            val factor = f.toFloat() / denom
             val lIdx = offset + (f shl 1)
             val rIdx = lIdx + 1
             out[lIdx] *= factor
             out[rIdx] *= factor
+        }
+    }
+
+    /**
+     * Invoked when playback starts or seeks while playing so Main Clip and all active PIP/Audio
+     * overlays pre-open and pre-seek to exact [startTimelineUs] in parallel on background workers.
+     * Eliminates staggered 100–400 ms entry desync and audio-thread stalls on block 0.
+     */
+    fun onPlaybackStarting(startTimelineUs: Long) {
+        if (isReleased) return
+        isFirstBlockAfterStop = true
+        liveBusHeadroomGain = 1.0f
+        liveLimiterGain = 1.0f
+        overlayReadyRamped.clear()
+        mainReadyRamped.clear()
+
+        for (d in decoders.values) {
+            d.lastReadEndSourceFrame = -1L
+        }
+        for (d in overlayDecoders.values) {
+            d.lastReadEndSourceFrame = -1L
+        }
+
+        val safeStartUs = startTimelineUs.coerceAtLeast(0L)
+        val snapshot = snapshotHolder.current
+        val clips = snapshot.project.clips
+        if (!isMainTrackMuted && clips.isNotEmpty()) {
+            try {
+                synchronized(prewarmActiveSet) {
+                    snapshot.resolve(safeStartUs, prewarmActiveSet)
+                    val aIdx = prewarmActiveSet.aIndex
+                    val bIdx = prewarmActiveSet.bIndex
+                    if (aIdx in clips.indices) {
+                        val clipA = clips[aIdx]
+                        val srcUsA = clipA.map().sourceUs(prewarmActiveSet.aLocalUs)
+                        prewarmMainAt(clipA, usToAudioFrames(srcUsA.coerceAtLeast(0L)))
+                    }
+                    if (bIdx in clips.indices) {
+                        val clipB = clips[bIdx]
+                        val srcUsB = clipB.map().sourceUs(prewarmActiveSet.bLocalUs)
+                        prewarmMainAt(clipB, usToAudioFrames(srcUsB.coerceAtLeast(0L)))
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        val overlays = if (hasSyncedAudioOverlays) activeAudioOverlays else PreviewRenderer.currentLayerPlan.items
+        val lookaheadEndUs = safeStartUs + LOOKAHEAD_PREWARM_US
+        for (i in overlays.indices) {
+            val item = overlays[i]
+            if (item.type != LayerType.AUDIO && item.type != LayerType.VIDEO) continue
+            if (item.volume <= 0.001f || item.mediaPath.isEmpty()) continue
+            if (item.endUs <= safeStartUs || item.startUs > lookaheadEndUs) continue
+            val key = if (item.id.isNotEmpty()) item.id else item.mediaPath
+            val localItemUs = (safeStartUs - item.startUs).coerceAtLeast(0L)
+            val srcUs = item.sourceInUs + (localItemUs.toDouble() * item.speed.toDouble()).toLong()
+            val targetFrame = usToAudioFrames(srcUs.coerceAtLeast(0L))
+            prewarmOverlayAt(key, item.mediaPath, targetFrame)
+        }
+    }
+
+    private fun prewarmMainAt(clip: Clip, targetFrame: Long) {
+        if (isReleased) return
+        val key = clipDecoderKey(clip)
+        val existing = decoders[key]
+        if (existing != null && existing.filePath == clip.path && existing.isPrepared) {
+            existing.seekAndPrefillAsync(targetFrame)
+            return
+        }
+        if (inFlightMainPreps.add(key)) {
+            try {
+                prewarmExecutor.execute {
+                    try {
+                        if (isReleased) return@execute
+                        val dec = decoders.computeIfAbsent(key) { ClipAudioDecoder(clip) }
+                        if (isReleased) {
+                            if (decoders.remove(key, dec)) {
+                                try { dec.release() } catch (_: Throwable) {}
+                            }
+                            return@execute
+                        }
+                        if (dec.isPrepared) {
+                            dec.seekToFrame(targetFrame)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        inFlightMainPreps.remove(key)
+                    }
+                }
+            } catch (_: Throwable) {
+                inFlightMainPreps.remove(key)
+            }
+        }
+    }
+
+    private fun prewarmOverlayAt(key: String, path: String, targetFrame: Long) {
+        if (isReleased || path.isEmpty()) return
+        val existing = overlayDecoders[key]
+        if (existing != null && existing.filePath == path && existing.isPrepared) {
+            existing.seekAndPrefillAsync(targetFrame)
+            return
+        }
+        if (inFlightOverlayPreps.add(key)) {
+            try {
+                prewarmExecutor.execute {
+                    try {
+                        if (isReleased) return@execute
+                        val dec = ClipAudioDecoder(path)
+                        if (isReleased) {
+                            try { dec.release() } catch (_: Throwable) {}
+                            return@execute
+                        }
+                        if (dec.isPrepared && targetFrame > 0L) {
+                            try { dec.seekToFrame(targetFrame) } catch (_: Throwable) {}
+                        }
+                        val prev = overlayDecoders.putIfAbsent(key, dec)
+                        if (prev != null && prev !== dec) {
+                            try { dec.release() } catch (_: Throwable) {}
+                            prev.seekAndPrefillAsync(targetFrame)
+                        } else {
+                            overlayDecoderLastUsedBlock[key] = renderBlockSeq
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        inFlightOverlayPreps.remove(key)
+                    }
+                }
+            } catch (_: Throwable) {
+                inFlightOverlayPreps.remove(key)
+            }
         }
     }
 
@@ -847,6 +1111,13 @@ class ClipAudioContributor(
         lastBIndex = -1
         lastPrewarmedClipKey = null
         lastPrewarmedInUs = Long.MIN_VALUE
+        liveBusHeadroomGain = 1.0f
+        liveLimiterGain = 1.0f
+        overlayReadyRamped.clear()
+        mainReadyRamped.clear()
+        for (d in decoders.values) {
+            d.lastReadEndSourceFrame = -1L
+        }
         for (d in overlayDecoders.values) {
             d.lastReadEndSourceFrame = -1L
         }
@@ -859,7 +1130,8 @@ class ClipAudioContributor(
         key: String,
         path: String,
         isSynchronous: Boolean,
-        initialSourceFrame: Long
+        initialSourceFrame: Long,
+        minActiveCap: Int = 1
     ): ClipAudioDecoder? {
         val currentSeq = renderBlockSeq
         val existing = overlayDecoders[key]
@@ -871,6 +1143,7 @@ class ClipAudioContributor(
             // Item's media path was replaced while preserving item ID; release stale decoder.
             if (overlayDecoders.remove(key, existing)) {
                 overlayDecoderLastUsedBlock.remove(key)
+                overlayReadyRamped.remove(key)
                 try {
                     prewarmExecutor.execute {
                         try { existing.release() } catch (_: Throwable) {}
@@ -880,7 +1153,8 @@ class ClipAudioContributor(
                 }
             }
         }
-        val cap = (exportMaxOverlayDecoders ?: maxOverlayDecoders).coerceAtLeast(2)
+        val configuredCap = (exportMaxOverlayDecoders ?: maxOverlayDecoders).coerceAtLeast(6)
+        val cap = maxOf(configuredCap, minActiveCap)
         if (overlayDecoders.size >= cap) {
             // Evict the least-recently-used decoder that was NOT used in the current audio block (Fix H10).
             var victimKey: String? = null
@@ -897,6 +1171,7 @@ class ClipAudioContributor(
             }
             if (victimKey != null) {
                 overlayDecoderLastUsedBlock.remove(victimKey)
+                overlayReadyRamped.remove(victimKey)
                 val victim = overlayDecoders.remove(victimKey)
                 if (victim != null) {
                     try {
@@ -1006,6 +1281,35 @@ class ClipAudioContributor(
                 } catch (_: Throwable) {}
             }
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * Non-blocking live Main Clip decoder lookup (Rule R10): uncompressed .wav files open
+     * immediately (< 0.2 ms), while compressed MP4/AAC clips prepare asynchronously on
+     * [prewarmExecutor] so FlowCut-Audio NEVER stalls on MediaExtractor/MediaCodec creation.
+     */
+    private fun getOrCreateLiveDecoder(clip: Clip, initialSourceFrame: Long): ClipAudioDecoder? {
+        val key = clipDecoderKey(clip)
+        val existing = decoders[key]
+        if (existing != null) {
+            if (existing.filePath == clip.path) return existing
+            if (decoders.remove(key, existing)) {
+                mainReadyRamped.remove(key)
+                try {
+                    prewarmExecutor.execute {
+                        try { existing.release() } catch (_: Throwable) {}
+                    }
+                } catch (_: Throwable) {
+                    try { existing.release() } catch (_: Throwable) {}
+                }
+            }
+        }
+        val isUncompressedWav = clip.path.endsWith(".wav", ignoreCase = true)
+        if (!isUncompressedWav) {
+            prewarmMainAt(clip, initialSourceFrame)
+            return null
+        }
+        return decoders.computeIfAbsent(key) { ClipAudioDecoder(clip) }
     }
 
     private fun getOrCreateDecoder(clip: Clip): ClipAudioDecoder {

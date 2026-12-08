@@ -4,6 +4,8 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Process
+import android.os.SystemClock
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.time.AUDIO_FRAMES_PER_MS
 import com.flowcut.app.core.time.US_PER_MS
@@ -13,17 +15,28 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Hardware audio decoder with a bounded sliding ring buffer.
+ * Hardware/Codec2 audio decoder with a decoupled async background producer and bounded
+ * circular ring buffer.
  *
- * Enforces:
- * - Rule R10: Zero heap allocations in the per-block read loop.
- * - Rule R11: Timeline-to-source mapping via clip.map().sourceUs().
- * - Thread-safety: Synchronized codecLock prevents concurrent MediaCodec access between audio & prewarm threads.
- * - Failure isolation: Catches and recovers from MediaCodec IllegalStateException / errors cleanly.
- * - Bounded memory (~1.1 MB buffer per instance) preventing OOM.
+ * Architecture guarantees:
+ * - Rule R10: Zero heap allocations, zero disk I/O, and zero MediaCodec/MediaExtractor calls
+ *   on the real-time 10 ms FlowCut-Audio thread ([read] / [readResampled] only touch the
+ *   pre-filled ring buffer under an ultra-short [ringLock] held for < 10 µs).
+ * - Multi-stream stability: Main Clip + 4 PIP Video Clips + Audio overlays decode & pre-buffer
+ *   ~1.0–1.5 s ahead in parallel on a bounded shared background pool with real MediaCodec wait
+ *   timeouts, eliminating AudioTrack underruns, AudioClock stalls, and flush-thrash loops.
+ * - Accurate preroll-trimmed seeking: Discards SEEK_TO_PREVIOUS_SYNC preroll PCM before the
+ *   requested target frame so every seek lands sample-accurately on target instead of drifting.
+ * - Offline export fidelity: [readSynchronous] and [readResampledSynchronous] remain 100%
+ *   synchronous and exact sample-accurate on original media.
+ * - Bounded memory (~1.1 MB ring buffer per streaming instance) preventing OOM.
  */
 class ClipAudioDecoder(val filePath: String) {
 
@@ -36,20 +49,42 @@ class ClipAudioDecoder(val filePath: String) {
         const val BUFFER_FRAMES = 131072
         const val BUFFER_MASK = BUFFER_FRAMES - 1
         const val BUFFER_SAMPLES = BUFFER_FRAMES * TARGET_CHANNELS
-        const val PREFILL_FRAMES = 48000 // 1 second ahead
+        const val PREFILL_FRAMES = 48000 // 1.0 second lookahead
+        const val REFILL_LOW_WATER_FRAMES = 36000 // Trigger async refill below 0.75 s lookahead
+        const val SEEK_JUMP_THRESHOLD_FRAMES = 48000L // Forward gap > 1.0 s triggers async seek
+        private const val SEEK_LEAD_IN_FRAMES = 960L // Keep 20 ms lead-in before target frame
+        private const val STAGING_FRAMES = 2048 // ~42 ms off-lock decode staging chunk
         private const val DECODE_TIMEOUT_US = 0L
+        private const val BG_DECODE_TIMEOUT_US = 4_000L
         private const val PCM_24BIT_PACKED = 21 // AudioFormat.ENCODING_PCM_24BIT_PACKED (API 31+)
         private const val PCM_32BIT = 22        // AudioFormat.ENCODING_PCM_32BIT (API 31+)
+
+        private val decodeThreadCounter = AtomicInteger(1)
+        // Bounded shared pool services Main + 4 PIPs + Audio tracks in parallel off FlowCut-Audio.
+        private val backgroundDecodePool = Executors.newFixedThreadPool(3) { runnable ->
+            Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
+                } catch (_: Throwable) {}
+                runnable.run()
+            }, "FlowCut-AudioDecode-${decodeThreadCounter.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
 
         fun framesToUs(frames: Long): Long = Math.floorDiv(frames * US_PER_MS, AUDIO_FRAMES_PER_MS)
     }
 
+    // codecLock protects MediaExtractor, MediaCodec, and WAV RandomAccessFile (NEVER acquired on FlowCut-Audio).
     private val codecLock = ReentrantLock()
+    // ringLock protects ONLY pcmBuffer/bufferStartFrame/writeFrame/bufferedFrames (< 10 µs memcpy).
+    private val ringLock = ReentrantLock()
 
     @Volatile var hasAudio: Boolean = false
         private set
     @Volatile var isPrepared: Boolean = false
         private set
+    @Volatile private var released: Boolean = false
 
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
@@ -80,13 +115,34 @@ class ClipAudioDecoder(val filePath: String) {
     @Volatile private var writeFrame: Long = 0L
     @Volatile private var bufferedFrames: Int = 0
 
+    // Pre-allocated off-lock staging buffer (allocated lazily with pcmBuffer) so codec decoding
+    // never holds ringLock across MediaExtractor/MediaCodec calls.
+    private var stagingBuf: FloatArray? = null
+    private var stagingCount: Int = 0
+    private var stagingStartFrame: Long = 0L
+    private var resetRingOnNextFlush: Boolean = false
+
     private fun ensurePcmBuffer(): FloatArray {
+        if (stagingBuf == null) {
+            stagingBuf = FloatArray(STAGING_FRAMES * TARGET_CHANNELS)
+        }
         return pcmBuffer ?: FloatArray(BUFFER_SAMPLES).also { pcmBuffer = it }
     }
 
     private var inputEos: Boolean = false
-    private var outputEos: Boolean = false
+    @Volatile private var outputEos: Boolean = false
     private var pendingSeekSync: Boolean = false
+    private var decodeCursorFrame: Long = 0L
+    private var seekKeepFromFrame: Long = 0L
+    private var awaitingFirstKeptFrame: Boolean = false
+
+    // Lock-free coalesced async fill/seek request state (zero allocation on FlowCut-Audio)
+    private val desiredTargetFrame = AtomicLong(-1L)
+    private val desiredFillEndFrame = AtomicLong(0L)
+    private val desiredSeekPending = AtomicBoolean(false)
+    private val fillScheduled = AtomicBoolean(false)
+    private val fillDirty = AtomicBoolean(false)
+    private val fillTask = Runnable { runBackgroundFill() }
 
     // Pre-allocated scratch buffers for decoding
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -167,8 +223,15 @@ class ClipAudioDecoder(val filePath: String) {
                 hasAudio = true
                 isPrepared = true
 
-                // Prime the buffer from frame 0 with minimal iterations
-                internalSeekToFrame(0L, maxIterations = 10, targetMinFrames = PREFILL_FRAMES / 2)
+                // Prime the ring buffer from frame 0 with real MediaCodec wait timeout so audio is
+                // ready immediately without 0-timeout Codec2 starvation.
+                internalSeekToFrame(
+                    targetFrame = 0L,
+                    maxIterations = 80,
+                    targetMinFrames = PREFILL_FRAMES / 2,
+                    timeoutUs = BG_DECODE_TIMEOUT_US,
+                    maxWallMs = 70L
+                )
             } catch (_: Throwable) {
                 hasAudio = false
                 isPrepared = false
@@ -232,23 +295,163 @@ class ClipAudioDecoder(val filePath: String) {
     }
 
     fun seekToFrame(targetFrame: Long) {
-        if (wavPcmData != null) return
+        if (wavPcmData != null || released) return
         if (codecLock.tryLock()) {
             try {
-                internalSeekToFrame(targetFrame, maxIterations = 20, targetMinFrames = PREFILL_FRAMES)
+                if (released || !hasAudio || !isPrepared) return
+                internalSeekToFrame(
+                    targetFrame = targetFrame,
+                    maxIterations = 240,
+                    targetMinFrames = PREFILL_FRAMES,
+                    timeoutUs = BG_DECODE_TIMEOUT_US,
+                    maxWallMs = 160L
+                )
             } finally {
                 codecLock.unlock()
             }
+        } else {
+            seekAndPrefillAsync(targetFrame)
+        }
+    }
+
+    /**
+     * Non-blocking async seek & prefill safe to invoke from Main, Audio, or playback-start threads.
+     * Pre-buffers 1.0 s of 48kHz stereo PCM starting cleanly at [targetFrame] on the shared
+     * background audio decoder pool.
+     */
+    fun seekAndPrefillAsync(targetFrame: Long) {
+        if (wavPcmData != null || released || !hasAudio || !isPrepared) return
+        val clamped = maxOf(0L, targetFrame)
+        desiredTargetFrame.set(clamped)
+        desiredFillEndFrame.set(clamped + PREFILL_FRAMES)
+        desiredSeekPending.set(true)
+        scheduleBackgroundFill()
+    }
+
+    private fun scheduleBackgroundFill() {
+        if (released || !hasAudio || !isPrepared || wavPcmData != null) return
+        fillDirty.set(true)
+        if (fillScheduled.compareAndSet(false, true)) {
+            try {
+                backgroundDecodePool.execute(fillTask)
+            } catch (_: Throwable) {
+                fillScheduled.set(false)
+            }
+        }
+    }
+
+    private fun runBackgroundFill() {
+        try {
+            while (!released) {
+                fillDirty.set(false)
+                if (!hasAudio || !isPrepared || wavPcmData != null) break
+
+                val target = desiredTargetFrame.get()
+                if (target < 0L) break
+                val fillEnd = maxOf(desiredFillEndFrame.get(), target + PREFILL_FRAMES)
+                val forceSeek = desiredSeekPending.getAndSet(false)
+
+                codecLock.lock()
+                try {
+                    if (released || !hasAudio || !isPrepared) break
+
+                    var curStart: Long
+                    var curEnd: Long
+                    ringLock.lock()
+                    try {
+                        curStart = bufferStartFrame
+                        curEnd = bufferStartFrame + bufferedFrames
+                    } finally {
+                        ringLock.unlock()
+                    }
+
+                    val needsSeek = forceSeek ||
+                        target < curStart ||
+                        target > curEnd + SEEK_JUMP_THRESHOLD_FRAMES ||
+                        (curEnd == curStart && target > 0L)
+
+                    if (needsSeek) {
+                        val minPrefill = (fillEnd - target).coerceIn(PREFILL_FRAMES.toLong(), (BUFFER_FRAMES - 8192).toLong()).toInt()
+                        internalSeekToFrame(
+                            targetFrame = target,
+                            maxIterations = 240,
+                            targetMinFrames = minPrefill,
+                            timeoutUs = BG_DECODE_TIMEOUT_US,
+                            maxWallMs = 160L
+                        )
+                    } else {
+                        val cappedEnd = minOf(fillEnd, target + (BUFFER_FRAMES - 8192).toLong())
+                        var noProgress = 0
+                        var iterations = 0
+                        val startMs = try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }
+                        while (!released && !outputEos && !desiredSeekPending.get() && iterations < 180 && noProgress < 40) {
+                            val currentWrite: Long
+                            ringLock.lock()
+                            try {
+                                currentWrite = bufferStartFrame + bufferedFrames
+                            } finally {
+                                ringLock.unlock()
+                            }
+                            if (currentWrite >= cappedEnd) break
+                            val produced = internalDecodeChunk(timeoutUs = BG_DECODE_TIMEOUT_US)
+                            iterations++
+                            if (produced) {
+                                noProgress = 0
+                            } else {
+                                noProgress++
+                                if (inputEos && noProgress >= 20) break
+                            }
+                            val nowMs = try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }
+                            if (nowMs - startMs >= 120L) break
+                        }
+                    }
+                } finally {
+                    codecLock.unlock()
+                }
+
+                if (!fillDirty.get() && !desiredSeekPending.get()) break
+            }
+        } catch (_: Throwable) {
+            // Failure isolation: never crash background audio decode worker
+        } finally {
+            fillScheduled.set(false)
+            // Re-check store-load barrier so a fill request arriving right before unscheduling is never lost.
+            if (!released && (fillDirty.get() || desiredSeekPending.get())) {
+                if (fillScheduled.compareAndSet(false, true)) {
+                    try {
+                        backgroundDecodePool.execute(fillTask)
+                    } catch (_: Throwable) {
+                        fillScheduled.set(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resetRingBufferState(anchorFrame: Long) {
+        stagingCount = 0
+        stagingStartFrame = anchorFrame
+        resetRingOnNextFlush = false
+        ringLock.lock()
+        try {
+            bufferStartFrame = anchorFrame
+            writeFrame = anchorFrame
+            bufferedFrames = 0
+        } finally {
+            ringLock.unlock()
         }
     }
 
     private fun internalSeekToFrame(
         targetFrame: Long,
-        maxIterations: Int = 40,
+        maxIterations: Int = 80,
         targetMinFrames: Int = PREFILL_FRAMES,
-        timeoutUs: Long = DECODE_TIMEOUT_US
+        timeoutUs: Long = BG_DECODE_TIMEOUT_US,
+        maxWallMs: Long = 0L
     ) {
-        if (!hasAudio || !isPrepared) return
+        if (!hasAudio || !isPrepared || released) return
+
+        val safeMinFrames = targetMinFrames.coerceIn(480, BUFFER_FRAMES - 4096)
 
         // Streaming large-WAV seek path (O(1) file seek, zero codec flush overhead)
         val raf = wavStreamRaf
@@ -270,15 +473,17 @@ class ClipAudioDecoder(val filePath: String) {
 
                 inputEos = wavRemainingBytes <= 0L
                 outputEos = wavRemainingBytes <= 0L
-                bufferStartFrame = clampedTargetFrame
-                writeFrame = clampedTargetFrame
-                bufferedFrames = 0
+                pendingSeekSync = false
+                awaitingFirstKeptFrame = false
+                decodeCursorFrame = clampedTargetFrame
+                seekKeepFromFrame = clampedTargetFrame
+                resetRingBufferState(clampedTargetFrame)
                 resamplePhase = 0.0
                 prevSrcSampleL = 0f
                 prevSrcSampleR = 0f
 
                 var iterations = 0
-                while (bufferedFrames < targetMinFrames && !outputEos && iterations < maxIterations) {
+                while (bufferedFrames < safeMinFrames && !outputEos && !released && iterations < maxIterations) {
                     if (!internalDecodeChunk(timeoutUs)) break
                     iterations++
                 }
@@ -303,23 +508,28 @@ class ClipAudioDecoder(val filePath: String) {
             inputEos = false
             outputEos = false
             pendingSeekSync = true
-            bufferStartFrame = clampedTargetFrame
-            writeFrame = clampedTargetFrame
-            bufferedFrames = 0
+            decodeCursorFrame = clampedTargetFrame
+            seekKeepFromFrame = (clampedTargetFrame - SEEK_LEAD_IN_FRAMES).coerceAtLeast(0L)
+            awaitingFirstKeptFrame = seekKeepFromFrame > 0L
+            resetRingBufferState(clampedTargetFrame)
             resamplePhase = 0.0
             prevSrcSampleL = 0f
             prevSrcSampleR = 0f
 
-            // Fill buffer forward past target + prefill (accounting for SEEK_TO_PREVIOUS_SYNC preroll)
-            val desiredEndFrame = clampedTargetFrame + targetMinFrames
+            // Decode forward past any SEEK_TO_PREVIOUS_SYNC preroll until target + prefill is ready.
+            val desiredEndFrame = clampedTargetFrame + safeMinFrames
             var iterations = 0
             var noProgressRetries = 0
             val maxNoProgress = if (timeoutUs > 0L) 60 else maxIterations
-            while ((writeFrame < desiredEndFrame || bufferedFrames < targetMinFrames) &&
-                !outputEos &&
-                iterations < maxIterations &&
-                noProgressRetries < maxNoProgress
-            ) {
+            val wallStartMs = if (maxWallMs > 0L) {
+                try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }
+            } else 0L
+
+            while (!released && !outputEos && iterations < maxIterations && noProgressRetries < maxNoProgress) {
+                if (decodeCursorFrame >= desiredEndFrame && !awaitingFirstKeptFrame) {
+                    val curBuf = bufferedFrames
+                    if (curBuf >= safeMinFrames || writeFrame >= desiredEndFrame) break
+                }
                 val decoded = internalDecodeChunk(timeoutUs)
                 if (decoded) {
                     noProgressRetries = 0
@@ -328,6 +538,10 @@ class ClipAudioDecoder(val filePath: String) {
                     if (inputEos && noProgressRetries >= 25) break
                 }
                 iterations++
+                if (maxWallMs > 0L && (iterations and 3) == 0) {
+                    val nowMs = try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }
+                    if (nowMs - wallStartMs >= maxWallMs) break
+                }
             }
         } catch (_: Throwable) {
             // Decodes will fall back to silence
@@ -338,12 +552,19 @@ class ClipAudioDecoder(val filePath: String) {
      * Reads [count] audio frames starting at [sourceFrame] and adds them to [out] at [outOffset]
      * scaled by [gain].
      *
-     * Rule R10: Zero heap allocations in this method.
-     * Non-blocking guarantee: Never stalls the real-time audio thread. If samples are not yet ready,
-     * performs at most a non-blocking decode pass and outputs silence for unready samples.
+     * Rule R10: Zero heap allocations, zero disk I/O, zero MediaCodec calls on FlowCut-Audio.
      */
     fun read(sourceFrame: Long, count: Int, out: FloatArray, outOffset: Int, gain: Float) {
-        if (!hasAudio || !isPrepared || count <= 0 || gain <= 0f) return
+        readTracked(sourceFrame, count, out, outOffset, gain)
+    }
+
+    /**
+     * Same zero-allocation real-time read as [read], returning true iff at least one buffered
+     * PCM frame was available and mixed into [out] (allows smooth first-entry fade-in & accurate
+     * multi-stream headroom counting).
+     */
+    fun readTracked(sourceFrame: Long, count: Int, out: FloatArray, outOffset: Int, gain: Float): Boolean {
+        if (!hasAudio || !isPrepared || released || count <= 0 || gain <= 0f) return false
 
         // Snap to lastReadEndSourceFrame if within ±96 frames (±2ms) to eliminate split boundary clicks
         val actualSourceFrame = if (lastReadEndSourceFrame >= 0L && kotlin.math.abs(sourceFrame - lastReadEndSourceFrame) <= 96L) {
@@ -357,58 +578,75 @@ class ClipAudioDecoder(val filePath: String) {
             var curFrame = actualSourceFrame
             var dstIdx = outOffset
             val totalFrames = wavTotalFrames
+            var readAny = false
             for (i in 0 until count) {
                 if (curFrame in 0 until totalFrames) {
                     val idx = (curFrame.toInt()) shl 1
                     out[dstIdx] += pcm[idx] * gain
                     out[dstIdx + 1] += pcm[idx + 1] * gain
+                    readAny = true
                 }
                 curFrame++
                 dstIdx += TARGET_CHANNELS
             }
             lastReadEndSourceFrame = actualSourceFrame + count
             lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
-            return
+            return readAny
         }
 
-        // Non-blocking real-time audio thread: tryLock prevents blocking AudioTrack callback
-        if (!codecLock.tryLock()) {
-            return
-        }
-        try {
-            val start = bufferStartFrame
-            val countBuffered = bufferedFrames
-            if (actualSourceFrame < start || actualSourceFrame > start + countBuffered + 24_000L) {
-                internalSeekToFrame(actualSourceFrame, maxIterations = 3, targetMinFrames = count * 2)
-            } else if (actualSourceFrame + count > start + countBuffered) {
-                internalDecodeChunk()
-            } else {
-                val remaining = (start + countBuffered) - (actualSourceFrame + count)
-                if (remaining < PREFILL_FRAMES / 2 && !outputEos) {
-                    internalDecodeChunk()
+        // Real-time audio thread: ONLY acquire ultra-short ringLock (< 10 µs memcpy).
+        // NEVER invoke MediaExtractor or MediaCodec on FlowCut-Audio!
+        var needAsyncFill = false
+        var needAsyncSeek = false
+        var readAny = false
+        if (ringLock.tryLock()) {
+            try {
+                val ring = pcmBuffer
+                val curStart = bufferStartFrame
+                val curBuffered = bufferedFrames
+                val curEnd = curStart + curBuffered
+                val targetEnd = actualSourceFrame + count
+
+                if (ring != null && curBuffered > 0) {
+                    var curFrame = actualSourceFrame
+                    var dstIdx = outOffset
+                    for (i in 0 until count) {
+                        if (curFrame in curStart until curEnd) {
+                            val ringIdx = ((curFrame and BUFFER_MASK.toLong()).toInt()) shl 1
+                            out[dstIdx] += ring[ringIdx] * gain
+                            out[dstIdx + 1] += ring[ringIdx + 1] * gain
+                            readAny = true
+                        }
+                        curFrame++
+                        dstIdx += TARGET_CHANNELS
+                    }
                 }
-            }
 
-            val ring = pcmBuffer ?: return
-            var curFrame = actualSourceFrame
-            var dstIdx = outOffset
-            val curStart = bufferStartFrame
-            val curBuffered = bufferedFrames
-
-            for (i in 0 until count) {
-                if (curFrame in curStart until (curStart + curBuffered)) {
-                    val ringIdx = ((curFrame and BUFFER_MASK.toLong()).toInt()) shl 1
-                    out[dstIdx] += ring[ringIdx] * gain
-                    out[dstIdx + 1] += ring[ringIdx + 1] * gain
+                if (actualSourceFrame < curStart || actualSourceFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
+                    needAsyncSeek = true
+                    needAsyncFill = true
+                } else if (!outputEos && (curEnd - targetEnd) < REFILL_LOW_WATER_FRAMES) {
+                    needAsyncFill = true
                 }
-                curFrame++
-                dstIdx += TARGET_CHANNELS
+            } finally {
+                ringLock.unlock()
             }
-            lastReadEndSourceFrame = actualSourceFrame + count
-            lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
-        } finally {
-            codecLock.unlock()
+        } else {
+            needAsyncFill = true
         }
+
+        if (needAsyncFill) {
+            desiredTargetFrame.set(maxOf(0L, actualSourceFrame))
+            desiredFillEndFrame.set(maxOf(0L, actualSourceFrame + count + PREFILL_FRAMES))
+            if (needAsyncSeek) {
+                desiredSeekPending.set(true)
+            }
+            scheduleBackgroundFill()
+        }
+
+        lastReadEndSourceFrame = actualSourceFrame + count
+        lastReadEndSourceFrameExact = lastReadEndSourceFrame.toDouble()
+        return readAny
     }
 
     /**
@@ -416,15 +654,22 @@ class ClipAudioDecoder(val filePath: String) {
      * (0.2f to 10.0f) using zero-heap-allocation linear interpolation resampling (Rule R10).
      */
     fun readResampled(sourceStartFrame: Long, count: Int, speed: Float, out: FloatArray, outOffset: Int, gain: Float) {
-        if (!hasAudio || !isPrepared || count <= 0 || gain <= 0f) return
+        readResampledTracked(sourceStartFrame, count, speed, out, outOffset, gain)
+    }
+
+    /**
+     * Same zero-allocation resampled read as [readResampled], returning true iff at least one
+     * buffered PCM frame was available and mixed into [out].
+     */
+    fun readResampledTracked(sourceStartFrame: Long, count: Int, speed: Float, out: FloatArray, outOffset: Int, gain: Float): Boolean {
+        if (!hasAudio || !isPrepared || released || count <= 0 || gain <= 0f) return false
         if (kotlin.math.abs(speed - 1.0f) < 0.01f) {
-            read(sourceStartFrame, count, out, outOffset, gain)
-            return
+            return readTracked(sourceStartFrame, count, out, outOffset, gain)
         }
 
         // Cap supported speed range between 0.1f and 10.0f
         if (speed > 10.0f || speed <= 0f) {
-            return
+            return false
         }
 
         // Snap to exact double position if within ±96 frames (±2ms) to eliminate phase drift and boundary clicks
@@ -439,6 +684,7 @@ class ClipAudioDecoder(val filePath: String) {
         if (pcm != null) {
             val totalFrames = wavTotalFrames
             var dstIdx = outOffset
+            var readAny = false
             for (i in 0 until count) {
                 val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
                 val f0 = exactSrcPos.toLong()
@@ -465,94 +711,91 @@ class ClipAudioDecoder(val filePath: String) {
 
                     out[dstIdx] += sL * gain
                     out[dstIdx + 1] += sR * gain
+                    readAny = true
                 }
                 dstIdx += TARGET_CHANNELS
             }
             val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
             lastReadEndSourceFrameExact = exactEndFrame
             lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
-            return
+            return readAny
         }
 
-        // Non-blocking real-time audio thread: tryLock prevents blocking AudioTrack callback
-        if (!codecLock.tryLock()) {
-            return
-        }
-        try {
-            val totalNeededSrcFrames = (count * speed).toInt() + 2
-            val targetEnd = actualStartFrame + totalNeededSrcFrames
-            val start = bufferStartFrame
-            val countBuffered = bufferedFrames
+        val totalNeededSrcFrames = (count * speed).toInt() + 2
+        val targetEnd = actualStartFrame + totalNeededSrcFrames
+        val scaledLowWater = minOf((REFILL_LOW_WATER_FRAMES * speed.coerceAtLeast(1.0f)).toLong(), (BUFFER_FRAMES / 2).toLong())
+        val scaledPrefill = minOf((PREFILL_FRAMES * speed.coerceAtLeast(1.0f)).toLong(), (BUFFER_FRAMES - 8192).toLong())
 
-            if (actualStartFrame < start || actualStartFrame > start + countBuffered + 24_000L) {
-                val seekIterations = when {
-                    speed >= 8.0f -> 12
-                    speed >= 4.0f -> 8
-                    else -> 4
-                }
-                val seekMinFrames = maxOf(totalNeededSrcFrames, if (speed > 4.0f) totalNeededSrcFrames * 2 else PREFILL_FRAMES / 2)
-                internalSeekToFrame(actualStartFrame, maxIterations = seekIterations, targetMinFrames = seekMinFrames)
-            } else if (targetEnd > start + countBuffered) {
-                val maxCatchupChunks = when {
-                    speed >= 8.0f -> 10
-                    speed >= 4.0f -> 6
-                    speed >= 2.0f -> 3
-                    else -> 2
-                }
-                var decodeCount = 0
-                while (bufferStartFrame + bufferedFrames < targetEnd && !outputEos && decodeCount < maxCatchupChunks) {
-                    val produced = internalDecodeChunk(timeoutUs = 0L)
-                    decodeCount++
-                    if (!produced) break
-                }
-            } else {
-                val remaining = (start + countBuffered) - targetEnd
-                if (remaining < PREFILL_FRAMES / 2 && !outputEos) {
-                    internalDecodeChunk(timeoutUs = 0L)
-                }
-            }
+        var needAsyncFill = false
+        var needAsyncSeek = false
+        var readAny = false
+        if (ringLock.tryLock()) {
+            try {
+                val ring = pcmBuffer
+                val curStart = bufferStartFrame
+                val curBuffered = bufferedFrames
+                val curEnd = curStart + curBuffered
 
-            val ring = pcmBuffer ?: return
-            val curStart = bufferStartFrame
-            val curBuffered = bufferedFrames
-            val curEnd = curStart + curBuffered
+                if (ring != null && curBuffered > 0) {
+                    var dstIdx = outOffset
+                    for (i in 0 until count) {
+                        val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
+                        val f0 = exactSrcPos.toLong()
+                        val f1 = f0 + 1L
+                        val frac = (exactSrcPos - f0.toDouble()).toFloat()
 
-            var dstIdx = outOffset
-            for (i in 0 until count) {
-                val exactSrcPos = exactStartFrame + i.toDouble() * speed.toDouble()
-                val f0 = exactSrcPos.toLong()
-                val f1 = f0 + 1L
-                val frac = (exactSrcPos - f0.toDouble()).toFloat()
+                        if (f0 in curStart until curEnd) {
+                            val ringIdx0 = ((f0 and BUFFER_MASK.toLong()).toInt()) shl 1
+                            val s0L = ring[ringIdx0]
+                            val s0R = ring[ringIdx0 + 1]
 
-                if (f0 in curStart until curEnd) {
-                    val ringIdx0 = ((f0 and BUFFER_MASK.toLong()).toInt()) shl 1
-                    val s0L = ring[ringIdx0]
-                    val s0R = ring[ringIdx0 + 1]
+                            val sL: Float
+                            val sR: Float
+                            if (f1 in curStart until curEnd) {
+                                val ringIdx1 = ((f1 and BUFFER_MASK.toLong()).toInt()) shl 1
+                                val s1L = ring[ringIdx1]
+                                val s1R = ring[ringIdx1 + 1]
+                                sL = s0L * (1f - frac) + s1L * frac
+                                sR = s0R * (1f - frac) + s1R * frac
+                            } else {
+                                sL = s0L
+                                sR = s0R
+                            }
 
-                    val sL: Float
-                    val sR: Float
-                    if (f1 in curStart until curEnd) {
-                        val ringIdx1 = ((f1 and BUFFER_MASK.toLong()).toInt()) shl 1
-                        val s1L = ring[ringIdx1]
-                        val s1R = ring[ringIdx1 + 1]
-                        sL = s0L * (1f - frac) + s1L * frac
-                        sR = s0R * (1f - frac) + s1R * frac
-                    } else {
-                        sL = s0L
-                        sR = s0R
+                            out[dstIdx] += sL * gain
+                            out[dstIdx + 1] += sR * gain
+                            readAny = true
+                        }
+                        dstIdx += TARGET_CHANNELS
                     }
-
-                    out[dstIdx] += sL * gain
-                    out[dstIdx + 1] += sR * gain
                 }
-                dstIdx += TARGET_CHANNELS
+
+                if (actualStartFrame < curStart || actualStartFrame > curEnd + SEEK_JUMP_THRESHOLD_FRAMES) {
+                    needAsyncSeek = true
+                    needAsyncFill = true
+                } else if (!outputEos && (curEnd - targetEnd) < scaledLowWater) {
+                    needAsyncFill = true
+                }
+            } finally {
+                ringLock.unlock()
             }
-            val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
-            lastReadEndSourceFrameExact = exactEndFrame
-            lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
-        } finally {
-            codecLock.unlock()
+        } else {
+            needAsyncFill = true
         }
+
+        if (needAsyncFill) {
+            desiredTargetFrame.set(maxOf(0L, actualStartFrame))
+            desiredFillEndFrame.set(maxOf(0L, targetEnd + scaledPrefill))
+            if (needAsyncSeek) {
+                desiredSeekPending.set(true)
+            }
+            scheduleBackgroundFill()
+        }
+
+        val exactEndFrame = exactStartFrame + count.toDouble() * speed.toDouble()
+        lastReadEndSourceFrameExact = exactEndFrame
+        lastReadEndSourceFrame = kotlin.math.round(exactEndFrame).toLong()
+        return readAny
     }
 
     /**
@@ -750,6 +993,7 @@ class ClipAudioDecoder(val filePath: String) {
                     chunkBuf.position(0)
                     chunkBuf.limit(usable)
                     appendPcm(chunkBuf)
+                    flushStagingToRing()
                     true
                 } else {
                     false
@@ -766,59 +1010,75 @@ class ClipAudioDecoder(val filePath: String) {
         var produced = false
 
         try {
-            // 1. Feed input buffer
-            if (!inputEos) {
-                val inIndex = dec.dequeueInputBuffer(timeoutUs)
-                if (inIndex >= 0) {
-                    val inBuf = dec.getInputBuffer(inIndex)
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        val sampleSize = ext.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            dec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputEos = true
-                        } else {
-                            dec.queueInputBuffer(inIndex, 0, sampleSize, ext.sampleTime.coerceAtLeast(0L), 0)
-                            ext.advance()
-                        }
+            // 1. Burst-feed up to 4 input packets (first may wait briefly if decoder is warming up; rest 0L)
+            var fed = 0
+            while (!inputEos && fed < 4) {
+                val inTimeout = if (fed == 0) minOf(timeoutUs, 1_000L) else 0L
+                val inIndex = dec.dequeueInputBuffer(inTimeout)
+                if (inIndex < 0) break
+                val inBuf = dec.getInputBuffer(inIndex)
+                if (inBuf != null) {
+                    inBuf.clear()
+                    val sampleSize = ext.readSampleData(inBuf, 0)
+                    if (sampleSize < 0) {
+                        dec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputEos = true
+                    } else {
+                        dec.queueInputBuffer(inIndex, 0, sampleSize, ext.sampleTime.coerceAtLeast(0L), 0)
+                        ext.advance()
                     }
                 }
+                fed++
             }
 
-            // 2. Drain output buffer
-            val outIndex = dec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            if (outIndex >= 0) {
-                val outBuf = dec.getOutputBuffer(outIndex)
-                if (outBuf != null && bufferInfo.size > 0) {
-                    if (pendingSeekSync) {
-                        pendingSeekSync = false
-                        val ptsUs = bufferInfo.presentationTimeUs
-                        if (ptsUs >= 0L) {
-                            val actualStartFrame = usToAudioFrames(ptsUs)
-                            bufferStartFrame = actualStartFrame
-                            writeFrame = actualStartFrame
-                            bufferedFrames = 0
+            // 2. Drain up to 4 ready output buffers (first uses timeoutUs, subsequent use 0L non-blocking)
+            var drained = 0
+            while (!outputEos && drained < 4) {
+                val outTimeout = if (drained == 0) timeoutUs else 0L
+                val outIndex = dec.dequeueOutputBuffer(bufferInfo, outTimeout)
+                if (outIndex >= 0) {
+                    drained++
+                    val outBuf = dec.getOutputBuffer(outIndex)
+                    if (outBuf != null && bufferInfo.size > 0) {
+                        if (pendingSeekSync) {
+                            pendingSeekSync = false
+                            val ptsUs = bufferInfo.presentationTimeUs
+                            if (ptsUs >= 0L) {
+                                decodeCursorFrame = usToAudioFrames(ptsUs)
+                                if (decodeCursorFrame >= seekKeepFromFrame) {
+                                    awaitingFirstKeptFrame = false
+                                    resetRingOnNextFlush = true
+                                    stagingStartFrame = decodeCursorFrame
+                                }
+                            } else {
+                                awaitingFirstKeptFrame = false
+                                resetRingOnNextFlush = true
+                                stagingStartFrame = decodeCursorFrame
+                            }
                         }
+                        outBuf.position(bufferInfo.offset)
+                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                        appendPcm(outBuf)
+                        flushStagingToRing()
+                        produced = true
                     }
-                    outBuf.position(bufferInfo.offset)
-                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                    appendPcm(outBuf)
-                    produced = true
-                }
-                dec.releaseOutputBuffer(outIndex, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    outputEos = true
-                }
-            } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                val newFormat = dec.outputFormat
-                if (newFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                    srcSampleRate = newFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
-                }
-                if (newFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                    srcChannels = newFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-                }
-                if (newFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                    srcPcmEncoding = newFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    dec.releaseOutputBuffer(outIndex, false)
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputEos = true
+                    }
+                } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val newFormat = dec.outputFormat
+                    if (newFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        srcSampleRate = newFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                    }
+                    if (newFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        srcChannels = newFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    }
+                    if (newFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        srcPcmEncoding = newFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    }
+                } else {
+                    break
                 }
             }
         } catch (_: Throwable) {
@@ -991,20 +1251,95 @@ class ClipAudioDecoder(val filePath: String) {
     }
 
     private fun writeSampleToRing(sampleL: Float, sampleR: Float) {
-        val ring = pcmBuffer ?: return
-        val ringIdx = ((writeFrame and BUFFER_MASK.toLong()).toInt()) shl 1
-        ring[ringIdx] = sampleL.coerceIn(-1f, 1f)
-        ring[ringIdx + 1] = sampleR.coerceIn(-1f, 1f)
+        val frameIdx = decodeCursorFrame
+        decodeCursorFrame = frameIdx + 1L
 
-        writeFrame++
-        if (bufferedFrames < BUFFER_FRAMES) {
-            bufferedFrames++
-        } else {
-            bufferStartFrame++
+        // Discard SEEK_TO_PREVIOUS_SYNC preroll samples prior to target lead-in window
+        if (awaitingFirstKeptFrame) {
+            if (frameIdx < seekKeepFromFrame) {
+                return
+            }
+            awaitingFirstKeptFrame = false
+            resetRingOnNextFlush = true
+            stagingCount = 0
+            stagingStartFrame = frameIdx
+        }
+
+        val staging = stagingBuf
+        if (staging == null) {
+            // Fallback direct write (should not happen after ensurePcmBuffer)
+            ringLock.lock()
+            try {
+                val ring = pcmBuffer ?: return
+                val ringIdx = ((writeFrame and BUFFER_MASK.toLong()).toInt()) shl 1
+                ring[ringIdx] = sampleL.coerceIn(-1f, 1f)
+                ring[ringIdx + 1] = sampleR.coerceIn(-1f, 1f)
+                writeFrame++
+                if (bufferedFrames < BUFFER_FRAMES) {
+                    bufferedFrames++
+                } else {
+                    bufferStartFrame++
+                }
+            } finally {
+                ringLock.unlock()
+            }
+            return
+        }
+
+        if (stagingCount == 0 && !resetRingOnNextFlush) {
+            stagingStartFrame = frameIdx
+        }
+        val dstIdx = stagingCount shl 1
+        staging[dstIdx] = sampleL.coerceIn(-1f, 1f)
+        staging[dstIdx + 1] = sampleR.coerceIn(-1f, 1f)
+        stagingCount++
+        if (stagingCount >= STAGING_FRAMES) {
+            flushStagingToRing()
+        }
+    }
+
+    private fun flushStagingToRing() {
+        val count = stagingCount
+        if (count <= 0) return
+        val staging = stagingBuf ?: return
+        stagingCount = 0
+
+        ringLock.lock()
+        try {
+            val ring = pcmBuffer ?: return
+            if (resetRingOnNextFlush) {
+                bufferStartFrame = stagingStartFrame
+                writeFrame = stagingStartFrame
+                bufferedFrames = 0
+                resetRingOnNextFlush = false
+            }
+            var wf = writeFrame
+            var bf = bufferedFrames
+            var bs = bufferStartFrame
+            for (i in 0 until count) {
+                val sIdx = i shl 1
+                val ringIdx = ((wf and BUFFER_MASK.toLong()).toInt()) shl 1
+                ring[ringIdx] = staging[sIdx]
+                ring[ringIdx + 1] = staging[sIdx + 1]
+                wf++
+                if (bf < BUFFER_FRAMES) {
+                    bf++
+                } else {
+                    bs++
+                }
+            }
+            writeFrame = wf
+            bufferedFrames = bf
+            bufferStartFrame = bs
+        } finally {
+            ringLock.unlock()
         }
     }
 
     fun release() {
+        released = true
+        fillDirty.set(false)
+        desiredSeekPending.set(false)
         codecLock.lock()
         try {
             internalRelease()
@@ -1039,8 +1374,17 @@ class ClipAudioDecoder(val filePath: String) {
         hasAudio = false
         isPrepared = false
         pendingSeekSync = false
-        bufferedFrames = 0
-        pcmBuffer = null
+        awaitingFirstKeptFrame = false
+        stagingCount = 0
+        resetRingOnNextFlush = false
+        ringLock.lock()
+        try {
+            bufferedFrames = 0
+            pcmBuffer = null
+        } finally {
+            ringLock.unlock()
+        }
+        stagingBuf = null
         wavPcmData = null
         wavTotalFrames = 0
         lastReadEndSourceFrame = -1L

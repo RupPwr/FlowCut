@@ -82,6 +82,7 @@ class AudioEngine(
     // Inner Clock implementation exposed to PlaybackController
     val clock: Clock = AudioClockImpl()
 
+    var onPlaybackStarted: ((Long) -> Unit)? = null
     var onPlaybackStopped: (() -> Unit)? = null
     var onAudioFocusLost: (() -> Unit)? = null
 
@@ -123,8 +124,9 @@ class AudioEngine(
         )
         val fallbackMinBuffer = BLOCK_SAMPLES * java.lang.Float.BYTES * 8
         val minBufferSize = if (rawMinBuffer > 0) rawMinBuffer else fallbackMinBuffer
-        // Ensure at least 4 blocks (~40 ms) of low-latency buffer space
-        val bufferSize = maxOf(minBufferSize, BLOCK_SAMPLES * java.lang.Float.BYTES * 4)
+        // Ensure at least 6 blocks (~60 ms) of buffer space to eliminate HAL underruns during
+        // 5-stream multi-layer video playback while preserving low-latency editing responsiveness.
+        val bufferSize = maxOf(minBufferSize, BLOCK_SAMPLES * java.lang.Float.BYTES * 6)
 
         val format = AudioFormat.Builder()
             .setSampleRate(SAMPLE_RATE)
@@ -328,6 +330,7 @@ class AudioEngine(
     }
 
     fun release() {
+        onPlaybackStarted = null
         onPlaybackStopped = null
         onAudioFocusLost = null
         synchronized(lock) {
@@ -402,6 +405,9 @@ class AudioEngine(
                 lock.notifyAll()
             }
             acquireAudioFocusAndNoisyReceiver()
+            try {
+                onPlaybackStarted?.invoke(fromUs)
+            } catch (_: Throwable) {}
         }
 
         override fun stop() {

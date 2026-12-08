@@ -223,7 +223,7 @@ class PipPlaybackPolicyTest {
 
         // Low-End with 4 simultaneous PIPs: ALL 4 stay alive (zero eviction thrash!),
         // 0 HW PIPs (Main Video protected), 1 cooperative SW decode at a time (zero CPU ANR),
-        // adaptive 360p preview resolution & 15fps cadence.
+        // adaptive 360p preview resolution & 20fps cadence with 20ms SW slice.
         val low4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
             device = lowEnd,
             tier = Tier.LOW,
@@ -234,10 +234,10 @@ class PipPlaybackPolicyTest {
         assertEquals(0, low4.maxHardwareStreamDecoders)
         assertEquals(1, low4.maxConcurrentSwDecodes)
         assertEquals(360, low4.previewMaxDim)
-        assertEquals(15, low4.targetStreamFps)
-        assertEquals(16L, low4.swSliceBudgetMs)
+        assertEquals(20, low4.targetStreamFps)
+        assertEquals(20L, low4.swSliceBudgetMs)
 
-        // Mid-Range with 4 simultaneous PIPs: ALL 4 stay alive, 2 HW + 2 SW cooperative, 480p @ 20fps.
+        // Mid-Range with 4 simultaneous PIPs: ALL 4 stay alive, 2 HW + 2 SW cooperative, 480p @ 24fps.
         val mid4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
             device = midRange,
             tier = Tier.MID,
@@ -248,7 +248,7 @@ class PipPlaybackPolicyTest {
         assertEquals(2, mid4.maxHardwareStreamDecoders)
         assertEquals(2, mid4.maxConcurrentSwDecodes)
         assertEquals(480, mid4.previewMaxDim)
-        assertEquals(20, mid4.targetStreamFps)
+        assertEquals(24, mid4.targetStreamFps)
 
         // High-End with 4 simultaneous PIPs: ALL 4 stay alive on HW (4 spare HW after reserving 3 for Main), 640p @ 30fps.
         val high4 = PipDecodePolicy.resolveActiveMultiLayerBudget(
@@ -390,5 +390,80 @@ class PipPlaybackPolicyTest {
         assertFalse(gate.tryAcquire(20L) { false })
         gate.release()
         gate.release()
+    }
+
+    @Test
+    fun hardwareOperatingRate_antiGopRewind_andNearestVsyncHold_preventVideoStutter() {
+        // Hardware VPU must NEVER be downclocked below 30fps even when target cadence is 20fps
+        assertEquals(30, PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps = 24, targetStreamFps = 20))
+        assertEquals(30, PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps = 30, targetStreamFps = 24))
+        assertEquals(60, PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps = 60, targetStreamFps = 30))
+        assertEquals(60, PipDecodePolicy.computeEffectiveHardwareOperatingRate(nativeVideoFps = 120, targetStreamFps = 60))
+
+        // Forward-lag seek inside same GOP (sync=0s, GOP=3s, current=1.2s, target=2.5s) is suppressed
+        assertTrue(
+            PipDecodePolicy.shouldSuppressForwardLagSeek(
+                targetUs = 2_500_000L,
+                currentDecoderPtsUs = 1_200_000L,
+                lastSeenSyncPtsUs = 0L,
+                estimatedGopUs = 3_000_000L,
+                noForwardSeekUntilUs = -1L
+            )
+        )
+        // Forward-lag seek past next GOP boundary (target=3.5s >= 0 + 3.0s) is allowed
+        assertFalse(
+            PipDecodePolicy.shouldSuppressForwardLagSeek(
+                targetUs = 3_500_000L,
+                currentDecoderPtsUs = 1_200_000L,
+                lastSeenSyncPtsUs = 0L,
+                estimatedGopUs = 3_000_000L,
+                noForwardSeekUntilUs = -1L
+            )
+        )
+        // Explicit cooldown after a same-GOP landing suppresses repeat rewind thrashing
+        assertTrue(
+            PipDecodePolicy.shouldSuppressForwardLagSeek(
+                targetUs = 4_000_000L,
+                currentDecoderPtsUs = 1_500_000L,
+                lastSeenSyncPtsUs = 0L,
+                estimatedGopUs = 2_500_000L,
+                noForwardSeekUntilUs = 5_000_000L
+            )
+        )
+        // Backward scrub is NEVER suppressed
+        assertFalse(
+            PipDecodePolicy.shouldSuppressForwardLagSeek(
+                targetUs = 500_000L,
+                currentDecoderPtsUs = 1_200_000L,
+                lastSeenSyncPtsUs = 0L,
+                estimatedGopUs = 3_000_000L,
+                noForwardSeekUntilUs = 5_000_000L
+            )
+        )
+
+        // Nearest-vsync HOLD boundary on 30fps stream (frameDur = 33.3ms, half = 16.6ms):
+        // +10ms holds, +20ms starts DECODE_FORWARD ahead of vsync instead of waiting until +25ms
+        assertEquals(
+            PipStreamAction.HOLD,
+            PipDecodePolicy.decideStreamAction(
+                targetUs = 510_000L,
+                lastRenderedPtsUs = 500_000L,
+                currentDecoderPtsUs = 500_000L,
+                frameDurationUs = 33_333L,
+                outputEos = false,
+                lastVideoPtsUs = 500_000L
+            )
+        )
+        assertEquals(
+            PipStreamAction.DECODE_FORWARD,
+            PipDecodePolicy.decideStreamAction(
+                targetUs = 520_000L,
+                lastRenderedPtsUs = 500_000L,
+                currentDecoderPtsUs = 500_000L,
+                frameDurationUs = 33_333L,
+                outputEos = false,
+                lastVideoPtsUs = 500_000L
+            )
+        )
     }
 }

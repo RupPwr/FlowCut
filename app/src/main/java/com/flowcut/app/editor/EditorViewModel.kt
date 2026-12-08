@@ -470,11 +470,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (audioChanged) {
             val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
             ClipAudioContributor.syncAudioOverlays(audioOverlays)
-            for (item in audioOverlays) {
-                if (item.mediaPath.isNotEmpty()) {
-                    ClipAudioContributor.prewarmAudioPath(item.mediaPath)
-                }
-            }
         }
         if (scheduleSave) {
             scheduleAutoSave()

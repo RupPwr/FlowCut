@@ -303,6 +303,7 @@ fun EditorScreen(
     }
     val audioEngine = remember(featureRegistry) {
         AudioEngine(featureRegistry, context.applicationContext).apply {
+            onPlaybackStarted = { fromUs -> audioContributor.onPlaybackStarting(fromUs) }
             onPlaybackStopped = { audioContributor.onPlaybackStopped() }
         }
     }
