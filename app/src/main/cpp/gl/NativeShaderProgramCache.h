@@ -20,7 +20,10 @@ enum class ShaderProgramKey : size_t {
     GlobalEffectFilter = 7,
     OverlayComposite = 8,
     DisplayBlit = 9,
-    Count = 10,
+    OverlayGraphic2D = 10,
+    OverlayVideoOes = 11,
+    MosaicRegion = 12,
+    Count = 13,
 };
 
 struct CachedShaderProgram {
@@ -65,7 +68,7 @@ struct CachedShaderProgram {
     GLint uEffectIntensity = -1;
     GLint uTimeSec = -1;
 
-    // Overlay (PiP) uniforms
+    // Legacy Overlay (PiP) uniforms
     std::array<GLint, 4> uPipOesTex{{-1, -1, -1, -1}};
     std::array<GLint, 4> uPipSwTex{{-1, -1, -1, -1}};
     GLint uSlotIs2D = -1;
@@ -75,8 +78,22 @@ struct CachedShaderProgram {
     GLint uLayerMeta = -1;
     GLint uLayerColor = -1;
 
-    // Display blit uniform
+    // Display blit uniforms
     GLint uFlipY = -1;
+    GLint uRotationDeg = -1;
+
+    // Phase 3B Overlay (Graphic 2D / Video OES) + Mask + Chroma + Mosaic uniforms
+    GLint uOverlayMvp = -1;
+    GLint uCropBounds = -1;
+    GLint uMaskType = -1;
+    GLint uMaskFeather = -1;
+    GLint uMaskInvert = -1;
+    GLint uPremultiplied = -1;
+    GLint uUseClipAdjust = -1;
+    GLint uMosaicStyle = -1;
+    GLint uMosaicIntensity = -1;
+    GLint uMosaicFeather = -1;
+    GLint uUseBlurTex = -1;
 };
 
 /**

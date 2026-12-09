@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <regex>
 
 namespace flowcut {
@@ -60,12 +62,14 @@ NativeDeviceQuirkRegistry::NativeDeviceQuirkRegistry() {
     const std::string sdkStr = readSystemProperty("ro.build.version.sdk");
     const int parsedSdk = sdkStr.empty() ? 30 : std::atoi(sdkStr.c_str());
     identity_.sdkInt = (parsedSdk > 0) ? parsedSdk : 30;
+    identity_.totalRamMb = readTotalRamMb();
+    identity_.is64Bit = (sizeof(void*) == 8);
     quirks_ = evaluateIdentity(identity_);
 
     __android_log_print(
         ANDROID_LOG_INFO,
         kLogTag,
-        "NativeDeviceQuirkRegistry init: mfr=%s model=%s platform=%s hw=%s soc=%s sdk=%d "
+        "NativeDeviceQuirkRegistry init: mfr=%s model=%s platform=%s hw=%s soc=%s sdk=%d ramMb=%lld bit=%d "
         "singleVpu=%d disableOpRate=%d swPip=%d mb16=%d maxHwDec=%d",
         identity_.manufacturer.c_str(),
         identity_.model.c_str(),
@@ -73,12 +77,30 @@ NativeDeviceQuirkRegistry::NativeDeviceQuirkRegistry() {
         identity_.hardware.c_str(),
         identity_.socModel.c_str(),
         identity_.sdkInt,
+        static_cast<long long>(identity_.totalRamMb),
+        identity_.is64Bit ? 64 : 32,
         quirks_.isSingleVpuChipset ? 1 : 0,
         quirks_.disableOperatingRateKey ? 1 : 0,
         quirks_.preferSoftwarePipDecode ? 1 : 0,
         quirks_.requireMacroblock16Alignment ? 1 : 0,
         quirks_.maxConcurrentHwDecoders
     );
+}
+
+int64_t NativeDeviceQuirkRegistry::readTotalRamMb() {
+    std::ifstream meminfo("/proc/meminfo");
+    if (!meminfo.is_open()) return 0;
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) {
+            long long kb = 0;
+            if (std::sscanf(line.c_str(), "MemTotal:%lld", &kb) == 1 && kb > 0) {
+                return static_cast<int64_t>(kb / 1024LL);
+            }
+            break;
+        }
+    }
+    return 0;
 }
 
 std::string NativeDeviceQuirkRegistry::readSystemProperty(const char* propName) {
@@ -199,12 +221,6 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::evaluateIdentity(const NativeDevic
                                 (isTranssion && q.isSingleVpuChipset) ||
                                 isKirin;
 
-    q.preferSoftwarePipDecode = isUnisoc ||
-                                (isMtkHelioEntry && sdk <= 32) ||
-                                isPowerVr ||
-                                (isQcom1080pCap && sdk <= 31) ||
-                                isExynos1080pCap;
-
     q.requireMacroblock16Alignment = isMtkAny || isUnisoc || isExynosAny ||
                                      isQcomLow || isPowerVr || isLegacyAdrenoMb16;
 
@@ -217,7 +233,7 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::evaluateIdentity(const NativeDevic
     }
 
     // Per-SoC concurrent HW decoder cap (protects single-VPU / Unisoc / entry Helio from OOM/RECLAIMED)
-    if (isUnisoc || isPowerVr) {
+    if (isUnisoc || isPowerVr || (!identity.is64Bit && identity.totalRamMb > 0 && identity.totalRamMb <= 3072)) {
         q.maxConcurrentHwDecoders = 1;
     } else if (isMtkHelioEntry || isExynos1080pCap) {
         q.maxConcurrentHwDecoders = 2;
@@ -227,7 +243,31 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::evaluateIdentity(const NativeDevic
         q.maxConcurrentHwDecoders = 4;
     }
 
+    // Reserve HW slots for Main A + Main B transitions on single-VPU or <=2 HW decoder chipsets
+    // (including MediaTek MT6833/MT6833P) so Video PiP never contends with main-track playback.
+    q.preferSoftwarePipDecode = isUnisoc ||
+                                (isMtkHelioEntry && sdk <= 32) ||
+                                isPowerVr ||
+                                (isQcom1080pCap && sdk <= 31) ||
+                                isExynos1080pCap ||
+                                q.isSingleVpuChipset ||
+                                (q.maxConcurrentHwDecoders <= 2);
+
     return q;
+}
+
+bool NativeDeviceQuirkRegistry::shouldRoutePipToSoftware(
+    const NativeDeviceQuirks& quirks,
+    int32_t reservedMainHwSlots,
+    int32_t effectiveHwCap
+) noexcept {
+    if (quirks.preferSoftwarePipDecode || quirks.isSingleVpuChipset) {
+        return true;
+    }
+    if (effectiveHwCap <= 2) {
+        return true;
+    }
+    return reservedMainHwSlots >= effectiveHwCap;
 }
 
 bool NativeDeviceQuirkRegistry::isSecureCodecName(const std::string& codecName) noexcept {

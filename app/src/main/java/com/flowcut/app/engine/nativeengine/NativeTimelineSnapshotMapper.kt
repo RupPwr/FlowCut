@@ -12,6 +12,7 @@ import com.flowcut.app.engine.ClipFilterState
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.OverlayKeyframe
 import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.Transition
@@ -64,6 +65,49 @@ data class NativeSnapshotChromaKey(
 )
 
 /**
+ * Mask config matching `OverlayItem.maskType/maskFeather/maskInvert` (0=None, 1=Circle, 2=RoundedRect,
+ * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand).
+ */
+data class NativeSnapshotMask(
+    val type: Int = 0,
+    val feather: Float = 0.05f,
+    val invert: Boolean = false
+)
+
+/**
+ * Mosaic / Privacy Blur config matching `OverlayItem.mosaicStyle/mosaicIntensity/mosaicFeather` (styles 0..7).
+ */
+data class NativeSnapshotMosaic(
+    val style: Int = 0,
+    val intensity: Float = 0.5f,
+    val feather: Float = 0.05f
+)
+
+/**
+ * Overlay IN / OUT / LOOP animation config matching `LayerAnimationEvaluator`.
+ */
+data class NativeSnapshotAnimation(
+    val inType: Int = 0,
+    val inDurationUs: Long = 500_000L,
+    val outType: Int = 0,
+    val outDurationUs: Long = 500_000L,
+    val loopType: Int = 0,
+    val loopDurationUs: Long = 1_000_000L
+)
+
+/**
+ * Single overlay keyframe matching `OverlayKeyframe` (offset relative to overlay startUs).
+ */
+data class NativeSnapshotKeyframe(
+    val offsetUs: Long,
+    val panX: Float,
+    val panY: Float,
+    val scale: Float,
+    val rotationDeg: Float,
+    val opacity: Float = 1.0f
+)
+
+/**
  * Timeline overlay-lane Filter (`LayerType.FILTER`) or Visual Effect (`LayerType.EFFECT`) item.
  */
 data class NativeSnapshotOverlayEffectItem(
@@ -78,8 +122,50 @@ data class NativeSnapshotOverlayEffectItem(
 )
 
 /**
+ * Non-video graphic overlay item (`TEXT`, `STICKER`, `IMAGE`, or `MOSAIC`) composited in C++
+ * back-to-front by `zOrder` alongside Video PiP layers.
+ * Wire format v4 matches `NativeGraphicOverlayItem` in `NativeTimelineSnapshot.cpp` byte-for-byte.
+ */
+data class NativeSnapshotGraphicOverlayItem(
+    val itemId: Int,
+    val stableKey: String,
+    val layerKind: Int,
+    val contentHash: Long,
+    val zOrder: Int,
+    val timelineStartUs: Long,
+    val timelineEndUs: Long,
+    val intrinsicWidth: Int,
+    val intrinsicHeight: Int,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val userScale: Float = 1f,
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+    val visible: Boolean = true,
+    val isFlippedH: Boolean = false,
+    val isFlippedV: Boolean = false,
+    val cropL: Float = 0f,
+    val cropT: Float = 0f,
+    val cropR: Float = 1f,
+    val cropB: Float = 1f,
+    val mask: NativeSnapshotMask = NativeSnapshotMask(),
+    val chromaKey: NativeSnapshotChromaKey = NativeSnapshotChromaKey(),
+    val colorAdjust: NativeSnapshotColorAdjust = NativeSnapshotColorAdjust(),
+    val mosaic: NativeSnapshotMosaic = NativeSnapshotMosaic(),
+    val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
+    val keyframes: List<NativeSnapshotKeyframe> = emptyList()
+) {
+    companion object {
+        const val KIND_TEXT: Int = 0
+        const val KIND_STICKER: Int = 1
+        const val KIND_IMAGE: Int = 2
+        const val KIND_MOSAIC: Int = 3
+    }
+}
+
+/**
  * Pure Kotlin representation of a single video item inside an immutable versioned snapshot
- * pushed to C++ `NativeTimelineGraph` (wire format v3).
+ * pushed to C++ `NativeTimelineGraph` (wire format v4).
  */
 data class NativeSnapshotVideoItem(
     val itemId: Int,
@@ -118,7 +204,11 @@ data class NativeSnapshotVideoItem(
     val targetCropAspect: Float = 0f,
     val colorAdjust: NativeSnapshotColorAdjust = NativeSnapshotColorAdjust(),
     val background: NativeSnapshotBackground = NativeSnapshotBackground(),
-    val chromaKey: NativeSnapshotChromaKey = NativeSnapshotChromaKey()
+    val chromaKey: NativeSnapshotChromaKey = NativeSnapshotChromaKey(),
+    // Phase 3B (v4) mask, animation & keyframes
+    val mask: NativeSnapshotMask = NativeSnapshotMask(),
+    val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
+    val keyframes: List<NativeSnapshotKeyframe> = emptyList()
 ) {
     val playbackRate: Float
         get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 0f else speedNum.toFloat() / speedDen.toFloat()
@@ -163,7 +253,10 @@ data class NativeSnapshotVideoItem(
             targetCropAspect == other.targetCropAspect &&
             colorAdjust == other.colorAdjust &&
             background == other.background &&
-            chromaKey == other.chromaKey
+            chromaKey == other.chromaKey &&
+            mask == other.mask &&
+            animation == other.animation &&
+            keyframes == other.keyframes
 }
 
 data class NativeSnapshotAudioItem(
@@ -205,7 +298,8 @@ data class NativeTimelineSnapshotData(
     val overlayClips: List<NativeSnapshotVideoItem>,
     val audioItems: List<NativeSnapshotAudioItem>,
     val transitions: List<NativeSnapshotTransitionItem>,
-    val overlayEffects: List<NativeSnapshotOverlayEffectItem> = emptyList()
+    val overlayEffects: List<NativeSnapshotOverlayEffectItem> = emptyList(),
+    val graphicOverlays: List<NativeSnapshotGraphicOverlayItem> = emptyList()
 )
 
 enum class IncrementalVideoDiffKind {
@@ -240,7 +334,69 @@ object NativeTimelineSnapshotMapper {
     const val WIRE_MAGIC: Int = 0x4E534346 // 'FCSN' little-endian
     const val WIRE_FORMAT_VERSION_V1: Int = 1
     const val WIRE_FORMAT_VERSION_V2: Int = 2
-    const val WIRE_FORMAT_VERSION: Int = 3
+    const val WIRE_FORMAT_VERSION_V3: Int = 3
+    const val WIRE_FORMAT_VERSION: Int = 4
+
+    /**
+     * Deterministic 64-bit FNV-1a content hash for rasterized graphic overlays (`TEXT`, `STICKER`, `IMAGE`).
+     *
+     * CRITICAL INVARIANT:
+     *   Strictly EXCLUDES `transform`, `keyframes`, `anim*`, `mask*`, `chroma*`, `colorAdjust`,
+     *   `adjust*`, `mosaic*`, `startUs`, `endUs`, `zIndex`, and `laneIndex` so dragging, keyframing,
+     *   masking, chroma keying, or animating NEVER triggers a Bitmap re-bake or GL texture upload.
+     */
+    fun computeOverlayContentHash(item: OverlayItem): Long {
+        var h = -3750763034362895579L // FNV-1a 64-bit offset basis (0xcbf29ce484222325)
+        fun mixLong(v: Long) {
+            h = (h xor v) * 1099511628211L
+        }
+        fun mixInt(v: Int) = mixLong(v.toLong() and 0xFFFFFFFFL)
+        fun mixFloat(v: Float) = mixInt(java.lang.Float.floatToRawIntBits(if (v.isFinite()) v else 0f))
+        fun mixBool(v: Boolean) = mixInt(if (v) 1 else 0)
+        fun mixString(s: String) {
+            mixInt(s.length)
+            for (i in 0 until s.length) {
+                mixInt(s[i].code)
+            }
+        }
+
+        mixInt(item.type.ordinal)
+        when (item.type) {
+            LayerType.TEXT -> {
+                mixString(item.text)
+                mixInt(item.textColorArgb)
+                mixInt(item.bgStyle)
+                mixInt(item.fontIndex)
+                mixFloat(item.textAlpha)
+                mixInt(item.labelColorArgb)
+                mixFloat(item.labelAlpha)
+                mixInt(item.borderColorArgb)
+                mixFloat(item.borderAlpha)
+                mixFloat(item.borderThickness)
+                mixInt(item.shadowColorArgb)
+                mixFloat(item.shadowAlpha)
+                mixString(item.fontName)
+                mixString(item.customFontPath)
+                mixInt(item.textAlign)
+                mixFloat(item.letterSpacing)
+                mixFloat(item.lineSpacing)
+                mixBool(item.isBold)
+                mixBool(item.isItalic)
+                mixBool(item.isUnderline)
+                mixBool(item.isUppercase)
+                mixInt(item.intrinsicWidth) // wrap width affects line breaks
+            }
+            LayerType.STICKER -> {
+                mixString(item.mediaPath)
+                mixString(item.text)
+            }
+            LayerType.IMAGE -> {
+                mixString(item.mediaPath)
+            }
+            else -> return 0L
+        }
+        return if (h == 0L) 1L else h
+    }
 
     /** Deterministic positive 31-bit layer ID from stable clip/overlay string key. */
     fun stableItemId(isMain: Boolean, stableKey: String): Int {
@@ -604,7 +760,21 @@ object NativeTimelineSnapshotMapper {
                         keyColorArgb = ov.chromaColorArgb,
                         threshold = ov.chromaThreshold,
                         shadow = ov.chromaBlend
-                    )
+                    ),
+                    mask = NativeSnapshotMask(
+                        type = ov.maskType,
+                        feather = ov.maskFeather,
+                        invert = ov.maskInvert
+                    ),
+                    animation = NativeSnapshotAnimation(
+                        inType = ov.animInType,
+                        inDurationUs = ov.animInDurationUs.coerceAtLeast(0L),
+                        outType = ov.animOutType,
+                        outDurationUs = ov.animOutDurationUs.coerceAtLeast(0L),
+                        loopType = ov.animLoopType,
+                        loopDurationUs = ov.animLoopDurationUs.coerceAtLeast(0L)
+                    ),
+                    keyframes = mapKeyframes(ov.keyframes)
                 )
             )
 
@@ -694,6 +864,88 @@ object NativeTimelineSnapshotMapper {
             }
             .toList()
 
+        // Graphic & Mosaic overlays (TEXT, STICKER, IMAGE, MOSAIC) sorted back-to-front by zIndex
+        val graphicOverlays = overlays.asSequence()
+            .filter {
+                (it.type == LayerType.TEXT ||
+                    it.type == LayerType.STICKER ||
+                    it.type == LayerType.IMAGE ||
+                    it.type == LayerType.MOSAIC) && it.isValid()
+            }
+            .sortedWith(compareBy<OverlayItem> { it.zIndex }.thenBy { it.startUs }.thenBy { it.id })
+            .map { ov ->
+                val kind = when (ov.type) {
+                    LayerType.TEXT -> NativeSnapshotGraphicOverlayItem.KIND_TEXT
+                    LayerType.STICKER -> NativeSnapshotGraphicOverlayItem.KIND_STICKER
+                    LayerType.IMAGE -> NativeSnapshotGraphicOverlayItem.KIND_IMAGE
+                    else -> NativeSnapshotGraphicOverlayItem.KIND_MOSAIC
+                }
+                val tr = ov.transform
+                NativeSnapshotGraphicOverlayItem(
+                    itemId = stableItemId(isMain = false, stableKey = "gfx:${ov.id}"),
+                    stableKey = ov.id,
+                    layerKind = kind,
+                    contentHash = computeOverlayContentHash(ov),
+                    zOrder = ov.zIndex,
+                    timelineStartUs = ov.startUs.coerceAtLeast(0L),
+                    timelineEndUs = ov.endUs.coerceAtLeast(ov.startUs + 1L),
+                    intrinsicWidth = ov.intrinsicWidth.coerceAtLeast(0),
+                    intrinsicHeight = ov.intrinsicHeight.coerceAtLeast(0),
+                    panX = tr.panX,
+                    panY = tr.panY,
+                    userScale = tr.scale,
+                    rotationDeg = tr.rotationDeg,
+                    opacity = tr.opacity.coerceIn(0f, 1f),
+                    visible = true,
+                    isFlippedH = tr.isFlippedH,
+                    isFlippedV = false,
+                    cropL = ov.cropLeft,
+                    cropT = ov.cropTop,
+                    cropR = ov.cropRight,
+                    cropB = ov.cropBottom,
+                    mask = NativeSnapshotMask(
+                        type = ov.maskType,
+                        feather = ov.maskFeather,
+                        invert = ov.maskInvert
+                    ),
+                    chromaKey = NativeSnapshotChromaKey(
+                        enabled = ov.chromaEnabled,
+                        keyColorArgb = ov.chromaColorArgb,
+                        threshold = ov.chromaThreshold,
+                        shadow = ov.chromaBlend
+                    ),
+                    colorAdjust = NativeSnapshotColorAdjust(
+                        brightness = ov.adjustBrightness + ov.colorAdjust.brightness,
+                        contrast = (ov.adjustContrast - 1.0f) + ov.colorAdjust.contrast,
+                        saturation = (ov.adjustSaturation - 1.0f) + ov.colorAdjust.saturation,
+                        exposure = ov.colorAdjust.exposure,
+                        warmth = ov.colorAdjust.warmth,
+                        tint = ov.colorAdjust.tint,
+                        highlights = ov.colorAdjust.highlights,
+                        shadows = ov.colorAdjust.shadows,
+                        sharpness = ov.colorAdjust.sharpness,
+                        vignette = ov.colorAdjust.vignette,
+                        clarity = ov.adjustClarity + ov.colorAdjust.clarity,
+                        uhd = ov.adjustUhd + ov.colorAdjust.sharpPlus
+                    ),
+                    mosaic = NativeSnapshotMosaic(
+                        style = ov.mosaicStyle,
+                        intensity = ov.mosaicIntensity,
+                        feather = ov.mosaicFeather
+                    ),
+                    animation = NativeSnapshotAnimation(
+                        inType = ov.animInType,
+                        inDurationUs = ov.animInDurationUs.coerceAtLeast(0L),
+                        outType = ov.animOutType,
+                        outDurationUs = ov.animOutDurationUs.coerceAtLeast(0L),
+                        loopType = ov.animLoopType,
+                        loopDurationUs = ov.animLoopDurationUs.coerceAtLeast(0L)
+                    ),
+                    keyframes = mapKeyframes(ov.keyframes)
+                )
+            }
+            .toList()
+
         return NativeTimelineSnapshotData(
             version = version,
             totalDurationUs = totalDurationUs,
@@ -704,8 +956,23 @@ object NativeTimelineSnapshotMapper {
             overlayClips = overlayItems,
             audioItems = audioItems,
             transitions = transitionItems,
-            overlayEffects = overlayEffects
+            overlayEffects = overlayEffects,
+            graphicOverlays = graphicOverlays
         )
+    }
+
+    private fun mapKeyframes(keyframes: List<OverlayKeyframe>): List<NativeSnapshotKeyframe> {
+        if (keyframes.isEmpty()) return emptyList()
+        return keyframes.map { kf ->
+            NativeSnapshotKeyframe(
+                offsetUs = kf.offsetUs.coerceAtLeast(0L),
+                panX = kf.panX,
+                panY = kf.panY,
+                scale = kf.scale,
+                rotationDeg = kf.rotationDeg,
+                opacity = kf.opacity.coerceIn(0f, 1f)
+            )
+        }
     }
 
     /**
@@ -800,7 +1067,7 @@ object NativeTimelineSnapshotMapper {
             ByteBuffer.allocateDirect(maxOf(neededBytes, 4096)).order(ByteOrder.LITTLE_ENDIAN)
         }
 
-        // Header (56 bytes for v3)
+        // Header (60 bytes for v4)
         buf.putInt(WIRE_MAGIC)
         buf.putInt(WIRE_FORMAT_VERSION)
         buf.putLong(snapshot.version)
@@ -813,6 +1080,7 @@ object NativeTimelineSnapshotMapper {
         buf.putInt(snapshot.audioItems.size)
         buf.putInt(snapshot.transitions.size)
         buf.putInt(snapshot.overlayEffects.size)
+        buf.putInt(snapshot.graphicOverlays.size)
 
         for (item in snapshot.mainClips) {
             writeVideoItem(buf, item)
@@ -840,6 +1108,9 @@ object NativeTimelineSnapshotMapper {
             buf.putInt(fx.presetId)
             buf.putFloat(fx.intensity)
         }
+        for (gfx in snapshot.graphicOverlays) {
+            writeGraphicOverlayItem(buf, gfx)
+        }
 
         val written = buf.position()
         buf.flip()
@@ -848,7 +1119,7 @@ object NativeTimelineSnapshotMapper {
 
     /**
      * Pure Kotlin binary deserializer mirroring C++ `NativeTimelineSnapshot::deserialize`
-     * (supports wire formats v1, v2, and v3) for deterministic JVM round-trip verification.
+     * (supports wire formats v1, v2, v3, and v4) for deterministic JVM round-trip verification.
      */
     fun deserializeFromBuffer(buffer: ByteBuffer): NativeTimelineSnapshotData? {
         val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
@@ -859,6 +1130,7 @@ object NativeTimelineSnapshotMapper {
         val formatVer = dup.int
         if (formatVer != WIRE_FORMAT_VERSION_V1 &&
             formatVer != WIRE_FORMAT_VERSION_V2 &&
+            formatVer != WIRE_FORMAT_VERSION_V3 &&
             formatVer != WIRE_FORMAT_VERSION
         ) {
             return null
@@ -873,7 +1145,8 @@ object NativeTimelineSnapshotMapper {
         val overlayCount = dup.int
         val audioCount = dup.int
         val transitionCount = dup.int
-        val overlayEffectCount = if (formatVer >= WIRE_FORMAT_VERSION) dup.int else 0
+        val overlayEffectCount = if (formatVer >= WIRE_FORMAT_VERSION_V3) dup.int else 0
+        val graphicOverlayCount = if (formatVer >= WIRE_FORMAT_VERSION) dup.int else 0
 
         fun readStr(): String {
             val len = dup.int
@@ -938,7 +1211,36 @@ object NativeTimelineSnapshotMapper {
             val contrast = dup.float
             val saturation = dup.float
 
-            if (formatVer >= WIRE_FORMAT_VERSION) {
+            fun readMask(): NativeSnapshotMask = NativeSnapshotMask(
+                type = dup.int,
+                feather = dup.float,
+                invert = dup.get().toInt() != 0
+            )
+
+            fun readAnimation(): NativeSnapshotAnimation = NativeSnapshotAnimation(
+                inType = dup.int,
+                inDurationUs = dup.long,
+                outType = dup.int,
+                outDurationUs = dup.long,
+                loopType = dup.int,
+                loopDurationUs = dup.long
+            )
+
+            fun readKeyframes(): List<NativeSnapshotKeyframe> {
+                val count = dup.int
+                return List(count) {
+                    NativeSnapshotKeyframe(
+                        offsetUs = dup.long,
+                        panX = dup.float,
+                        panY = dup.float,
+                        scale = dup.float,
+                        rotationDeg = dup.float,
+                        opacity = dup.float
+                    )
+                }
+            }
+
+            if (formatVer >= WIRE_FORMAT_VERSION_V3) {
                 val panX = dup.float
                 val panY = dup.float
                 val userScale = dup.float
@@ -973,6 +1275,9 @@ object NativeTimelineSnapshotMapper {
                     threshold = dup.float,
                     shadow = dup.float
                 )
+                val mask = if (formatVer >= WIRE_FORMAT_VERSION) readMask() else NativeSnapshotMask()
+                val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimation() else NativeSnapshotAnimation()
+                val keyframes = if (formatVer >= WIRE_FORMAT_VERSION) readKeyframes() else emptyList()
                 return NativeSnapshotVideoItem(
                     itemId = itemId,
                     stableKey = stableKey,
@@ -1009,7 +1314,10 @@ object NativeTimelineSnapshotMapper {
                     targetCropAspect = targetCropAspect,
                     colorAdjust = colorAdjust,
                     background = bg,
-                    chromaKey = chroma
+                    chromaKey = chroma,
+                    mask = mask,
+                    animation = animation,
+                    keyframes = keyframes
                 )
             }
 
@@ -1114,6 +1422,107 @@ object NativeTimelineSnapshotMapper {
                 intensity = dup.float
             )
         }
+        val graphicOverlays = List(graphicOverlayCount) {
+            val itemId = dup.int
+            val stableKey = readStr()
+            val layerKind = dup.int
+            val contentHash = dup.long
+            val zOrder = dup.int
+            val startUs = dup.long
+            val endUs = dup.long
+            val intrinsicW = dup.int
+            val intrinsicH = dup.int
+            val panX = dup.float
+            val panY = dup.float
+            val userScale = dup.float
+            val rotationDeg = dup.float
+            val opacity = dup.float
+            val visible = dup.get().toInt() != 0
+            val isFlippedH = dup.get().toInt() != 0
+            val isFlippedV = dup.get().toInt() != 0
+            val cropL = dup.float
+            val cropT = dup.float
+            val cropR = dup.float
+            val cropB = dup.float
+            val mask = NativeSnapshotMask(
+                type = dup.int,
+                feather = dup.float,
+                invert = dup.get().toInt() != 0
+            )
+            val chroma = NativeSnapshotChromaKey(
+                enabled = dup.get().toInt() != 0,
+                keyColorArgb = dup.int,
+                threshold = dup.float,
+                shadow = dup.float
+            )
+            val colorAdjust = NativeSnapshotColorAdjust(
+                brightness = dup.float,
+                contrast = dup.float,
+                saturation = dup.float,
+                exposure = dup.float,
+                warmth = dup.float,
+                tint = dup.float,
+                highlights = dup.float,
+                shadows = dup.float,
+                sharpness = dup.float,
+                vignette = dup.float,
+                clarity = dup.float,
+                uhd = dup.float
+            )
+            val mosaic = NativeSnapshotMosaic(
+                style = dup.int,
+                intensity = dup.float,
+                feather = dup.float
+            )
+            val anim = NativeSnapshotAnimation(
+                inType = dup.int,
+                inDurationUs = dup.long,
+                outType = dup.int,
+                outDurationUs = dup.long,
+                loopType = dup.int,
+                loopDurationUs = dup.long
+            )
+            val kfCount = dup.int
+            val kfs = List(kfCount) {
+                NativeSnapshotKeyframe(
+                    offsetUs = dup.long,
+                    panX = dup.float,
+                    panY = dup.float,
+                    scale = dup.float,
+                    rotationDeg = dup.float,
+                    opacity = dup.float
+                )
+            }
+            NativeSnapshotGraphicOverlayItem(
+                itemId = itemId,
+                stableKey = stableKey,
+                layerKind = layerKind,
+                contentHash = contentHash,
+                zOrder = zOrder,
+                timelineStartUs = startUs,
+                timelineEndUs = endUs,
+                intrinsicWidth = intrinsicW,
+                intrinsicHeight = intrinsicH,
+                panX = panX,
+                panY = panY,
+                userScale = userScale,
+                rotationDeg = rotationDeg,
+                opacity = opacity,
+                visible = visible,
+                isFlippedH = isFlippedH,
+                isFlippedV = isFlippedV,
+                cropL = cropL,
+                cropT = cropT,
+                cropR = cropR,
+                cropB = cropB,
+                mask = mask,
+                chromaKey = chroma,
+                colorAdjust = colorAdjust,
+                mosaic = mosaic,
+                animation = anim,
+                keyframes = kfs
+            )
+        }
         return NativeTimelineSnapshotData(
             version = version,
             totalDurationUs = totalDurationUs,
@@ -1124,23 +1533,27 @@ object NativeTimelineSnapshotMapper {
             overlayClips = overlayClips,
             audioItems = audioItems,
             transitions = transitions,
-            overlayEffects = overlayEffects
+            overlayEffects = overlayEffects,
+            graphicOverlays = graphicOverlays
         )
     }
 
     private fun estimateSizeBytes(s: NativeTimelineSnapshotData): Int {
-        var total = 80
+        var total = 96
         fun videoSize(v: NativeSnapshotVideoItem): Int =
-            360 + v.stableKey.length * 3 + v.mediaUri.length * 3
+            430 + v.stableKey.length * 3 + v.mediaUri.length * 3 + v.keyframes.size * 32
         fun audioSize(a: NativeSnapshotAudioItem): Int =
             160 + a.stableKey.length * 3 + a.mediaUri.length * 3
         fun fxSize(fx: NativeSnapshotOverlayEffectItem): Int =
             64 + fx.stableKey.length * 3
+        fun gfxSize(g: NativeSnapshotGraphicOverlayItem): Int =
+            260 + g.stableKey.length * 3 + g.keyframes.size * 32
         s.mainClips.forEach { total += videoSize(it) }
         s.overlayClips.forEach { total += videoSize(it) }
         s.audioItems.forEach { total += audioSize(it) }
         total += s.transitions.size * 36
         s.overlayEffects.forEach { total += fxSize(it) }
+        s.graphicOverlays.forEach { total += gfxSize(it) }
         return total
     }
 
@@ -1245,6 +1658,87 @@ object NativeTimelineSnapshotMapper {
         buf.putInt(ch.keyColorArgb)
         buf.putFloat(ch.threshold)
         buf.putFloat(ch.shadow)
+
+        // Wire format v4 suffix: Mask + Animation + Keyframes
+        writeMaskSpec(buf, item.mask)
+        writeAnimationSpec(buf, item.animation)
+        writeKeyframes(buf, item.keyframes)
+    }
+
+    private fun writeMaskSpec(buf: ByteBuffer, mask: NativeSnapshotMask) {
+        buf.putInt(mask.type)
+        buf.putFloat(mask.feather)
+        buf.put(if (mask.invert) 1.toByte() else 0.toByte())
+    }
+
+    private fun writeAnimationSpec(buf: ByteBuffer, anim: NativeSnapshotAnimation) {
+        buf.putInt(anim.inType)
+        buf.putLong(anim.inDurationUs)
+        buf.putInt(anim.outType)
+        buf.putLong(anim.outDurationUs)
+        buf.putInt(anim.loopType)
+        buf.putLong(anim.loopDurationUs)
+    }
+
+    private fun writeKeyframes(buf: ByteBuffer, keyframes: List<NativeSnapshotKeyframe>) {
+        buf.putInt(keyframes.size)
+        for (kf in keyframes) {
+            buf.putLong(kf.offsetUs)
+            buf.putFloat(kf.panX)
+            buf.putFloat(kf.panY)
+            buf.putFloat(kf.scale)
+            buf.putFloat(kf.rotationDeg)
+            buf.putFloat(kf.opacity)
+        }
+    }
+
+    private fun writeGraphicOverlayItem(buf: ByteBuffer, item: NativeSnapshotGraphicOverlayItem) {
+        buf.putInt(item.itemId)
+        writeString(buf, item.stableKey)
+        buf.putInt(item.layerKind)
+        buf.putLong(item.contentHash)
+        buf.putInt(item.zOrder)
+        buf.putLong(item.timelineStartUs)
+        buf.putLong(item.timelineEndUs)
+        buf.putInt(item.intrinsicWidth)
+        buf.putInt(item.intrinsicHeight)
+        buf.putFloat(item.panX)
+        buf.putFloat(item.panY)
+        buf.putFloat(item.userScale)
+        buf.putFloat(item.rotationDeg)
+        buf.putFloat(item.opacity)
+        buf.put(if (item.visible) 1.toByte() else 0.toByte())
+        buf.put(if (item.isFlippedH) 1.toByte() else 0.toByte())
+        buf.put(if (item.isFlippedV) 1.toByte() else 0.toByte())
+        buf.putFloat(item.cropL)
+        buf.putFloat(item.cropT)
+        buf.putFloat(item.cropR)
+        buf.putFloat(item.cropB)
+        writeMaskSpec(buf, item.mask)
+        val ch = item.chromaKey
+        buf.put(if (ch.enabled) 1.toByte() else 0.toByte())
+        buf.putInt(ch.keyColorArgb)
+        buf.putFloat(ch.threshold)
+        buf.putFloat(ch.shadow)
+        val adj = item.colorAdjust
+        buf.putFloat(adj.brightness)
+        buf.putFloat(adj.contrast)
+        buf.putFloat(adj.saturation)
+        buf.putFloat(adj.exposure)
+        buf.putFloat(adj.warmth)
+        buf.putFloat(adj.tint)
+        buf.putFloat(adj.highlights)
+        buf.putFloat(adj.shadows)
+        buf.putFloat(adj.sharpness)
+        buf.putFloat(adj.vignette)
+        buf.putFloat(adj.clarity)
+        buf.putFloat(adj.uhd)
+        val mos = item.mosaic
+        buf.putInt(mos.style)
+        buf.putFloat(mos.intensity)
+        buf.putFloat(mos.feather)
+        writeAnimationSpec(buf, item.animation)
+        writeKeyframes(buf, item.keyframes)
     }
 
     private fun writeAudioItem(buf: ByteBuffer, item: NativeSnapshotAudioItem) {
@@ -1267,5 +1761,216 @@ object NativeTimelineSnapshotMapper {
         buf.putLong(item.fadeInUs)
         buf.putLong(item.fadeOutUs)
         buf.putInt(item.trackKind)
+    }
+}
+
+/**
+ * Pure Kotlin 1-to-1 mirror of C++ `NativeDeviceQuirkRegistry` + `NativePerformanceGovernor`
+ * enabling deterministic multi-device JVM testing (2GB Unisoc, MT6833P single-VPU, Exynos HDR/10-bit,
+ * and 12GB Snapdragon flagship) alongside runtime EMA frame-time step-down & export full-res bypass.
+ */
+object NativePerformanceGovernorPolicy {
+
+    const val SLOW_FRAME_STREAK_THRESHOLD: Int = 20
+    const val SLOW_FRAME_BUDGET_MULTIPLIER: Float = 1.4f
+    const val PREVIEW_FLOOR_SHORT_SIDE_PX: Int = 480
+
+    enum class Tier { LOW, MID, HIGH }
+
+    data class DeviceProfileInput(
+        val manufacturer: String = "",
+        val brand: String = "",
+        val hardware: String = "",
+        val boardPlatform: String = "",
+        val socModel: String = "",
+        val glRenderer: String = "",
+        val sdkInt: Int = 31,
+        val totalRamMb: Long = 6144L,
+        val is64Bit: Boolean = true
+    )
+
+    data class EvaluatedDevicePolicy(
+        val tier: Tier,
+        val initialPreviewCapPx: Int,
+        val reducedBlurTaps: Boolean,
+        val overlayCacheBudgetMb: Int,
+        val maxOverlayBitmapDimPx: Int,
+        val isSingleVpuChipset: Boolean,
+        val maxConcurrentHwDecoders: Int,
+        val preferSoftwarePipDecode: Boolean
+    )
+
+    private val mtkHelioEntryRx = Regex("""\b(mt67\d{2}\w*|mt65\d{2}\w*|helio\s*[gpa]\d{2}\w*)\b""")
+    private val mtk6833Rx = Regex("""\bmt6833\w*\b""")
+    private val unisocRx = Regex("""\b(unisoc|sprd|spreadtrum|ums\d{3,4}\w*|sc98\d{2}\w*|sp98\d{2}\w*|tiger\s*t[67]\d{2}\w*|t6\d{2}|t7\d{2})\b""")
+    private val qcomLowRx = Regex("""\b(sdm4\d{2}|sm4\d{3}|msm89\d{2}|qm215|sdm632|sdm660|sdm665|sm6115|sm6125|sm6225|sm6375|bengal|trinket|khaje|holi|blair|snapdragon\s*4\d{2}|snapdragon\s*6(1\d|2\d|3\d|6[025]|8[05]))\b""")
+    private val qcom1080pCapRx = Regex("""\b(sdm4\d{2}|sm4\d{3}|msm89\d{2}|qm215|sdm632|sdm660|sdm665|sm6115|sm6125|sm6225|bengal|trinket|khaje|snapdragon\s*4\d{2}|snapdragon\s*6(1\d|2\d|32|6[025]|8[05]))\b""")
+    private val exynosEntryRx = Regex("""\b(exynos\s*(850|7870|7884|7885|7904|9610|9611|1280|1330)|s5e3830|s5e8535|universal3830|universal7885|universal9611)\b""")
+    private val exynos1080pCapRx = Regex("""\b(exynos\s*(850|7870|7884|7885|7904)|s5e3830|universal3830|universal7885)\b""")
+    private val lowGpuRx = Regex("""(mali-g52|mali-g57\s*mc1|mali-g31|mali-t8\d{2}|powervr\s*(ge|gm|rogue)|adreno.*(50[45689]|61[02]))""")
+
+    private val lowTierSocOrGpuRx = Regex("""(unisoc|sprd|spreadtrum|ums\d{3,4}|sc98\d{2}|sp98\d{2}|tiger\s*t[67]\d{2}|mali-g31|mali-g52|mali-t8\d{2}|powervr|adreno.*(50\d|51\d|53\d|610))""")
+    private val midTierSocOrGpuRx = Regex("""(mt68\d{2}|mt67\d{2}|dimensity|helio|mali-g57|mali-g68|adreno.*(61[89]|62\d|63\d|64\d|650)|exynos\s*(850|961\d|1280|1330|1380))""")
+    private val flagshipSocOrGpuRx = Regex("""(sm8\d{3}|kalama|pineapple|sun|taro|lahaina|kona|snapdragon\s*8|adreno.*(7[2345]\d|8\d{2})|immortalis|mali-g715|mali-g720|xclipse|exynos\s*(2100|2200|2400)|dimensity\s*9\d{3}|mt69\d{2})""")
+
+    fun evaluate(input: DeviceProfileInput): EvaluatedDevicePolicy {
+        val tokens = "${input.hardware} ${input.boardPlatform} ${input.socModel}".lowercase()
+        val gl = input.glRenderer.lowercase()
+
+        val isMtkHelioEntry = mtkHelioEntryRx.containsMatchIn(tokens)
+        val isMtk6833 = mtk6833Rx.containsMatchIn(tokens)
+        val isUnisoc = unisocRx.containsMatchIn(tokens)
+        val isQcomLow = qcomLowRx.containsMatchIn(tokens)
+        val isQcom1080pCap = qcom1080pCapRx.containsMatchIn(tokens)
+        val isExynosEntry = exynosEntryRx.containsMatchIn(tokens)
+        val isExynos1080pCap = exynos1080pCapRx.containsMatchIn(tokens)
+        val isLowGpu = lowGpuRx.containsMatchIn(gl)
+        val isPowerVr = gl.contains("powervr")
+
+        val isSingleVpu = isMtkHelioEntry || isMtk6833 || isUnisoc || isQcomLow || isExynosEntry || isLowGpu
+        val maxHwDec = when {
+            isUnisoc || isPowerVr || (!input.is64Bit && input.totalRamMb in 1..3072) -> 1
+            isMtkHelioEntry || isExynos1080pCap -> 2
+            isSingleVpu -> 2
+            else -> 4
+        }
+        val preferSwPip = isUnisoc ||
+            (isMtkHelioEntry && input.sdkInt <= 32) ||
+            isPowerVr ||
+            (isQcom1080pCap && input.sdkInt <= 31) ||
+            isExynos1080pCap ||
+            isSingleVpu ||
+            (maxHwDec <= 2)
+
+        val lowRam = input.totalRamMb in 1..3328
+        val midRam = input.totalRamMb in 3329..6656
+        val highRam = input.totalRamMb > 6656
+        val isLowSocGpu = lowTierSocOrGpuRx.containsMatchIn(tokens) || lowTierSocOrGpuRx.containsMatchIn(gl)
+        val isMidSocGpu = midTierSocOrGpuRx.containsMatchIn(tokens) || midTierSocOrGpuRx.containsMatchIn(gl)
+        val isFlagshipSocGpu = flagshipSocOrGpuRx.containsMatchIn(tokens) || flagshipSocOrGpuRx.containsMatchIn(gl)
+
+        val tier = when {
+            lowRam || !input.is64Bit || maxHwDec <= 1 || isLowSocGpu -> Tier.LOW
+            highRam && !isSingleVpu && (isFlagshipSocGpu || !isMidSocGpu) -> Tier.HIGH
+            midRam || isSingleVpu || isMidSocGpu || input.totalRamMb == 0L -> Tier.MID
+            else -> Tier.HIGH
+        }
+
+        return when (tier) {
+            Tier.LOW -> EvaluatedDevicePolicy(
+                tier = Tier.LOW,
+                initialPreviewCapPx = 540,
+                reducedBlurTaps = true,
+                overlayCacheBudgetMb = 64,
+                maxOverlayBitmapDimPx = 1024,
+                isSingleVpuChipset = isSingleVpu,
+                maxConcurrentHwDecoders = maxHwDec,
+                preferSoftwarePipDecode = preferSwPip
+            )
+            Tier.MID -> EvaluatedDevicePolicy(
+                tier = Tier.MID,
+                initialPreviewCapPx = 720,
+                reducedBlurTaps = false,
+                overlayCacheBudgetMb = 128,
+                maxOverlayBitmapDimPx = 1536,
+                isSingleVpuChipset = isSingleVpu,
+                maxConcurrentHwDecoders = maxHwDec,
+                preferSoftwarePipDecode = preferSwPip
+            )
+            Tier.HIGH -> EvaluatedDevicePolicy(
+                tier = Tier.HIGH,
+                initialPreviewCapPx = 1080,
+                reducedBlurTaps = false,
+                overlayCacheBudgetMb = 256,
+                maxOverlayBitmapDimPx = 2048,
+                isSingleVpuChipset = isSingleVpu,
+                maxConcurrentHwDecoders = maxHwDec,
+                preferSoftwarePipDecode = preferSwPip
+            )
+        }
+    }
+
+    /** Mirrors `NativeDeviceQuirkRegistry::shouldRoutePipToSoftware`. */
+    fun shouldRoutePipToSoftware(
+        policy: EvaluatedDevicePolicy,
+        activeMainHwDecoders: Int,
+        activeTotalHwDecoders: Int
+    ): Boolean {
+        if (policy.preferSoftwarePipDecode) return true
+        if (policy.isSingleVpuChipset) return true
+        if (policy.maxConcurrentHwDecoders <= 2) return true
+        val reservedForMain = maxOf(activeMainHwDecoders, 2)
+        return (activeTotalHwDecoders >= policy.maxConcurrentHwDecoders) ||
+            (reservedForMain >= policy.maxConcurrentHwDecoders)
+    }
+
+    /** Mirrors 10-bit / HDR software-fallback protection in `NativeDeviceQuirkRegistry::decideDecodeRoute`. */
+    fun shouldRouteStreamToSoftwareForColorOrDepth(
+        bitsPerComponent: Int,
+        isHdrTransfer: Boolean,
+        isBt2020Primaries: Boolean
+    ): Boolean = bitsPerComponent > 8 || isHdrTransfer || isBt2020Primaries
+
+    fun nextLowerPreviewCapPx(currentCapPx: Int): Int = when {
+        currentCapPx > 720 -> 720
+        currentCapPx > 540 -> 540
+        else -> PREVIEW_FLOOR_SHORT_SIDE_PX
+    }
+
+    fun resolveRenderDimensions(
+        surfaceW: Int,
+        surfaceH: Int,
+        activePreviewCapPx: Int,
+        isExport: Boolean
+    ): Pair<Int, Int> {
+        val safeW = surfaceW.coerceAtLeast(2)
+        val safeH = surfaceH.coerceAtLeast(2)
+        if (isExport) return safeW to safeH
+        val capShort = activePreviewCapPx.coerceAtLeast(PREVIEW_FLOOR_SHORT_SIDE_PX)
+        val shortSide = minOf(safeW, safeH)
+        if (shortSide <= capShort) return safeW to safeH
+        val scale = capShort.toFloat() / shortSide.toFloat()
+        val outW = ((safeW * scale).roundToInt().coerceAtLeast(2)) and 1.inv()
+        val outH = ((safeH * scale).roundToInt().coerceAtLeast(2)) and 1.inv()
+        return outW to outH
+    }
+
+    /** Stateful EMA governor mirror matching `NativePerformanceGovernor::recordPreviewFrameTimeMs`. */
+    class RuntimeEmaGovernor(initialCapPx: Int) {
+        var activePreviewCapPx: Int = initialCapPx.coerceAtLeast(PREVIEW_FLOOR_SHORT_SIDE_PX)
+            private set
+        var reducedBlurTaps: Boolean = initialCapPx <= 540
+            private set
+        var emaFrameTimeMs: Float = 0f
+            private set
+        var stepDownCount: Int = 0
+            private set
+        private var consecutiveSlowFrames: Int = 0
+
+        fun recordFrameTimeMs(frameTimeMs: Float, vsyncBudgetMs: Float = 16.67f): Boolean {
+            if (!frameTimeMs.isFinite() || frameTimeMs <= 0f) return false
+            emaFrameTimeMs = if (emaFrameTimeMs <= 0.001f) {
+                frameTimeMs
+            } else {
+                0.80f * emaFrameTimeMs + 0.20f * frameTimeMs
+            }
+            val threshold = vsyncBudgetMs * SLOW_FRAME_BUDGET_MULTIPLIER
+            if (emaFrameTimeMs > threshold) {
+                consecutiveSlowFrames++
+                if (consecutiveSlowFrames >= SLOW_FRAME_STREAK_THRESHOLD) {
+                    consecutiveSlowFrames = 0
+                    val nextCap = nextLowerPreviewCapPx(activePreviewCapPx)
+                    if (nextCap < activePreviewCapPx) {
+                        activePreviewCapPx = nextCap
+                        if (nextCap <= 540) reducedBlurTaps = true
+                        stepDownCount++
+                        return true
+                    }
+                }
+            } else {
+                consecutiveSlowFrames = 0
+            }
+            return false
+        }
     }
 }

@@ -676,16 +676,659 @@ void main() {
 }
 )";
 
-// 10) DisplayBlit: Final fullscreen copy to targetFbo (0 for Preview window, or encoder FBO in Phase 4)
+// 10) DisplayBlit: Final fullscreen copy to targetFbo (0 for Preview window, or encoder surface in Phase 4)
+// Supports exact 90/180/270 degree rotation matching ExportRotationMath::mapDestinationUvToSourceUv.
 constexpr const char* kDisplayBlitFragEssl3 = R"(#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uTex0;
 uniform float uFlipY;
+uniform int uRotationDeg;
 void main() {
-    vec2 uv = (uFlipY > 0.5) ? vec2(vUv.x, 1.0 - vUv.y) : vUv;
+    vec2 uv = vUv;
+    if (uRotationDeg == 90) {
+        uv = vec2(vUv.y, 1.0 - vUv.x);
+    } else if (uRotationDeg == 270) {
+        uv = vec2(1.0 - vUv.y, vUv.x);
+    } else if (uRotationDeg == 180) {
+        uv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+    }
+    if (uFlipY > 0.5) {
+        uv = vec2(uv.x, 1.0 - uv.y);
+    }
     fragColor = texture(uTex0, uv);
+}
+)";
+
+// =========================================================================
+// 11-12) Phase 3B Overlay Shaders (Graphic 2D & Video OES):
+//   Exact Kotlin parity: MVP transform, Crop, Mask 1..6 (Circle, RoundedRect,
+//   Heart, Star5, LinearSplit, MirrorBand), YCbCr Chroma Key + spill suppression,
+//   Full 12-parameter Color Adjustments, and Premultiplied Alpha zero-halo blending.
+// =========================================================================
+constexpr const char* kOverlayMvpVertexEssl3 = R"(#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+uniform mat4 uOverlayMvp;
+uniform mat4 uStMatrix;
+uniform vec4 uCropBounds;
+out vec2 vTexUV;
+out vec2 vPreUV;
+out vec2 vLocalUV;
+void main() {
+    gl_Position = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    vLocalUV = aUv;
+    float topDownU = mix(uCropBounds.x, uCropBounds.z, aUv.x);
+    float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUv.y);
+    vec2 preUv = vec2(topDownU, 1.0 - topDownV);
+    vPreUV = preUv;
+    vTexUV = (uStMatrix * vec4(preUv, 0.0, 1.0)).xy;
+}
+)";
+
+constexpr const char* kOverlayMvpVertexEssl1 = R"(
+attribute vec2 aPos;
+attribute vec2 aUv;
+uniform mat4 uOverlayMvp;
+uniform mat4 uStMatrix;
+uniform vec4 uCropBounds;
+varying vec2 vTexUV;
+varying vec2 vPreUV;
+varying vec2 vLocalUV;
+void main() {
+    gl_Position = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    vLocalUV = aUv;
+    float topDownU = mix(uCropBounds.x, uCropBounds.z, aUv.x);
+    float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUv.y);
+    vec2 preUv = vec2(topDownU, 1.0 - topDownV);
+    vPreUV = preUv;
+    vTexUV = (uStMatrix * vec4(preUv, 0.0, 1.0)).xy;
+}
+)";
+
+constexpr const char* kOverlayGraphic2DFragEssl3 = R"(#version 300 es
+precision highp float;
+uniform sampler2D uTex0;
+uniform mat4 uStMatrix;
+uniform vec4 uCropBounds;
+uniform float uOpacity;
+uniform int uPremultiplied;
+uniform int uMaskType;
+uniform float uMaskFeather;
+uniform int uMaskInvert;
+uniform int uChromaEnabled;
+uniform vec3 uChromaKeyColor;
+uniform float uChromaThreshold;
+uniform float uChromaShadow;
+uniform int uUseClipAdjust;
+uniform vec4 uAdjust0;
+uniform vec4 uAdjust1;
+uniform vec4 uAdjust2;
+uniform vec2 uTexelSize;
+in vec2 vTexUV;
+in vec2 vPreUV;
+in vec2 vLocalUV;
+out vec4 fragColor;
+
+float sdHeart(vec2 p) {
+    p.x = abs(p.x);
+    p.y = p.y * 0.85 + 0.45;
+    if (p.y + p.x > 1.0) {
+        return sqrt(dot(p - vec2(0.25, 0.75), p - vec2(0.25, 0.75))) - sqrt(2.0) / 4.0;
+    }
+    vec2 d1 = p - vec2(0.0, 1.0);
+    vec2 d2 = p - 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(d1, d1), dot(d2, d2))) * sign(p.x - p.y);
+}
+
+float sdStar5(vec2 p, float r, float rf) {
+    const vec2 k1 = vec2(0.809016994375, -0.587785252292);
+    const vec2 k2 = vec2(-k1.x, k1.y);
+    p.x = abs(p.x);
+    p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+    p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y -= r;
+    vec2 ba = rf * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
+    float h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
+vec3 sample2DAtPre(vec2 preOffset, vec2 preMin, vec2 preMax) {
+    vec2 clampedPre = clamp(vPreUV + preOffset, preMin, preMax);
+    vec2 uv = (uStMatrix * vec4(clampedPre, 0.0, 1.0)).xy;
+    vec4 s = texture(uTex0, uv);
+    if (uPremultiplied == 1 && s.a > 0.0001) {
+        return clamp(s.rgb / s.a, 0.0, 1.0);
+    }
+    return s.rgb;
+}
+
+void main() {
+    vec4 texColor = texture(uTex0, vTexUV);
+    float srcAlpha = texColor.a;
+    if (srcAlpha <= 0.001 || uOpacity <= 0.001) discard;
+
+    vec3 rgb = (uPremultiplied == 1)
+        ? clamp(texColor.rgb / max(srcAlpha, 0.0001), 0.0, 1.0)
+        : texColor.rgb;
+
+    float maskAlpha = 1.0;
+    if (uMaskType > 0) {
+        vec2 p = (vLocalUV - 0.5) * 2.0;
+        float d = 0.0;
+        if (uMaskType == 1) {
+            d = length(p) - 0.85;
+        } else if (uMaskType == 2) {
+            vec2 q = abs(p) - vec2(0.70, 0.70);
+            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
+        } else if (uMaskType == 3) {
+            d = sdHeart(p * 1.15);
+        } else if (uMaskType == 4) {
+            d = sdStar5(p, 0.85, 0.45);
+        } else if (uMaskType == 5) {
+            d = p.y;
+        } else if (uMaskType == 6) {
+            d = abs(p.y) - 0.45;
+        }
+        float feather = max(uMaskFeather, 0.001);
+        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
+        if (uMaskInvert == 1) {
+            maskAlpha = 1.0 - maskAlpha;
+        }
+    }
+
+    float chromaAlpha = 1.0;
+    if (uChromaEnabled == 1) {
+        float ySrc = dot(rgb, vec3(0.299, 0.587, 0.114));
+        float cbSrc = (rgb.b - ySrc) * 0.564;
+        float crSrc = (rgb.r - ySrc) * 0.713;
+
+        float yKey = dot(uChromaKeyColor, vec3(0.299, 0.587, 0.114));
+        float cbKey = (uChromaKeyColor.b - yKey) * 0.564;
+        float crKey = (uChromaKeyColor.r - yKey) * 0.713;
+
+        float chromaDist = distance(vec2(cbSrc, crSrc), vec2(cbKey, crKey));
+        float lumaDiff = abs(ySrc - yKey);
+        float shadowNorm = clamp(uChromaShadow / 0.40, 0.0, 1.0);
+        float lumaWeight = mix(0.55, 0.18, shadowNorm);
+        float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+        float feather = mix(0.02, 0.14, shadowNorm);
+        chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
+
+        // Spill suppression along keyed fringe
+        float spillAmt = (1.0 - smoothstep(uChromaThreshold, uChromaThreshold + feather * 2.2, totalDist)) * 0.55;
+        if (spillAmt > 0.001) {
+            rgb = mix(rgb, vec3(ySrc), spillAmt);
+        }
+    }
+
+    float finalAlpha = clamp(srcAlpha * uOpacity * maskAlpha * chromaAlpha, 0.0, 1.0);
+    if (finalAlpha <= 0.001) discard;
+
+    if (uUseClipAdjust == 1) {
+        vec2 preMin = vec2(min(uCropBounds.x, uCropBounds.z), 1.0 - max(uCropBounds.y, uCropBounds.w));
+        vec2 preMax = vec2(max(uCropBounds.x, uCropBounds.z), 1.0 - min(uCropBounds.y, uCropBounds.w));
+        float cBrightness = uAdjust0.x;
+        float cContrast = uAdjust0.y;
+        float cSaturation = uAdjust0.z;
+        float cExposure = uAdjust0.w;
+        float cWarmth = uAdjust1.x;
+        float cTint = uAdjust1.y;
+        float cHighlights = uAdjust1.z;
+        float cShadows = uAdjust1.w;
+        float cSharpness = uAdjust2.x;
+        float cVignette = uAdjust2.y;
+        float cClarity = uAdjust2.z;
+        float cUhd = uAdjust2.w;
+
+        if (abs(cSharpness) > 0.001) {
+            vec3 blur4 = (
+                sample2DAtPre(vec2( uTexelSize.x, 0.0), preMin, preMax) +
+                sample2DAtPre(vec2(-uTexelSize.x, 0.0), preMin, preMax) +
+                sample2DAtPre(vec2(0.0,  uTexelSize.y), preMin, preMax) +
+                sample2DAtPre(vec2(0.0, -uTexelSize.y), preMin, preMax)
+            ) * 0.25;
+            rgb += (rgb - blur4) * (cSharpness * 1.4);
+        }
+        if (abs(cClarity) > 0.001) {
+            vec2 cStep = uTexelSize * 2.2;
+            vec3 cAvg = (
+                sample2DAtPre(vec2( cStep.x,  cStep.y), preMin, preMax) +
+                sample2DAtPre(vec2(-cStep.x,  cStep.y), preMin, preMax) +
+                sample2DAtPre(vec2( cStep.x, -cStep.y), preMin, preMax) +
+                sample2DAtPre(vec2(-cStep.x, -cStep.y), preMin, preMax)
+            ) * 0.25;
+            float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+            rgb += clamp(rgb - cAvg, -0.35, 0.35) * (cClarity * 0.85 * midWeight);
+        }
+        if (cUhd > 0.001) {
+            vec3 fineAvg = (
+                sample2DAtPre(vec2(-uTexelSize.x, 0.0), preMin, preMax) +
+                sample2DAtPre(vec2( uTexelSize.x, 0.0), preMin, preMax) +
+                sample2DAtPre(vec2(0.0, -uTexelSize.y), preMin, preMax) +
+                sample2DAtPre(vec2(0.0,  uTexelSize.y), preMin, preMax)
+            ) * 0.25;
+            vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+            vec2 s2 = uTexelSize * 2.0;
+            vec3 wideAvg = (
+                sample2DAtPre(vec2( s2.x,  s2.y), preMin, preMax) +
+                sample2DAtPre(vec2(-s2.x,  s2.y), preMin, preMax) +
+                sample2DAtPre(vec2( s2.x, -s2.y), preMin, preMax) +
+                sample2DAtPre(vec2(-s2.x, -s2.y), preMin, preMax)
+            ) * 0.25;
+            vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+            rgb += fineDetail * (cUhd * 1.15) + structDetail * (cUhd * 0.42);
+            rgb = (rgb - 0.5) * (1.0 + cUhd * 0.14) + 0.5;
+            float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            rgb = mix(vec3(uLuma), rgb, 1.0 + cUhd * 0.12);
+        }
+
+        rgb *= exp2(cExposure * 1.2);
+        rgb += cBrightness * 0.35;
+        float l2 = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        float shW = (1.0 - l2) * (1.0 - l2);
+        float hiW = l2 * l2;
+        rgb += (cShadows * shW + cHighlights * hiW) * 0.35;
+        rgb = (rgb - 0.5) * (1.0 + cContrast * 0.85) + 0.5;
+        float la = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = mix(vec3(la), rgb, max(0.0, 1.0 + cSaturation));
+        rgb.r += cWarmth * 0.12 + cTint * 0.05;
+        rgb.g -= cTint * 0.10;
+        rgb.b += -cWarmth * 0.12 + cTint * 0.05;
+        float dist = length(vLocalUV - vec2(0.5, 0.5));
+        float vigFactor = smoothstep(0.25, 0.85, dist);
+        if (cVignette > 0.0) {
+            rgb *= max(0.0, 1.0 - cVignette * vigFactor);
+        } else if (cVignette < 0.0) {
+            rgb *= (1.0 + cVignette * vigFactor);
+        }
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
+
+    // Output premultiplied RGBA for clean GL_ONE / GL_ONE_MINUS_SRC_ALPHA compositing (zero dark halos)
+    fragColor = vec4(rgb * finalAlpha, finalAlpha);
+}
+)";
+
+constexpr const char* kOverlayVideoOesFragEssl3 = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform samplerExternalOES uTex0;
+uniform mat4 uStMatrix;
+uniform vec4 uCropBounds;
+uniform float uOpacity;
+uniform int uMaskType;
+uniform float uMaskFeather;
+uniform int uMaskInvert;
+uniform int uChromaEnabled;
+uniform vec3 uChromaKeyColor;
+uniform float uChromaThreshold;
+uniform float uChromaShadow;
+uniform int uUseClipAdjust;
+uniform vec4 uAdjust0;
+uniform vec4 uAdjust1;
+uniform vec4 uAdjust2;
+uniform vec2 uTexelSize;
+in vec2 vTexUV;
+in vec2 vPreUV;
+in vec2 vLocalUV;
+out vec4 fragColor;
+
+float sdHeart(vec2 p) {
+    p.x = abs(p.x);
+    p.y = p.y * 0.85 + 0.45;
+    if (p.y + p.x > 1.0) {
+        return sqrt(dot(p - vec2(0.25, 0.75), p - vec2(0.25, 0.75))) - sqrt(2.0) / 4.0;
+    }
+    vec2 d1 = p - vec2(0.0, 1.0);
+    vec2 d2 = p - 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(d1, d1), dot(d2, d2))) * sign(p.x - p.y);
+}
+
+float sdStar5(vec2 p, float r, float rf) {
+    const vec2 k1 = vec2(0.809016994375, -0.587785252292);
+    const vec2 k2 = vec2(-k1.x, k1.y);
+    p.x = abs(p.x);
+    p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+    p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y -= r;
+    vec2 ba = rf * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
+    float h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
+vec3 sampleOesAtPre(vec2 preOffset, vec2 preMin, vec2 preMax) {
+    vec2 clampedPre = clamp(vPreUV + preOffset, preMin, preMax);
+    vec2 uv = (uStMatrix * vec4(clampedPre, 0.0, 1.0)).xy;
+    return texture(uTex0, uv).rgb;
+}
+
+void main() {
+    vec4 texColor = texture(uTex0, vTexUV);
+    if (texColor.a <= 0.001 || uOpacity <= 0.001) discard;
+    vec3 rgb = texColor.rgb;
+
+    float maskAlpha = 1.0;
+    if (uMaskType > 0) {
+        vec2 p = (vLocalUV - 0.5) * 2.0;
+        float d = 0.0;
+        if (uMaskType == 1) {
+            d = length(p) - 0.85;
+        } else if (uMaskType == 2) {
+            vec2 q = abs(p) - vec2(0.70, 0.70);
+            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
+        } else if (uMaskType == 3) {
+            d = sdHeart(p * 1.15);
+        } else if (uMaskType == 4) {
+            d = sdStar5(p, 0.85, 0.45);
+        } else if (uMaskType == 5) {
+            d = p.y;
+        } else if (uMaskType == 6) {
+            d = abs(p.y) - 0.45;
+        }
+        float feather = max(uMaskFeather, 0.001);
+        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
+        if (uMaskInvert == 1) {
+            maskAlpha = 1.0 - maskAlpha;
+        }
+    }
+
+    float chromaAlpha = 1.0;
+    if (uChromaEnabled == 1) {
+        float ySrc = dot(rgb, vec3(0.299, 0.587, 0.114));
+        float cbSrc = (rgb.b - ySrc) * 0.564;
+        float crSrc = (rgb.r - ySrc) * 0.713;
+
+        float yKey = dot(uChromaKeyColor, vec3(0.299, 0.587, 0.114));
+        float cbKey = (uChromaKeyColor.b - yKey) * 0.564;
+        float crKey = (uChromaKeyColor.r - yKey) * 0.713;
+
+        float chromaDist = distance(vec2(cbSrc, crSrc), vec2(cbKey, crKey));
+        float lumaDiff = abs(ySrc - yKey);
+        float shadowNorm = clamp(uChromaShadow / 0.40, 0.0, 1.0);
+        float lumaWeight = mix(0.55, 0.18, shadowNorm);
+        float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+        float feather = mix(0.02, 0.14, shadowNorm);
+        chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
+
+        float spillAmt = (1.0 - smoothstep(uChromaThreshold, uChromaThreshold + feather * 2.2, totalDist)) * 0.55;
+        if (spillAmt > 0.001) {
+            rgb = mix(rgb, vec3(ySrc), spillAmt);
+        }
+    }
+
+    float finalAlpha = clamp(texColor.a * uOpacity * maskAlpha * chromaAlpha, 0.0, 1.0);
+    if (finalAlpha <= 0.001) discard;
+
+    if (uUseClipAdjust == 1) {
+        vec2 preMin = vec2(min(uCropBounds.x, uCropBounds.z), 1.0 - max(uCropBounds.y, uCropBounds.w));
+        vec2 preMax = vec2(max(uCropBounds.x, uCropBounds.z), 1.0 - min(uCropBounds.y, uCropBounds.w));
+        float cBrightness = uAdjust0.x;
+        float cContrast = uAdjust0.y;
+        float cSaturation = uAdjust0.z;
+        float cExposure = uAdjust0.w;
+        float cWarmth = uAdjust1.x;
+        float cTint = uAdjust1.y;
+        float cHighlights = uAdjust1.z;
+        float cShadows = uAdjust1.w;
+        float cSharpness = uAdjust2.x;
+        float cVignette = uAdjust2.y;
+        float cClarity = uAdjust2.z;
+        float cUhd = uAdjust2.w;
+
+        if (abs(cSharpness) > 0.001) {
+            vec3 blur4 = (
+                sampleOesAtPre(vec2( uTexelSize.x, 0.0), preMin, preMax) +
+                sampleOesAtPre(vec2(-uTexelSize.x, 0.0), preMin, preMax) +
+                sampleOesAtPre(vec2(0.0,  uTexelSize.y), preMin, preMax) +
+                sampleOesAtPre(vec2(0.0, -uTexelSize.y), preMin, preMax)
+            ) * 0.25;
+            rgb += (rgb - blur4) * (cSharpness * 1.4);
+        }
+        if (abs(cClarity) > 0.001) {
+            vec2 cStep = uTexelSize * 2.2;
+            vec3 cAvg = (
+                sampleOesAtPre(vec2( cStep.x,  cStep.y), preMin, preMax) +
+                sampleOesAtPre(vec2(-cStep.x,  cStep.y), preMin, preMax) +
+                sampleOesAtPre(vec2( cStep.x, -cStep.y), preMin, preMax) +
+                sampleOesAtPre(vec2(-cStep.x, -cStep.y), preMin, preMax)
+            ) * 0.25;
+            float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float midWeight = clamp(4.0 * cLuma * (1.0 - cLuma) + 0.22, 0.0, 1.0);
+            rgb += clamp(rgb - cAvg, -0.35, 0.35) * (cClarity * 0.85 * midWeight);
+        }
+        if (cUhd > 0.001) {
+            vec3 fineAvg = (
+                sampleOesAtPre(vec2(-uTexelSize.x, 0.0), preMin, preMax) +
+                sampleOesAtPre(vec2( uTexelSize.x, 0.0), preMin, preMax) +
+                sampleOesAtPre(vec2(0.0, -uTexelSize.y), preMin, preMax) +
+                sampleOesAtPre(vec2(0.0,  uTexelSize.y), preMin, preMax)
+            ) * 0.25;
+            vec3 fineDetail = clamp(rgb - fineAvg, -0.22, 0.22);
+            vec2 s2 = uTexelSize * 2.0;
+            vec3 wideAvg = (
+                sampleOesAtPre(vec2( s2.x,  s2.y), preMin, preMax) +
+                sampleOesAtPre(vec2(-s2.x,  s2.y), preMin, preMax) +
+                sampleOesAtPre(vec2( s2.x, -s2.y), preMin, preMax) +
+                sampleOesAtPre(vec2(-s2.x, -s2.y), preMin, preMax)
+            ) * 0.25;
+            vec3 structDetail = clamp(rgb - wideAvg, -0.20, 0.20);
+            rgb += fineDetail * (cUhd * 1.15) + structDetail * (cUhd * 0.42);
+            rgb = (rgb - 0.5) * (1.0 + cUhd * 0.14) + 0.5;
+            float uLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            rgb = mix(vec3(uLuma), rgb, 1.0 + cUhd * 0.12);
+        }
+
+        rgb *= exp2(cExposure * 1.2);
+        rgb += cBrightness * 0.35;
+        float l2 = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        float shW = (1.0 - l2) * (1.0 - l2);
+        float hiW = l2 * l2;
+        rgb += (cShadows * shW + cHighlights * hiW) * 0.35;
+        rgb = (rgb - 0.5) * (1.0 + cContrast * 0.85) + 0.5;
+        float la = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = mix(vec3(la), rgb, max(0.0, 1.0 + cSaturation));
+        rgb.r += cWarmth * 0.12 + cTint * 0.05;
+        rgb.g -= cTint * 0.10;
+        rgb.b += -cWarmth * 0.12 + cTint * 0.05;
+        float dist = length(vLocalUV - vec2(0.5, 0.5));
+        float vigFactor = smoothstep(0.25, 0.85, dist);
+        if (cVignette > 0.0) {
+            rgb *= max(0.0, 1.0 - cVignette * vigFactor);
+        } else if (cVignette < 0.0) {
+            rgb *= (1.0 + cVignette * vigFactor);
+        }
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
+
+    fragColor = vec4(rgb * finalAlpha, finalAlpha);
+}
+)";
+
+constexpr const char* kOverlayVideoOesFragEssl1 = R"(
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+uniform samplerExternalOES uTex0;
+uniform float uOpacity;
+uniform int uMaskType;
+uniform float uMaskFeather;
+uniform int uMaskInvert;
+uniform int uChromaEnabled;
+uniform vec3 uChromaKeyColor;
+uniform float uChromaThreshold;
+uniform float uChromaShadow;
+varying vec2 vTexUV;
+varying vec2 vLocalUV;
+void main() {
+    vec4 texColor = texture2D(uTex0, vTexUV);
+    vec3 rgb = texColor.rgb;
+    float maskAlpha = 1.0;
+    if (uMaskType > 0) {
+        vec2 p = (vLocalUV - 0.5) * 2.0;
+        float d = length(p) - 0.85;
+        if (uMaskType == 2) {
+            vec2 q = abs(p) - vec2(0.70, 0.70);
+            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
+        } else if (uMaskType == 5) {
+            d = p.y;
+        } else if (uMaskType == 6) {
+            d = abs(p.y) - 0.45;
+        }
+        float feather = max(uMaskFeather, 0.001);
+        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
+        if (uMaskInvert == 1) maskAlpha = 1.0 - maskAlpha;
+    }
+    float chromaAlpha = 1.0;
+    if (uChromaEnabled == 1) {
+        float ySrc = dot(rgb, vec3(0.299, 0.587, 0.114));
+        float cbSrc = (rgb.b - ySrc) * 0.564;
+        float crSrc = (rgb.r - ySrc) * 0.713;
+        float yKey = dot(uChromaKeyColor, vec3(0.299, 0.587, 0.114));
+        float cbKey = (uChromaKeyColor.b - yKey) * 0.564;
+        float crKey = (uChromaKeyColor.r - yKey) * 0.713;
+        float chromaDist = distance(vec2(cbSrc, crSrc), vec2(cbKey, crKey));
+        float lumaDiff = abs(ySrc - yKey);
+        float shadowNorm = clamp(uChromaShadow / 0.40, 0.0, 1.0);
+        float lumaWeight = mix(0.55, 0.18, shadowNorm);
+        float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
+        float feather = mix(0.02, 0.14, shadowNorm);
+        chromaAlpha = smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
+    }
+    float finalAlpha = clamp(texColor.a * uOpacity * maskAlpha * chromaAlpha, 0.0, 1.0);
+    if (finalAlpha <= 0.001) discard;
+    gl_FragColor = vec4(rgb * finalAlpha, finalAlpha);
+}
+)";
+
+// =========================================================================
+// 13) Phase 3B Mosaic / Privacy Blur Region Shader (exact styles 0..7 parity)
+//     Samples underlying 2D composite FBO (uTex0) and optional blurred FBO (uTex1).
+// =========================================================================
+constexpr const char* kMosaicRegionVertexEssl3 = R"(#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+uniform mat4 uOverlayMvp;
+out vec2 vScreenUV;
+out vec2 vLocalUV;
+void main() {
+    vec4 clipPos = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    gl_Position = clipPos;
+    vScreenUV = clipPos.xy * 0.5 + 0.5;
+    vLocalUV = aUv;
+}
+)";
+
+constexpr const char* kMosaicRegionFragEssl3 = R"(#version 300 es
+precision highp float;
+uniform sampler2D uTex0;
+uniform sampler2D uTex1;
+uniform int uUseBlurTex;
+uniform int uMosaicStyle;
+uniform float uMosaicIntensity;
+uniform float uMosaicFeather;
+uniform float uOpacity;
+uniform vec2 uTexelSize;
+in vec2 vScreenUV;
+in vec2 vLocalUV;
+out vec4 fragColor;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+void main() {
+    vec2 su = clamp(vScreenUV, vec2(0.001), vec2(0.999));
+    vec3 color = vec3(0.0);
+
+    if (uMosaicStyle == 0) {
+        // Style 0: Classic Pixelate Grid
+        float blockSpan = max(0.005, uMosaicIntensity * 0.06);
+        float aspect = uTexelSize.y / max(uTexelSize.x, 0.0001);
+        vec2 grid = vec2(blockSpan, blockSpan * aspect);
+        vec2 quantUV = (floor(su / grid) + 0.5) * grid;
+        color = texture(uTex0, clamp(quantUV, vec2(0.001), vec2(0.999))).rgb;
+    } else if (uMosaicStyle == 1) {
+        // Style 1: Smooth Gaussian Blur (pooled pyramid texture)
+        if (uUseBlurTex == 1) {
+            color = texture(uTex1, su).rgb;
+        } else {
+            float radius = uMosaicIntensity * 14.0;
+            vec3 acc = vec3(0.0);
+            float wSum = 0.0;
+            for (int x = -2; x <= 2; x++) {
+                for (int y = -2; y <= 2; y++) {
+                    vec2 off = vec2(float(x), float(y)) * uTexelSize * radius;
+                    float w = 1.0 / (1.0 + float(x * x + y * y));
+                    acc += texture(uTex0, clamp(su + off, vec2(0.001), vec2(0.999))).rgb * w;
+                    wSum += w;
+                }
+            }
+            color = acc / max(wSum, 0.001);
+        }
+    } else if (uMosaicStyle == 2) {
+        // Style 2: Halftone / Dot Matrix
+        float dotSpan = max(0.006, uMosaicIntensity * 0.045);
+        float aspect = uTexelSize.y / max(uTexelSize.x, 0.0001);
+        vec2 grid = vec2(dotSpan, dotSpan * aspect);
+        vec2 cellIdx = floor(su / grid);
+        vec2 cellCenter = (cellIdx + 0.5) * grid;
+        vec2 cellLocal = (su - cellCenter) / grid;
+        vec3 cellCol = texture(uTex0, clamp(cellCenter, vec2(0.001), vec2(0.999))).rgb;
+        float dist = length(cellLocal);
+        float circleMask = 1.0 - smoothstep(0.36, 0.48, dist);
+        color = mix(cellCol * 0.25, cellCol, circleMask);
+    } else if (uMosaicStyle == 3) {
+        // Style 3: Solid Blackout Censor Bar
+        color = vec3(0.04, 0.04, 0.05);
+    } else if (uMosaicStyle == 4) {
+        // Style 4: Diamond / Crystal Mosaic
+        float blockSpan = max(0.006, uMosaicIntensity * 0.055);
+        float aspect = uTexelSize.y / max(uTexelSize.x, 0.0001);
+        vec2 scaled = vec2(su.x, su.y / aspect);
+        vec2 rot = vec2(scaled.x + scaled.y, scaled.x - scaled.y) * 0.7071;
+        vec2 qRot = (floor(rot / blockSpan) + 0.5) * blockSpan;
+        vec2 unrot = vec2(qRot.x + qRot.y, qRot.x - qRot.y) * 0.7071;
+        vec2 quantUV = vec2(unrot.x, unrot.y * aspect);
+        color = texture(uTex0, clamp(quantUV, vec2(0.001), vec2(0.999))).rgb;
+    } else if (uMosaicStyle == 5) {
+        // Style 5: Noise / Frosted Grain Jitter
+        float spread = uMosaicIntensity * 0.032;
+        vec2 cell = floor(su / max(uTexelSize * 2.0, vec2(0.001)));
+        float rx = hash21(cell + vec2(1.7, 3.1)) * 2.0 - 1.0;
+        float ry = hash21(cell + vec2(9.2, 5.4)) * 2.0 - 1.0;
+        vec2 jitterUV = clamp(su + vec2(rx, ry) * spread, vec2(0.001), vec2(0.999));
+        vec3 baseCol = texture(uTex0, jitterUV).rgb;
+        float grain = (hash21(cell + vec2(4.3, 7.9)) - 0.5) * (0.10 + uMosaicIntensity * 0.12);
+        color = clamp(baseCol + vec3(grain), 0.0, 1.0);
+    } else if (uMosaicStyle == 6) {
+        // Style 6: Scanline / CRT Censor
+        float lineSpan = max(0.004, uMosaicIntensity * 0.03);
+        float bandIdx = floor(su.y / lineSpan);
+        float bandCenterY = (bandIdx + 0.5) * lineSpan;
+        float bandLocalY = fract(su.y / lineSpan);
+        float horizSpan = max(0.006, uMosaicIntensity * 0.05);
+        float quantX = (floor(su.x / horizSpan) + 0.5) * horizSpan;
+        vec3 bandCol = texture(uTex0, clamp(vec2(quantX, bandCenterY), vec2(0.001), vec2(0.999))).rgb;
+        float stripe = smoothstep(0.08, 0.22, bandLocalY) * (1.0 - smoothstep(0.78, 0.92, bandLocalY));
+        color = bandCol * mix(0.28, 1.0, stripe);
+    } else {
+        // Style 7: Solid White Censor
+        color = vec3(0.94, 0.95, 0.97);
+    }
+
+    float edgeDist = min(min(vLocalUV.x, 1.0 - vLocalUV.x), min(vLocalUV.y, 1.0 - vLocalUV.y));
+    float feather = max(0.001, uMosaicFeather);
+    float edgeAlpha = smoothstep(0.0, feather, edgeDist);
+    float finalAlpha = clamp(edgeAlpha * uOpacity, 0.0, 1.0);
+    if (finalAlpha <= 0.001) discard;
+
+    fragColor = vec4(color * finalAlpha, finalAlpha);
 }
 )";
 
@@ -707,6 +1350,9 @@ const char* NativeShaderProgramCache::keyName(ShaderProgramKey key) noexcept {
         case ShaderProgramKey::GlobalEffectFilter: return "GlobalEffectFilter";
         case ShaderProgramKey::OverlayComposite: return "OverlayComposite";
         case ShaderProgramKey::DisplayBlit: return "DisplayBlit";
+        case ShaderProgramKey::OverlayGraphic2D: return "OverlayGraphic2D";
+        case ShaderProgramKey::OverlayVideoOes: return "OverlayVideoOes";
+        case ShaderProgramKey::MosaicRegion: return "MosaicRegion";
         default: return "Unknown";
     }
 }
@@ -855,6 +1501,18 @@ bool NativeShaderProgramCache::compileProgram(ShaderProgramKey key, CachedShader
         case ShaderProgramKey::DisplayBlit:
             prog = linkProgram(kQuadVertexEssl3, kDisplayBlitFragEssl3, false, name);
             break;
+        case ShaderProgramKey::OverlayGraphic2D:
+            prog = linkProgram(kOverlayMvpVertexEssl3, kOverlayGraphic2DFragEssl3, false, name);
+            break;
+        case ShaderProgramKey::OverlayVideoOes:
+            prog = linkProgram(kOverlayMvpVertexEssl3, kOverlayVideoOesFragEssl3, false, "OverlayVideoOes_essl3");
+            if (prog == 0u) {
+                prog = linkProgram(kOverlayMvpVertexEssl1, kOverlayVideoOesFragEssl1, true, "OverlayVideoOes_essl1");
+            }
+            break;
+        case ShaderProgramKey::MosaicRegion:
+            prog = linkProgram(kMosaicRegionVertexEssl3, kMosaicRegionFragEssl3, false, name);
+            break;
         default:
             return false;
     }
@@ -897,6 +1555,20 @@ bool NativeShaderProgramCache::compileProgram(ShaderProgramKey key, CachedShader
     out.uTimeSec = glGetUniformLocation(prog, "uTimeSec");
 
     out.uFlipY = glGetUniformLocation(prog, "uFlipY");
+    out.uRotationDeg = glGetUniformLocation(prog, "uRotationDeg");
+
+    // Phase 3B Overlay / Mask / Chroma / Mosaic uniforms
+    out.uOverlayMvp = glGetUniformLocation(prog, "uOverlayMvp");
+    out.uCropBounds = glGetUniformLocation(prog, "uCropBounds");
+    out.uMaskType = glGetUniformLocation(prog, "uMaskType");
+    out.uMaskFeather = glGetUniformLocation(prog, "uMaskFeather");
+    out.uMaskInvert = glGetUniformLocation(prog, "uMaskInvert");
+    out.uPremultiplied = glGetUniformLocation(prog, "uPremultiplied");
+    out.uUseClipAdjust = glGetUniformLocation(prog, "uUseClipAdjust");
+    out.uMosaicStyle = glGetUniformLocation(prog, "uMosaicStyle");
+    out.uMosaicIntensity = glGetUniformLocation(prog, "uMosaicIntensity");
+    out.uMosaicFeather = glGetUniformLocation(prog, "uMosaicFeather");
+    out.uUseBlurTex = glGetUniformLocation(prog, "uUseBlurTex");
 
     glUseProgram(prog);
     if (out.uTex0 >= 0) glUniform1i(out.uTex0, 0);

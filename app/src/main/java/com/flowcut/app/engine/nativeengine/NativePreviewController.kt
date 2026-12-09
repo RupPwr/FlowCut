@@ -60,6 +60,7 @@ class NativePreviewController(
     private val mainSlotByItemId = HashMap<Int, Int>()
     private val pipSlotByItemId = HashMap<Int, Int>()
     private val registeredStaticKeys = HashSet<String>()
+    private val overlayTextureUploader = NativeOverlayTextureUploader(appContext)
     private val renderStateSyncPending = AtomicBoolean(false)
 
     @Volatile private var glReady: Boolean = false
@@ -239,6 +240,7 @@ class NativePreviewController(
             mainSlotByItemId.clear()
             pipSlotByItemId.clear()
             registeredStaticKeys.clear()
+            overlayTextureUploader.reset()
             lastAttachedSnapshot = null
             lastAudioItems = emptyList()
             poolConfigured = false
@@ -310,6 +312,7 @@ class NativePreviewController(
             mainSlotByItemId.clear()
             pipSlotByItemId.clear()
             registeredStaticKeys.clear()
+            overlayTextureUploader.reset()
             lastAttachedSnapshot = null
             lastAudioItems = emptyList()
             reusableSnapshotBuffer = null
@@ -589,6 +592,14 @@ class NativePreviewController(
                     // C++ synchronously ::dup()s every FD inside configureAudioTracks().
                     NativeEngineBridge.configureAudioTracks(sessionHandle, audioSpecs)
                 }
+
+                // 3. Zero-GC Text, Caption, Sticker & Static Image GPU texture sync (rasterize once on edit).
+                val govInfo = NativeEngineBridge.getPerformanceGovernorInfo(sessionHandle)
+                overlayTextureUploader.syncOverlays(
+                    sessionHandle = sessionHandle,
+                    overlays = cachedOverlays,
+                    maxBitmapDimPx = govInfo.maxOverlayBitmapDimPx
+                )
 
                 lastAttachedSnapshot = nextSnapshot
                 lastAudioItems = nextSnapshot.audioItems

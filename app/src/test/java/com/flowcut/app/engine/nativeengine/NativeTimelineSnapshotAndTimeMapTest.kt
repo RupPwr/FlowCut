@@ -119,6 +119,7 @@ class NativeTimelineSnapshotAndTimeMapTest {
             assertEquals(expectedAudioCount, buf.int) // audioCount
             assertEquals(0, buf.int) // transitionCount
             assertEquals(0, buf.int) // overlayEffectCount (v3)
+            assertEquals(0, buf.int) // graphicOverlayCount (v4)
 
             buf.int // itemId
             assertEquals(clip.id, readWireString(buf))
@@ -318,7 +319,7 @@ class NativeTimelineSnapshotAndTimeMapTest {
 
     @Test
     fun buildSnapshot_includesLayerTypeAudioOverlaysInWireV2() {
-        assertEquals(3, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
+        assertEquals(4, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
 
         val mainClip = Clip("main_1", "/movies/main.mp4", 6000L, 1920, 1080, 0)
         val pipOverlay = OverlayItem(
@@ -369,11 +370,11 @@ class NativeTimelineSnapshotAndTimeMapTest {
         assertEquals(1.5f, snapshot.audioItems[3].speed, 1e-3f)
         assertTrue(snapshot.audioItems[7].muted)
 
-        // Verify binary v3 serialization matches NativeTimelineSnapshot::deserialize byte-for-byte
+        // Verify binary v4 serialization matches NativeTimelineSnapshot::deserialize byte-for-byte
         val (buf, written) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(snapshot)
         buf.order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(NativeTimelineSnapshotMapper.WIRE_MAGIC, buf.int)
-        assertEquals(3, buf.int) // wire version 3
+        assertEquals(4, buf.int) // wire version 4
         assertEquals(42L, buf.long)
         buf.long // totalDurationUs
         buf.int // canvasW
@@ -384,11 +385,13 @@ class NativeTimelineSnapshotAndTimeMapTest {
         val audioCount = buf.int
         val transitionCount = buf.int
         val overlayEffectCount = buf.int
+        val graphicOverlayCount = buf.int
         assertEquals(1, mainCount)
         assertEquals(1, overlayCount)
         assertEquals(8, audioCount)
         assertEquals(0, transitionCount)
         assertEquals(0, overlayEffectCount)
+        assertEquals(0, graphicOverlayCount)
 
         // Skip video items (1 main + 1 overlay)
         repeat(mainCount + overlayCount) { skipWireVideoItem(buf) }
@@ -454,6 +457,15 @@ class NativeTimelineSnapshotAndTimeMapTest {
         buf.int; buf.int; buf.float; buf.int
         // v3 chroma key
         buf.get(); buf.int; buf.float; buf.float
+        // v4 mask
+        buf.int; buf.float; buf.get()
+        // v4 animation
+        buf.int; buf.long; buf.int; buf.long; buf.int; buf.long
+        // v4 keyframes
+        val kfCount = buf.int
+        repeat(kfCount) {
+            buf.long; buf.float; buf.float; buf.float; buf.float; buf.float
+        }
     }
 
     private fun readWireString(buf: ByteBuffer): String {

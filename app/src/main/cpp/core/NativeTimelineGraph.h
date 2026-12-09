@@ -33,6 +33,7 @@ struct NativeSnapshotDiff {
     bool audioTopologyChanged = false;
     bool transitionsChanged = false;
     bool overlayEffectsChanged = false;
+    bool graphicOverlaysChanged = false;
 
     int32_t addedCount = 0;
     int32_t removedCount = 0;

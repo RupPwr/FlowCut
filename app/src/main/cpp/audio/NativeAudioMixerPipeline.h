@@ -54,6 +54,27 @@ public:
      */
     void setTransitions(const std::vector<NativeTransitionItem>& transitions);
 
+    /**
+     * Deterministic offline export configuration (NO Oboe, NO background worker thread).
+     * Duplicates caller FDs via `::dup(fd)` and installs tracks + transition crossfades immediately.
+     */
+    bool configureTracksOffline(
+        const std::vector<NativeAudioTrackSpec>& specs,
+        const std::vector<NativeTransitionItem>& transitions
+    );
+
+    /**
+     * Synchronously mixes [frameCount] stereo float32 frames starting at [startTimelineUs] into
+     * [outInterleavedStereo] (length >= frameCount * 2) using the exact same FFmpeg decode,
+     * libswresample 48kHz, fade-in/out, WSOLA speed, and equal-power transition crossfade math
+     * as real-time preview. Applies soft clip limiting to [-1.0, +1.0].
+     */
+    void renderOfflineFrames(
+        int64_t startTimelineUs,
+        float* outInterleavedStereo,
+        int32_t frameCount
+    );
+
     /** Wakes the mixer worker immediately after a seek, play, or pause transition. */
     void notifySeekOrWake();
 
@@ -81,6 +102,7 @@ private:
     void applyPendingTracksLocked();
     void closeAllTrackEntries();
     void resetForSeek(int64_t targetTimelineUs);
+    void mixWindowIntoBuffer(int64_t windowStartUs, float* outInterleavedStereo, int32_t frameCount);
     void renderNextMixChunk();
 
     NativeMasterClock& clock_;

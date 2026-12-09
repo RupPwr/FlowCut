@@ -13,9 +13,11 @@
 #include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
 #include "audio/NativeOboeMixer.h"
+#include "core/NativePerformanceGovernor.h"
 #include "core/NativeTimelineGraph.h"
 #include "gl/NativeGlCompositor.h"
 #include "gl/NativeImageTextureCache.h"
+#include "gl/NativeOverlayTextureCache.h"
 #include "gl/NativeRenderThread.h"
 #include "gl/NativeSurfaceSlotManager.h"
 #include "video/NativeDecoderPool.h"
@@ -118,6 +120,22 @@ public:
     // Still image, .fcolor & freeze-frame texture cache FD registration (0 HW decoder slots)
     bool registerStaticMediaFd(const std::string& cacheKey, int fd, int64_t length);
 
+    // Phase 3B Zero-GC Overlay GPU Texture Cache (Text/Captions/Stickers/Static Image PiP)
+    bool uploadOverlayTexture(
+        const std::string& overlayId,
+        int64_t contentHash,
+        const uint8_t* rgbaPixels,
+        int32_t width,
+        int32_t height,
+        int32_t strideBytes,
+        bool premultipliedAlpha = true
+    );
+    void evictUnusedOverlayTextures(const std::vector<std::string>& activeOverlayIds);
+
+    // Phase 3B Universal Cross-Device Performance Governor
+    NativeGovernorSnapshot getPerformanceGovernorSnapshot() const;
+    int32_t maxOverlayBitmapDimPx() const noexcept;
+
 private:
     NativeEngine();
 
@@ -140,6 +158,8 @@ private:
     std::unique_ptr<NativeDecoderPool> videoPool_;
     std::unique_ptr<NativeGlCompositor> glCompositor_;
     std::unique_ptr<NativeImageTextureCache> imageCache_;
+    std::unique_ptr<NativeOverlayTextureCache> overlayCache_;
+    std::unique_ptr<NativePerformanceGovernor> perfGovernor_;
     std::unique_ptr<NativeSurfaceSlotManager> surfaceSlots_;
     std::unique_ptr<NativeRenderThread> renderThread_;
 };

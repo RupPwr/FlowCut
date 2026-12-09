@@ -15,10 +15,12 @@
 #include <thread>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativePerformanceGovernor.h"
 #include "core/NativeTimelineGraph.h"
 #include "gl/NativeEglContext.h"
 #include "gl/NativeGlCompositor.h"
 #include "gl/NativeImageTextureCache.h"
+#include "gl/NativeOverlayTextureCache.h"
 #include "gl/NativeSurfaceSlotManager.h"
 #include "video/NativeDecoderPool.h"
 
@@ -45,6 +47,8 @@ public:
         const NativeMasterClock& masterClock,
         const NativeTimelineGraph& timelineGraph,
         NativeImageTextureCache& imageCache,
+        NativeOverlayTextureCache& overlayCache,
+        NativePerformanceGovernor& perfGovernor,
         NativeDecoderPool& decoderPool,
         NativeGlCompositor& compositor,
         NativeSurfaceSlotManager& surfaceSlots
@@ -118,6 +122,8 @@ private:
     const NativeMasterClock& masterClock_;
     const NativeTimelineGraph& timelineGraph_;
     NativeImageTextureCache& imageCache_;
+    NativeOverlayTextureCache& overlayCache_;
+    NativePerformanceGovernor& perfGovernor_;
     NativeDecoderPool& decoderPool_;
     NativeGlCompositor& compositor_;
     NativeSurfaceSlotManager& surfaceSlots_;

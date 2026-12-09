@@ -1,3 +1,4 @@
+#include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #include <android/surface_texture_jni.h>
 #include <jni.h>
@@ -12,6 +13,7 @@
 #include "core/NativeEngine.h"
 #include "core/NativeFoundationDiagnostics.h"
 #include "core/NativeHandleRegistry.h"
+#include "export/NativeExportSession.h"
 #include "media/NativeMetadataProbe.h"
 
 namespace {
@@ -30,8 +32,21 @@ jstring makeSafeJString(JNIEnv* env, const std::string& value) {
     return str;
 }
 
+std::string fromJString(JNIEnv* env, jstring value) {
+    if (value == nullptr) return {};
+    const char* chars = env->GetStringUTFChars(value, nullptr);
+    if (chars == nullptr) return {};
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
 std::shared_ptr<flowcut::NativeEngine> lookupEngine(jlong handle) {
     return flowcut::NativeHandleRegistry::instance().find(static_cast<flowcut::NativeEngineHandle>(handle));
+}
+
+std::shared_ptr<flowcut::NativeExportSession> lookupExportSession(jlong handle) {
+    return flowcut::NativeExportHandleRegistry::instance().find(static_cast<flowcut::NativeExportHandle>(handle));
 }
 
 jfloatArray vectorToJFloatArray(JNIEnv* env, const std::vector<float>& values) {
@@ -824,6 +839,432 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRegisterStatic
     env->ReleaseStringUTFChars(cacheKey, keyChars);
     return engine->registerStaticMediaFd(key, static_cast<int>(fd), static_cast<int64_t>(length))
         ? JNI_TRUE : JNI_FALSE;
+}
+
+// =========================================================================
+// Phase 3B Zero-GC Overlay GPU Texture Upload & Performance Governor
+// =========================================================================
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeUploadOverlayTexture(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jstring overlayId,
+    jlong contentHash,
+    jobject bitmap
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine || overlayId == nullptr || bitmap == nullptr) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return JNI_FALSE;
+    }
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width == 0u || info.height == 0u) {
+        return JNI_FALSE;
+    }
+
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const char* idChars = env->GetStringUTFChars(overlayId, nullptr);
+    if (idChars == nullptr) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_FALSE;
+    }
+    std::string idStr(idChars);
+    env->ReleaseStringUTFChars(overlayId, idChars);
+
+    const bool ok = engine->uploadOverlayTexture(
+        idStr,
+        static_cast<int64_t>(contentHash),
+        static_cast<const uint8_t*>(pixels),
+        static_cast<int32_t>(info.width),
+        static_cast<int32_t>(info.height),
+        static_cast<int32_t>(info.stride),
+        true
+    );
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeEvictUnusedOverlayTextures(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jobjectArray activeOverlayIds
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+
+    std::vector<std::string> ids;
+    if (activeOverlayIds != nullptr) {
+        const jsize count = env->GetArrayLength(activeOverlayIds);
+        ids.reserve(static_cast<size_t>(std::max<jsize>(0, count)));
+        for (jsize i = 0; i < count; ++i) {
+            auto* jId = static_cast<jstring>(env->GetObjectArrayElement(activeOverlayIds, i));
+            if (jId == nullptr) continue;
+            const char* chars = env->GetStringUTFChars(jId, nullptr);
+            if (chars != nullptr) {
+                ids.emplace_back(chars);
+                env->ReleaseStringUTFChars(jId, chars);
+            }
+            env->DeleteLocalRef(jId);
+        }
+    }
+    engine->evictUnusedOverlayTextures(ids);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetPerformanceGovernorInfo(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle
+) {
+    flowcut::NativeGovernorSnapshot snap;
+    if (auto engine = lookupEngine(handle)) {
+        snap = engine->getPerformanceGovernorSnapshot();
+    } else {
+        flowcut::NativePerformanceGovernor fallback;
+        snap = fallback.snapshot();
+    }
+
+    char buf[192];
+    const int64_t cacheMb = snap.overlayCacheBudgetBytes / (1024LL * 1024LL);
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%s|%d|%d|%lld|%d|%d",
+        flowcut::NativePerformanceGovernor::tierName(snap.tier),
+        snap.activePreviewCapPx,
+        snap.maxOverlayBitmapDimPx,
+        static_cast<long long>(cacheMb),
+        snap.reducedBlurTaps ? 1 : 0,
+        snap.stepDownCount
+    );
+    return makeSafeJString(env, std::string(buf));
+}
+
+// =========================================================================
+// Phase 4 Native C++ Offline Export Engine (Isolated Export Sessions)
+// =========================================================================
+
+JNIEXPORT jlong JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeCreateExportSession(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    return static_cast<jlong>(flowcut::NativeExportHandleRegistry::instance().createSession());
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeDestroyExportSession(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle
+) {
+    flowcut::NativeExportHandleRegistry::instance().destroySession(
+        static_cast<flowcut::NativeExportHandle>(exportHandle)
+    );
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportApplySnapshot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jobject directByteBuffer,
+    jint byteLength
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session || directByteBuffer == nullptr || byteLength <= 0) return JNI_FALSE;
+    auto* raw = static_cast<const uint8_t*>(env->GetDirectBufferAddress(directByteBuffer));
+    const jlong capacity = env->GetDirectBufferCapacity(directByteBuffer);
+    if (raw == nullptr || capacity < byteLength) return JNI_FALSE;
+    return session->applyTimelineSnapshot(raw, static_cast<size_t>(byteLength)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportRegisterMediaFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jstring mediaKey,
+    jint fd,
+    jlong length
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session || mediaKey == nullptr || fd < 0) return JNI_FALSE;
+    const std::string key = fromJString(env, mediaKey);
+    if (key.empty()) return JNI_FALSE;
+    return session->registerMediaFd(key, static_cast<int>(fd), static_cast<int64_t>(length))
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportConfigureAudioTracks(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jintArray fds,
+    jlongArray lengths,
+    jlongArray timelineStartsUs,
+    jlongArray timelineEndsUs,
+    jlongArray sourceInsUs,
+    jfloatArray volumes,
+    jbooleanArray mutedFlags,
+    jlongArray fadeInsUs,
+    jlongArray fadeOutsUs,
+    jfloatArray speeds,
+    jintArray trackKinds
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session) return JNI_FALSE;
+    if (fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
+        timelineEndsUs == nullptr || sourceInsUs == nullptr || volumes == nullptr ||
+        mutedFlags == nullptr || fadeInsUs == nullptr || fadeOutsUs == nullptr ||
+        speeds == nullptr || trackKinds == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const jsize count = env->GetArrayLength(fds);
+    if (count < 0) return JNI_FALSE;
+    if (count == 0) {
+        return session->configureAudioTracks({}) ? JNI_TRUE : JNI_FALSE;
+    }
+
+    jint* fdPtr = env->GetIntArrayElements(fds, nullptr);
+    jlong* lenPtr = env->GetLongArrayElements(lengths, nullptr);
+    jlong* startPtr = env->GetLongArrayElements(timelineStartsUs, nullptr);
+    jlong* endPtr = env->GetLongArrayElements(timelineEndsUs, nullptr);
+    jlong* srcInPtr = env->GetLongArrayElements(sourceInsUs, nullptr);
+    jfloat* volPtr = env->GetFloatArrayElements(volumes, nullptr);
+    jboolean* mutedPtr = env->GetBooleanArrayElements(mutedFlags, nullptr);
+    jlong* fadeInPtr = env->GetLongArrayElements(fadeInsUs, nullptr);
+    jlong* fadeOutPtr = env->GetLongArrayElements(fadeOutsUs, nullptr);
+    jfloat* speedPtr = env->GetFloatArrayElements(speeds, nullptr);
+    jint* kindPtr = env->GetIntArrayElements(trackKinds, nullptr);
+
+    std::vector<flowcut::NativeAudioTrackSpec> specs;
+    specs.reserve(static_cast<size_t>(count));
+    if (fdPtr && lenPtr && startPtr && endPtr && srcInPtr && volPtr &&
+        mutedPtr && fadeInPtr && fadeOutPtr && speedPtr && kindPtr) {
+        for (jsize i = 0; i < count; ++i) {
+            flowcut::NativeAudioTrackSpec s;
+            s.fd = static_cast<int>(fdPtr[i]);
+            s.length = static_cast<int64_t>(lenPtr[i]);
+            s.timelineStartUs = static_cast<int64_t>(startPtr[i]);
+            s.timelineEndUs = static_cast<int64_t>(endPtr[i]);
+            s.sourceInUs = static_cast<int64_t>(srcInPtr[i]);
+            s.volume = static_cast<float>(volPtr[i]);
+            s.muted = (mutedPtr[i] == JNI_TRUE);
+            s.fadeInUs = static_cast<int64_t>(fadeInPtr[i]);
+            s.fadeOutUs = static_cast<int64_t>(fadeOutPtr[i]);
+            s.speed = static_cast<float>(speedPtr[i]);
+            s.trackKind = static_cast<int32_t>(kindPtr[i]);
+            specs.push_back(s);
+        }
+    }
+
+    if (fdPtr) env->ReleaseIntArrayElements(fds, fdPtr, JNI_ABORT);
+    if (lenPtr) env->ReleaseLongArrayElements(lengths, lenPtr, JNI_ABORT);
+    if (startPtr) env->ReleaseLongArrayElements(timelineStartsUs, startPtr, JNI_ABORT);
+    if (endPtr) env->ReleaseLongArrayElements(timelineEndsUs, endPtr, JNI_ABORT);
+    if (srcInPtr) env->ReleaseLongArrayElements(sourceInsUs, srcInPtr, JNI_ABORT);
+    if (volPtr) env->ReleaseFloatArrayElements(volumes, volPtr, JNI_ABORT);
+    if (mutedPtr) env->ReleaseBooleanArrayElements(mutedFlags, mutedPtr, JNI_ABORT);
+    if (fadeInPtr) env->ReleaseLongArrayElements(fadeInsUs, fadeInPtr, JNI_ABORT);
+    if (fadeOutPtr) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutPtr, JNI_ABORT);
+    if (speedPtr) env->ReleaseFloatArrayElements(speeds, speedPtr, JNI_ABORT);
+    if (kindPtr) env->ReleaseIntArrayElements(trackKinds, kindPtr, JNI_ABORT);
+
+    return session->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportUploadOverlayTexture(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jstring overlayId,
+    jlong contentHash,
+    jobject bitmap
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session || overlayId == nullptr || bitmap == nullptr) return JNI_FALSE;
+
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0u || info.height == 0u) {
+        return JNI_FALSE;
+    }
+
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const std::string idStr = fromJString(env, overlayId);
+    const bool ok = !idStr.empty() && session->stageOverlayTexture(
+        idStr,
+        static_cast<int64_t>(contentHash),
+        static_cast<const uint8_t*>(pixels),
+        static_cast<int32_t>(info.width),
+        static_cast<int32_t>(info.height),
+        static_cast<int32_t>(info.stride),
+        true
+    );
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportStart(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jstring outputPath,
+    jint width,
+    jint height,
+    jint displayWidth,
+    jint displayHeight,
+    jint fps,
+    jint videoCodecId,
+    jint videoBitrateBps,
+    jint audioBitrateBps,
+    jint retryPass,
+    jint encodeRotationDegrees,
+    jstring preferredEncoderName,
+    jboolean forceSoftwareDecode,
+    jboolean forceSoftwareEncode,
+    jboolean supportsVbr,
+    jint profile,
+    jint level,
+    jint thermalPaceDelayMs,
+    jboolean lowMemoryMode,
+    jboolean enableAudio
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session || outputPath == nullptr) return JNI_FALSE;
+
+    flowcut::NativeExportConfig cfg;
+    cfg.outputPath = fromJString(env, outputPath);
+    cfg.width = static_cast<int32_t>(width);
+    cfg.height = static_cast<int32_t>(height);
+    cfg.displayWidth = (displayWidth > 0) ? static_cast<int32_t>(displayWidth) : cfg.width;
+    cfg.displayHeight = (displayHeight > 0) ? static_cast<int32_t>(displayHeight) : cfg.height;
+    cfg.fps = static_cast<int32_t>(fps);
+    cfg.videoCodec = (videoCodecId == 1)
+        ? flowcut::NativeExportVideoCodec::HEVC
+        : flowcut::NativeExportVideoCodec::H264;
+    cfg.videoBitrateBps = static_cast<int32_t>(videoBitrateBps);
+    cfg.audioBitrateBps = (audioBitrateBps > 0) ? static_cast<int32_t>(audioBitrateBps) : 192000;
+    cfg.retryPass = static_cast<int32_t>(retryPass);
+    cfg.encodeRotationDegrees = static_cast<int32_t>(encodeRotationDegrees);
+    cfg.preferredEncoderName = fromJString(env, preferredEncoderName);
+    cfg.forceSoftwareDecode = (forceSoftwareDecode == JNI_TRUE);
+    cfg.forceSoftwareEncode = (forceSoftwareEncode == JNI_TRUE);
+    cfg.supportsVbr = (supportsVbr == JNI_TRUE);
+    cfg.profile = static_cast<int32_t>(profile);
+    cfg.level = static_cast<int32_t>(level);
+    cfg.thermalPaceDelayMs = static_cast<int32_t>(thermalPaceDelayMs);
+    cfg.lowMemoryMode = (lowMemoryMode == JNI_TRUE);
+    cfg.enableAudio = (enableAudio == JNI_TRUE);
+
+    return session->start(cfg) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportPause(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle
+) {
+    if (auto session = lookupExportSession(exportHandle)) {
+        session->pause();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportResume(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle
+) {
+    if (auto session = lookupExportSession(exportHandle)) {
+        session->resume();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportCancel(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle
+) {
+    if (auto session = lookupExportSession(exportHandle)) {
+        session->cancel();
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportPollProgress(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jlongArray outLongs,
+    jfloatArray outFloats
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session || outLongs == nullptr || outFloats == nullptr) return JNI_FALSE;
+    if (env->GetArrayLength(outLongs) < 7 || env->GetArrayLength(outFloats) < 1) return JNI_FALSE;
+
+    const flowcut::NativeExportProgress p = session->getProgress();
+    const jlong longs[7] = {
+        static_cast<jlong>(p.state),
+        static_cast<jlong>(p.renderedFrames),
+        static_cast<jlong>(p.totalFrames),
+        static_cast<jlong>(p.etaMs),
+        static_cast<jlong>(p.errorCode),
+        static_cast<jlong>(p.encodedVideoPackets),
+        static_cast<jlong>(p.encodedAudioPackets)
+    };
+    const jfloat floats[1] = { static_cast<jfloat>(p.progress) };
+    env->SetLongArrayRegion(outLongs, 0, 7, longs);
+    env->SetFloatArrayRegion(outFloats, 0, 1, floats);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportGetStatusDetail(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong exportHandle
+) {
+    auto session = lookupExportSession(exportHandle);
+    if (!session) return makeSafeJString(env, "|0|Export session not found");
+    const flowcut::NativeExportProgress p = session->getProgress();
+    std::string detail = p.activeEncoderName + "|" + (p.activeEncoderIsHardware ? "1" : "0") + "|" + p.errorMessage;
+    return makeSafeJString(env, detail);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRunExportSmokeTest(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring outputPath
+) {
+    const std::string path = fromJString(env, outputPath);
+    std::string summary;
+    flowcut::NativeExportSession::runSyntheticSmokeTest(path, summary);
+    return makeSafeJString(env, summary);
 }
 
 } // extern "C"

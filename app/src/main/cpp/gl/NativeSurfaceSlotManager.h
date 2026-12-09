@@ -9,9 +9,11 @@
 #include <mutex>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativePerformanceGovernor.h"
 #include "core/NativeTimelineGraph.h"
 #include "gl/NativeGlCompositor.h"
 #include "gl/NativeImageTextureCache.h"
+#include "gl/NativeOverlayTextureCache.h"
 #include "video/NativeDecoderPool.h"
 #include "video/NativeVideoTypes.h"
 
@@ -61,11 +63,13 @@ public:
         return firstMainFrameLatched_.load(std::memory_order_acquire);
     }
 
-    /** Runs strictly on NativeRenderThread: updates pool, latches OES & uploads SW 2D frames, draws. */
+    /** Runs strictly on NativeRenderThread: updates pool, drains overlay cache, latches OES & SW frames, draws. */
     void renderFrame(
         const NativeMasterClock& masterClock,
         const NativeTimelineGraph& timelineGraph,
         NativeImageTextureCache& imageCache,
+        NativeOverlayTextureCache& overlayCache,
+        const NativePerformanceGovernor& perfGovernor,
         NativeDecoderPool& decoderPool,
         NativeGlCompositor& compositor
     );

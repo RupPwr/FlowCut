@@ -30,7 +30,7 @@ public:
     NativeEglContext(const NativeEglContext&) = delete;
     NativeEglContext& operator=(const NativeEglContext&) = delete;
 
-    bool initialize();
+    bool initialize(bool recordableSurface = false);
     bool attachWindow(ANativeWindow* window);
     void detachWindow();
     bool makeCurrentWindow();
@@ -49,6 +49,7 @@ public:
 
     [[nodiscard]] int32_t eglMajor() const noexcept { return eglMajor_; }
     [[nodiscard]] int32_t eglMinor() const noexcept { return eglMinor_; }
+    [[nodiscard]] const char* eglVersionString() const noexcept { return eglVersionString_; }
 
 private:
     EGLDisplay display_ = EGL_NO_DISPLAY;
@@ -62,6 +63,8 @@ private:
     EGLint nativeVisualId_ = 0;
     int32_t eglMajor_ = 0;
     int32_t eglMinor_ = 0;
+    const char* eglVersionString_ = "";
+    bool recordableSurface_ = false;
 };
 
 } // namespace flowcut

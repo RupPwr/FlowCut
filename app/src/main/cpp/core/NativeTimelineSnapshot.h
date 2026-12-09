@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "core/NativeKeyframeEvaluator.h"
 #include "core/NativeTimeMap.h"
 
 namespace flowcut {
@@ -75,7 +76,7 @@ struct NativeBackgroundSpec {
 };
 
 /**
- * Chroma key parameters matching `ClipChromaKey`.
+ * Chroma key parameters matching `ClipChromaKey` and `OverlayItem` chroma properties.
  */
 struct NativeChromaKeySpec {
     bool enabled = false;
@@ -84,6 +85,29 @@ struct NativeChromaKeySpec {
     float shadow = 0.2f;
 
     bool operator==(const NativeChromaKeySpec& other) const noexcept = default;
+};
+
+/**
+ * Overlay mask shape parameters matching `OverlayItem` (0=None, 1=Circle, 2=RoundedRect,
+ * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand).
+ */
+struct NativeMaskSpec {
+    int32_t type = 0;
+    float feather = 0.05f;
+    bool invert = false;
+
+    bool operator==(const NativeMaskSpec& other) const noexcept = default;
+};
+
+/**
+ * Mosaic / privacy blur overlay parameters matching `OverlayItem` styles 0..7.
+ */
+struct NativeMosaicSpec {
+    int32_t style = 0;
+    float intensity = 0.5f;
+    float feather = 0.05f;
+
+    bool operator==(const NativeMosaicSpec& other) const noexcept = default;
 };
 
 struct NativeEffectParams {
@@ -147,6 +171,10 @@ struct NativeVideoItem {
     bool isStill = false;
     NativeClipTransform transform;
     NativeEffectParams effects;
+    // Phase 3B (v4) Video PiP / Main clip mask, animations & keyframes
+    NativeMaskSpec mask;
+    NativeAnimationSpec animation;
+    std::vector<NativeKeyframe> keyframes;
 
     [[nodiscard]] bool isFreezeFrame() const noexcept {
         return !isStill && timeMap.isFreezeAt(0);
@@ -173,8 +201,42 @@ struct NativeVideoItem {
                rotation == other.rotation &&
                frameRate == other.frameRate &&
                transform == other.transform &&
-               effects == other.effects;
+               effects == other.effects &&
+               mask == other.mask &&
+               animation == other.animation &&
+               keyframes == other.keyframes;
     }
+};
+
+/**
+ * Phase 3B (v4) Graphic / Mosaic Overlay item representing TEXT, CAPTION, STICKER, IMAGE PiP,
+ * or MOSAIC layers. Consumes 0 hardware video decoder slots (textures uploaded once on edit
+ * into `NativeOverlayTextureCache`).
+ */
+struct NativeGraphicOverlayItem {
+    static constexpr int32_t kKindText = 0;
+    static constexpr int32_t kKindSticker = 1;
+    static constexpr int32_t kKindImage = 2;
+    static constexpr int32_t kKindMosaic = 3;
+
+    int32_t itemId = 0;
+    std::string stableKey; // matches OverlayItem.id (key in NativeOverlayTextureCache)
+    int32_t layerKind = kKindText;
+    int64_t contentHash = 0;
+    int32_t zOrder = 0;
+    int64_t timelineStartUs = 0;
+    int64_t timelineEndUs = 0;
+    int32_t intrinsicWidth = 0;
+    int32_t intrinsicHeight = 0;
+    NativeClipTransform transform;
+    NativeMaskSpec mask;
+    NativeChromaKeySpec chromaKey;
+    NativeColorAdjust colorAdjust;
+    NativeMosaicSpec mosaic;
+    NativeAnimationSpec animation;
+    std::vector<NativeKeyframe> keyframes;
+
+    bool operator==(const NativeGraphicOverlayItem& other) const noexcept = default;
 };
 
 struct NativeAudioItem {
@@ -199,14 +261,15 @@ struct NativeAudioItem {
 
 /**
  * Immutable versioned timeline snapshot pushed from Kotlin across the single JNI gateway.
- * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v3; fully
- * backward compatible with v1 and v2).
+ * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v4; fully
+ * backward compatible with v1, v2, and v3).
  */
 struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireMagic = 0x4E534346u; // 'FCSN' little-endian
     static constexpr uint32_t kWireFormatVersionV1 = 1u;
     static constexpr uint32_t kWireFormatVersionV2 = 2u;
-    static constexpr uint32_t kWireFormatVersion = 3u;
+    static constexpr uint32_t kWireFormatVersionV3 = 3u;
+    static constexpr uint32_t kWireFormatVersion = 4u;
 
     uint64_t version = 0;
     int64_t totalDurationUs = 0;
@@ -219,6 +282,7 @@ struct NativeTimelineSnapshot {
     std::vector<NativeAudioItem> audioItems;
     std::vector<NativeTransitionItem> transitions;
     std::vector<NativeOverlayEffectItem> overlayEffects;
+    std::vector<NativeGraphicOverlayItem> graphicOverlays;
 
     /** Parses a packed binary snapshot buffer produced by Kotlin `NativeTimelineSnapshotMapper`. */
     static bool deserialize(const uint8_t* data, size_t sizeBytes, NativeTimelineSnapshot& out);

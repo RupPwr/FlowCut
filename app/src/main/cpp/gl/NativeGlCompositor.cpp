@@ -403,7 +403,8 @@ NativeFboTarget NativeGlCompositor::renderBlurPyramid(
     GLuint srcTex2D,
     int32_t srcW,
     int32_t srcH,
-    float blurLevel
+    float blurLevel,
+    bool reducedTaps
 ) {
     const auto* progDown = shaderCache_.get(ShaderProgramKey::BlurDown2D);
     const auto* progGauss = shaderCache_.get(ShaderProgramKey::BlurGauss1D);
@@ -413,16 +414,17 @@ NativeFboTarget NativeGlCompositor::renderBlurPyramid(
     }
 
     const float b = std::clamp(blurLevel, 0.01f, 1.0f);
-    // Exact GaussianBlurMath scaling: L1 max dimension = 384px, L2 = L1/2, L3 = L2/2
+    // Exact GaussianBlurMath scaling: L1 max dimension = 384px (256px on LOW tier preview), L2 = L1/2, L3 = L2/2
+    const int32_t baseDim = reducedTaps ? 256 : 384;
     const float srcAspect = static_cast<float>(std::max(1, srcW)) / static_cast<float>(std::max(1, srcH));
-    int32_t l1W = 384;
-    int32_t l1H = 384;
+    int32_t l1W = baseDim;
+    int32_t l1H = baseDim;
     if (srcAspect >= 1.0f) {
-        l1W = 384;
-        l1H = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(384.0f / srcAspect))));
+        l1W = baseDim;
+        l1H = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(static_cast<float>(baseDim) / srcAspect))));
     } else {
-        l1H = 384;
-        l1W = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(384.0f * srcAspect))));
+        l1H = baseDim;
+        l1W = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(static_cast<float>(baseDim) * srcAspect))));
     }
     const int32_t l2W = alignEven(std::max<int32_t>(16, l1W / 2));
     const int32_t l2H = alignEven(std::max<int32_t>(16, l1H / 2));
@@ -430,7 +432,10 @@ NativeFboTarget NativeGlCompositor::renderBlurPyramid(
     const int32_t l3H = alignEven(std::max<int32_t>(16, l2H / 2));
 
     const float targetSigma = 0.5f + 21.5f * std::pow(b, 1.35f);
-    const int32_t activeLevels = (targetSigma <= 3.0f) ? 1 : ((targetSigma <= 8.0f) ? 2 : 3);
+    int32_t activeLevels = (targetSigma <= 3.0f) ? 1 : ((targetSigma <= 8.0f) ? 2 : 3);
+    if (reducedTaps) {
+        activeLevels = std::min<int32_t>(activeLevels, 2);
+    }
     const float levelScale = (activeLevels == 1) ? 1.0f : ((activeLevels == 2) ? 2.0f : 4.0f);
     const float localSigma = std::clamp(targetSigma / levelScale, 0.6f, 4.0f);
 
@@ -528,7 +533,8 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
     int32_t workW,
     int32_t workH,
     float canvasAspect,
-    const NativeFrameInputs& inputs
+    const NativeFrameInputs& inputs,
+    bool reducedBlurTaps
 ) {
     ClipRenderOutput out;
     const auto* progComp = shaderCache_.get(ShaderProgramKey::ClipComposite);
@@ -633,7 +639,7 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
     NativeFboTarget blurFbo;
     const NativeBackgroundSpec& bg = clip.effects.background;
     if (bg.mode == 2 && srcTex2D != 0u) {
-        blurFbo = renderBlurPyramid(srcTex2D, srcW, srcH, bg.blurLevel);
+        blurFbo = renderBlurPyramid(srcTex2D, srcW, srcH, bg.blurLevel, reducedBlurTaps);
     }
 
     // 3) Composite Clip (Background + Foreground Geometry + 12 Color Adjusts + Chroma Key) into FBO
@@ -775,100 +781,285 @@ NativeFboTarget NativeGlCompositor::renderGlobalEffectFilterPass(
     return out;
 }
 
-NativeFboTarget NativeGlCompositor::renderPipOverlayPass(
-    GLuint baseTex,
+NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
+    NativeFboTarget& sceneFbo,
     const NativeTimelineSnapshot& snapshot,
     int64_t timelineUs,
     const NativeFrameInputs& inputs,
     int32_t workW,
-    int32_t workH
+    int32_t workH,
+    bool reducedBlurTaps
 ) {
-    // Collect active visible PiP overlays overlapping timelineUs
-    int activePipCount = 0;
-    std::array<GLuint, 4> pipOes{};
-    std::array<GLuint, 4> pipSw{};
-    flatPipIs2D_.fill(0.0f);
-    flatPipMeta_.fill(0.0f);
-    flatPipColor_.fill(0.0f);
+    if (!sceneFbo.valid()) return sceneFbo;
+    if (snapshot.overlayClips.empty() && snapshot.graphicOverlays.empty()) {
+        return sceneFbo;
+    }
 
-    for (size_t i = 0; i < snapshot.overlayClips.size() && activePipCount < 4; ++i) {
+    struct UnifiedOverlayRef {
+        bool isVideoPip = false;
+        int32_t zOrder = 0;
+        const std::string* stableKey = nullptr;
+        size_t index = 0;
+    };
+
+    std::vector<UnifiedOverlayRef> activeItems;
+    activeItems.reserve(snapshot.overlayClips.size() + snapshot.graphicOverlays.size());
+
+    for (size_t i = 0; i < snapshot.overlayClips.size(); ++i) {
         const auto& ov = snapshot.overlayClips[i];
-        if (!ov.transform.visible || ov.transform.opacity <= 0.001f) continue;
+        if (!ov.transform.visible) continue;
         if (timelineUs < ov.timelineStartUs || timelineUs >= ov.timelineEndUs) continue;
+        activeItems.push_back(UnifiedOverlayRef{true, ov.zOrder, &ov.stableKey, i});
+    }
+    for (size_t i = 0; i < snapshot.graphicOverlays.size(); ++i) {
+        const auto& g = snapshot.graphicOverlays[i];
+        if (!g.transform.visible) continue;
+        if (timelineUs < g.timelineStartUs || timelineUs >= g.timelineEndUs) continue;
+        activeItems.push_back(UnifiedOverlayRef{false, g.zOrder, &g.stableKey, i});
+    }
 
-        int32_t slotIdx = -1;
-        if (inputs.slotIndexForItemId) {
-            slotIdx = inputs.slotIndexForItemId(ov.itemId);
+    if (activeItems.empty()) {
+        return sceneFbo;
+    }
+
+    // Deterministic back-to-front ordering matching Kotlin Z-index compositing.
+    std::stable_sort(activeItems.begin(), activeItems.end(),
+        [](const UnifiedOverlayRef& a, const UnifiedOverlayRef& b) {
+            if (a.zOrder != b.zOrder) return a.zOrder < b.zOrder;
+            if (a.stableKey != nullptr && b.stableKey != nullptr) {
+                return *a.stableKey < *b.stableKey;
+            }
+            return a.index < b.index;
+        });
+
+    // Top-down 0-deg matrix mapping preUv=(topDownU, 1-topDownV) -> (topDownU, topDownV) for Android Bitmaps.
+    static constexpr float kTopDownBitmapStMatrix[16] = {
+        1.0f,  0.0f, 0.0f, 0.0f,
+        0.0f, -1.0f, 0.0f, 0.0f,
+        0.0f,  0.0f, 1.0f, 0.0f,
+        0.0f,  1.0f, 0.0f, 1.0f,
+    };
+
+    auto buildBaseEvalTransform = [](const NativeClipTransform& tr) noexcept -> NativeEvaluatedTransform {
+        NativeEvaluatedTransform ev;
+        ev.scale = (tr.userScale > 0.0001f) ? tr.userScale : std::max(0.05f, tr.scaleX);
+        ev.panX = tr.panX;
+        ev.panY = tr.panY;
+        ev.rotationDeg = tr.rotationDeg;
+        ev.opacity = std::clamp(tr.opacity, 0.0f, 1.0f);
+        ev.flipH = tr.isFlippedH;
+        ev.flipV = tr.isFlippedV;
+        ev.cropLeft = std::clamp(tr.cropL, 0.0f, 0.95f);
+        ev.cropTop = std::clamp(tr.cropT, 0.0f, 0.95f);
+        ev.cropRight = std::clamp(tr.cropR, ev.cropLeft + 0.05f, 1.0f);
+        ev.cropBottom = std::clamp(tr.cropB, ev.cropTop + 0.05f, 1.0f);
+        return ev;
+    };
+
+    auto uploadCommonOverlayUniforms = [&](
+        const CachedShaderProgram* prog,
+        const std::array<float, 16>& mvp,
+        const float* stMatrix,
+        const NativeEvaluatedTransform& ev,
+        const NativeMaskSpec& mask,
+        const NativeChromaKeySpec& ck,
+        const NativeColorAdjust& adj,
+        int32_t texW,
+        int32_t texH,
+        int32_t premultipliedFlag
+    ) {
+        if (prog->uOverlayMvp >= 0) glUniformMatrix4fv(prog->uOverlayMvp, 1, GL_FALSE, mvp.data());
+        if (prog->uStMatrix >= 0) glUniformMatrix4fv(prog->uStMatrix, 1, GL_FALSE, stMatrix);
+        if (prog->uCropBounds >= 0) {
+            glUniform4f(prog->uCropBounds, ev.cropLeft, ev.cropTop, ev.cropRight, ev.cropBottom);
         }
-        if (slotIdx < 1 || slotIdx > 4) {
-            slotIdx = static_cast<int32_t>(i) + 1;
+        if (prog->uOpacity >= 0) glUniform1f(prog->uOpacity, std::clamp(ev.opacity, 0.0f, 1.0f));
+        if (prog->uPremultiplied >= 0) glUniform1i(prog->uPremultiplied, premultipliedFlag);
+
+        if (prog->uMaskType >= 0) glUniform1i(prog->uMaskType, mask.type);
+        if (prog->uMaskFeather >= 0) glUniform1f(prog->uMaskFeather, std::clamp(mask.feather, 0.0f, 0.5f));
+        if (prog->uMaskInvert >= 0) glUniform1i(prog->uMaskInvert, mask.invert ? 1 : 0);
+
+        if (prog->uChromaEnabled >= 0) glUniform1i(prog->uChromaEnabled, ck.enabled ? 1 : 0);
+        if (prog->uChromaKeyColor >= 0) {
+            const auto argb = static_cast<uint32_t>(ck.keyColorArgb);
+            glUniform3f(
+                prog->uChromaKeyColor,
+                static_cast<float>((argb >> 16) & 0xFFu) / 255.0f,
+                static_cast<float>((argb >> 8) & 0xFFu) / 255.0f,
+                static_cast<float>(argb & 0xFFu) / 255.0f
+            );
         }
-        if (slotIdx < 1 || slotIdx > 4) continue;
+        if (prog->uChromaThreshold >= 0) glUniform1f(prog->uChromaThreshold, ck.threshold);
+        if (prog->uChromaShadow >= 0) glUniform1f(prog->uChromaShadow, ck.shadow);
 
-        const NativeSlotFrameInput& slot = inputs.slots[slotIdx];
-        if (!slot.hasFrame) continue;
+        const bool useAdj = !adj.isNeutral();
+        if (prog->uUseClipAdjust >= 0) glUniform1i(prog->uUseClipAdjust, useAdj ? 1 : 0);
+        if (useAdj) {
+            if (prog->uAdjust0 >= 0) glUniform4f(prog->uAdjust0, adj.brightness, adj.contrast, adj.saturation, adj.exposure);
+            if (prog->uAdjust1 >= 0) glUniform4f(prog->uAdjust1, adj.warmth, adj.tint, adj.highlights, adj.shadows);
+            if (prog->uAdjust2 >= 0) glUniform4f(prog->uAdjust2, adj.sharpness, adj.vignette, adj.clarity, adj.uhd);
+            if (prog->uTexelSize >= 0) {
+                glUniform2f(prog->uTexelSize, 1.0f / static_cast<float>(std::max(1, texW)), 1.0f / static_cast<float>(std::max(1, texH)));
+            }
+        }
+    };
 
-        const int idx = activePipCount++;
-        const bool use2d = slot.is2D && slot.swTexId != 0u;
-        pipOes[idx] = slot.oesTexId;
-        pipSw[idx] = slot.swTexId;
-        flatPipIs2D_[idx] = use2d ? 1.0f : 0.0f;
-        std::memcpy(flatPipStMatrices_.data() + idx * 16, slot.stMatrix.data(), 16 * sizeof(float));
+    for (const auto& ref : activeItems) {
+        if (ref.isVideoPip) {
+            const auto& ov = snapshot.overlayClips[ref.index];
+            int32_t slotIdx = -1;
+            if (inputs.slotIndexForItemId) {
+                slotIdx = inputs.slotIndexForItemId(ov.itemId);
+            }
+            if (slotIdx < 1 || slotIdx > 4) {
+                slotIdx = static_cast<int32_t>(ref.index) + 1;
+            }
+            if (slotIdx < 1 || slotIdx > 4) continue;
 
-        const int b = idx * 4;
-        flatPipRects_[b + 0] = ov.transform.centerX;
-        flatPipRects_[b + 1] = ov.transform.centerY;
-        flatPipRects_[b + 2] = ov.transform.scaleX;
-        flatPipRects_[b + 3] = ov.transform.scaleY;
+            const NativeSlotFrameInput& slot = inputs.slots[slotIdx];
+            if (!slot.hasFrame) continue;
 
-        flatPipCrops_[b + 0] = ov.transform.cropL;
-        flatPipCrops_[b + 1] = ov.transform.cropT;
-        flatPipCrops_[b + 2] = ov.transform.cropR;
-        flatPipCrops_[b + 3] = ov.transform.cropB;
+            const bool use2d = slot.is2D && slot.swTexId != 0u;
+            const GLuint rawTex = use2d ? slot.swTexId : slot.oesTexId;
+            if (rawTex == 0u) continue;
 
-        flatPipMeta_[b + 0] = std::cos(ov.transform.rotationRad);
-        flatPipMeta_[b + 1] = std::sin(ov.transform.rotationRad);
-        flatPipMeta_[b + 2] = std::clamp(ov.transform.opacity, 0.0f, 1.0f);
-        flatPipMeta_[b + 3] = 1.0f;
+            const NativeEvaluatedTransform ev = NativeKeyframeEvaluator::evaluateOverlayTransform(
+                buildBaseEvalTransform(ov.transform),
+                ov.keyframes,
+                ov.animation,
+                ov.timelineStartUs,
+                ov.timelineEndUs,
+                timelineUs
+            );
+            if (ev.opacity <= 0.001f) continue;
 
-        flatPipColor_[b + 0] = ov.effects.colorAdjust.brightness;
-        flatPipColor_[b + 1] = ov.effects.colorAdjust.contrast;
-        flatPipColor_[b + 2] = ov.effects.colorAdjust.saturation;
-        flatPipColor_[b + 3] = 0.0f;
+            const int32_t texW = (ov.displayWidth > 0) ? ov.displayWidth : workW;
+            const int32_t texH = (ov.displayHeight > 0) ? ov.displayHeight : workH;
+            std::array<float, 16> mvp{};
+            NativeKeyframeEvaluator::computeOverlayMvp(mvp, ev, texW, texH, workW, workH);
+
+            const auto* prog = shaderCache_.get(
+                use2d ? ShaderProgramKey::OverlayGraphic2D : ShaderProgramKey::OverlayVideoOes
+            );
+            if (!prog) continue;
+
+            glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
+            glViewport(0, 0, sceneFbo.width, sceneFbo.height);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+            glUseProgram(prog->program);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(use2d ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, rawTex);
+            uploadCommonOverlayUniforms(
+                prog, mvp, slot.stMatrix.data(), ev,
+                ov.mask, ov.effects.chromaKey, ov.effects.colorAdjust,
+                texW, texH, 0
+            );
+            drawFullscreenQuad();
+            continue;
+        }
+
+        // Graphic or Mosaic overlay item
+        const auto& g = snapshot.graphicOverlays[ref.index];
+        const NativeEvaluatedTransform ev = NativeKeyframeEvaluator::evaluateOverlayTransform(
+            buildBaseEvalTransform(g.transform),
+            g.keyframes,
+            g.animation,
+            g.timelineStartUs,
+            g.timelineEndUs,
+            timelineUs
+        );
+        if (ev.opacity <= 0.001f) continue;
+
+        if (g.layerKind == NativeGraphicOverlayItem::kKindMosaic) {
+            const auto* progMosaic = shaderCache_.get(ShaderProgramKey::MosaicRegion);
+            const auto* progBlit = shaderCache_.get(ShaderProgramKey::DisplayBlit);
+            if (!progMosaic || !progBlit) continue;
+
+            NativeFboTarget nextFbo = fboPool_.acquire(workW, workH);
+            if (!nextFbo.valid()) continue;
+
+            // Optional pooled Gaussian blur pyramid when Mosaic style == 1 (Smooth Blur)
+            NativeFboTarget blurFbo;
+            if (g.mosaic.style == 1) {
+                blurFbo = renderBlurPyramid(sceneFbo.tex, workW, workH, g.mosaic.intensity, reducedBlurTaps);
+            }
+
+            // Copy underlying composite into nextFbo (opaque, no blend)
+            glDisable(GL_BLEND);
+            glBindFramebuffer(GL_FRAMEBUFFER, nextFbo.fbo);
+            glViewport(0, 0, nextFbo.width, nextFbo.height);
+            glUseProgram(progBlit->program);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, sceneFbo.tex);
+            if (progBlit->uFlipY >= 0) glUniform1f(progBlit->uFlipY, 0.0f);
+            drawFullscreenQuad();
+
+            // Draw mosaic region with premultiplied feather blending onto nextFbo
+            const int32_t regionW = (g.intrinsicWidth > 0) ? g.intrinsicWidth : 1;
+            const int32_t regionH = (g.intrinsicHeight > 0) ? g.intrinsicHeight : 1;
+            std::array<float, 16> mvp{};
+            NativeKeyframeEvaluator::computeOverlayMvp(mvp, ev, regionW, regionH, workW, workH);
+
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(progMosaic->program);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, sceneFbo.tex);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, blurFbo.valid() ? blurFbo.tex : sceneFbo.tex);
+            if (progMosaic->uOverlayMvp >= 0) glUniformMatrix4fv(progMosaic->uOverlayMvp, 1, GL_FALSE, mvp.data());
+            if (progMosaic->uUseBlurTex >= 0) glUniform1i(progMosaic->uUseBlurTex, blurFbo.valid() ? 1 : 0);
+            if (progMosaic->uMosaicStyle >= 0) glUniform1i(progMosaic->uMosaicStyle, g.mosaic.style);
+            if (progMosaic->uMosaicIntensity >= 0) glUniform1f(progMosaic->uMosaicIntensity, std::clamp(g.mosaic.intensity, 0.01f, 1.0f));
+            if (progMosaic->uMosaicFeather >= 0) glUniform1f(progMosaic->uMosaicFeather, std::clamp(g.mosaic.feather, 0.0f, 0.45f));
+            if (progMosaic->uOpacity >= 0) glUniform1f(progMosaic->uOpacity, std::clamp(ev.opacity, 0.0f, 1.0f));
+            if (progMosaic->uTexelSize >= 0) {
+                glUniform2f(progMosaic->uTexelSize, 1.0f / static_cast<float>(std::max(1, workW)), 1.0f / static_cast<float>(std::max(1, workH)));
+            }
+            drawFullscreenQuad();
+
+            if (blurFbo.valid()) fboPool_.release(blurFbo);
+            fboPool_.release(sceneFbo);
+            sceneFbo = nextFbo;
+            continue;
+        }
+
+        // TEXT / CAPTION / STICKER / STATIC IMAGE PiP via Zero-GC NativeOverlayTextureCache
+        if (inputs.overlayCache == nullptr) continue;
+        NativeOverlayTextureHandle handle;
+        if (!inputs.overlayCache->resolveTextureOnGlThread(g.stableKey, g.contentHash, handle) ||
+            handle.textureId == 0u || handle.width <= 0 || handle.height <= 0) {
+            continue;
+        }
+
+        const auto* prog2D = shaderCache_.get(ShaderProgramKey::OverlayGraphic2D);
+        if (!prog2D) continue;
+
+        std::array<float, 16> mvp{};
+        NativeKeyframeEvaluator::computeOverlayMvp(mvp, ev, handle.width, handle.height, workW, workH);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
+        glViewport(0, 0, sceneFbo.width, sceneFbo.height);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+        glUseProgram(prog2D->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, handle.textureId);
+        uploadCommonOverlayUniforms(
+            prog2D, mvp, kTopDownBitmapStMatrix, ev,
+            g.mask, g.chromaKey, g.colorAdjust,
+            handle.width, handle.height,
+            handle.premultipliedAlpha ? 1 : 0
+        );
+        drawFullscreenQuad();
     }
 
-    if (activePipCount == 0) {
-        return NativeFboTarget{};
-    }
-
-    const auto* prog = shaderCache_.get(ShaderProgramKey::OverlayComposite);
-    if (!prog) return NativeFboTarget{};
-
-    NativeFboTarget out = fboPool_.acquire(workW, workH);
-    if (!out.valid()) return out;
-
-    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
-    glViewport(0, 0, out.width, out.height);
-    glUseProgram(prog->program);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, baseTex);
-
-    for (int i = 0; i < 4; ++i) {
-        glActiveTexture(GL_TEXTURE1 + static_cast<GLenum>(i));
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, pipOes[i]);
-        glActiveTexture(GL_TEXTURE5 + static_cast<GLenum>(i));
-        glBindTexture(GL_TEXTURE_2D, pipSw[i]);
-    }
-
-    if (prog->uSlotIs2D >= 0) glUniform1fv(prog->uSlotIs2D, 4, flatPipIs2D_.data());
-    if (prog->uPipStMatrix >= 0) glUniformMatrix4fv(prog->uPipStMatrix, 4, GL_FALSE, flatPipStMatrices_.data());
-    if (prog->uLayerRect >= 0) glUniform4fv(prog->uLayerRect, 4, flatPipRects_.data());
-    if (prog->uLayerCrop >= 0) glUniform4fv(prog->uLayerCrop, 4, flatPipCrops_.data());
-    if (prog->uLayerMeta >= 0) glUniform4fv(prog->uLayerMeta, 4, flatPipMeta_.data());
-    if (prog->uLayerColor >= 0) glUniform4fv(prog->uLayerColor, 4, flatPipColor_.data());
-
-    drawFullscreenQuad();
-    return out;
+    glDisable(GL_BLEND);
+    return sceneFbo;
 }
 
 void NativeGlCompositor::blitToTarget(
@@ -876,7 +1067,8 @@ void NativeGlCompositor::blitToTarget(
     GLuint targetFbo,
     int32_t targetW,
     int32_t targetH,
-    bool flipY
+    bool flipY,
+    int32_t rotationDeg
 ) {
     const auto* prog = shaderCache_.get(ShaderProgramKey::DisplayBlit);
     if (!prog) return;
@@ -891,6 +1083,10 @@ void NativeGlCompositor::blitToTarget(
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, srcTex);
         if (prog->uFlipY >= 0) glUniform1f(prog->uFlipY, flipY ? 1.0f : 0.0f);
+        if (prog->uRotationDeg >= 0) {
+            const int32_t normRot = ((rotationDeg % 360) + 360) % 360;
+            glUniform1i(prog->uRotationDeg, normRot);
+        }
         drawFullscreenQuad();
         glBindTexture(GL_TEXTURE_2D, 0);
     }
@@ -913,21 +1109,30 @@ bool NativeGlCompositor::renderFrame(
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
 
-    // Preview (targetFbo == 0) renders internally at capped 540p/720p; Export renders at full target size.
-    int32_t workW = targetWidth;
-    int32_t workH = targetHeight;
-    if (targetFbo == 0u) {
-        computeCappedFboSize(targetWidth, targetHeight, shortSideCapPx_, workW, workH);
+    // Preview (targetFbo == 0 && !bypassPreviewScale) renders internally at governor-capped resolution;
+    // Offline Export (targetFbo != 0 || bypassPreviewScale) ALWAYS renders full resolution and full blur quality.
+    const bool isExport = (targetFbo != 0u) || inputs.bypassPreviewScale;
+    const bool reducedBlur = (!isExport) && inputs.reducedBlurTaps;
+    const int32_t normEncRot = ((inputs.encodeRotationDegrees % 360) + 360) % 360;
+    const bool swapWorkDims = isExport && (normEncRot == 90 || normEncRot == 270);
+
+    int32_t workW = swapWorkDims ? targetHeight : targetWidth;
+    int32_t workH = swapWorkDims ? targetWidth : targetHeight;
+    if (!isExport) {
+        const int32_t effCap = (inputs.previewShortSideCapOverridePx > 0)
+            ? inputs.previewShortSideCapOverridePx
+            : shortSideCapPx_;
+        computeCappedFboSize(targetWidth, targetHeight, effCap, workW, workH);
         fboWidth_ = workW;
         fboHeight_ = workH;
     }
 
     const float canvasAspect = (snapshot.canvasWidth > 0 && snapshot.canvasHeight > 0)
         ? (static_cast<float>(snapshot.canvasWidth) / static_cast<float>(snapshot.canvasHeight))
-        : (static_cast<float>(targetWidth) / static_cast<float>(std::max(1, targetHeight)));
+        : (static_cast<float>(workW) / static_cast<float>(std::max(1, workH)));
 
     if (snapshot.mainClips.empty()) {
-        blitToTarget(0u, targetFbo, targetWidth, targetHeight, false);
+        blitToTarget(0u, targetFbo, targetWidth, targetHeight, false, normEncRot);
         fboPool_.endFrame();
         glBindVertexArray(0);
         glActiveTexture(GL_TEXTURE0);
@@ -957,8 +1162,8 @@ bool NativeGlCompositor::renderFrame(
         const NativeVideoItem& clipA = snapshot.mainClips[static_cast<size_t>(idxA)];
         const NativeVideoItem& clipB = snapshot.mainClips[static_cast<size_t>(idxB)];
 
-        ClipRenderOutput outA = renderSingleClip(clipA, idxA, workW, workH, canvasAspect, inputs);
-        ClipRenderOutput outB = renderSingleClip(clipB, idxB, workW, workH, canvasAspect, inputs);
+        ClipRenderOutput outA = renderSingleClip(clipA, idxA, workW, workH, canvasAspect, inputs, reducedBlur);
+        ClipRenderOutput outB = renderSingleClip(clipB, idxB, workW, workH, canvasAspect, inputs, reducedBlur);
         mainRendered = outA.hasRealFrame || outB.hasRealFrame;
 
         const float linearP = static_cast<float>(timelineUs - activeTrans->timelineStartUs) /
@@ -995,7 +1200,7 @@ bool NativeGlCompositor::renderFrame(
         const NativeVideoItem& activeClip = snapshot.mainClips[activeIdx];
         primaryFilterClip = &activeClip;
         ClipRenderOutput outClip = renderSingleClip(
-            activeClip, static_cast<int32_t>(activeIdx), workW, workH, canvasAspect, inputs
+            activeClip, static_cast<int32_t>(activeIdx), workW, workH, canvasAspect, inputs, reducedBlur
         );
         sceneFbo = outClip.fbo;
         mainRendered = outClip.hasRealFrame;
@@ -1036,19 +1241,15 @@ bool NativeGlCompositor::renderFrame(
         }
     }
 
-    // 3) PiP Overlay Pass
-    if (sceneFbo.valid() && !snapshot.overlayClips.empty()) {
-        NativeFboTarget withPip = renderPipOverlayPass(
-            sceneFbo.tex, snapshot, timelineUs, inputs, workW, workH
+    // 3) Phase 3B Unified Z-Ordered Overlay Pass (Video PiP + Text/Sticker/Image + Mosaic/Blur + Keyframes/Masks/Chroma)
+    if (sceneFbo.valid() && (!snapshot.overlayClips.empty() || !snapshot.graphicOverlays.empty())) {
+        sceneFbo = renderUnifiedOverlaysPass(
+            sceneFbo, snapshot, timelineUs, inputs, workW, workH, reducedBlur
         );
-        if (withPip.valid()) {
-            fboPool_.release(sceneFbo);
-            sceneFbo = withPip;
-        }
     }
 
-    // 4) Final Blit to targetFbo (0 for Preview Window, encoder FBO for Phase 4 Export)
-    blitToTarget(sceneFbo.valid() ? sceneFbo.tex : 0u, targetFbo, targetWidth, targetHeight, false);
+    // 4) Final Blit to targetFbo (0 for Preview Window or Export Encoder Surface, with optional rotation)
+    blitToTarget(sceneFbo.valid() ? sceneFbo.tex : 0u, targetFbo, targetWidth, targetHeight, false, normEncRot);
 
     if (sceneFbo.valid()) {
         fboPool_.release(sceneFbo);
@@ -1169,6 +1370,42 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     tr.timelineEndUs = 2500000;
     diagSnap.transitions.push_back(tr);
 
+    // Phase 3B synthetic Graphic (Text/Sticker) + Mosaic overlays + Keyframes + Mask + Chroma
+    NativeOverlayTextureCache diagOverlayCache;
+    diagOverlayCache.stageRgbaUpload("diag_text", 424242LL, pixels.data(), 64, 64, 64 * 4, true);
+    diagOverlayCache.drainPendingOnGlThread();
+
+    NativeGraphicOverlayItem diagGraphic;
+    diagGraphic.itemId = 101;
+    diagGraphic.stableKey = "diag_text";
+    diagGraphic.layerKind = NativeGraphicOverlayItem::kKindText;
+    diagGraphic.contentHash = 424242LL;
+    diagGraphic.zOrder = 2;
+    diagGraphic.timelineStartUs = 0;
+    diagGraphic.timelineEndUs = 4000000;
+    diagGraphic.intrinsicWidth = 64;
+    diagGraphic.intrinsicHeight = 64;
+    diagGraphic.transform.userScale = 0.6f;
+    diagGraphic.mask.type = 1; // Circle mask
+    diagGraphic.mask.feather = 0.05f;
+    diagGraphic.animation.inType = 1; // Fade in
+    diagGraphic.keyframes.push_back(NativeKeyframe{0, -0.1f, 0.0f, 0.5f, 0.0f, 0.8f});
+    diagGraphic.keyframes.push_back(NativeKeyframe{4000000, 0.1f, 0.0f, 0.8f, 15.0f, 1.0f});
+    diagSnap.graphicOverlays.push_back(diagGraphic);
+
+    NativeGraphicOverlayItem diagMosaic;
+    diagMosaic.itemId = 102;
+    diagMosaic.stableKey = "diag_mosaic";
+    diagMosaic.layerKind = NativeGraphicOverlayItem::kKindMosaic;
+    diagMosaic.zOrder = 3;
+    diagMosaic.timelineStartUs = 0;
+    diagMosaic.timelineEndUs = 4000000;
+    diagMosaic.transform.userScale = 0.35f;
+    diagMosaic.mosaic.style = 1; // Smooth Gaussian Blur
+    diagMosaic.mosaic.intensity = 0.6f;
+    diagMosaic.mosaic.feather = 0.08f;
+    diagSnap.graphicOverlays.push_back(diagMosaic);
+
     NativeFrameInputs inputs;
     float ident[16];
     setIdentity4x4(ident);
@@ -1179,6 +1416,7 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
         std::memcpy(inputs.slots[s].stMatrix.data(), ident, sizeof(ident));
     }
     inputs.fallbackMainSlot = 0;
+    inputs.overlayCache = &diagOverlayCache;
     inputs.slotIndexForItemId = [](int32_t id) { return (id == 11) ? 5 : 0; };
 
     bool draw1Ok = false;
@@ -1197,12 +1435,13 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     }
 
     const GLenum glErr = glGetError();
+    diagOverlayCache.releaseGl();
     glDeleteTextures(1, &testTex);
 
     const bool zeroPerFrameAlloc = draw1Ok && draw2Ok && (createdAfter2 == createdAfter1) && (reusedAfter2 > 0);
     const bool passed = allShadersOk && zeroPerFrameAlloc && (glErr == GL_NO_ERROR);
 
-    oss << "phase3aShaders=" << (allShadersOk ? "10/10 OK" : ("FAIL(" + failedShaders + ")"))
+    oss << "phase3Shaders=" << (allShadersOk ? "13/13 OK" : ("FAIL(" + failedShaders + ")"))
         << " fboPool(created=" << createdAfter2 << ",reused=" << reusedAfter2
         << ",zeroAlloc=" << (zeroPerFrameAlloc ? "OK" : "FAIL") << ")"
         << " glErr=0x" << std::hex << static_cast<unsigned>(glErr) << std::dec;

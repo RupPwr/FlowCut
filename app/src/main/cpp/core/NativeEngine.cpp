@@ -35,9 +35,12 @@ NativeEngine::NativeEngine()
       videoPool_(std::make_unique<NativeDecoderPool>(masterClock_)),
       glCompositor_(std::make_unique<NativeGlCompositor>()),
       imageCache_(std::make_unique<NativeImageTextureCache>()),
+      overlayCache_(std::make_unique<NativeOverlayTextureCache>()),
+      perfGovernor_(std::make_unique<NativePerformanceGovernor>()),
       surfaceSlots_(std::make_unique<NativeSurfaceSlotManager>()),
       renderThread_(std::make_unique<NativeRenderThread>(
-          masterClock_, timelineGraph_, *imageCache_, *videoPool_, *glCompositor_, *surfaceSlots_
+          masterClock_, timelineGraph_, *imageCache_, *overlayCache_, *perfGovernor_,
+          *videoPool_, *glCompositor_, *surfaceSlots_
       )) {
     if (videoPool_) {
         videoPool_->setSwFrameReadyCallback([this]() {
@@ -113,6 +116,16 @@ void NativeEngine::suspendForExport() {
     }
     if (surfaceSlots_) {
         surfaceSlots_->detachAllSurfaceTextures();
+    }
+    if (overlayCache_) {
+        overlayCache_->requestEvictUnused({});
+        if (renderThread_) {
+            renderThread_->postGlTask([this]() {
+                if (overlayCache_) {
+                    overlayCache_->drainPendingOnGlThread();
+                }
+            });
+        }
     }
 
     __android_log_print(
@@ -551,6 +564,45 @@ bool NativeEngine::registerStaticMediaFd(const std::string& cacheKey, int fd, in
         renderThread_->requestRender();
     }
     return true;
+}
+
+bool NativeEngine::uploadOverlayTexture(
+    const std::string& overlayId,
+    int64_t contentHash,
+    const uint8_t* rgbaPixels,
+    int32_t width,
+    int32_t height,
+    int32_t strideBytes,
+    bool premultipliedAlpha
+) {
+    if (shutdownDone_.load(std::memory_order_acquire) || !overlayCache_) {
+        return false;
+    }
+    const bool staged = overlayCache_->stageRgbaUpload(
+        overlayId, contentHash, rgbaPixels, width, height, strideBytes, premultipliedAlpha
+    );
+    if (staged && renderThread_) {
+        renderThread_->requestRender();
+    }
+    return staged;
+}
+
+void NativeEngine::evictUnusedOverlayTextures(const std::vector<std::string>& activeOverlayIds) {
+    if (shutdownDone_.load(std::memory_order_acquire) || !overlayCache_) return;
+    overlayCache_->requestEvictUnused(activeOverlayIds);
+    if (renderThread_) {
+        renderThread_->requestRender();
+    }
+}
+
+NativeGovernorSnapshot NativeEngine::getPerformanceGovernorSnapshot() const {
+    if (!perfGovernor_) return NativeGovernorSnapshot{};
+    return perfGovernor_->snapshot();
+}
+
+int32_t NativeEngine::maxOverlayBitmapDimPx() const noexcept {
+    if (!perfGovernor_) return 1536;
+    return perfGovernor_->maxOverlayBitmapDimPx();
 }
 
 } // namespace flowcut

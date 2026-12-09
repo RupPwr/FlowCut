@@ -56,6 +56,19 @@
 -keep class com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy { *; }
 -keep class com.flowcut.app.engine.nativeengine.ActivePreviewBackend { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeExportSuspendGuard { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativePerformanceGovernorInfo { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotMask { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotMosaic { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotAnimation { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotKeyframe { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotGraphicOverlayItem { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeOverlayTextureUploader { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativePerformanceGovernorPolicy { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportProgressState { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportEngine { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportPolicy { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportPassConfig { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportLifecycleMachine { *; }
 
 
 

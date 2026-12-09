@@ -145,7 +145,7 @@ public:
         item.isStill = (isStillByte != 0);
         item.transform.visible = (visibleByte != 0);
 
-        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersionV3) {
             uint8_t flipHByte = 0;
             uint8_t flipVByte = 0;
             uint8_t customCropByte = 0;
@@ -194,6 +194,109 @@ public:
             item.effects.colorAdjust.contrast = item.effects.contrast - 1.0f;
             item.effects.colorAdjust.saturation = item.effects.saturation - 1.0f;
         }
+
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readMaskSpec(item.mask) ||
+                !readAnimationSpec(item.animation) ||
+                !readKeyframes(item.keyframes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool readMaskSpec(NativeMaskSpec& mask) noexcept {
+        uint8_t invertByte = 0;
+        if (!readI32(mask.type) || !readF32(mask.feather) || !readU8(invertByte)) {
+            return false;
+        }
+        mask.invert = (invertByte != 0);
+        return true;
+    }
+
+    bool readAnimationSpec(NativeAnimationSpec& anim) noexcept {
+        return readI32(anim.inType) &&
+               readI64(anim.inDurationUs) &&
+               readI32(anim.outType) &&
+               readI64(anim.outDurationUs) &&
+               readI32(anim.loopType) &&
+               readI64(anim.loopDurationUs);
+    }
+
+    bool readKeyframes(std::vector<NativeKeyframe>& out) {
+        uint32_t count = 0;
+        if (!readU32(count) || count > kMaxSegmentsPerItem) return false;
+        out.clear();
+        out.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            NativeKeyframe kf;
+            if (!readI64(kf.offsetUs) ||
+                !readF32(kf.panX) ||
+                !readF32(kf.panY) ||
+                !readF32(kf.scale) ||
+                !readF32(kf.rotationDeg) ||
+                !readF32(kf.opacity)) {
+                return false;
+            }
+            out.push_back(kf);
+        }
+        return true;
+    }
+
+    bool readGraphicOverlayItem(NativeGraphicOverlayItem& item) {
+        uint8_t visibleByte = 1;
+        uint8_t flipHByte = 0;
+        uint8_t flipVByte = 0;
+        uint8_t chromaEnabledByte = 0;
+        if (!readI32(item.itemId) ||
+            !readString(item.stableKey) ||
+            !readI32(item.layerKind) ||
+            !readI64(item.contentHash) ||
+            !readI32(item.zOrder) ||
+            !readI64(item.timelineStartUs) ||
+            !readI64(item.timelineEndUs) ||
+            !readI32(item.intrinsicWidth) ||
+            !readI32(item.intrinsicHeight) ||
+            !readF32(item.transform.panX) ||
+            !readF32(item.transform.panY) ||
+            !readF32(item.transform.userScale) ||
+            !readF32(item.transform.rotationDeg) ||
+            !readF32(item.transform.opacity) ||
+            !readU8(visibleByte) ||
+            !readU8(flipHByte) ||
+            !readU8(flipVByte) ||
+            !readF32(item.transform.cropL) ||
+            !readF32(item.transform.cropT) ||
+            !readF32(item.transform.cropR) ||
+            !readF32(item.transform.cropB) ||
+            !readMaskSpec(item.mask) ||
+            !readU8(chromaEnabledByte) ||
+            !readI32(item.chromaKey.keyColorArgb) ||
+            !readF32(item.chromaKey.threshold) ||
+            !readF32(item.chromaKey.shadow) ||
+            !readF32(item.colorAdjust.brightness) ||
+            !readF32(item.colorAdjust.contrast) ||
+            !readF32(item.colorAdjust.saturation) ||
+            !readF32(item.colorAdjust.exposure) ||
+            !readF32(item.colorAdjust.warmth) ||
+            !readF32(item.colorAdjust.tint) ||
+            !readF32(item.colorAdjust.highlights) ||
+            !readF32(item.colorAdjust.shadows) ||
+            !readF32(item.colorAdjust.sharpness) ||
+            !readF32(item.colorAdjust.vignette) ||
+            !readF32(item.colorAdjust.clarity) ||
+            !readF32(item.colorAdjust.uhd) ||
+            !readI32(item.mosaic.style) ||
+            !readF32(item.mosaic.intensity) ||
+            !readF32(item.mosaic.feather) ||
+            !readAnimationSpec(item.animation) ||
+            !readKeyframes(item.keyframes)) {
+            return false;
+        }
+        item.transform.visible = (visibleByte != 0);
+        item.transform.isFlippedH = (flipHByte != 0);
+        item.transform.isFlippedV = (flipVByte != 0);
+        item.chromaKey.enabled = (chromaEnabledByte != 0);
         return true;
     }
 
@@ -262,6 +365,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     if (!reader.readU32(formatVer) ||
         (formatVer != kWireFormatVersionV1 &&
          formatVer != kWireFormatVersionV2 &&
+         formatVer != kWireFormatVersionV3 &&
          formatVer != kWireFormatVersion)) {
         return false;
     }
@@ -272,6 +376,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     uint32_t audioCount = 0;
     uint32_t transitionCount = 0;
     uint32_t overlayEffectCount = 0;
+    uint32_t graphicOverlayCount = 0;
 
     if (!reader.readU64(parsed.version) ||
         !reader.readI64(parsed.totalDurationUs) ||
@@ -285,15 +390,19 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
         return false;
     }
 
-    if (formatVer >= kWireFormatVersion) {
+    if (formatVer >= kWireFormatVersionV3) {
         if (!reader.readU32(overlayEffectCount)) return false;
+    }
+    if (formatVer >= kWireFormatVersion) {
+        if (!reader.readU32(graphicOverlayCount)) return false;
     }
 
     if (mainCount > kMaxItemsPerSection ||
         overlayCount > kMaxItemsPerSection ||
         audioCount > kMaxItemsPerSection ||
         transitionCount > kMaxItemsPerSection ||
-        overlayEffectCount > kMaxItemsPerSection) {
+        overlayEffectCount > kMaxItemsPerSection ||
+        graphicOverlayCount > kMaxItemsPerSection) {
         return false;
     }
 
@@ -330,6 +439,13 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
         NativeOverlayEffectItem item;
         if (!reader.readOverlayEffectItem(item)) return false;
         parsed.overlayEffects.push_back(std::move(item));
+    }
+
+    parsed.graphicOverlays.reserve(graphicOverlayCount);
+    for (uint32_t i = 0; i < graphicOverlayCount; ++i) {
+        NativeGraphicOverlayItem item;
+        if (!reader.readGraphicOverlayItem(item)) return false;
+        parsed.graphicOverlays.push_back(std::move(item));
     }
 
     out = std::move(parsed);

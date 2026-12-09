@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.APP_PORT || process.env.DEFAULT_APP_PORT || 3000);
+const parsedPort = Number(process.env.APP_PORT || process.env.DEFAULT_APP_PORT || 3000);
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
 const INDEX_HTML_PATH = path.join(__dirname, 'index.html');
 
 const APK_CANDIDATES = [

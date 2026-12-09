@@ -122,6 +122,10 @@ NativeSnapshotDiff NativeTimelineGraph::computeDiff(
         ? !next.overlayEffects.empty()
         : (prev->overlayEffects != next.overlayEffects);
 
+    diff.graphicOverlaysChanged = (prev == nullptr)
+        ? !next.graphicOverlays.empty()
+        : (prev->graphicOverlays != next.graphicOverlays);
+
     return diff;
 }
 

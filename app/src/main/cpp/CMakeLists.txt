@@ -13,6 +13,7 @@ find_library(MEDIANDK_LIB mediandk REQUIRED)
 find_library(ANDROID_LIB android REQUIRED)
 find_library(EGL_LIB EGL REQUIRED)
 find_library(GLESV3_LIB GLESv3 REQUIRED)
+find_library(JNIGRAPHICS_LIB jnigraphics REQUIRED)
 find_library(LOG_LIB log REQUIRED)
 
 # Mandatory prebuilt LGPL FFmpeg integration (no silent fallback)
@@ -49,6 +50,8 @@ add_library(flowcut_native SHARED
     core/NativeEngine.cpp
     core/NativeFoundationDiagnostics.cpp
     core/NativeHandleRegistry.cpp
+    core/NativeKeyframeEvaluator.cpp
+    core/NativePerformanceGovernor.cpp
     core/NativeTimeMap.cpp
     core/NativeTimelineSnapshot.cpp
     core/NativeTimelineGraph.cpp
@@ -64,11 +67,17 @@ add_library(flowcut_native SHARED
     gl/NativeFboPool.cpp
     gl/NativeShaderProgramCache.cpp
     gl/NativeImageTextureCache.cpp
+    gl/NativeOverlayTextureCache.cpp
     gl/NativeRenderThread.cpp
     gl/NativeGlCompositor.cpp
     gl/NativeSurfaceSlotManager.cpp
     media/NativeFfmpegDemuxer.cpp
     media/NativeMetadataProbe.cpp
+    export/NativeFfmpegMp4Muxer.cpp
+    export/NativeOfflineAudioEncoder.cpp
+    export/NativeHardwareVideoEncoder.cpp
+    export/NativeOfflineVideoDecoder.cpp
+    export/NativeExportSession.cpp
     jni/FlowCutJniBridge.cpp
 )
 
@@ -98,6 +107,7 @@ target_link_libraries(flowcut_native PRIVATE
     ${ANDROID_LIB}
     ${EGL_LIB}
     ${GLESV3_LIB}
+    ${JNIGRAPHICS_LIB}
     ${LOG_LIB}
     oboe::oboe
     ${FFMPEG_TARGETS}

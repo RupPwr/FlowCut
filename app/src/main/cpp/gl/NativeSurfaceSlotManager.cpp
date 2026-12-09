@@ -175,9 +175,14 @@ void NativeSurfaceSlotManager::renderFrame(
     const NativeMasterClock& masterClock,
     const NativeTimelineGraph& timelineGraph,
     NativeImageTextureCache& imageCache,
+    NativeOverlayTextureCache& overlayCache,
+    const NativePerformanceGovernor& perfGovernor,
     NativeDecoderPool& decoderPool,
     NativeGlCompositor& compositor
 ) {
+    // 0) Drain any pending edit-time overlay RGBA uploads & evictions strictly on GL thread.
+    overlayCache.drainPendingOnGlThread();
+
     // 1) Advance dynamic visible-window & dual-slot pre-warm admission from lock-free MasterClock.
     const int64_t timelineUs = masterClock.getCurrentTimelineUs();
     decoderPool.updateTimelineWindow(timelineUs);
@@ -304,6 +309,9 @@ void NativeSurfaceSlotManager::renderFrame(
             }
             frameInputs.fallbackMainSlot = lastReadyMainSlot_;
             frameInputs.imageCache = &imageCache;
+            frameInputs.overlayCache = &overlayCache;
+            frameInputs.reducedBlurTaps = perfGovernor.reducedBlurTaps();
+            frameInputs.previewShortSideCapOverridePx = perfGovernor.activePreviewCapPx();
             frameInputs.slotIndexForItemId = [&decoderPool](int32_t itemId) {
                 return decoderPool.slotIndexForLayer(itemId);
             };

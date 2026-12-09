@@ -11,6 +11,7 @@
 #include "core/NativeTimelineSnapshot.h"
 #include "gl/NativeFboPool.h"
 #include "gl/NativeImageTextureCache.h"
+#include "gl/NativeOverlayTextureCache.h"
 #include "gl/NativeShaderProgramCache.h"
 #include "video/NativeVideoTypes.h"
 
@@ -54,6 +55,11 @@ struct NativeFrameInputs {
     std::array<NativeSlotFrameInput, kTotalSlots> slots{};
     int32_t fallbackMainSlot = video_policy::kMainSlotA;
     NativeImageTextureCache* imageCache = nullptr;
+    NativeOverlayTextureCache* overlayCache = nullptr;
+    bool reducedBlurTaps = false;
+    int32_t previewShortSideCapOverridePx = 0; // >0 overrides shortSideCapPx_ for preview ONLY (targetFbo == 0)
+    bool bypassPreviewScale = false;           // true during Phase 4 offline export (always full resolution & full blur quality)
+    int32_t encodeRotationDegrees = 0;         // 0, 90, 180, 270 (landscape-only 4K portrait HW encoder rotation blit)
     std::function<int32_t(int32_t)> slotIndexForItemId;
     bool* outMainFrameRendered = nullptr;
 };
@@ -153,14 +159,16 @@ private:
         int32_t workW,
         int32_t workH,
         float canvasAspect,
-        const NativeFrameInputs& inputs
+        const NativeFrameInputs& inputs,
+        bool reducedBlurTaps = false
     );
 
     NativeFboTarget renderBlurPyramid(
         GLuint srcTex2D,
         int32_t srcW,
         int32_t srcH,
-        float blurLevel
+        float blurLevel,
+        bool reducedTaps = false
     );
 
     NativeFboTarget renderTransitionPass(
@@ -183,13 +191,14 @@ private:
         int32_t workH
     );
 
-    NativeFboTarget renderPipOverlayPass(
-        GLuint baseTex,
+    NativeFboTarget renderUnifiedOverlaysPass(
+        NativeFboTarget& sceneFbo,
         const NativeTimelineSnapshot& snapshot,
         int64_t timelineUs,
         const NativeFrameInputs& inputs,
         int32_t workW,
-        int32_t workH
+        int32_t workH,
+        bool reducedBlurTaps
     );
 
     void blitToTarget(
@@ -197,7 +206,8 @@ private:
         GLuint targetFbo,
         int32_t targetW,
         int32_t targetH,
-        bool flipY
+        bool flipY,
+        int32_t rotationDeg = 0
     );
 
     NativeFboPool fboPool_;
@@ -216,14 +226,6 @@ private:
     std::mutex transformMutex_;
     std::array<NativeLayerTransform, kMaxSlots> stagedTransforms_{};
     std::array<NativeLayerTransform, kMaxSlots> activeTransforms_{};
-
-    // Pre-allocated uniform scratch arrays for PiP overlay pass (zero per-frame heap allocations)
-    std::array<float, 4> flatPipIs2D_{};
-    std::array<float, 4 * 16> flatPipStMatrices_{};
-    std::array<float, 4 * 4> flatPipRects_{};
-    std::array<float, 4 * 4> flatPipCrops_{};
-    std::array<float, 4 * 4> flatPipMeta_{};
-    std::array<float, 4 * 4> flatPipColor_{};
 };
 
 } // namespace flowcut

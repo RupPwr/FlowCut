@@ -19,12 +19,16 @@ NativeRenderThread::NativeRenderThread(
     const NativeMasterClock& masterClock,
     const NativeTimelineGraph& timelineGraph,
     NativeImageTextureCache& imageCache,
+    NativeOverlayTextureCache& overlayCache,
+    NativePerformanceGovernor& perfGovernor,
     NativeDecoderPool& decoderPool,
     NativeGlCompositor& compositor,
     NativeSurfaceSlotManager& surfaceSlots
 ) : masterClock_(masterClock),
     timelineGraph_(timelineGraph),
     imageCache_(imageCache),
+    overlayCache_(overlayCache),
+    perfGovernor_(perfGovernor),
     decoderPool_(decoderPool),
     compositor_(compositor),
     surfaceSlots_(surfaceSlots) {}
@@ -73,13 +77,18 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
     bool initOk = egl_.initialize();
     std::array<int32_t, kTotalSurfaceSlots> texIds{{0, 0, 0, 0, 0, 0}};
     if (initOk) {
-        // Report GPU renderer string to NativeDeviceQuirkRegistry strictly on the GL thread.
+        // Report GPU renderer string to NativeDeviceQuirkRegistry strictly on the GL thread,
+        // then refresh the performance governor and overlay texture LRU budget.
         const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
         if (rendererStr != nullptr && rendererStr[0] != '\0') {
             NativeDeviceQuirkRegistry::instance().setGlRenderer(std::string(rendererStr));
         }
+        perfGovernor_.refreshFromDeviceQuirks();
+        overlayCache_.setMaxByteBudget(perfGovernor_.overlayCacheBudgetBytes());
 
-        initOk = compositor_.onSurfaceCreated(initialShortSideCapPx);
+        const int32_t govCap = perfGovernor_.activePreviewCapPx();
+        const int32_t effectiveInitCap = (govCap > 0) ? std::min(initialShortSideCapPx, govCap) : initialShortSideCapPx;
+        initOk = compositor_.onSurfaceCreated(effectiveInitCap);
         if (initOk) {
             surfaceSlots_.onGlContextCreated(texIds.data(), kTotalSurfaceSlots);
             glInitialized_ = true;
@@ -156,6 +165,7 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
 
     if (glInitialized_) {
         egl_.makeCurrentPbuffer();
+        overlayCache_.releaseGl();
         imageCache_.releaseGl();
         surfaceSlots_.releaseGl();
         compositor_.release();
@@ -203,8 +213,17 @@ void NativeRenderThread::renderOnce(int64_t presentationTimeNs) {
     if (!glInitialized_ || !egl_.hasWindowSurface()) return;
     if (!egl_.makeCurrentWindow()) return;
 
-    surfaceSlots_.renderFrame(masterClock_, timelineGraph_, imageCache_, decoderPool_, compositor_);
+    const int64_t tStartNs = NativeMasterClock::monotonicNowNs();
+    surfaceSlots_.renderFrame(
+        masterClock_, timelineGraph_, imageCache_, overlayCache_, perfGovernor_, decoderPool_, compositor_
+    );
     egl_.swapBuffers(presentationTimeNs);
+
+    if (playing_.load(std::memory_order_acquire)) {
+        const int64_t elapsedNs = NativeMasterClock::monotonicNowNs() - tStartNs;
+        const float elapsedMs = static_cast<float>(elapsedNs) / 1000000.0f;
+        perfGovernor_.recordPreviewFrameTimeMs(elapsedMs, 16.67f);
+    }
 }
 
 void NativeRenderThread::scheduleVsyncIfNeeded() {
@@ -353,6 +372,8 @@ void NativeRenderThread::setPlaying(bool playing) {
     if (prev == playing) return;
     if (playing) {
         renderRequested_.store(true, std::memory_order_release);
+    } else {
+        perfGovernor_.resetSlowFrameStreak();
     }
     wakeLooper();
 }

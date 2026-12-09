@@ -179,10 +179,82 @@ void NativeAudioMixerPipeline::resetForSeek(int64_t targetTimelineUs) {
     }
 }
 
-void NativeAudioMixerPipeline::renderNextMixChunk() {
-    const int64_t chunkStartUs = mixCursorUs_;
-    const int64_t chunkEndUs = chunkStartUs + kChunkDurationUs;
-    std::memset(mixScratch_.data(), 0, mixScratch_.size() * sizeof(float));
+bool NativeAudioMixerPipeline::configureTracksOffline(
+    const std::vector<NativeAudioTrackSpec>& specs,
+    const std::vector<NativeTransitionItem>& transitions
+) {
+    releaseAll();
+    activeTransitions_.clear();
+    for (const auto& tr : transitions) {
+        if (tr.typeGlId > 0 && tr.durationUs > 0 && tr.timelineEndUs > tr.timelineStartUs) {
+            activeTransitions_.push_back(tr);
+        }
+    }
+
+    tracks_.reserve(specs.size());
+    for (const auto& s : specs) {
+        if (s.fd < 0 || s.timelineEndUs <= s.timelineStartUs) continue;
+        const int dupFd = ::dup(s.fd);
+        if (dupFd < 0) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag, "dup(fd) failed while staging offline audio track");
+            continue;
+        }
+        TrackEntry entry;
+        entry.spec = s;
+        entry.spec.fd = dupFd;
+        entry.spec.length = resolveFileLength(dupFd, s.length);
+        entry.spec.timelineStartUs = std::max<int64_t>(0, s.timelineStartUs);
+        entry.spec.timelineEndUs = std::max<int64_t>(entry.spec.timelineStartUs + 1, s.timelineEndUs);
+        entry.spec.sourceInUs = std::max<int64_t>(0, s.sourceInUs);
+        entry.spec.volume = std::clamp(s.volume, 0.0f, 2.0f);
+        entry.spec.fadeInUs = std::max<int64_t>(0, s.fadeInUs);
+        entry.spec.fadeOutUs = std::max<int64_t>(0, s.fadeOutUs);
+        entry.spec.speed = (std::isfinite(s.speed) && s.speed > 0.01f)
+            ? std::clamp(s.speed, 0.25f, 4.0f)
+            : 1.0f;
+        entry.ownedFd = dupFd;
+        tracks_.push_back(std::move(entry));
+    }
+    configuredTrackCount_.store(tracks_.size(), std::memory_order_relaxed);
+    mixCursorUs_ = 0;
+    return true;
+}
+
+void NativeAudioMixerPipeline::renderOfflineFrames(
+    int64_t startTimelineUs,
+    float* outInterleavedStereo,
+    int32_t frameCount
+) {
+    if (outInterleavedStereo == nullptr || frameCount <= 0) return;
+    mixWindowIntoBuffer(std::max<int64_t>(0, startTimelineUs), outInterleavedStereo, frameCount);
+
+    // Gentle soft-clip limiter so multi-track sums never wrap/distort in AAC encoding.
+    const size_t totalSamples = static_cast<size_t>(frameCount) * kOutputChannels;
+    for (size_t i = 0; i < totalSamples; ++i) {
+        const float s = outInterleavedStereo[i];
+        if (!std::isfinite(s)) {
+            outInterleavedStereo[i] = 0.0f;
+        } else if (s > 1.0f || s < -1.0f) {
+            outInterleavedStereo[i] = std::tanh(s);
+        }
+    }
+}
+
+void NativeAudioMixerPipeline::mixWindowIntoBuffer(
+    int64_t chunkStartUs,
+    float* outInterleavedStereo,
+    int32_t frameCount
+) {
+    if (outInterleavedStereo == nullptr || frameCount <= 0) return;
+
+    const int64_t chunkDurUs =
+        (static_cast<int64_t>(frameCount) * 1000000LL) / kOutputSampleRate;
+    const int64_t chunkEndUs = chunkStartUs + std::max<int64_t>(1, chunkDurUs);
+    std::memset(outInterleavedStereo, 0, static_cast<size_t>(frameCount) * kOutputChannels * sizeof(float));
+
+    if (trackScratch_.size() < static_cast<size_t>(frameCount) * kOutputChannels) {
+        trackScratch_.resize(static_cast<size_t>(frameCount) * kOutputChannels, 0.0f);
+    }
 
     const int64_t preopenHorizonUs = chunkEndUs + kTrackPreopenAheadUs;
     const int64_t evictBeforeUs = std::max<int64_t>(0, chunkStartUs - kTrackEvictBehindUs);
@@ -190,7 +262,7 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
     for (auto& entry : tracks_) {
         const auto& s = entry.spec;
 
-        // Evict decoders well behind playhead or well ahead of lookahead horizon to bound FDs/RAM.
+        // Evict decoders well behind cursor or well ahead of lookahead horizon to bound FDs/RAM.
         const bool inWindow = (s.timelineEndUs >= evictBeforeUs && s.timelineStartUs <= preopenHorizonUs);
         if (!inWindow) {
             if (entry.decoder) {
@@ -229,12 +301,12 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
         const int32_t startFrame = std::clamp<int32_t>(
             static_cast<int32_t>(((overlapStartUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
             0,
-            kMixChunkFrames
+            frameCount
         );
         const int32_t endFrame = std::clamp<int32_t>(
             static_cast<int32_t>(((overlapEndUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
             startFrame,
-            kMixChunkFrames
+            frameCount
         );
         const int32_t activeFrames = endFrame - startFrame;
         if (activeFrames <= 0) continue;
@@ -300,8 +372,8 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
 
             const size_t dstIdx = static_cast<size_t>(startFrame + f) * kOutputChannels;
             const size_t srcIdx = static_cast<size_t>(f) * kOutputChannels;
-            mixScratch_[dstIdx] += trackScratch_[srcIdx] * gain;
-            mixScratch_[dstIdx + 1] += trackScratch_[srcIdx + 1] * gain;
+            outInterleavedStereo[dstIdx] += trackScratch_[srcIdx] * gain;
+            outInterleavedStereo[dstIdx + 1] += trackScratch_[srcIdx + 1] * gain;
         }
 
         const double sourceAdvanceUs =
@@ -309,7 +381,12 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
             static_cast<double>(s.speed);
         entry.expectedSourceUs += static_cast<int64_t>(std::llround(sourceAdvanceUs));
     }
+}
 
+void NativeAudioMixerPipeline::renderNextMixChunk() {
+    const int64_t chunkStartUs = mixCursorUs_;
+    const int64_t chunkEndUs = chunkStartUs + kChunkDurationUs;
+    mixWindowIntoBuffer(chunkStartUs, mixScratch_.data(), kMixChunkFrames);
     masterMixBuffer_.writeFrames(mixScratch_.data(), static_cast<uint32_t>(kMixChunkFrames));
     mixCursorUs_ = chunkEndUs;
 }

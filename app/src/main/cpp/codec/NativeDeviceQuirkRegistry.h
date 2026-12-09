@@ -20,10 +20,13 @@ struct NativeDeviceIdentity {
     std::string model;
     std::string glRenderer;
     int32_t sdkInt = 30;
+    int64_t totalRamMb = 0;
+    bool is64Bit = (sizeof(void*) == 8);
 
     [[nodiscard]] bool hasAnyIdentity() const noexcept {
         return !boardPlatform.empty() || !hardware.empty() || !socModel.empty() ||
-               !manufacturer.empty() || !brand.empty() || !model.empty() || !glRenderer.empty();
+               !manufacturer.empty() || !brand.empty() || !model.empty() || !glRenderer.empty() ||
+               totalRamMb > 0;
     }
 };
 
@@ -79,9 +82,11 @@ enum class NativeDecodeRouteDecision : int32_t {
 /**
  * Thread-safe native C++ Device Quirk Registry & Session-Scoped Runtime Quirk Learner.
  *
- * - Reads Android properties via `__system_property_get` and accepts GL renderer string from EGL.
+ * - Reads Android properties via `__system_property_get`, RAM via `/proc/meminfo`, and GL renderer.
  * - Rejects `*.secure` codecs and distinguishes vendor HW codecs from `OMX.google.*` / `c2.android.*`.
  * - Detects 10-bit / HDR (PQ/HLG/BT.2020/Dolby Vision) upfront so streams safely tone-map via SW fallback.
+ * - Reserves HW decoder slots for Main A + Main B on single-VPU (`maxConcurrentHwDecoders <= 2`) SoCs
+ *   and dynamically routes concurrent Video PiP to FFmpeg SW decode.
  * - Learns runtime HW codec failures per `(mime, resolutionBucket)` and/or `layerId` so failed HW
  *   decoders automatically route to FFmpeg `libavcodec` SW fallback for the remainder of the session.
  */
@@ -100,6 +105,17 @@ public:
 
     /** Pure deterministic evaluation from any [identity] (offline & unit-testable). */
     static NativeDeviceQuirks evaluateIdentity(const NativeDeviceIdentity& identity);
+
+    /**
+     * Pure deterministic Video PiP HW/SW contention guard:
+     * Reserves HW slots for Main A + Main B on single-VPU or <=2 HW decoder SoCs (e.g., MT6833P)
+     * or whenever active main slots + PiP would exceed [effectiveHwCap].
+     */
+    static bool shouldRoutePipToSoftware(
+        const NativeDeviceQuirks& quirks,
+        int32_t reservedMainHwSlots,
+        int32_t effectiveHwCap
+    ) noexcept;
 
     /** Codec selection policy helpers. */
     static bool isSecureCodecName(const std::string& codecName) noexcept;
@@ -163,6 +179,7 @@ public:
 private:
     NativeDeviceQuirkRegistry();
 
+    static int64_t readTotalRamMb();
     static std::string readSystemProperty(const char* propName);
     static std::string toLowerAscii(const std::string& s);
     static std::string makeFailureKey(const std::string& mimeType, int32_t width, int32_t height);

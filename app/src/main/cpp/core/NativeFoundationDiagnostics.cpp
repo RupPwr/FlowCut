@@ -35,8 +35,10 @@ extern "C" {
 #include "codec/NativeDeviceQuirkRegistry.h"
 #include "core/NativeEngine.h"
 #include "core/NativeHandleRegistry.h"
+#include "core/NativePerformanceGovernor.h"
 #include "core/NativeTimeMap.h"
 #include "core/NativeTimelineSnapshot.h"
+#include "export/NativeExportSession.h"
 #include "gl/NativeEglContext.h"
 #include "gl/NativeGlCompositor.h"
 
@@ -186,7 +188,7 @@ std::vector<uint8_t> buildSyntheticSnapshotV2(uint64_t version) {
 std::vector<uint8_t> buildSyntheticSnapshotV3(uint64_t version, float brightness, int32_t bgMode) {
     SnapshotWriter w;
     w.writeU32(NativeTimelineSnapshot::kWireMagic);
-    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v3
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersionV3); // v3
     w.writeU64(version);
     w.writeI64(4000000LL);
     w.writeI32(1080);
@@ -263,6 +265,146 @@ std::vector<uint8_t> buildSyntheticSnapshotV3(uint64_t version, float brightness
     return w.bytes();
 }
 
+std::vector<uint8_t> buildSyntheticSnapshotV4(
+    uint64_t version,
+    float kfPanX,
+    int64_t textHash,
+    int32_t maskType,
+    int32_t mosaicStyle
+) {
+    SnapshotWriter w;
+    w.writeU32(NativeTimelineSnapshot::kWireMagic);
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v4
+    w.writeU64(version);
+    w.writeI64(4000000LL);
+    w.writeI32(1080);
+    w.writeI32(1920);
+    w.writeF32(30.0f);
+    w.writeU32(1u); // 1 main clip
+    w.writeU32(1u); // 1 video PiP overlay
+    w.writeU32(1u); // 1 audio item
+    w.writeU32(0u); // 0 transitions
+    w.writeU32(0u); // 0 overlayEffects
+    w.writeU32(2u); // 2 graphic overlays (TEXT + MOSAIC)
+
+    // Main clip (v4)
+    w.writeI32(101);
+    w.writeString("diag-main-1");
+    w.writeString("file:///diag/main.mp4");
+    w.writeU8(1u);
+    w.writeI32(0);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI64(1000000LL); w.writeI64(5000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1920); w.writeI32(1080); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f); w.writeU8(1u);
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    // v3 extended
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(0.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeI32(static_cast<int32_t>(0xFF000000u)); w.writeF32(0.5f); w.writeI32(-1);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    // v4 suffix (mask + anim + keyframes)
+    w.writeI32(0); w.writeF32(0.0f); w.writeU8(0u);
+    w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(0u);
+
+    // Video PiP overlay (v4) with mask + anim + 2 keyframes
+    w.writeI32(102);
+    w.writeString("diag-pip-1");
+    w.writeString("file:///diag/pip.mp4");
+    w.writeU8(0u);
+    w.writeI32(10);
+    w.writeI64(500000LL); w.writeI64(3500000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1280); w.writeI32(720); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(0.6f); w.writeF32(0.6f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f); w.writeU8(1u);
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    // v3 extended
+    w.writeF32(kfPanX); w.writeF32(0.0f); w.writeF32(0.6f); w.writeF32(12.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeI32(static_cast<int32_t>(0xFF000000u)); w.writeF32(0.5f); w.writeI32(-1);
+    w.writeU8(1u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.25f);
+    // v4 suffix (mask + anim + 2 keyframes)
+    w.writeI32(maskType); w.writeF32(0.1f); w.writeU8(0u);
+    w.writeI32(1); w.writeI64(500000LL); w.writeI32(1); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(2u);
+    w.writeI64(0LL); w.writeF32(kfPanX); w.writeF32(0.0f); w.writeF32(0.5f); w.writeF32(0.0f); w.writeF32(0.8f);
+    w.writeI64(2000000LL); w.writeF32(kfPanX + 0.2f); w.writeF32(0.1f); w.writeF32(0.8f); w.writeF32(15.0f); w.writeF32(1.0f);
+
+    // Audio item
+    w.writeI32(201);
+    w.writeString("diag-audio-1");
+    w.writeString("file:///diag/bgm.m4a");
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL); w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeF32(0.85f); w.writeU8(0u);
+    w.writeI64(250000LL); w.writeI64(500000LL);
+    w.writeI32(NativeAudioItem::kTrackKindAudioOverlay);
+
+    // Graphic Overlay 1: TEXT
+    w.writeI32(401);
+    w.writeString("diag-text-1");
+    w.writeI32(NativeGraphicOverlayItem::kKindText);
+    w.writeI64(textHash);
+    w.writeI32(20);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI32(640); w.writeI32(180);
+    w.writeF32(kfPanX); w.writeF32(-0.15f); w.writeF32(1.0f); w.writeF32(0.0f); w.writeF32(1.0f);
+    w.writeU8(1u); w.writeU8(0u); w.writeU8(0u);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeI32(0); w.writeF32(0.0f); w.writeU8(0u);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeF32(0.5f); w.writeF32(0.0f);
+    w.writeI32(4); w.writeI64(500000LL); w.writeI32(1); w.writeI64(400000LL); w.writeI32(1); w.writeI64(1000000LL);
+    w.writeU32(1u);
+    w.writeI64(1000000LL); w.writeF32(kfPanX); w.writeF32(-0.1f); w.writeF32(1.1f); w.writeF32(5.0f); w.writeF32(1.0f);
+
+    // Graphic Overlay 2: MOSAIC
+    w.writeI32(402);
+    w.writeString("diag-mosaic-1");
+    w.writeI32(NativeGraphicOverlayItem::kKindMosaic);
+    w.writeI64(0LL);
+    w.writeI32(25);
+    w.writeI64(500000LL); w.writeI64(2500000LL);
+    w.writeI32(400); w.writeI32(400);
+    w.writeF32(0.1f); w.writeF32(0.1f); w.writeF32(0.5f); w.writeF32(0.0f); w.writeF32(0.95f);
+    w.writeU8(1u); w.writeU8(0u); w.writeU8(0u);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeI32(1); w.writeF32(0.15f); w.writeU8(0u);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(mosaicStyle); w.writeF32(0.65f); w.writeF32(0.15f);
+    w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(0u);
+
+    return w.bytes();
+}
+
 struct LayerCheckResult {
     bool passed = false;
     std::string summary;
@@ -295,10 +437,12 @@ LayerCheckResult checkLayers1And2() {
     }
     const bool countRestored = (registry.activeCount() == baselineCount);
 
-    // 2. Snapshot v2 + v3 round-trip, zero-teardown param edit diff & Export Suspend Guard
+    // 2. Snapshot v2 + v3 + v4 round-trip, zero-teardown param/keyframe/overlay edit diff & Export Suspend Guard
     bool snapshotV2Ok = false;
     bool snapshotV3Ok = false;
+    bool snapshotV4Ok = false;
     bool zeroTeardownOk = false;
+    bool zeroTeardownV4Ok = false;
     bool suspendGuardOk = false;
     const NativeEngineHandle testHandle = registry.createEngine();
     if (auto engine = registry.find(testHandle)) {
@@ -334,6 +478,30 @@ LayerCheckResult checkLayers1And2() {
                          diffEdit.removedCount == 0 &&
                          diffEdit.mediaChangedCount == 0 &&
                          diffEdit.transformOrParamsOnlyCount == 1;
+
+        // v4 round-trip (PiP with mask/anim/keyframes + TEXT + MOSAIC graphic overlays)
+        const std::vector<uint8_t> bufV4 = buildSyntheticSnapshotV4(10u, 0.05f, 123456789LL, 3, 1);
+        const NativeSnapshotDiff diffV4 = engine->applyTimelineSnapshot(bufV4.data(), bufV4.size());
+        const auto snapV4 = engine->currentTimelineSnapshot();
+        snapshotV4Ok = diffV4.applied &&
+                       snapV4 != nullptr &&
+                       snapV4->version == 10u &&
+                       snapV4->overlayClips.size() == 1u &&
+                       snapV4->overlayClips[0].mask.type == 3 &&
+                       snapV4->overlayClips[0].keyframes.size() == 2u &&
+                       snapV4->graphicOverlays.size() == 2u &&
+                       snapV4->graphicOverlays[0].layerKind == NativeGraphicOverlayItem::kKindText &&
+                       snapV4->graphicOverlays[1].layerKind == NativeGraphicOverlayItem::kKindMosaic &&
+                       snapV4->graphicOverlays[1].mosaic.style == 1;
+
+        // Mutating PiP keyframes/mask + Text hash + Mosaic style must trigger 0 video decoder teardowns.
+        const std::vector<uint8_t> bufV4Edit = buildSyntheticSnapshotV4(11u, 0.25f, 987654321LL, 4, 2);
+        const NativeSnapshotDiff diffV4Edit = engine->applyTimelineSnapshot(bufV4Edit.data(), bufV4Edit.size());
+        zeroTeardownV4Ok = diffV4Edit.applied &&
+                           diffV4Edit.addedCount == 0 &&
+                           diffV4Edit.removedCount == 0 &&
+                           diffV4Edit.mediaChangedCount == 0 &&
+                           diffV4Edit.graphicOverlaysChanged;
 
         engine->seekTo(2500000LL);
         engine->suspendForExport();
@@ -378,12 +546,12 @@ LayerCheckResult checkLayers1And2() {
                           (freezeMap.timelineToSourceUs(1750000LL) == 1000000LL);
 
     res.passed = handlesOk && countRestored && finalCountRestored &&
-                 snapshotV2Ok && snapshotV3Ok && zeroTeardownOk &&
+                 snapshotV2Ok && snapshotV3Ok && snapshotV4Ok &&
+                 zeroTeardownOk && zeroTeardownV4Ok &&
                  suspendGuardOk && linearOk && freezeOk;
     oss << "handles5x=" << (handlesOk && countRestored && finalCountRestored ? "OK" : "FAIL")
-        << ", snapV2=" << (snapshotV2Ok ? "OK" : "FAIL")
-        << ", snapV3=" << (snapshotV3Ok ? "OK" : "FAIL")
-        << ", zeroTeardown=" << (zeroTeardownOk ? "OK" : "FAIL")
+        << ", snapV2/V3/V4=" << (snapshotV2Ok && snapshotV3Ok && snapshotV4Ok ? "OK" : "FAIL")
+        << ", zeroTeardown=" << (zeroTeardownOk && zeroTeardownV4Ok ? "OK" : "FAIL")
         << ", suspendGuard=" << (suspendGuardOk ? "OK" : "FAIL")
         << ", timeMap(2x+freeze)=" << (linearOk && freezeOk ? "OK" : "FAIL");
     res.summary = oss.str();
@@ -599,12 +767,42 @@ LayerCheckResult checkLayer4CodecsAndQuirks() {
         !quirksReg.isRuntimeForcedSoftware(kTestMime, 1920, 1080, kTestLayerId);
     const bool runtimeDowngradeOk = beforeFailIsHw && downgradedOk && cleanedOk;
 
-    res.passed = secureFilterOk && avcOk && hevcOk && swH264Ok && swHevcOk && runtimeDowngradeOk;
+    NativePerformanceGovernor perfGovernor;
+    perfGovernor.refreshFromDeviceQuirks();
+
+    // 5. Phase 4 Export NDK non-secure encoder & handle registry check
+    std::string avcEncName;
+    bool avcEncOk = false;
+    {
+        AMediaCodec* enc = AMediaCodec_createEncoderByType("video/avc");
+        if (enc != nullptr) {
+            char* rawName = nullptr;
+            if (AMediaCodec_getName(enc, &rawName) == AMEDIA_OK && rawName != nullptr) {
+                avcEncName = rawName;
+                AMediaCodec_releaseName(enc, rawName);
+            } else {
+                avcEncName = "unknown";
+            }
+            AMediaCodec_delete(enc);
+            avcEncOk = !NativeDeviceQuirkRegistry::isSecureCodecName(avcEncName);
+        }
+    }
+    auto& expReg = NativeExportHandleRegistry::instance();
+    const size_t expBefore = expReg.activeCount();
+    const NativeExportHandle expH = expReg.createSession();
+    const bool expHandleOk = (expH > 0) && (expReg.find(expH) != nullptr) &&
+                             expReg.destroySession(expH) && (expReg.activeCount() == expBefore);
+
+    res.passed = secureFilterOk && avcOk && hevcOk && swH264Ok && swHevcOk &&
+                 runtimeDowngradeOk && avcEncOk && expHandleOk;
     oss << "maxHwDec=" << q.maxConcurrentHwDecoders
         << " singleVpu=" << (q.isSingleVpuChipset ? 1 : 0)
         << " swPip=" << (q.preferSoftwarePipDecode ? 1 : 0)
+        << " | gov=[" << perfGovernor.formatSummary() << "]"
         << " | avc=" << (avcOk ? avcName : "FAIL")
         << " hevc=" << (hevcOk ? hevcName : "FAIL")
+        << " avcEnc=" << (avcEncOk ? avcEncName : "FAIL")
+        << " expReg=" << (expHandleOk ? "OK" : "FAIL")
         << " | swFF(h264/hevc)=" << (swH264Ok && swHevcOk ? "OK" : "FAIL")
         << " hw->swDowngrade=" << (runtimeDowngradeOk ? "OK" : "FAIL")
         << " (api=" << id.sdkInt << ")";
@@ -645,6 +843,8 @@ LayerCheckResult checkLayer5EglAndGles3() {
             return;
         }
 
+        const int32_t eglMaj = egl.eglMajor();
+        const int32_t eglMin = egl.eglMinor();
         const auto* vendorRaw = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
         const auto* rendererRaw = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
         const auto* versionRaw = reinterpret_cast<const char*>(glGetString(GL_VERSION));
@@ -679,12 +879,12 @@ LayerCheckResult checkLayer5EglAndGles3() {
             m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
         }
 
-        std::string phase3aSummary;
-        bool phase3aOk = false;
+        std::string phase3Summary;
+        bool phase3Ok = false;
         if (shadersOk) {
             compositor.onDrawFrame(oesTex, swTex, identityMats, /*readyMask=*/0u, /*sw2dMask=*/0u);
             glFinish();
-            phase3aOk = compositor.runPhase3ADiagnostics(phase3aSummary);
+            phase3Ok = compositor.runPhase3ADiagnostics(phase3Summary);
         }
         const GLenum drawErr = glGetError();
 
@@ -693,12 +893,12 @@ LayerCheckResult checkLayer5EglAndGles3() {
         compositor.release();
         egl.release();
 
-        res.passed = gles3Ok && oesEssl3 && shadersOk && phase3aOk && (drawErr == GL_NO_ERROR);
-        oss << "EGL=" << egl.eglMajor() << "." << egl.eglMinor()
+        res.passed = (eglMaj >= 1) && gles3Ok && oesEssl3 && shadersOk && phase3Ok && (drawErr == GL_NO_ERROR);
+        oss << "EGL=" << eglMaj << "." << eglMin
             << " GL='" << vendor << " / " << renderer << " / " << version << "'"
             << " | OES_essl3=" << (oesEssl3 ? "OK" : "MISSING")
             << " shaders=" << (shadersOk ? "OK" : "FAIL")
-            << " phase3A=[" << (phase3aOk ? "OK: " : "FAIL: ") << phase3aSummary << "]"
+            << " phase3=[" << (phase3Ok ? "OK: " : "FAIL: ") << phase3Summary << "]"
             << " drawGlErr=0x" << std::hex << static_cast<unsigned>(drawErr) << std::dec;
         res.summary = oss.str();
     });

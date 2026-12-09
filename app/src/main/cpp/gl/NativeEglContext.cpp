@@ -2,17 +2,30 @@
 
 #include <android/log.h>
 
+#include <cstdio>
+
 namespace flowcut {
 namespace {
 constexpr const char* kEglTag = "FlowCutNativeEgl";
+#ifndef EGL_OPENGL_ES3_BIT_KHR
+constexpr EGLint kEglOpenGlEs3BitKhr = 0x0040;
+#else
+constexpr EGLint kEglOpenGlEs3BitKhr = EGL_OPENGL_ES3_BIT_KHR;
+#endif
+#ifndef EGL_RECORDABLE_ANDROID
+constexpr EGLint kEglRecordableAndroid = 0x3142;
+#else
+constexpr EGLint kEglRecordableAndroid = EGL_RECORDABLE_ANDROID;
+#endif
 } // namespace
 
 NativeEglContext::~NativeEglContext() {
     release();
 }
 
-bool NativeEglContext::initialize() {
+bool NativeEglContext::initialize(bool recordableSurface) {
     if (isInitialized()) return true;
+    recordableSurface_ = recordableSurface;
 
     display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (display_ == EGL_NO_DISPLAY) {
@@ -27,24 +40,71 @@ bool NativeEglContext::initialize() {
         display_ = EGL_NO_DISPLAY;
         return false;
     }
+    const char* verStr = eglQueryString(display_, EGL_VERSION);
+    eglVersionString_ = (verStr != nullptr) ? verStr : "";
+    if (major <= 0 && verStr != nullptr) {
+        int parsedMaj = 0;
+        int parsedMin = 0;
+        if (std::sscanf(verStr, "%d.%d", &parsedMaj, &parsedMin) >= 2 && parsedMaj > 0) {
+            major = static_cast<EGLint>(parsedMaj);
+            minor = static_cast<EGLint>(parsedMin);
+        }
+    }
     eglMajor_ = static_cast<int32_t>(major);
     eglMinor_ = static_cast<int32_t>(minor);
 
-    const EGLint configAttribs[] = {
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 0,
-        EGL_STENCIL_SIZE, 0,
-        EGL_NONE
-    };
-
     EGLint numConfigs = 0;
-    if (!eglChooseConfig(display_, configAttribs, &config_, 1, &numConfigs) || numConfigs <= 0) {
-        // Fallback: retry with EGL_OPENGL_ES3_BIT_KHR or ES2-compatible config on unusual OEMs
+    bool configFound = false;
+
+    if (recordableSurface_) {
+        const EGLint recordableAttribs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 0,
+            EGL_STENCIL_SIZE, 0,
+            kEglRecordableAndroid, 1,
+            EGL_NONE
+        };
+        if (eglChooseConfig(display_, recordableAttribs, &config_, 1, &numConfigs) && numConfigs > 0) {
+            configFound = true;
+        }
+    }
+
+    if (!configFound) {
+        const EGLint configAttribs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 0,
+            EGL_STENCIL_SIZE, 0,
+            EGL_NONE
+        };
+        configFound = (eglChooseConfig(display_, configAttribs, &config_, 1, &numConfigs) && numConfigs > 0);
+    }
+
+    if (!configFound) {
+        // Fallback 1: EGL 1.4 drivers exposing GLES 3 via EGL_KHR_create_context
+        const EGLint khrAttribs[] = {
+            EGL_RENDERABLE_TYPE, kEglOpenGlEs3BitKhr,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_NONE
+        };
+        configFound = (eglChooseConfig(display_, khrAttribs, &config_, 1, &numConfigs) && numConfigs > 0);
+    }
+
+    if (!configFound) {
+        // Fallback 2: ES2-compatible config with ES3 context client version on unusual OEMs
         const EGLint fallbackAttribs[] = {
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
@@ -134,8 +194,12 @@ bool NativeEglContext::attachWindow(ANativeWindow* window) {
         return false;
     }
 
-    // Request non-blocking swap interval 1 for smooth vsync alignment
-    eglSwapInterval(display_, 1);
+    if (!recordableSurface_) {
+        // Request vsync alignment for interactive preview windows only; offline export runs unthrottled.
+        eglSwapInterval(display_, 1);
+    } else {
+        eglSwapInterval(display_, 0);
+    }
     return true;
 }
 
@@ -233,6 +297,7 @@ void NativeEglContext::release() {
     nativeVisualId_ = 0;
     eglMajor_ = 0;
     eglMinor_ = 0;
+    recordableSurface_ = false;
 }
 
 } // namespace flowcut

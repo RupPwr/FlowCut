@@ -1,0 +1,917 @@
+#include "export/NativeExportSession.h"
+
+#include <GLES3/gl3.h>
+#include <android/log.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <sstream>
+#include <unordered_set>
+
+#include "audio/NativeAudioMixerPipeline.h"
+#include "audio/NativeMasterClock.h"
+#include "codec/NativeDeviceQuirkRegistry.h"
+#include "export/NativeFfmpegMp4Muxer.h"
+#include "export/NativeHardwareVideoEncoder.h"
+#include "export/NativeOfflineAudioEncoder.h"
+#include "export/NativeOfflineVideoDecoder.h"
+#include "gl/NativeEglContext.h"
+#include "gl/NativeGlCompositor.h"
+
+namespace flowcut {
+namespace {
+
+constexpr const char* kLogTag = "FlowCutNativeExport";
+constexpr std::array<float, 16> kIdentityMat4 = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+};
+
+int64_t resolveFdSize(int fd, int64_t requested) {
+    if (requested > 0) return requested;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && st.st_size > 0) return static_cast<int64_t>(st.st_size);
+    return -1;
+}
+
+} // namespace
+
+NativeExportSession::NativeExportSession() {
+    // Allow generous overlay cache budget during full-res export (256 MB cap)
+    overlayCache_.setMaxByteBudget(256LL * 1024LL * 1024LL);
+}
+
+NativeExportSession::~NativeExportSession() {
+    stopAndJoin();
+    closeStagedFds();
+}
+
+void NativeExportSession::closeStagedFds() {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    for (auto& kv : stagedMediaFds_) {
+        if (kv.second.fd >= 0) {
+            ::close(kv.second.fd);
+            kv.second.fd = -1;
+        }
+    }
+    stagedMediaFds_.clear();
+    for (auto& spec : stagedAudioTracks_) {
+        if (spec.fd >= 0) {
+            ::close(spec.fd);
+            spec.fd = -1;
+        }
+    }
+    stagedAudioTracks_.clear();
+}
+
+bool NativeExportSession::applyTimelineSnapshot(const uint8_t* data, size_t size) {
+    if (data == nullptr || size == 0) return false;
+    auto parsed = std::make_shared<NativeTimelineSnapshot>();
+    if (!NativeTimelineSnapshot::deserialize(data, size, *parsed)) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "Export snapshot parse failed (size=%zu)", size);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (started_) return false;
+    snapshot_ = std::move(parsed);
+    return true;
+}
+
+bool NativeExportSession::registerMediaFd(const std::string& mediaKey, int fd, int64_t length) {
+    if (mediaKey.empty() || fd < 0) return false;
+    const int dupFd = ::dup(fd);
+    if (dupFd < 0) return false;
+    const int64_t resolvedLen = resolveFdSize(dupFd, length);
+
+    // Also register with NativeImageTextureCache so still images / freeze frames can open via FD
+    imageCache_.registerFdSource(mediaKey, dupFd, resolvedLen);
+
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (started_) {
+        ::close(dupFd);
+        return false;
+    }
+    auto it = stagedMediaFds_.find(mediaKey);
+    if (it != stagedMediaFds_.end() && it->second.fd >= 0) {
+        ::close(it->second.fd);
+    }
+    stagedMediaFds_[mediaKey] = StagedFd{dupFd, resolvedLen};
+    return true;
+}
+
+bool NativeExportSession::configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs) {
+    std::vector<NativeAudioTrackSpec> duped;
+    duped.reserve(specs.size());
+    for (const auto& s : specs) {
+        if (s.fd < 0 || s.timelineEndUs <= s.timelineStartUs) continue;
+        const int dupFd = ::dup(s.fd);
+        if (dupFd < 0) continue;
+        NativeAudioTrackSpec copy = s;
+        copy.fd = dupFd;
+        copy.length = resolveFdSize(dupFd, s.length);
+        duped.push_back(copy);
+    }
+
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (started_) {
+        for (const auto& s : duped) {
+            if (s.fd >= 0) ::close(s.fd);
+        }
+        return false;
+    }
+    for (const auto& oldSpec : stagedAudioTracks_) {
+        if (oldSpec.fd >= 0) ::close(oldSpec.fd);
+    }
+    stagedAudioTracks_ = std::move(duped);
+    return true;
+}
+
+bool NativeExportSession::stageOverlayTexture(
+    const std::string& overlayId,
+    int64_t contentHash,
+    const uint8_t* rgbaPixels,
+    int32_t width,
+    int32_t height,
+    int32_t strideBytes,
+    bool premultipliedAlpha
+) {
+    return overlayCache_.stageRgbaUpload(
+        overlayId, contentHash, rgbaPixels, width, height, strideBytes, premultipliedAlpha
+    );
+}
+
+bool NativeExportSession::start(const NativeExportConfig& config) {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (started_ || !snapshot_) {
+            return false;
+        }
+        if (config.outputPath.empty() || config.width < 16 || config.height < 16 || config.fps <= 0) {
+            return false;
+        }
+        config_ = config;
+        started_ = true;
+        paused_ = false;
+        cancelRequested_.store(false, std::memory_order_release);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        progress_ = NativeExportProgress{};
+        progress_.state = static_cast<int32_t>(NativeExportState::Running);
+    }
+
+    workerThread_ = std::thread(&NativeExportSession::runWorker, this);
+    return true;
+}
+
+void NativeExportSession::pause() {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!started_ || cancelRequested_.load(std::memory_order_acquire)) return;
+        paused_ = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        if (progress_.state == static_cast<int32_t>(NativeExportState::Running)) {
+            progress_.state = static_cast<int32_t>(NativeExportState::Paused);
+            progress_.etaMs = -1;
+        }
+    }
+}
+
+void NativeExportSession::resume() {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (!started_ || !paused_) return;
+        paused_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        if (progress_.state == static_cast<int32_t>(NativeExportState::Paused)) {
+            progress_.state = static_cast<int32_t>(NativeExportState::Running);
+        }
+    }
+    pauseCv_.notify_all();
+}
+
+void NativeExportSession::cancel() {
+    cancelRequested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        paused_ = false;
+    }
+    pauseCv_.notify_all();
+}
+
+void NativeExportSession::stopAndJoin() {
+    cancel();
+    if (workerThread_.joinable()) {
+        workerThread_.join();
+    }
+    imageCache_.shutdown();
+}
+
+NativeExportProgress NativeExportSession::getProgress() const {
+    std::lock_guard<std::mutex> lock(progressMutex_);
+    return progress_;
+}
+
+bool NativeExportSession::waitIfPausedOrCancelled() {
+    if (cancelRequested_.load(std::memory_order_acquire)) return false;
+    std::unique_lock<std::mutex> lock(stateMutex_);
+    if (!paused_) return !cancelRequested_.load(std::memory_order_acquire);
+    pauseCv_.wait(lock, [&]() {
+        return !paused_ || cancelRequested_.load(std::memory_order_acquire);
+    });
+    return !cancelRequested_.load(std::memory_order_acquire);
+}
+
+void NativeExportSession::setStateFailed(int32_t errorCode, const std::string& message) {
+    __android_log_print(ANDROID_LOG_WARN, kLogTag, "Export failed (code=%d): %s", errorCode, message.c_str());
+    std::lock_guard<std::mutex> lock(progressMutex_);
+    progress_.state = static_cast<int32_t>(NativeExportState::Failed);
+    progress_.errorCode = errorCode;
+    progress_.errorMessage = message;
+    progress_.etaMs = -1;
+}
+
+void NativeExportSession::setStateCancelled() {
+    std::lock_guard<std::mutex> lock(progressMutex_);
+    progress_.state = static_cast<int32_t>(NativeExportState::Cancelled);
+    progress_.errorCode = 0;
+    progress_.errorMessage = "Export cancelled.";
+    progress_.etaMs = -1;
+}
+
+void NativeExportSession::runWorker() {
+    const auto exportStartMono = std::chrono::steady_clock::now();
+
+    std::shared_ptr<NativeTimelineSnapshot> snap;
+    NativeExportConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        snap = snapshot_;
+        cfg = config_;
+    }
+
+    if (!snap || snap->totalDurationUs <= 0) {
+        setStateFailed(1, "Timeline snapshot is empty");
+        return;
+    }
+
+    const int32_t fps = std::clamp(cfg.fps, 15, 120);
+    const int64_t totalDurationUs = snap->totalDurationUs;
+    const int64_t totalFrames = std::max<int64_t>(
+        1,
+        static_cast<int64_t>(std::llround((static_cast<double>(totalDurationUs) * static_cast<double>(fps)) / 1000000.0))
+    );
+
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        progress_.totalFrames = totalFrames;
+        progress_.renderedFrames = 0;
+        progress_.progress = 0.0f;
+    }
+
+    // All RAII export resources live strictly on this worker thread and unwind cleanly on ANY exit.
+    NativeEglContext egl;
+    NativeGlCompositor compositor;
+    NativeFfmpegMp4Muxer muxer;
+    NativeHardwareVideoEncoder videoEncoder;
+    NativeMasterClock dummyClock;
+    NativeAudioMixerPipeline offlineAudioMixer(dummyClock);
+    NativeOfflineAudioEncoder audioEncoder;
+    std::unordered_map<int32_t, std::unique_ptr<NativeOfflineVideoDecoder>> videoDecoders;
+    GLuint syntheticClipTex = 0u;
+
+    auto cleanupAll = [&](bool abortOutput) {
+        if (egl.isInitialized()) {
+            egl.makeCurrentPbuffer();
+            for (auto& kv : videoDecoders) {
+                if (kv.second) kv.second->releaseGl();
+            }
+            if (syntheticClipTex != 0u) {
+                glDeleteTextures(1, &syntheticClipTex);
+                syntheticClipTex = 0u;
+            }
+            overlayCache_.releaseGl();
+            imageCache_.releaseGl();
+            compositor.release();
+        }
+        for (auto& kv : videoDecoders) {
+            if (kv.second) kv.second->close();
+        }
+        videoDecoders.clear();
+        imageCache_.shutdown();
+        audioEncoder.close();
+        offlineAudioMixer.releaseAll();
+        egl.detachWindow();
+        videoEncoder.close();
+        egl.release();
+        if (abortOutput) {
+            muxer.abortAndCleanup();
+        }
+    };
+
+    std::string errMsg;
+
+    // 1. Open FFmpeg MP4 muxer
+    if (!muxer.open(cfg, errMsg)) {
+        cleanupAll(true);
+        setStateFailed(10, errMsg);
+        return;
+    }
+
+    // 2. Configure deterministic offline audio mixer + FFmpeg AAC encoder
+    if (cfg.enableAudio) {
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            offlineAudioMixer.configureTracksOffline(stagedAudioTracks_, snap->transitions);
+        }
+        if (!audioEncoder.open(cfg, errMsg)) {
+            cleanupAll(true);
+            setStateFailed(11, errMsg);
+            return;
+        }
+        muxer.setAudioCodecConfig(audioEncoder.extradata(), audioEncoder.extradataSize());
+    }
+
+    // 3. Open NDK AMediaCodec surface-input video encoder
+    if (!videoEncoder.open(cfg, errMsg)) {
+        cleanupAll(true);
+        setStateFailed(12, errMsg);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        progress_.activeEncoderName = videoEncoder.activeCodecName();
+        progress_.activeEncoderIsHardware = videoEncoder.activeCodecIsHardware();
+    }
+
+    // 4. Initialize isolated EGL 1.5 / GLES 3.0 context with EGL_RECORDABLE_ANDROID and bind encoder surface
+    if (!egl.initialize(/*recordableSurface=*/true)) {
+        cleanupAll(true);
+        setStateFailed(13, "Export EGL 1.5 initialization failed");
+        return;
+    }
+    if (!egl.attachWindow(videoEncoder.inputSurface())) {
+        cleanupAll(true);
+        setStateFailed(14, "Export EGL attachWindow(AMediaCodec input surface) failed");
+        return;
+    }
+
+    const int32_t maxRenderSide = std::max(cfg.width, cfg.height);
+    if (!compositor.onSurfaceCreated(maxRenderSide)) {
+        cleanupAll(true);
+        setStateFailed(15, "Export NativeGlCompositor initialization failed");
+        return;
+    }
+    compositor.onSurfaceChanged(cfg.width, cfg.height, maxRenderSide);
+
+    // Upload all staged full-export-resolution Text/Sticker/Image overlays once on the export GL thread
+    overlayCache_.drainPendingOnGlThread();
+
+    // Pre-decode any still image / freeze-frame clips synchronously before frame 0
+    std::mutex imgReadyMutex;
+    std::condition_variable imgReadyCv;
+    imageCache_.setTextureReadyCallback([&]() {
+        imgReadyCv.notify_all();
+    });
+
+    for (const auto& mc : snap->mainClips) {
+        const bool isFreeze = mc.timeMap.isFreezeAt(0);
+        if (!mc.isStill && !isFreeze) continue;
+        const int64_t freezeSrcUs = isFreeze ? mc.timeMap.timelineToSourceUs(0) : 0;
+        const std::string cacheKey = NativeImageTextureCache::makeCacheKey(
+            mc.mediaUri, mc.isStill, isFreeze, freezeSrcUs
+        );
+        // If caller registered FD under mediaUri or stableKey, forward to exact cacheKey too
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            auto it = stagedMediaFds_.find(mc.stableKey);
+            if (it == stagedMediaFds_.end()) it = stagedMediaFds_.find(mc.mediaUri);
+            if (it != stagedMediaFds_.end() && it->second.fd >= 0) {
+                imageCache_.registerFdSource(cacheKey, it->second.fd, it->second.length);
+            }
+        }
+        const auto waitStart = std::chrono::steady_clock::now();
+        while (!cancelRequested_.load(std::memory_order_acquire)) {
+            const NativeCachedImageTexture tex = imageCache_.resolveOrRequestOnGlThread(
+                cacheKey, mc.mediaUri, mc.isStill, isFreeze, freezeSrcUs, mc.rotation
+            );
+            if (tex.valid()) break;
+            if (std::chrono::steady_clock::now() - waitStart > std::chrono::seconds(3)) break;
+            std::unique_lock<std::mutex> lk(imgReadyMutex);
+            imgReadyCv.wait_for(lk, std::chrono::milliseconds(15));
+        }
+    }
+
+    // Synthetic clip texture fallback ONLY when running standalone C++ smoke test (mediaUri == "synthetic://")
+    const bool hasSyntheticClip = std::any_of(
+        snap->mainClips.begin(),
+        snap->mainClips.end(),
+        [](const NativeVideoItem& c) { return c.mediaUri.rfind("synthetic://", 0) == 0; }
+    );
+    if (hasSyntheticClip) {
+        glGenTextures(1, &syntheticClipTex);
+        std::vector<uint8_t> pixels(128u * 128u * 4u);
+        for (int y = 0; y < 128; ++y) {
+            for (int x = 0; x < 128; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u;
+                pixels[idx + 0] = static_cast<uint8_t>((x * 2) & 0xFF);
+                pixels[idx + 1] = static_cast<uint8_t>((y * 2) & 0xFF);
+                pixels[idx + 2] = 196u;
+                pixels[idx + 3] = 255u;
+            }
+        }
+        glBindTexture(GL_TEXTURE_2D, syntheticClipTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    // Helper: lazily open or retrieve a frame-exact offline decoder for a video clip/PiP item
+    const bool forceSwDecode = cfg.forceSoftwareDecode || (cfg.retryPass >= 1) || cfg.lowMemoryMode;
+    auto resolveOrOpenVideoDecoder = [&](const NativeVideoItem& item) -> NativeOfflineVideoDecoder* {
+        if (item.isStill || item.timeMap.isFreezeAt(0) || item.mediaUri.rfind("synthetic://", 0) == 0) {
+            return nullptr;
+        }
+        auto it = videoDecoders.find(item.itemId);
+        if (it != videoDecoders.end()) {
+            return it->second.get();
+        }
+        int fd = -1;
+        int64_t fdLen = -1;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            auto fdIt = stagedMediaFds_.find(item.stableKey);
+            if (fdIt == stagedMediaFds_.end()) fdIt = stagedMediaFds_.find(item.mediaUri);
+            if (fdIt != stagedMediaFds_.end()) {
+                fd = fdIt->second.fd;
+                fdLen = fdIt->second.length;
+            }
+        }
+        auto dec = std::make_unique<NativeOfflineVideoDecoder>();
+        const bool preferSwForItem = forceSwDecode || !item.isMain;
+        if (!dec->open(fd, fdLen, item.mediaUri, preferSwForItem, item.isMain, fps)) {
+            __android_log_print(
+                ANDROID_LOG_WARN, kLogTag,
+                "Failed to open offline decoder for itemId=%d key=%s",
+                item.itemId, item.stableKey.c_str()
+            );
+            videoDecoders[item.itemId] = nullptr;
+            return nullptr;
+        }
+        NativeOfflineVideoDecoder* raw = dec.get();
+        videoDecoders[item.itemId] = std::move(dec);
+        return raw;
+    };
+
+    const int64_t frameStepUs = std::max<int64_t>(1, 1000000LL / static_cast<int64_t>(fps));
+    const int32_t thermalDelayMs = std::clamp(cfg.thermalPaceDelayMs, 0, 50);
+
+    // 5. Frame-exact offline render + encode loop
+    for (int64_t frameIdx = 0; frameIdx < totalFrames; ++frameIdx) {
+        if (!waitIfPausedOrCancelled()) {
+            cleanupAll(true);
+            setStateCancelled();
+            return;
+        }
+
+        const int64_t timelineUs = std::min<int64_t>(
+            totalDurationUs,
+            static_cast<int64_t>((frameIdx * 1000000LL) / static_cast<int64_t>(fps))
+        );
+
+        // Identify active main clip(s) (handles both single clip and transition overlap A+B)
+        std::vector<const NativeVideoItem*> activeMainItems;
+        for (const auto& tr : snap->transitions) {
+            if (tr.typeGlId > 0 && tr.durationUs > 0 &&
+                timelineUs >= tr.timelineStartUs && timelineUs < tr.timelineEndUs &&
+                tr.junctionIndex >= 0 &&
+                static_cast<size_t>(tr.junctionIndex + 1) < snap->mainClips.size()) {
+                activeMainItems.push_back(&snap->mainClips[static_cast<size_t>(tr.junctionIndex)]);
+                activeMainItems.push_back(&snap->mainClips[static_cast<size_t>(tr.junctionIndex + 1)]);
+                break;
+            }
+        }
+        if (activeMainItems.empty() && !snap->mainClips.empty()) {
+            const NativeVideoItem* selected = &snap->mainClips.back();
+            for (const auto& mc : snap->mainClips) {
+                if (timelineUs >= mc.timelineStartUs && timelineUs < mc.timelineEndUs) {
+                    selected = &mc;
+                    break;
+                }
+                if (timelineUs < mc.timelineStartUs) {
+                    selected = &mc;
+                    break;
+                }
+            }
+            activeMainItems.push_back(selected);
+        }
+
+        // Identify active PiP video overlays (up to 4 simultaneous slots 1..4)
+        std::vector<const NativeVideoItem*> activePipItems;
+        for (const auto& ov : snap->overlayClips) {
+            if (!ov.transform.visible) continue;
+            if (timelineUs >= ov.timelineStartUs && timelineUs < ov.timelineEndUs) {
+                activePipItems.push_back(&ov);
+                if (activePipItems.size() >= static_cast<size_t>(video_policy::kMaxActivePipDecoders)) {
+                    break;
+                }
+            }
+        }
+
+        // Evict completed video decoders whose timeline window is well behind timelineUs (bounds RAM/FDs)
+        std::unordered_set<int32_t> keepItemIds;
+        for (const auto* item : activeMainItems) keepItemIds.insert(item->itemId);
+        for (const auto* item : activePipItems) keepItemIds.insert(item->itemId);
+        for (auto it = videoDecoders.begin(); it != videoDecoders.end(); ) {
+            const int32_t id = it->first;
+            bool finished = (keepItemIds.find(id) == keepItemIds.end());
+            if (finished) {
+                // Keep decoders only if they will still be needed in the future (within next 2s)
+                for (const auto& mc : snap->mainClips) {
+                    if (mc.itemId == id && mc.timelineEndUs > timelineUs && mc.timelineStartUs <= timelineUs + 2000000LL) {
+                        finished = false;
+                        break;
+                    }
+                }
+            }
+            if (finished) {
+                if (it->second) {
+                    it->second->releaseGl();
+                    it->second->close();
+                }
+                it = videoDecoders.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Populate NativeFrameInputs (slot 0 = Main A, slot 5 = Main B, slots 1..4 = PiP 0..3)
+        NativeFrameInputs inputs;
+        inputs.bypassPreviewScale = true; // CRITICAL: ALWAYS full export resolution & full blur quality!
+        inputs.encodeRotationDegrees = cfg.encodeRotationDegrees;
+        inputs.reducedBlurTaps = false;
+        inputs.imageCache = &imageCache_;
+        inputs.overlayCache = &overlayCache_;
+
+        std::unordered_map<int32_t, int32_t> itemSlotMap;
+        auto bindDecodedItemToSlot = [&](const NativeVideoItem& item, int32_t slotIdx) {
+            itemSlotMap[item.itemId] = slotIdx;
+            if (item.mediaUri.rfind("synthetic://", 0) == 0 && syntheticClipTex != 0u) {
+                inputs.slots[slotIdx].swTexId = syntheticClipTex;
+                inputs.slots[slotIdx].is2D = true;
+                inputs.slots[slotIdx].hasFrame = true;
+                inputs.slots[slotIdx].stMatrix = kIdentityMat4;
+                return;
+            }
+            if (item.isStill || item.timeMap.isFreezeAt(0)) {
+                return; // Handled directly by NativeGlCompositor via inputs.imageCache
+            }
+            if (NativeOfflineVideoDecoder* dec = resolveOrOpenVideoDecoder(item)) {
+                const int64_t localUs = std::max<int64_t>(0, timelineUs - item.timelineStartUs);
+                const int64_t srcUs = item.timeMap.timelineToSourceUs(localUs);
+                if (dec->decodeFrameAtSourceUs(srcUs) && dec->hasFrame()) {
+                    inputs.slots[slotIdx].swTexId = dec->textureId();
+                    inputs.slots[slotIdx].is2D = true;
+                    inputs.slots[slotIdx].hasFrame = true;
+                    inputs.slots[slotIdx].stMatrix = kIdentityMat4;
+                }
+            }
+        };
+
+        if (!activeMainItems.empty()) {
+            bindDecodedItemToSlot(*activeMainItems[0], video_policy::kMainSlotA);
+            inputs.fallbackMainSlot = video_policy::kMainSlotA;
+            if (activeMainItems.size() > 1) {
+                bindDecodedItemToSlot(*activeMainItems[1], video_policy::kMainSlotB);
+            }
+        }
+        for (size_t i = 0; i < activePipItems.size(); ++i) {
+            // Slots 1..4 are reserved for active PiP layers (Slot 0 = Main A, Slot 5 = Main B)
+            bindDecodedItemToSlot(*activePipItems[i], 1 + static_cast<int32_t>(i));
+        }
+
+        inputs.slotIndexForItemId = [&itemSlotMap](int32_t itemId) -> int32_t {
+            auto it = itemSlotMap.find(itemId);
+            return (it != itemSlotMap.end()) ? it->second : -1;
+        };
+
+        // Render frame through the exact shared GLES 3.0 render graph directly into AMediaCodec surface
+        if (!egl.makeCurrentWindow()) {
+            cleanupAll(true);
+            setStateFailed(16, "eglMakeCurrent(encoder surface) failed");
+            return;
+        }
+        compositor.renderFrame(*snap, timelineUs, 0u, cfg.width, cfg.height, inputs);
+
+        // Present with exact microsecond -> nanosecond presentation timestamp
+        const int64_t ptsNs = timelineUs * 1000LL;
+        if (!egl.swapBuffers(ptsNs)) {
+            cleanupAll(true);
+            setStateFailed(17, "eglSwapBuffers(encoder surface) failed");
+            return;
+        }
+
+        // Non-blocking drain of encoded video packets -> FFmpeg MP4 muxer
+        if (!videoEncoder.drainOutput(muxer, /*waitForEos=*/false, errMsg)) {
+            cleanupAll(true);
+            setStateFailed(18, errMsg);
+            return;
+        }
+
+        // Interleave deterministic offline AAC audio up to current timeline timestamp
+        if (cfg.enableAudio) {
+            if (!audioEncoder.encodeUpToTimelineUs(
+                    timelineUs + frameStepUs, totalDurationUs, offlineAudioMixer, muxer, errMsg
+                )) {
+                cleanupAll(true);
+                setStateFailed(19, errMsg);
+                return;
+            }
+        }
+
+        // Update progress & ETA atomically
+        {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - exportStartMono).count();
+            const int64_t doneFrames = frameIdx + 1;
+            const float pct = std::clamp(
+                static_cast<float>(doneFrames) / static_cast<float>(std::max<int64_t>(1, totalFrames)),
+                0.0f,
+                0.98f
+            );
+            int64_t etaMs = -1;
+            if (doneFrames >= 3 && elapsedMs > 50) {
+                const double msPerFrame = static_cast<double>(elapsedMs) / static_cast<double>(doneFrames);
+                etaMs = static_cast<int64_t>(std::llround(msPerFrame * static_cast<double>(totalFrames - doneFrames)));
+            }
+            std::lock_guard<std::mutex> lock(progressMutex_);
+            progress_.renderedFrames = doneFrames;
+            progress_.progress = pct;
+            progress_.etaMs = etaMs;
+            progress_.encodedVideoPackets = muxer.videoPacketsWritten();
+            progress_.encodedAudioPackets = muxer.audioPacketsWritten();
+        }
+
+        // Adaptive thermal pacing on Pass >= 1 or low-RAM budget devices (keeps SoC thermals stable)
+        if (thermalDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(thermalDelayMs));
+        }
+    }
+
+    // 6. Signal video EOS and drain remaining encoder packets
+    if (cancelRequested_.load(std::memory_order_acquire)) {
+        cleanupAll(true);
+        setStateCancelled();
+        return;
+    }
+
+    if (!videoEncoder.signalEndOfInputStream(errMsg) ||
+        !videoEncoder.drainOutput(muxer, /*waitForEos=*/true, errMsg)) {
+        cleanupAll(true);
+        setStateFailed(20, errMsg);
+        return;
+    }
+
+    // 7. Encode remaining audio up to exact totalDurationUs and flush AAC encoder
+    if (cfg.enableAudio) {
+        if (!audioEncoder.encodeUpToTimelineUs(totalDurationUs, totalDurationUs, offlineAudioMixer, muxer, errMsg) ||
+            !audioEncoder.flush(muxer, errMsg)) {
+            cleanupAll(true);
+            setStateFailed(21, errMsg);
+            return;
+        }
+    }
+
+    const int64_t finalVidPkts = muxer.videoPacketsWritten();
+    const int64_t finalAudPkts = muxer.audioPacketsWritten();
+
+    // 8. Finalize MP4 container (+faststart moov relocation)
+    if (!muxer.finalize(errMsg)) {
+        cleanupAll(true);
+        setStateFailed(22, errMsg);
+        return;
+    }
+
+    // 9. Clean RAII teardown of all GPU/codec/FD resources
+    cleanupAll(false);
+
+    {
+        std::lock_guard<std::mutex> lock(progressMutex_);
+        progress_.renderedFrames = totalFrames;
+        progress_.progress = 1.0f;
+        progress_.etaMs = 0;
+        progress_.encodedVideoPackets = finalVidPkts;
+        progress_.encodedAudioPackets = finalAudPkts;
+        progress_.state = static_cast<int32_t>(NativeExportState::Completed);
+        progress_.errorCode = 0;
+        progress_.errorMessage.clear();
+    }
+}
+
+bool NativeExportSession::runSyntheticSmokeTest(
+    const std::string& outputPath,
+    std::string& outSummary
+) {
+    outSummary.clear();
+    if (outputPath.empty()) {
+        outSummary = "FAIL: empty outputPath";
+        return false;
+    }
+
+    // Build a synthetic 1.0s v4 snapshot (720x1280 @ 30fps, synthetic gradient clip + filter + graphic overlay)
+    std::vector<uint8_t> snapBuf;
+    auto append = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        snapBuf.insert(snapBuf.end(), b, b + n);
+    };
+    auto wU32 = [&](uint32_t v) { append(&v, 4); };
+    auto wI32 = [&](int32_t v) { append(&v, 4); };
+    auto wU64 = [&](uint64_t v) { append(&v, 8); };
+    auto wI64 = [&](int64_t v) { append(&v, 8); };
+    auto wF32 = [&](float v) { append(&v, 4); };
+    auto wU8 = [&](uint8_t v) { snapBuf.push_back(v); };
+    auto wStr = [&](const std::string& s) {
+        wU32(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) append(s.data(), s.size());
+    };
+
+    wU32(NativeTimelineSnapshot::kWireMagic);
+    wU32(NativeTimelineSnapshot::kWireFormatVersion); // v4
+    wU64(1u);
+    wI64(1000000LL); // 1.0s
+    wI32(720);
+    wI32(1280);
+    wF32(30.0f);
+    wU32(1u); // 1 main clip
+    wU32(0u); // 0 pip video overlays
+    wU32(0u); // 0 file audio tracks (syntheticTestTone generates 440Hz AAC!)
+    wU32(0u); // 0 transitions
+    wU32(0u); // 0 overlay effects
+    wU32(1u); // 1 graphic overlay (TEXT badge)
+
+    // Synthetic Main Clip (v4)
+    wI32(1);
+    wStr("smoke-main-1");
+    wStr("synthetic://smoke");
+    wU8(1u);
+    wI32(0);
+    wI64(0LL); wI64(1000000LL);
+    wU32(1u);
+    wI64(0LL); wI64(1000000LL);
+    wI64(0LL); wI64(1000000LL);
+    wI32(1); wI32(1); wU8(0u);
+    wI32(720); wI32(1280); wI32(0); wI32(30);
+    wU8(0u);
+    wF32(0.5f); wF32(0.5f);
+    wF32(1.0f); wF32(1.0f);
+    wF32(0.0f);
+    wF32(0.0f); wF32(0.0f); wF32(1.0f); wF32(1.0f);
+    wF32(1.0f); wU8(1u);
+    wI32(4); wF32(0.6f); // Filter #4
+    wI32(0); wF32(0.0f);
+    wF32(0.0f); wF32(1.0f); wF32(1.0f);
+    // v3 extended
+    wF32(0.0f); wF32(0.0f); wF32(1.0f); wF32(0.0f);
+    wU8(0u); wU8(0u); wU8(0u); wF32(0.0f);
+    for (int i = 0; i < 12; ++i) wF32(0.0f);
+    wI32(3); wI32(static_cast<int32_t>(0xFF102030u)); wF32(0.5f); wI32(1); // Gradient bg
+    wU8(0u); wI32(static_cast<int32_t>(0xFF00FF00u)); wF32(0.35f); wF32(0.2f);
+    // v4 suffix
+    wI32(0); wF32(0.0f); wU8(0u);
+    wI32(0); wI64(500000LL); wI32(0); wI64(500000LL); wI32(0); wI64(1000000LL);
+    wU32(0u);
+
+    // Graphic Overlay (v4)
+    wI32(101);
+    wStr("smoke-badge");
+    wI32(NativeGraphicOverlayItem::kKindText);
+    wI64(777777LL);
+    wI32(10);
+    wI64(0LL); wI64(1000000LL);
+    wI32(64); wI32(64);
+    wF32(0.0f); wF32(0.0f); wF32(0.45f); wF32(0.0f); wF32(0.95f);
+    wU8(1u); wU8(0u); wU8(0u);
+    wF32(0.0f); wF32(0.0f); wF32(1.0f); wF32(1.0f);
+    wI32(1); wF32(0.05f); wU8(0u);
+    wU8(0u); wI32(static_cast<int32_t>(0xFF00FF00u)); wF32(0.35f); wF32(0.2f);
+    for (int i = 0; i < 12; ++i) wF32(0.0f);
+    wI32(0); wF32(0.5f); wF32(0.0f);
+    wI32(1); wI64(300000LL); wI32(0); wI64(300000LL); wI32(0); wI64(1000000LL);
+    wU32(0u);
+
+    NativeExportSession session;
+    if (!session.applyTimelineSnapshot(snapBuf.data(), snapBuf.size())) {
+        outSummary = "FAIL: synthetic snapshot parse failed";
+        return false;
+    }
+
+    std::vector<uint8_t> badgeRgba(64u * 64u * 4u, 240u);
+    session.stageOverlayTexture("smoke-badge", 777777LL, badgeRgba.data(), 64, 64, 64 * 4, true);
+
+    NativeExportConfig cfg;
+    cfg.outputPath = outputPath;
+    cfg.width = 720;
+    cfg.height = 1280;
+    cfg.displayWidth = 720;
+    cfg.displayHeight = 1280;
+    cfg.fps = 30;
+    cfg.videoCodec = NativeExportVideoCodec::H264;
+    cfg.videoBitrateBps = 4000000;
+    cfg.audioBitrateBps = 128000;
+    cfg.audioSampleRate = 48000;
+    cfg.audioChannels = 2;
+    cfg.retryPass = 0;
+    cfg.enableAudio = true;
+    cfg.syntheticTestTone = true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!session.start(cfg)) {
+        outSummary = "FAIL: session.start() returned false";
+        return false;
+    }
+
+    session.workerThread_.join();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+
+    const NativeExportProgress p = session.getProgress();
+    const bool ok = (p.state == static_cast<int32_t>(NativeExportState::Completed)) &&
+                    (p.encodedVideoPackets > 0) &&
+                    (p.encodedAudioPackets > 0);
+
+    std::ostringstream oss;
+    oss << (ok ? "PASS" : "FAIL")
+        << " | encoder=" << (p.activeEncoderName.empty() ? "none" : p.activeEncoderName)
+        << " (hw=" << (p.activeEncoderIsHardware ? 1 : 0) << ")"
+        << " | frames=" << p.renderedFrames << "/" << p.totalFrames
+        << " | pkts(v=" << p.encodedVideoPackets << ",a=" << p.encodedAudioPackets << ")"
+        << " | " << elapsedMs << "ms";
+    if (!ok && !p.errorMessage.empty()) {
+        oss << " | err=" << p.errorMessage;
+    }
+    outSummary = oss.str();
+    return ok;
+}
+
+// =========================================================================
+// NativeExportHandleRegistry
+// =========================================================================
+
+NativeExportHandleRegistry& NativeExportHandleRegistry::instance() {
+    static NativeExportHandleRegistry registry;
+    return registry;
+}
+
+NativeExportHandle NativeExportHandleRegistry::createSession() {
+    const NativeExportHandle handle = nextHandle_.fetch_add(1, std::memory_order_relaxed);
+    auto session = std::make_shared<NativeExportSession>();
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessions_[handle] = std::move(session);
+    return handle;
+}
+
+std::shared_ptr<NativeExportSession> NativeExportHandleRegistry::find(NativeExportHandle handle) const {
+    if (handle <= 0) return nullptr;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_.find(handle);
+    return (it != sessions_.end()) ? it->second : nullptr;
+}
+
+bool NativeExportHandleRegistry::destroySession(NativeExportHandle handle) {
+    std::shared_ptr<NativeExportSession> session;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessions_.find(handle);
+        if (it == sessions_.end()) return false;
+        session = std::move(it->second);
+        sessions_.erase(it);
+    }
+    if (session) {
+        session->stopAndJoin();
+    }
+    return true;
+}
+
+size_t NativeExportHandleRegistry::activeCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sessions_.size();
+}
+
+} // namespace flowcut

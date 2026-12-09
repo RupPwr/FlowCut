@@ -418,10 +418,10 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 5) Compute effective concurrent HW decoder budget from NativeDeviceQuirkRegistry.
-    const int32_t effectiveHwCap = NativeDeviceQuirkRegistry::instance().resolveEffectiveHwDecoderCap(
-        maxHardwareDecoders_
-    );
+    // 5) Compute effective concurrent HW decoder budget and device quirks from NativeDeviceQuirkRegistry.
+    const auto& quirksReg = NativeDeviceQuirkRegistry::instance();
+    const NativeDeviceQuirks deviceQuirks = quirksReg.currentQuirks();
+    const int32_t effectiveHwCap = quirksReg.resolveEffectiveHwDecoderCap(maxHardwareDecoders_);
 
     int32_t hwSlotsUsed = 0;
     for (const auto& kv : activeDecoders_) {
@@ -430,25 +430,49 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 6) Guarantee Primary Main gets HW priority by reclaiming from lowest-priority PiP if needed.
-    if (primaryMain != nullptr &&
-        !primaryMain->spec.preferSoftwareDecode &&
-        effectiveHwCap > 0 &&
-        activeDecoders_.find(primaryMain->spec.layerId) == activeDecoders_.end() &&
-        hwSlotsUsed >= effectiveHwCap) {
-        for (auto it = pipCandidates.rbegin(); it != pipCandidates.rend(); ++it) {
+    // 6) Guarantee Main A and Main B (gapless prewarm / transitions) get strict HW priority
+    //    by reclaiming HW slots from lowest-priority PiPs if needed.
+    const int32_t mainLayersWantingHw =
+        ((primaryMain != nullptr && !primaryMain->spec.preferSoftwareDecode) ? 1 : 0) +
+        ((nextMain != nullptr && !nextMain->spec.preferSoftwareDecode) ? 1 : 0);
+    int32_t activeMainHwCount = 0;
+    if (primaryMain != nullptr) {
+        auto it = activeDecoders_.find(primaryMain->spec.layerId);
+        if (it != activeDecoders_.end() && it->second && it->second->isUsingHardware()) {
+            ++activeMainHwCount;
+        }
+    }
+    if (nextMain != nullptr) {
+        auto it = activeDecoders_.find(nextMain->spec.layerId);
+        if (it != activeDecoders_.end() && it->second && it->second->isUsingHardware()) {
+            ++activeMainHwCount;
+        }
+    }
+    const int32_t mainHwDeficit = std::max<int32_t>(
+        0,
+        std::min<int32_t>(mainLayersWantingHw, effectiveHwCap) - activeMainHwCount
+    );
+    if (mainHwDeficit > 0 && (hwSlotsUsed + mainHwDeficit) > effectiveHwCap) {
+        int32_t toReclaim = (hwSlotsUsed + mainHwDeficit) - effectiveHwCap;
+        for (auto it = pipCandidates.rbegin(); it != pipCandidates.rend() && toReclaim > 0; ++it) {
             const int32_t pipId = (*it)->spec.layerId;
             auto decIt = activeDecoders_.find(pipId);
             if (decIt != activeDecoders_.end() && decIt->second && decIt->second->isUsingHardware()) {
                 decIt->second->stopAndRelease();
                 activeDecoders_.erase(decIt);
                 --hwSlotsUsed;
-                break;
+                --toReclaim;
             }
         }
     }
 
     // 7) Update prewarm state for already-active decoders and spawn newly admitted layers.
+    const int32_t reservedMainHwSlots = std::min<int32_t>(mainLayersWantingHw, effectiveHwCap);
+    const bool routePipToSw = NativeDeviceQuirkRegistry::shouldRoutePipToSoftware(
+        deviceQuirks,
+        reservedMainHwSlots,
+        effectiveHwCap
+    );
     const bool isScrub = scrubbing_.load(std::memory_order_acquire);
     for (const DesiredEntry& req : desired) {
         auto existingIt = activeDecoders_.find(req.layer->spec.layerId);
@@ -458,7 +482,11 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             continue;
         }
 
-        const bool wantHw = !req.layer->spec.preferSoftwareDecode && (hwSlotsUsed < effectiveHwCap);
+        const bool isMainLayer = req.layer->spec.isMain;
+        const bool wantHw =
+            !req.layer->spec.preferSoftwareDecode &&
+            (hwSlotsUsed < effectiveHwCap) &&
+            (isMainLayer || !routePipToSw);
         const bool forceSoftware = !wantHw;
 
         auto decoder = std::make_unique<NativeVideoTrackDecoder>(
@@ -471,7 +499,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         decoder->setPrewarmMode(req.prewarm);
         decoder->setScrubbing(isScrub);
         if (decoder->start()) {
-            if (wantHw) {
+            if (decoder->isUsingHardware()) {
                 ++hwSlotsUsed;
             }
             activeDecoders_.emplace(req.layer->spec.layerId, std::move(decoder));

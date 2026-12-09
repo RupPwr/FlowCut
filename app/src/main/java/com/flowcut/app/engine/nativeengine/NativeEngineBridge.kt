@@ -1,6 +1,7 @@
 package com.flowcut.app.engine.nativeengine
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -53,6 +54,46 @@ data class NativeSnapshotDiffSummary(
 ) {
     val hasStructuralDecoderChanges: Boolean
         get() = addedCount > 0 || removedCount > 0 || mediaChangedCount > 0
+}
+
+/**
+ * Runtime performance governor snapshot reported by C++ `NativePerformanceGovernor`.
+ * Preview caps apply strictly to interactive preview; offline export renders full resolution.
+ */
+data class NativePerformanceGovernorInfo(
+    val tier: String = "MID",
+    val activePreviewCapPx: Int = 720,
+    val maxOverlayBitmapDimPx: Int = 1536,
+    val cacheBudgetMb: Int = 128,
+    val reducedBlurTaps: Boolean = false,
+    val stepDownCount: Int = 0
+)
+
+/**
+ * Snapshot of Phase 4 C++ offline export session progress & terminal state polled from
+ * `NativeExportSession` (zero JNI callback global-ref leaks).
+ */
+data class NativeExportProgressState(
+    val state: Int = STATE_IDLE,
+    val progress: Float = 0f,
+    val renderedFrames: Long = 0L,
+    val totalFrames: Long = 0L,
+    val etaMs: Long = -1L,
+    val errorCode: Int = 0,
+    val encodedVideoPackets: Long = 0L,
+    val encodedAudioPackets: Long = 0L,
+    val activeEncoderName: String = "",
+    val activeEncoderIsHardware: Boolean = true,
+    val errorMessage: String = ""
+) {
+    companion object {
+        const val STATE_IDLE: Int = 0
+        const val STATE_RUNNING: Int = 1
+        const val STATE_PAUSED: Int = 2
+        const val STATE_COMPLETED: Int = 3
+        const val STATE_CANCELLED: Int = 4
+        const val STATE_FAILED: Int = 5
+    }
 }
 
 /**
@@ -649,6 +690,249 @@ object NativeEngineBridge {
         return try { nativeRegisterStaticMediaFd(handle, cacheKey, fd, length) } catch (_: Throwable) { false }
     }
 
+    /**
+     * Stages a pre-rasterized ARGB_8888 overlay bitmap (Text, Caption, Sticker, or Static Image)
+     * into C++ `NativeOverlayTextureCache` via `-ljnigraphics` (`AndroidBitmap_lockPixels`).
+     * The actual `glTexImage2D`/`glTexSubImage2D` upload executes on `NativeRenderThread`.
+     */
+    fun uploadOverlayTexture(
+        handle: Long,
+        overlayId: String,
+        contentHash: Long,
+        bitmap: Bitmap
+    ): Boolean {
+        if (handle == 0L || overlayId.isBlank() || bitmap.isRecycled || !ensureLoaded()) return false
+        return try {
+            nativeUploadOverlayTexture(handle, overlayId, contentHash, bitmap)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Evicts any overlay GPU textures whose IDs are no longer present in the active timeline.
+     */
+    fun evictUnusedOverlayTextures(handle: Long, activeOverlayIds: Array<String>) {
+        if (handle == 0L || !ensureLoaded()) return
+        try {
+            nativeEvictUnusedOverlayTextures(handle, activeOverlayIds)
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Queries the current `NativePerformanceGovernor` tier, dynamic preview cap, overlay bitmap
+     * dimension cap, and cache budget from C++.
+     */
+    fun getPerformanceGovernorInfo(handle: Long): NativePerformanceGovernorInfo {
+        if (handle == 0L || !ensureLoaded()) return NativePerformanceGovernorInfo()
+        val raw = try {
+            nativeGetPerformanceGovernorInfo(handle)
+        } catch (_: Throwable) {
+            null
+        } ?: return NativePerformanceGovernorInfo()
+        val parts = raw.split('|')
+        if (parts.size < 6) return NativePerformanceGovernorInfo()
+        return NativePerformanceGovernorInfo(
+            tier = parts[0].ifBlank { "MID" },
+            activePreviewCapPx = parts[1].toIntOrNull()?.coerceIn(480, 1080) ?: 720,
+            maxOverlayBitmapDimPx = parts[2].toIntOrNull()?.coerceIn(512, 2048) ?: 1536,
+            cacheBudgetMb = parts[3].toIntOrNull()?.coerceIn(32, 512) ?: 128,
+            reducedBlurTaps = parts[4] == "1",
+            stepDownCount = parts[5].toIntOrNull()?.coerceAtLeast(0) ?: 0
+        )
+    }
+
+    // =========================================================================
+    // Phase 4 Native C++ Offline Export Engine (Isolated Export Sessions)
+    // =========================================================================
+
+    fun createExportSession(): Long {
+        if (!ensureLoaded()) return 0L
+        return try { nativeCreateExportSession() } catch (_: Throwable) { 0L }
+    }
+
+    fun destroyExportSession(exportHandle: Long) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeDestroyExportSession(exportHandle) } catch (_: Throwable) {}
+    }
+
+    fun exportApplySnapshot(exportHandle: Long, directBuffer: ByteBuffer, byteLength: Int): Boolean {
+        if (exportHandle == 0L || !directBuffer.isDirect || byteLength <= 0 || !ensureLoaded()) return false
+        return try { nativeExportApplySnapshot(exportHandle, directBuffer, byteLength) } catch (_: Throwable) { false }
+    }
+
+    fun exportRegisterMediaFd(exportHandle: Long, mediaKey: String, fd: Int, length: Long = -1L): Boolean {
+        if (exportHandle == 0L || mediaKey.isBlank() || fd < 0 || !ensureLoaded()) return false
+        return try { nativeExportRegisterMediaFd(exportHandle, mediaKey, fd, length) } catch (_: Throwable) { false }
+    }
+
+    fun exportConfigureAudioTracks(exportHandle: Long, tracks: List<NativeAudioTrackSpec>): Boolean {
+        if (exportHandle == 0L || !ensureLoaded()) return false
+        val valid = NativeAudioTrackSpec.sanitizeTrackList(tracks)
+        val n = valid.size
+        return try {
+            nativeExportConfigureAudioTracks(
+                exportHandle = exportHandle,
+                fds = IntArray(n) { valid[it].fd },
+                lengths = LongArray(n) { valid[it].length },
+                timelineStartsUs = LongArray(n) { valid[it].timelineStartUs },
+                timelineEndsUs = LongArray(n) { valid[it].timelineEndUs },
+                sourceInsUs = LongArray(n) { valid[it].sourceInUs },
+                volumes = FloatArray(n) { valid[it].volume },
+                mutedFlags = BooleanArray(n) { valid[it].muted },
+                fadeInsUs = LongArray(n) { valid[it].fadeInUs },
+                fadeOutsUs = LongArray(n) { valid[it].fadeOutUs },
+                speeds = FloatArray(n) { valid[it].speed },
+                trackKinds = IntArray(n) { valid[it].trackKind }
+            )
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun exportUploadOverlayTexture(
+        exportHandle: Long,
+        overlayId: String,
+        contentHash: Long,
+        bitmap: Bitmap
+    ): Boolean {
+        if (exportHandle == 0L || overlayId.isBlank() || bitmap.isRecycled || !ensureLoaded()) return false
+        return try {
+            nativeExportUploadOverlayTexture(exportHandle, overlayId, contentHash, bitmap)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun exportStart(
+        exportHandle: Long,
+        outputPath: String,
+        width: Int,
+        height: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+        fps: Int,
+        videoCodecId: Int,
+        videoBitrateBps: Int,
+        audioBitrateBps: Int,
+        retryPass: Int,
+        encodeRotationDegrees: Int,
+        preferredEncoderName: String,
+        forceSoftwareDecode: Boolean,
+        forceSoftwareEncode: Boolean,
+        supportsVbr: Boolean,
+        profile: Int,
+        level: Int,
+        thermalPaceDelayMs: Int,
+        lowMemoryMode: Boolean,
+        enableAudio: Boolean
+    ): Boolean {
+        if (exportHandle == 0L || outputPath.isBlank() || !ensureLoaded()) return false
+        return try {
+            nativeExportStart(
+                exportHandle = exportHandle,
+                outputPath = outputPath,
+                width = width,
+                height = height,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                fps = fps,
+                videoCodecId = videoCodecId,
+                videoBitrateBps = videoBitrateBps,
+                audioBitrateBps = audioBitrateBps,
+                retryPass = retryPass,
+                encodeRotationDegrees = encodeRotationDegrees,
+                preferredEncoderName = preferredEncoderName,
+                forceSoftwareDecode = forceSoftwareDecode,
+                forceSoftwareEncode = forceSoftwareEncode,
+                supportsVbr = supportsVbr,
+                profile = profile,
+                level = level,
+                thermalPaceDelayMs = thermalPaceDelayMs,
+                lowMemoryMode = lowMemoryMode,
+                enableAudio = enableAudio
+            )
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun exportPause(exportHandle: Long) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeExportPause(exportHandle) } catch (_: Throwable) {}
+    }
+
+    fun exportResume(exportHandle: Long) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeExportResume(exportHandle) } catch (_: Throwable) {}
+    }
+
+    fun exportCancel(exportHandle: Long) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeExportCancel(exportHandle) } catch (_: Throwable) {}
+    }
+
+    fun exportPollProgress(exportHandle: Long, includeStatusDetail: Boolean = false): NativeExportProgressState {
+        if (exportHandle == 0L || !ensureLoaded()) return NativeExportProgressState()
+        val longs = LongArray(7)
+        val floats = FloatArray(1)
+        val ok = try {
+            nativeExportPollProgress(exportHandle, longs, floats)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!ok) return NativeExportProgressState()
+
+        var encoderName = ""
+        var encoderIsHw = true
+        var errMsg = ""
+        val stateCode = longs[0].toInt()
+        if (includeStatusDetail ||
+            stateCode == NativeExportProgressState.STATE_FAILED ||
+            stateCode == NativeExportProgressState.STATE_COMPLETED
+        ) {
+            val detail = try { nativeExportGetStatusDetail(exportHandle) } catch (_: Throwable) { null }
+            if (detail != null) {
+                val firstSep = detail.indexOf('|')
+                val secondSep = if (firstSep >= 0) detail.indexOf('|', firstSep + 1) else -1
+                if (firstSep >= 0 && secondSep > firstSep) {
+                    encoderName = detail.substring(0, firstSep)
+                    encoderIsHw = detail.substring(firstSep + 1, secondSep) == "1"
+                    errMsg = detail.substring(secondSep + 1)
+                }
+            }
+        }
+
+        return NativeExportProgressState(
+            state = stateCode,
+            progress = floats[0].coerceIn(0f, 1f),
+            renderedFrames = longs[1],
+            totalFrames = longs[2],
+            etaMs = longs[3],
+            errorCode = longs[4].toInt(),
+            encodedVideoPackets = longs[5],
+            encodedAudioPackets = longs[6],
+            activeEncoderName = encoderName,
+            activeEncoderIsHardware = encoderIsHw,
+            errorMessage = errMsg
+        )
+    }
+
+    /**
+     * Runs a self-contained 1.0s synthetic 720p@30fps native C++ export smoke test writing a
+     * playable MP4 with H.264 video + 440Hz AAC audio to [outputPath].
+     */
+    fun runExportSmokeTest(outputPath: String): String {
+        if (outputPath.isBlank() || !ensureLoaded()) {
+            return "FAIL: native library unavailable"
+        }
+        return try {
+            nativeRunExportSmokeTest(outputPath) ?: "FAIL: empty smoke test summary"
+        } catch (t: Throwable) {
+            "FAIL: ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
     // =========================================================================
     // Consolidated JNI Native Method Declarations (ONLY place in Kotlin codebase)
     // =========================================================================
@@ -750,4 +1034,82 @@ object NativeEngineBridge {
         fd: Int,
         length: Long
     ): Boolean
+    private external fun nativeUploadOverlayTexture(
+        handle: Long,
+        overlayId: String,
+        contentHash: Long,
+        bitmap: Bitmap
+    ): Boolean
+    private external fun nativeEvictUnusedOverlayTextures(
+        handle: Long,
+        activeOverlayIds: Array<String>
+    )
+    private external fun nativeGetPerformanceGovernorInfo(handle: Long): String?
+
+    private external fun nativeCreateExportSession(): Long
+    private external fun nativeDestroyExportSession(exportHandle: Long)
+    private external fun nativeExportApplySnapshot(
+        exportHandle: Long,
+        directByteBuffer: ByteBuffer,
+        byteLength: Int
+    ): Boolean
+    private external fun nativeExportRegisterMediaFd(
+        exportHandle: Long,
+        mediaKey: String,
+        fd: Int,
+        length: Long
+    ): Boolean
+    private external fun nativeExportConfigureAudioTracks(
+        exportHandle: Long,
+        fds: IntArray,
+        lengths: LongArray,
+        timelineStartsUs: LongArray,
+        timelineEndsUs: LongArray,
+        sourceInsUs: LongArray,
+        volumes: FloatArray,
+        mutedFlags: BooleanArray,
+        fadeInsUs: LongArray,
+        fadeOutsUs: LongArray,
+        speeds: FloatArray,
+        trackKinds: IntArray
+    ): Boolean
+    private external fun nativeExportUploadOverlayTexture(
+        exportHandle: Long,
+        overlayId: String,
+        contentHash: Long,
+        bitmap: Bitmap
+    ): Boolean
+    private external fun nativeExportStart(
+        exportHandle: Long,
+        outputPath: String,
+        width: Int,
+        height: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+        fps: Int,
+        videoCodecId: Int,
+        videoBitrateBps: Int,
+        audioBitrateBps: Int,
+        retryPass: Int,
+        encodeRotationDegrees: Int,
+        preferredEncoderName: String,
+        forceSoftwareDecode: Boolean,
+        forceSoftwareEncode: Boolean,
+        supportsVbr: Boolean,
+        profile: Int,
+        level: Int,
+        thermalPaceDelayMs: Int,
+        lowMemoryMode: Boolean,
+        enableAudio: Boolean
+    ): Boolean
+    private external fun nativeExportPause(exportHandle: Long)
+    private external fun nativeExportResume(exportHandle: Long)
+    private external fun nativeExportCancel(exportHandle: Long)
+    private external fun nativeExportPollProgress(
+        exportHandle: Long,
+        outLongs: LongArray,
+        outFloats: FloatArray
+    ): Boolean
+    private external fun nativeExportGetStatusDetail(exportHandle: Long): String?
+    private external fun nativeRunExportSmokeTest(outputPath: String): String?
 }
