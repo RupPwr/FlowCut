@@ -114,6 +114,14 @@ NativeSnapshotDiff NativeTimelineGraph::computeDiff(
         ? !next.audioItems.empty()
         : !audioListEquals(prev->audioItems, next.audioItems);
 
+    diff.transitionsChanged = (prev == nullptr)
+        ? !next.transitions.empty()
+        : (prev->transitions != next.transitions);
+
+    diff.overlayEffectsChanged = (prev == nullptr)
+        ? !next.overlayEffects.empty()
+        : (prev->overlayEffects != next.overlayEffects);
+
     return diff;
 }
 

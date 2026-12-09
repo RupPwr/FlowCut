@@ -417,32 +417,50 @@ class ClipImporter(private val context: Context) {
                 return ProbeVideoResult.Error("HDR / 10-bit videos abhi support nahi hain.")
             }
 
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(pfd.fileDescriptor)
-                durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-
+            val nativeMeta = if (
+                com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            ) {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadata(pfd.fd, fileSize)
+            } else {
+                null
+            }
+            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                durationMs = nativeMeta.durationUs / 1000L
+                retrW = nativeMeta.width
+                retrH = nativeMeta.height
+                retrRot = nativeMeta.rotation
+                if (nativeMeta.fps > 1f) {
+                    frameRate = nativeMeta.fps.toInt().coerceAtLeast(1)
+                }
+            } else {
+                val retriever = MediaMetadataRetriever()
                 try {
-                    if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                        frameRate = videoTrackFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
-                    }
-                } catch (_: Exception) {
+                    retriever.setDataSource(pfd.fileDescriptor)
+                    durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+
                     try {
-                        frameRate = videoTrackFormat?.getFloat(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
-                    } catch (_: Exception) {}
+                        if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            frameRate = videoTrackFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                        }
+                    } catch (_: Exception) {
+                        try {
+                            frameRate = videoTrackFormat?.getFloat(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
+                        } catch (_: Exception) {}
+                    }
+                    if (frameRate <= 0) {
+                        frameRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                            ?.toFloatOrNull()?.toInt() ?: 30
+                    }
+                    if (frameRate <= 0) frameRate = 30
+                } catch (_: Exception) {
+                    return ProbeVideoResult.Error("Unsupported video format")
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
                 }
-                if (frameRate <= 0) {
-                    frameRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                        ?.toFloatOrNull()?.toInt() ?: 30
-                }
-                if (frameRate <= 0) frameRate = 30
-            } catch (_: Exception) {
-                return ProbeVideoResult.Error("Unsupported video format")
-            } finally {
-                try { retriever.release() } catch (_: Exception) {}
             }
         } finally {
             try { pfd.close() } catch (_: Exception) {}
@@ -1118,44 +1136,62 @@ class ClipImporter(private val context: Context) {
                 }
             }
 
-            // 2. Pre-validate metadata via MediaMetadataRetriever directly from file descriptor
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(pfd.fileDescriptor)
-                val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                durationMs = durStr?.toLongOrNull() ?: 0L
-
-                val wStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                retrW = wStr?.toIntOrNull() ?: 0
-
-                val hStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                retrH = hStr?.toIntOrNull() ?: 0
-
-                val rotStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                retrRot = rotStr?.toIntOrNull() ?: 0
-
-                // Frame rate detection from format or metadata BEFORE releasing retriever
+            // 2. Pre-validate metadata via Native FFmpeg prober when active (with MediaMetadataRetriever fallback)
+            val nativeMeta = if (
+                com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            ) {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadata(pfd.fd, fileSize)
+            } else {
+                null
+            }
+            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                durationMs = nativeMeta.durationUs / 1000L
+                retrW = nativeMeta.width
+                retrH = nativeMeta.height
+                retrRot = nativeMeta.rotation
+                if (nativeMeta.fps > 1f) {
+                    frameRate = nativeMeta.fps.toInt().coerceAtLeast(1)
+                }
+            } else {
+                val retriever = MediaMetadataRetriever()
                 try {
-                    if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                        frameRate = videoTrackFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                    retriever.setDataSource(pfd.fileDescriptor)
+                    val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    durationMs = durStr?.toLongOrNull() ?: 0L
+
+                    val wStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    retrW = wStr?.toIntOrNull() ?: 0
+
+                    val hStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    retrH = hStr?.toIntOrNull() ?: 0
+
+                    val rotStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    retrRot = rotStr?.toIntOrNull() ?: 0
+
+                    // Frame rate detection from format or metadata BEFORE releasing retriever
+                    try {
+                        if (videoTrackFormat != null && videoTrackFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            frameRate = videoTrackFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                        }
+                    } catch (e: Exception) {
+                        try {
+                            frameRate = videoTrackFormat?.getFloat(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
+                        } catch (_: Exception) {}
+                    }
+                    if (frameRate <= 0) {
+                        val fpsMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                        frameRate = fpsMeta?.toFloatOrNull()?.toInt() ?: 30
+                    }
+                    if (frameRate <= 0) {
+                        frameRate = 30
                     }
                 } catch (e: Exception) {
-                    try {
-                        frameRate = videoTrackFormat?.getFloat(MediaFormat.KEY_FRAME_RATE)?.toInt() ?: 30
-                    } catch (_: Exception) {}
+                    pfd.close()
+                    return ImportValidationResult.Error("Unsupported video format")
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
                 }
-                if (frameRate <= 0) {
-                    val fpsMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                    frameRate = fpsMeta?.toFloatOrNull()?.toInt() ?: 30
-                }
-                if (frameRate <= 0) {
-                    frameRate = 30
-                }
-            } catch (e: Exception) {
-                pfd.close()
-                return ImportValidationResult.Error("Unsupported video format")
-            } finally {
-                try { retriever.release() } catch (_: Exception) {}
             }
         } finally {
             try { pfd.close() } catch (_: Exception) {}

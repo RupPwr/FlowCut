@@ -11,6 +11,7 @@
 #include "audio/NativeAudioRingBuffer.h"
 #include "audio/NativeAudioTrackDecoder.h"
 #include "audio/NativeMasterClock.h"
+#include "core/NativeTimelineSnapshot.h"
 
 namespace flowcut {
 
@@ -22,8 +23,9 @@ namespace flowcut {
  *    PiP video audio, and dedicated `LayerType.AUDIO` overlay tracks).
  *  - Lazily activates FFmpeg decoders only for tracks overlapping `[mixCursorUs, mixCursorUs + 1.5s]`
  *    and evicts decoders once behind the playhead to bound FDs and memory on large timelines.
- *  - Applies per-track volume, mute, smooth microsecond-accurate fade-in / fade-out envelopes, and
- *    speed/WSOLA time-scale modification on the background mixer thread.
+ *  - Applies per-track volume, mute, smooth microsecond-accurate fade-in / fade-out envelopes,
+ *    equal-power transition audio crossfades (`cos`/`sin`), and speed/WSOLA time-scale modification
+ *    on the background mixer thread.
  *  - Pre-mixes all overlapping tracks into ONE lock-free SPSC `NativeAudioRingBuffer` (`masterMixBuffer_`)
  *    at 48,000 Hz stereo float32 PCM so `NativeOboeMixer::onAudioReady` remains strictly lock-free,
  *    zero-allocation, and O(numFrames) regardless of total track count.
@@ -45,6 +47,12 @@ public:
      * via `::dup(fd)` so caller FD lifecycle is never disturbed. Starts background worker if needed.
      */
     bool configureTracks(const std::vector<NativeAudioTrackSpec>& specs);
+
+    /**
+     * Updates active main-track transition overlap windows for synchronized equal-power audio
+     * crossfades (`cos(p*PI/2)` outgoing, `sin(p*PI/2)` incoming) with zero Oboe-thread locking.
+     */
+    void setTransitions(const std::vector<NativeTransitionItem>& transitions);
 
     /** Wakes the mixer worker immediately after a seek, play, or pause transition. */
     void notifySeekOrWake();
@@ -79,6 +87,7 @@ private:
     NativeAudioRingBuffer masterMixBuffer_;
 
     std::vector<TrackEntry> tracks_;
+    std::vector<NativeTransitionItem> activeTransitions_;
     std::vector<float> mixScratch_;
     std::vector<float> trackScratch_;
 
@@ -89,7 +98,9 @@ private:
     std::mutex controlMutex_;
     std::condition_variable controlCv_;
     std::vector<NativeAudioTrackSpec> pendingSpecs_;
+    std::vector<NativeTransitionItem> pendingTransitions_;
     bool hasPendingConfig_ = false;
+    bool hasPendingTransitions_ = false;
     bool stopRequested_ = false;
     bool workerStarted_ = false;
     std::thread workerThread_;

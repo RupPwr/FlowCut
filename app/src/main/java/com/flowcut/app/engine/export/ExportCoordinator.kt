@@ -10,6 +10,7 @@ import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.OverlayTextureCache
 import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.nativeengine.NativePreviewController
 import com.flowcut.app.engine.perf.CodecStallException
 import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.SessionGuard
@@ -141,6 +142,9 @@ object ExportCoordinator {
             return
         }
 
+        // Release native preview decoders & Oboe audio BEFORE launching ExportService or ExportEngine.
+        NativePreviewController.suspendActiveForExport()
+
         isCancelRequested = false
         isPauseRequested.set(false)
         exportedUri = null
@@ -221,6 +225,7 @@ object ExportCoordinator {
         engine?.cancel()
         if (engine == null && hadPending) {
             isExportInProgress.set(false)
+            NativePreviewController.resumeActiveAfterExport()
         }
         errorMessage = reason
         _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot()).copy(
@@ -236,6 +241,7 @@ object ExportCoordinator {
         pendingRequest.set(null)
         if (activeEngine.get() == null) {
             isExportInProgress.set(false)
+            NativePreviewController.resumeActiveAfterExport()
         }
         errorMessage = message
         _progressSnapshot.value = (_progressSnapshot.value ?: ExportProgressSnapshot()).copy(
@@ -369,6 +375,7 @@ object ExportCoordinator {
         val attempts = buildAttemptPlan(requestedSpec)
 
         PreviewRenderer.releaseActiveDecoders()
+        NativePreviewController.suspendActiveForExport()
         try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         val engine = ExportEngine(context)
         activeEngine.set(engine)
@@ -537,6 +544,7 @@ object ExportCoordinator {
                 start(next.first, next.second)
             } else {
                 PreviewRenderer.resumeActiveDecoders()
+                NativePreviewController.resumeActiveAfterExport()
             }
         }
     }

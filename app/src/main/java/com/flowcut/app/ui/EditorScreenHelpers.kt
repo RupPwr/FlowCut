@@ -124,9 +124,9 @@ internal fun resolveLifecycleRestorePlayheadUs(
 @Composable
 internal fun EditorLifecycleEffect(
     playbackController: PlaybackController,
-    audioEngine: AudioEngine,
-    frameDriver: FrameDriver,
-    previewRenderer: PreviewRenderer,
+    audioEngine: AudioEngine?,
+    frameDriver: FrameDriver?,
+    previewRenderer: PreviewRenderer?,
     previewLoadingCoordinator: PreviewLoadingCoordinator,
     snapshotHolder: SnapshotHolder,
     displayedMs: androidx.compose.runtime.MutableLongState,
@@ -147,15 +147,20 @@ internal fun EditorLifecycleEffect(
     val currentUseNative by rememberUpdatedState(useNativePreviewEngine)
     val currentNativeController by rememberUpdatedState(nativePreviewController)
 
-    DisposableEffect(lifecycleOwner, playbackController, audioEngine, frameDriver, previewRenderer) {
+    DisposableEffect(lifecycleOwner, playbackController, audioEngine, frameDriver, previewRenderer, nativePreviewController) {
         val observer = LifecycleEventObserver { _, event ->
             if (currentUseNative) {
                 when (event) {
                     Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                         currentNativeController?.onHostPause()
+                        val savedMs = currentNativeController?.currentMasterClockMs()
+                            ?: usToMs(playbackController.playhead.timeUs)
+                        savedLifecyclePlayheadUs = msToUs(savedMs)
+                        displayedMs.longValue = savedMs
+                        onPlayheadUpdateState.value.invoke(savedMs)
                         onPlaybackStateChangeState.value.invoke(false)
-                        audioEngine.clock.stop()
-                        frameDriver.stop()
+                        audioEngine?.clock?.stop()
+                        frameDriver?.stop()
                         BackgroundWorkGate.setInteractiveActive(false)
                         BackgroundWorkGate.setAppBackgrounded(true)
                     }
@@ -174,16 +179,16 @@ internal fun EditorLifecycleEffect(
                     savedLifecyclePlayheadUs = savedUs
                     if (playbackController.playhead.mode == PlayMode.PLAYING) {
                         playbackController.pause()
-                        previewRenderer.onPausedFromPlayback()
+                        previewRenderer?.onPausedFromPlayback()
                         onPlaybackStateChangeState.value.invoke(false)
                     }
-                    audioEngine.clock.stop()
+                    audioEngine?.clock?.stop()
                     val savedMs = usToMs(savedUs)
                     displayedMs.longValue = savedMs
                     onPlayheadUpdateState.value.invoke(savedMs)
                     BackgroundWorkGate.setInteractiveActive(false)
                     BackgroundWorkGate.setAppBackgrounded(true)
-                    frameDriver.stop()
+                    frameDriver?.stop()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     val savedUs = playbackController.playhead.timeUs
@@ -197,25 +202,25 @@ internal fun EditorLifecycleEffect(
                         playbackController.pause()
                         onPlaybackStateChangeState.value.invoke(false)
                     }
-                    audioEngine.clock.stop()
+                    audioEngine?.clock?.stop()
                     BackgroundWorkGate.setInteractiveActive(false)
                     BackgroundWorkGate.setAppBackgrounded(true)
-                    frameDriver.stop()
+                    frameDriver?.stop()
                     val exportStateNow = ExportCoordinator.state.value
                     val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
                     if (!isExportingNow && !suspendedByLifecycle) {
-                        previewRenderer.suspendForLifecycle()
+                        previewRenderer?.suspendForLifecycle()
                         suspendedByLifecycle = true
                     }
                     if (!glPausedByLifecycle) {
-                        previewRenderer.glSurfaceView?.onPause()
+                        previewRenderer?.glSurfaceView?.onPause()
                         glPausedByLifecycle = true
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     BackgroundWorkGate.setAppBackgrounded(false)
                     if (glPausedByLifecycle) {
-                        previewRenderer.glSurfaceView?.onResume()
+                        previewRenderer?.glSurfaceView?.onResume()
                         glPausedByLifecycle = false
                     }
                     val restoreUs = resolveLifecycleRestorePlayheadUs(
@@ -233,18 +238,18 @@ internal fun EditorLifecycleEffect(
                     val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
                     if (suspendedByLifecycle && !isExportingNow) {
                         suspendedByLifecycle = false
-                        previewRenderer.startPrefetch(coroutineScope)
-                        previewRenderer.resumeFromLifecycle()
+                        previewRenderer?.startPrefetch(coroutineScope)
+                        previewRenderer?.resumeFromLifecycle()
                     } else if (!isExportingNow) {
-                        previewRenderer.requestAccurateSeek()
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestAccurateSeek()
+                        previewRenderer?.requestRender()
                     }
                     if (!isExportingNow) {
                         previewLoadingCoordinator.onExplicitSeekRequested(
                             targetTimeUs = restoreUs,
                             clearSettledUnconditionally = true
                         )
-                        frameDriver.wake()
+                        frameDriver?.wake()
                     }
                 }
                 else -> Unit
@@ -265,8 +270,8 @@ internal fun rememberEditorMediaLaunchers(
     activeTextOverlayId: String?,
     resolvedViewModel: EditorViewModel?,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     snapshotHolder: SnapshotHolder,
     coroutineScope: CoroutineScope,
     onCustomFontsLoaded: (List<String>) -> Unit,
@@ -294,7 +299,7 @@ internal fun rememberEditorMediaLaunchers(
         val clipIdx = currentSelectedClipIndex
         if (clipIdx != null) {
             resolvedViewModel?.replaceSelectedClipUri(clipIdx, uri) {
-                previewRenderer.clearTrimPreview()
+                previewRenderer?.clearTrimPreview()
                 if (USE_NEW_CORE) {
                     resolvedViewModel.let { vm ->
                         snapshotHolder.current = vm.getSnapshot()
@@ -303,9 +308,9 @@ internal fun rememberEditorMediaLaunchers(
                 val maxTimelineUs = msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L)
                 val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, maxTimelineUs)
                 playbackController.seekTo(clampedPlayheadUs)
-                previewRenderer.invalidateDecoders()
-                previewRenderer.requestAccurateSeek()
-                frameDriver.wake()
+                previewRenderer?.invalidateDecoders()
+                previewRenderer?.requestAccurateSeek()
+                frameDriver?.wake()
             }
         }
     }
@@ -350,8 +355,8 @@ internal fun rememberEditorMediaLaunchers(
                                 vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
                             }
                             if (addedItem != null) {
-                                previewRenderer.requestRender()
-                                frameDriver.wake()
+                                previewRenderer?.requestRender()
+                                frameDriver?.wake()
                             }
                         } else {
                             Toast.makeText(context, "Failed to import overlay media", Toast.LENGTH_SHORT).show()
@@ -399,8 +404,8 @@ internal fun rememberEditorMediaLaunchers(
                         onCustomFontAdded(fontFile.absolutePath)
                         if (targetId != null) {
                             resolvedViewModel?.updateTextFont(targetId, "Custom", fontFile.absolutePath)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                         Toast.makeText(context, "Imported font: ${fontFile.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
                     }
@@ -423,14 +428,24 @@ internal fun rememberEditorMediaLaunchers(
                 try {
                     val result = withContext(Dispatchers.IO) {
                         val cachePath = copyUriToCacheFile(context, uri, "audio_local_") ?: return@withContext null
-                        val retriever = android.media.MediaMetadataRetriever()
                         var durMs = 5000L
-                        try {
-                            retriever.setDataSource(cachePath)
-                            durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                        } catch (_: Exception) {
-                        } finally {
-                            try { retriever.release() } catch (_: Exception) {}
+                        val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) {
+                            com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                                .probeMediaMetadataFromPathOrUri(context, cachePath)
+                        } else {
+                            null
+                        }
+                        if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                            durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
+                        } else {
+                            val retriever = android.media.MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(cachePath)
+                                durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
+                            } catch (_: Exception) {
+                            } finally {
+                                try { retriever.release() } catch (_: Exception) {}
+                            }
                         }
                         cachePath to durMs
                     }
@@ -451,8 +466,8 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                         }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     } else {
                         Toast.makeText(context, "Failed to import audio file", Toast.LENGTH_SHORT).show()
                     }
@@ -477,13 +492,23 @@ internal fun rememberEditorMediaLaunchers(
                     if (cachePath != null) {
                         var durMs = 5000L
                         withContext(Dispatchers.IO) {
-                            val retriever = android.media.MediaMetadataRetriever()
-                            try {
-                                retriever.setDataSource(cachePath)
-                                durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                            } catch (_: Exception) {
-                            } finally {
-                                try { retriever.release() } catch (_: Exception) {}
+                            val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) {
+                                com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                                    .probeMediaMetadataFromPathOrUri(context, cachePath)
+                            } else {
+                                null
+                            }
+                            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                                durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
+                            } else {
+                                val retriever = android.media.MediaMetadataRetriever()
+                                try {
+                                    retriever.setDataSource(cachePath)
+                                    durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
+                                } catch (_: Exception) {
+                                } finally {
+                                    try { retriever.release() } catch (_: Exception) {}
+                                }
                             }
                         }
                         val playheadUs = playbackController.playhead.timeUs
@@ -502,8 +527,8 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                         }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 } finally {
                     vm.setProcessingEdit(false)
@@ -611,7 +636,7 @@ internal fun EditorSeekAndCoverEffects(
     isTimelineScrolling: Boolean,
     isTimelineScrollingState: State<Boolean>,
     previewLoadingCoordinator: PreviewLoadingCoordinator,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     localLoadingManager: LoadingStateManager,
     coroutineScope: CoroutineScope,
     playbackController: PlaybackController,
@@ -624,10 +649,10 @@ internal fun EditorSeekAndCoverEffects(
     onCoverBitmapDecoded: (ImageBitmap?) -> Unit
 ) {
     // 1. Timeline scrolling / scrubbing must NEVER block interaction with a global Processing overlay.
-    LaunchedEffect(isTimelineScrolling) {
+    LaunchedEffect(isTimelineScrolling, previewRenderer) {
         previewLoadingCoordinator.onTimelineScrollingChanged(isTimelineScrolling)
         if (isTimelineScrolling) {
-            previewRenderer.isWaitingForFrame = false
+            previewRenderer?.isWaitingForFrame = false
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
         }
     }
@@ -635,6 +660,12 @@ internal fun EditorSeekAndCoverEffects(
     // 2. Seeking / Frame catchup: thread-safe single-owner coordination across GLThread,
     // SurfaceTexture callback thread, and Main thread with monotonic request-generation guards.
     DisposableEffect(previewRenderer, coroutineScope, previewLoadingCoordinator, localLoadingManager) {
+        val renderer = previewRenderer
+        if (renderer == null) {
+            previewLoadingCoordinator.reset()
+            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
+            return@DisposableEffect onDispose {}
+        }
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
         var seekLoaderGuardJob: Job? = null
 
@@ -646,7 +677,7 @@ internal fun EditorSeekAndCoverEffects(
             }
         }
 
-        previewRenderer.onSeekRequested = {
+        renderer.onSeekRequested = {
             val targetUs = playbackController.playhead.timeUs
             previewLoadingCoordinator.onExplicitSeekRequested(
                 targetTimeUs = targetUs,
@@ -658,11 +689,11 @@ internal fun EditorSeekAndCoverEffects(
             }
         }
 
-        previewRenderer.onWaitingForFrameChanged = { waiting ->
+        renderer.onWaitingForFrameChanged = { waiting ->
             val modeNow = playbackController.playhead.mode
             val scrollingNow = isTimelineScrollingState.value
             val targetUsNow = playbackController.playhead.timeUs
-            val firstLatchedNow = previewRenderer.isFirstFrameLatched
+            val firstLatchedNow = renderer.isFirstFrameLatched
             val decision = previewLoadingCoordinator.onRendererWaitingChanged(
                 waiting = waiting,
                 playMode = modeNow,
@@ -690,7 +721,7 @@ internal fun EditorSeekAndCoverEffects(
                             currentTargetTimeUs = playbackController.playhead.timeUs
                         )
                         if (action.shouldSettleRenderer) {
-                            previewRenderer.markPausedFrameSettled()
+                            renderer.markPausedFrameSettled()
                             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
                         }
                     }
@@ -702,14 +733,15 @@ internal fun EditorSeekAndCoverEffects(
                 seekLoaderGuardJob?.cancel()
                 seekLoaderGuardJob = null
             }
-            previewRenderer.onSeekRequested = null
-            previewRenderer.onWaitingForFrameChanged = null
+            renderer.onSeekRequested = null
+            renderer.onWaitingForFrameChanged = null
             previewLoadingCoordinator.reset()
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
         }
     }
 
-    LaunchedEffect(currentFocus) {
+    LaunchedEffect(currentFocus, previewRenderer) {
+        val renderer = previewRenderer ?: return@LaunchedEffect
         val selId = when (currentFocus) {
             is TimelineFocusState.S2_PIP_ITEM -> currentFocus.itemId
             is TimelineFocusState.S3_STICKER_ITEM -> currentFocus.itemId
@@ -717,9 +749,9 @@ internal fun EditorSeekAndCoverEffects(
             is TimelineFocusState.S7_FILTER_EFFECT_ITEM -> currentFocus.itemId
             else -> null
         }
-        if (previewRenderer.selectedOverlayIdForPreview != selId) {
-            previewRenderer.selectedOverlayIdForPreview = selId
-            previewRenderer.requestRender()
+        if (renderer.selectedOverlayIdForPreview != selId) {
+            renderer.selectedOverlayIdForPreview = selId
+            renderer.requestRender()
         }
     }
 

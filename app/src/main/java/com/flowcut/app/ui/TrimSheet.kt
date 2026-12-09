@@ -15,8 +15,8 @@ import com.flowcut.app.features.trim.TrimSheet as FeatureTrimSheet
 fun TrimSheet(
     clipIndex: Int = -1,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     getClipNaturalDurationUs: (Int) -> Long = { 0L },
     onCommitTrim: (clipIndex: Int, newInUs: Long, newOutUs: Long) -> Unit = { _, _, _ -> },
     onCommitGlobalTrim: (globalStartUs: Long, globalEndUs: Long) -> Unit = { _, _ -> },

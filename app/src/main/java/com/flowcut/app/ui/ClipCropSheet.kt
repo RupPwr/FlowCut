@@ -1718,7 +1718,7 @@ fun ClipCropSheetHost(
     selectedClipIndex: Int?,
     timeline: ProgramTimeline,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     snapshotHolder: SnapshotHolder,
     useNewCore: Boolean,
     onWakeFrameDriver: () -> Unit,
@@ -1793,7 +1793,7 @@ fun ClipCropSheetHost(
                 )
             }
             PreviewRenderer.setClipTransform(targetClip.id, liveTransform)
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         },
         onDone = { mode, deg, customEnabled, customRect ->
@@ -1812,7 +1812,7 @@ fun ClipCropSheetHost(
                     snapshotHolder.current = vm.getSnapshot()
                 }
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
             state.dismiss()
             if (changed) {
@@ -1821,7 +1821,7 @@ fun ClipCropSheetHost(
         },
         onCancel = {
             PreviewRenderer.setClipTransform(targetClip.id, originalTransform)
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
             state.dismiss()
         }

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <unordered_map>
+#include <unordered_set>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -33,12 +34,20 @@ NativeEngine::NativeEngine()
       oboeMixer_(std::make_unique<NativeOboeMixer>(masterClock_, *audioMixerPipeline_)),
       videoPool_(std::make_unique<NativeDecoderPool>(masterClock_)),
       glCompositor_(std::make_unique<NativeGlCompositor>()),
+      imageCache_(std::make_unique<NativeImageTextureCache>()),
       surfaceSlots_(std::make_unique<NativeSurfaceSlotManager>()),
       renderThread_(std::make_unique<NativeRenderThread>(
-          masterClock_, *videoPool_, *glCompositor_, *surfaceSlots_
+          masterClock_, timelineGraph_, *imageCache_, *videoPool_, *glCompositor_, *surfaceSlots_
       )) {
     if (videoPool_) {
         videoPool_->setSwFrameReadyCallback([this]() {
+            if (!shutdownDone_.load(std::memory_order_acquire) && renderThread_) {
+                renderThread_->requestRender();
+            }
+        });
+    }
+    if (imageCache_) {
+        imageCache_->setTextureReadyCallback([this]() {
             if (!shutdownDone_.load(std::memory_order_acquire) && renderThread_) {
                 renderThread_->requestRender();
             }
@@ -59,10 +68,16 @@ void NativeEngine::shutdown() {
     if (videoPool_) {
         videoPool_->setSwFrameReadyCallback(nullptr);
     }
+    if (imageCache_) {
+        imageCache_->setTextureReadyCallback(nullptr);
+    }
     if (renderThread_) {
         renderThread_->setPlaying(false);
         renderThread_->detachWindowSync();
         renderThread_->stopSync();
+    }
+    if (imageCache_) {
+        imageCache_->shutdown();
     }
     releaseVideoPool();
     if (surfaceSlots_) {
@@ -72,6 +87,67 @@ void NativeEngine::shutdown() {
     timelineGraph_.clear();
 
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "NativeEngine shutdown complete");
+}
+
+void NativeEngine::suspendForExport() {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (suspendedForExport_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const int64_t currentUs = masterClock_.getCurrentTimelineUs();
+    preservedPlayheadUs_.store(currentUs, std::memory_order_release);
+
+    masterClock_.pause();
+    if (renderThread_) {
+        renderThread_->setPlaying(false);
+    }
+    if (oboeMixer_) {
+        oboeMixer_->release();
+    }
+    if (audioMixerPipeline_) {
+        audioMixerPipeline_->releaseAll();
+    }
+    if (videoPool_) {
+        videoPool_->releaseAll();
+    }
+    if (surfaceSlots_) {
+        surfaceSlots_->detachAllSurfaceTextures();
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kLogTag,
+        "NativeEngine suspended for export (preservedPlayheadUs=%lld, snapshotPreserved=%d)",
+        static_cast<long long>(currentUs),
+        timelineGraph_.currentSnapshot() ? 1 : 0
+    );
+}
+
+void NativeEngine::resumeAfterExport() {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (!suspendedForExport_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const int64_t targetUs = preservedPlayheadUs_.load(std::memory_order_acquire);
+    masterClock_.seekTo(targetUs);
+    if (audioMixerPipeline_) {
+        audioMixerPipeline_->notifySeekOrWake();
+    }
+    if (videoPool_) {
+        videoPool_->notifySeek();
+    }
+    if (renderThread_) {
+        renderThread_->requestRender();
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kLogTag,
+        "NativeEngine resumed after export (restoredPlayheadUs=%lld)",
+        static_cast<long long>(targetUs)
+    );
 }
 
 std::string NativeEngine::getFfmpegVersionInfo() {
@@ -187,6 +263,10 @@ void NativeEngine::applySnapshotTransformsAndTimings(
     const NativeTimelineSnapshot& snapshot,
     const NativeSnapshotDiff& diff
 ) {
+    if (audioMixerPipeline_) {
+        audioMixerPipeline_->setTransitions(snapshot.transitions);
+    }
+
     if (videoPool_) {
         std::unordered_map<int32_t, const NativeVideoItem*> byId;
         byId.reserve(snapshot.mainClips.size() + snapshot.overlayClips.size());
@@ -199,7 +279,7 @@ void NativeEngine::applySnapshotTransformsAndTimings(
                 videoPool_->detachLayer(change.itemId);
             } else if (change.kind == NativeClipDiffKind::TransformOrParamsOnly) {
                 auto it = byId.find(change.itemId);
-                if (it != byId.end()) {
+                if (it != byId.end() && !it->second->usesStaticTextureCache()) {
                     const NativeVideoItem* item = it->second;
                     videoPool_->updateLayerTiming(
                         item->itemId,
@@ -211,6 +291,22 @@ void NativeEngine::applySnapshotTransformsAndTimings(
                 }
             }
         }
+    }
+
+    if (imageCache_ && renderThread_ && (diff.removedCount > 0 || diff.mediaChangedCount > 0)) {
+        std::unordered_set<std::string> activeStaticKeys;
+        for (const auto& c : snapshot.mainClips) {
+            if (c.usesStaticTextureCache()) {
+                activeStaticKeys.insert(NativeImageTextureCache::makeCacheKey(
+                    c.mediaUri, c.isStill, c.isFreezeFrame(), c.timeMap.timelineToSourceUs(0)
+                ));
+            }
+        }
+        renderThread_->postGlTask([this, keys = std::move(activeStaticKeys)]() {
+            if (imageCache_) {
+                imageCache_->evictUnusedOnGlThread(keys);
+            }
+        });
     }
 
     if (glCompositor_) {
@@ -299,7 +395,10 @@ bool NativeEngine::configureAudioTracks(const std::vector<NativeAudioTrackSpec>&
 }
 
 bool NativeEngine::play() {
-    if (shutdownDone_.load(std::memory_order_acquire)) return false;
+    if (shutdownDone_.load(std::memory_order_acquire) ||
+        suspendedForExport_.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (videoPool_) videoPool_->setScrubbing(false);
     masterClock_.play();
     if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
@@ -363,7 +462,11 @@ void NativeEngine::configureVideoPool(int32_t maxHardwareDecoders) {
 }
 
 bool NativeEngine::attachVideoLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window) {
-    if (shutdownDone_.load(std::memory_order_acquire) || !videoPool_) return false;
+    if (shutdownDone_.load(std::memory_order_acquire) ||
+        suspendedForExport_.load(std::memory_order_acquire) ||
+        !videoPool_) {
+        return false;
+    }
     const bool ok = videoPool_->attachLayer(spec, window);
     if (ok && renderThread_) {
         renderThread_->requestRender();
@@ -437,6 +540,17 @@ void NativeEngine::renderFrame() {
 
 void NativeEngine::releaseGl() {
     detachDisplaySurface();
+}
+
+bool NativeEngine::registerStaticMediaFd(const std::string& cacheKey, int fd, int64_t length) {
+    if (shutdownDone_.load(std::memory_order_acquire) || !imageCache_ || cacheKey.empty() || fd < 0) {
+        return false;
+    }
+    imageCache_->registerFdSource(cacheKey, fd, length);
+    if (renderThread_) {
+        renderThread_->requestRender();
+    }
+    return true;
 }
 
 } // namespace flowcut

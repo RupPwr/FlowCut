@@ -4,12 +4,20 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <string>
+
+#include "core/NativeTimelineSnapshot.h"
+#include "gl/NativeFboPool.h"
+#include "gl/NativeImageTextureCache.h"
+#include "gl/NativeShaderProgramCache.h"
+#include "video/NativeVideoTypes.h"
 
 namespace flowcut {
 
 /**
- * Per-slot normalized transform, crop, opacity, and visibility parameters.
+ * Per-slot normalized transform, crop, opacity, and visibility parameters (legacy compatibility).
  * Packed across JNI as 11 floats per slot (55 floats total for 5 composited slots).
  */
 struct NativeLayerTransform {
@@ -27,15 +35,39 @@ struct NativeLayerTransform {
 };
 
 /**
- * Zero-GC single-pass OpenGL ES 3.0 multi-layer compositor supporting BOTH:
- *  - Zero-copy HW `GL_TEXTURE_EXTERNAL_OES` surfaces (texture units 0..4)
- *  - FFmpeg SW fallback `GL_TEXTURE_2D` RGBA8888 textures (texture units 5..9)
- * seamlessly selected per slot via `uSlotIs2D[5]`.
+ * Snapshot of a single surface slot's latched texture state on `NativeRenderThread`.
+ */
+struct NativeSlotFrameInput {
+    GLuint oesTexId = 0;
+    GLuint swTexId = 0;
+    std::array<float, 16> stMatrix{};
+    bool hasFrame = false;
+    bool is2D = false;
+};
+
+/**
+ * Unified input bundle for `NativeGlCompositor::renderFrame(...)` (target-agnostic across
+ * real-time Preview `targetFbo = 0` and Phase 4 offline Export encoder FBOs).
+ */
+struct NativeFrameInputs {
+    static constexpr int kTotalSlots = video_policy::kTotalSurfaceSlots; // 6
+    std::array<NativeSlotFrameInput, kTotalSlots> slots{};
+    int32_t fallbackMainSlot = video_policy::kMainSlotA;
+    NativeImageTextureCache* imageCache = nullptr;
+    std::function<int32_t(int32_t)> slotIndexForItemId;
+    bool* outMainFrameRendered = nullptr;
+};
+
+/**
+ * Unified Multi-Pass OpenGL ES 3.0 Render Graph (`NativeFboPool` + `NativeShaderProgramCache`):
  *
- * Pass 1: Composites up to 5 active layers (slot 0 = Active Main [A or B], slots 1..4 = PiPs)
- *         into an internal RGBA8 preview FBO capped at 540p or 720p.
- * Pass 2: Draws the capped FBO color texture onto the default display framebuffer using a
- *         fullscreen 2D textured quad shader.
+ *  Pass 1: Source Normalize (OES `samplerExternalOES` or SW/Still/Freeze `sampler2D` + crop -> RGBA8 2D FBO)
+ *  Pass 2: Optional Dual-Kawase + 13-tap Separable Gaussian Background Blur Pyramid (`bgMode == 2`)
+ *  Pass 3: Clip Composite (Background Black/Solid/Blur/6 Gradients + Fg Transform + 12 Color Adjusts + Chroma Key)
+ *  Pass 4: Main-Track GLSL Transition Blend (`uType 0..8` with quadratic ease-in-out) blending FBO_A & FBO_B
+ *  Pass 5: Global Visual Effect (`effectId 0..8`) & Filter (`filterId 0..11`) Pass (per-clip + overlay lanes)
+ *  Pass 6: PiP Video Overlay Composite (up to 4 simultaneous OES/SW 2D PiP layers)
+ *  Pass 7: Target-agnostic final blit to `targetFbo` (`0` = Preview Window, or Export Encoder FBO)
  */
 class NativeGlCompositor {
 public:
@@ -51,15 +83,27 @@ public:
     bool onSurfaceCreated(int32_t shortSideCapPx);
     void onSurfaceChanged(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
 
-    /** Thread-safe transform update from UI/Kotlin thread (copies into pre-allocated staging array). */
+    /** Thread-safe legacy transform update from UI/Kotlin thread. */
     void updateLayerTransforms(const float* packedTransforms, int32_t slotCount);
 
     /**
-     * GL-thread zero-GC single-pass composite into the capped preview FBO followed by a
-     * fullscreen 2D textured quad draw to the default display framebuffer.
-     *
-     * Each bit `i` in [sw2dMask] selects `swTexIds[i]` (`sampler2D`) instead of `oesTexIds[i]`
-     * (`samplerExternalOES`) for layer `i`.
+     * Unified target-agnostic multi-pass render entry point.
+     * Renders [snapshot] at [timelineUs] into [targetFbo] at `(targetWidth, targetHeight)`:
+     *  - Preview calls with `targetFbo = 0`, `(viewWidth(), viewHeight())` (internally capped to 540p/720p).
+     *  - Phase 4 Export calls with `targetFbo = encoderFbo`, `(exportWidth, exportHeight)` at full resolution.
+     */
+    bool renderFrame(
+        const NativeTimelineSnapshot& snapshot,
+        int64_t timelineUs,
+        GLuint targetFbo,
+        int32_t targetWidth,
+        int32_t targetHeight,
+        const NativeFrameInputs& inputs
+    );
+
+    /**
+     * Legacy fallback draw entry point used before the first `NativeTimelineSnapshot` arrives
+     * (or by legacy unit tests / smoke checks).
      */
     void onDrawFrame(
         const std::array<GLuint, kMaxSlots>& oesTexIds,
@@ -69,12 +113,19 @@ public:
         uint32_t sw2dMask
     );
 
+    /**
+     * Runs Phase 3A Layer-5 diagnostics on the current GL context: compiles all 10 GLES 3.00 es
+     * shader programs, verifies FBO pool reuse (zero reallocations), and executes a synthetic
+     * multi-pass frame with 0 GL errors.
+     */
+    bool runPhase3ADiagnostics(std::string& outSummary);
+
     void release();
 
-    int32_t fboWidth() const noexcept { return fboWidth_; }
-    int32_t fboHeight() const noexcept { return fboHeight_; }
-    int32_t viewWidth() const noexcept { return viewWidth_; }
-    int32_t viewHeight() const noexcept { return viewHeight_; }
+    [[nodiscard]] int32_t fboWidth() const noexcept { return fboWidth_; }
+    [[nodiscard]] int32_t fboHeight() const noexcept { return fboHeight_; }
+    [[nodiscard]] int32_t viewWidth() const noexcept { return viewWidth_; }
+    [[nodiscard]] int32_t viewHeight() const noexcept { return viewHeight_; }
 
     static void computeCappedFboSize(
         int32_t viewW,
@@ -84,18 +135,76 @@ public:
         int32_t& outH
     ) noexcept;
 
-private:
-    bool buildPrograms();
-    void ensurePreviewFbo();
-    void destroyPreviewFbo();
-    void destroyProgramsAndGeometry();
+    /** Quadratic ease-in-out matching `ProgramTimeline.ease` 1-to-1. */
+    static float easeTransitionProgress(float linearP) noexcept;
 
-    GLuint compositeProgram_ = 0;
-    GLuint displayProgram_ = 0;
+private:
+    struct ClipRenderOutput {
+        NativeFboTarget fbo;
+        bool hasRealFrame = false;
+    };
+
+    void drawFullscreenQuad() const noexcept;
+    void destroyGeometry();
+
+    ClipRenderOutput renderSingleClip(
+        const NativeVideoItem& clip,
+        int32_t clipIndexInMain,
+        int32_t workW,
+        int32_t workH,
+        float canvasAspect,
+        const NativeFrameInputs& inputs
+    );
+
+    NativeFboTarget renderBlurPyramid(
+        GLuint srcTex2D,
+        int32_t srcW,
+        int32_t srcH,
+        float blurLevel
+    );
+
+    NativeFboTarget renderTransitionPass(
+        GLuint texA,
+        GLuint texB,
+        int32_t typeGlId,
+        float easedP,
+        int32_t workW,
+        int32_t workH
+    );
+
+    NativeFboTarget renderGlobalEffectFilterPass(
+        GLuint srcTex,
+        int32_t filterId,
+        float filterIntensity,
+        int32_t effectId,
+        float effectIntensity,
+        float timeSec,
+        int32_t workW,
+        int32_t workH
+    );
+
+    NativeFboTarget renderPipOverlayPass(
+        GLuint baseTex,
+        const NativeTimelineSnapshot& snapshot,
+        int64_t timelineUs,
+        const NativeFrameInputs& inputs,
+        int32_t workW,
+        int32_t workH
+    );
+
+    void blitToTarget(
+        GLuint srcTex,
+        GLuint targetFbo,
+        int32_t targetW,
+        int32_t targetH,
+        bool flipY
+    );
+
+    NativeFboPool fboPool_;
+    NativeShaderProgramCache shaderCache_;
+
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
-    GLuint fbo_ = 0;
-    GLuint fboColorTex_ = 0;
 
     int32_t viewWidth_ = 0;
     int32_t viewHeight_ = 0;
@@ -103,27 +212,18 @@ private:
     int32_t fboWidth_ = 0;
     int32_t fboHeight_ = 0;
 
-    // Cached uniform locations (resolved once at link time; zero lookups during onDrawFrame)
-    std::array<GLint, kMaxSlots> uOesTexLoc_{{-1, -1, -1, -1, -1}};
-    std::array<GLint, kMaxSlots> uSwTexLoc_{{-1, -1, -1, -1, -1}};
-    GLint uSlotIs2DLoc_ = -1;
-    GLint uStMatrixLoc_ = -1;
-    GLint uLayerRectLoc_ = -1;
-    GLint uLayerCropLoc_ = -1;
-    GLint uLayerMetaLoc_ = -1;
-    GLint uDisplayTexLoc_ = -1;
-
-    // Thread-safe staging for layer transforms
+    // Thread-safe staging for legacy transform path
     std::mutex transformMutex_;
     std::array<NativeLayerTransform, kMaxSlots> stagedTransforms_{};
-
-    // Pre-allocated GL-thread uniform upload buffers (zero heap allocations per frame)
     std::array<NativeLayerTransform, kMaxSlots> activeTransforms_{};
-    std::array<float, kMaxSlots> flatSlotIs2D_{};
-    std::array<float, kMaxSlots * 16> flatStMatrices_{};
-    std::array<float, kMaxSlots * 4> flatRects_{};
-    std::array<float, kMaxSlots * 4> flatCrops_{};
-    std::array<float, kMaxSlots * 4> flatMeta_{};
+
+    // Pre-allocated uniform scratch arrays for PiP overlay pass (zero per-frame heap allocations)
+    std::array<float, 4> flatPipIs2D_{};
+    std::array<float, 4 * 16> flatPipStMatrices_{};
+    std::array<float, 4 * 4> flatPipRects_{};
+    std::array<float, 4 * 4> flatPipCrops_{};
+    std::array<float, 4 * 4> flatPipMeta_{};
+    std::array<float, 4 * 4> flatPipColor_{};
 };
 
 } // namespace flowcut

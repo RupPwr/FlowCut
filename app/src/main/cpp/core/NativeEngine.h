@@ -15,6 +15,7 @@
 #include "audio/NativeOboeMixer.h"
 #include "core/NativeTimelineGraph.h"
 #include "gl/NativeGlCompositor.h"
+#include "gl/NativeImageTextureCache.h"
 #include "gl/NativeRenderThread.h"
 #include "gl/NativeSurfaceSlotManager.h"
 #include "video/NativeDecoderPool.h"
@@ -44,6 +45,25 @@ public:
 
     /** Idempotent, synchronous teardown: detaches surface, stops render thread, releases decoders & audio. */
     void shutdown();
+
+    /**
+     * Suspends preview decoders, Oboe audio, and vsync rendering while an export session runs so
+     * chipset MediaCodec slots and RAM never collide. Preserves active TimelineSnapshot & playhead.
+     */
+    void suspendForExport();
+
+    /**
+     * Restores preview playback readiness at the preserved playhead after export completes, cancels,
+     * or fails, requesting an immediate render once slots/decoders re-attach.
+     */
+    void resumeAfterExport();
+
+    [[nodiscard]] bool isSuspendedForExport() const noexcept {
+        return suspendedForExport_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] int64_t preservedPlayheadUs() const noexcept {
+        return preservedPlayheadUs_.load(std::memory_order_acquire);
+    }
 
     bool hasFfmpeg() const noexcept;
     bool oboeAvailable() const noexcept;
@@ -95,6 +115,9 @@ public:
     void renderFrame();
     void releaseGl();
 
+    // Still image, .fcolor & freeze-frame texture cache FD registration (0 HW decoder slots)
+    bool registerStaticMediaFd(const std::string& cacheKey, int fd, int64_t length);
+
 private:
     NativeEngine();
 
@@ -107,6 +130,8 @@ private:
     );
 
     std::atomic<bool> shutdownDone_{false};
+    std::atomic<bool> suspendedForExport_{false};
+    std::atomic<int64_t> preservedPlayheadUs_{0};
 
     NativeMasterClock masterClock_;
     NativeTimelineGraph timelineGraph_;
@@ -114,6 +139,7 @@ private:
     std::unique_ptr<NativeOboeMixer> oboeMixer_;
     std::unique_ptr<NativeDecoderPool> videoPool_;
     std::unique_ptr<NativeGlCompositor> glCompositor_;
+    std::unique_ptr<NativeImageTextureCache> imageCache_;
     std::unique_ptr<NativeSurfaceSlotManager> surfaceSlots_;
     std::unique_ptr<NativeRenderThread> renderThread_;
 };

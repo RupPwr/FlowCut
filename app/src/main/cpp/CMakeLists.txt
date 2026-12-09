@@ -47,6 +47,7 @@ message(STATUS "[FlowCut Native] Mandatory LGPL FFmpeg validated for ${ANDROID_A
 
 add_library(flowcut_native SHARED
     core/NativeEngine.cpp
+    core/NativeFoundationDiagnostics.cpp
     core/NativeHandleRegistry.cpp
     core/NativeTimeMap.cpp
     core/NativeTimelineSnapshot.cpp
@@ -60,6 +61,9 @@ add_library(flowcut_native SHARED
     video/NativeVideoTrackDecoder.cpp
     video/NativeDecoderPool.cpp
     gl/NativeEglContext.cpp
+    gl/NativeFboPool.cpp
+    gl/NativeShaderProgramCache.cpp
+    gl/NativeImageTextureCache.cpp
     gl/NativeRenderThread.cpp
     gl/NativeGlCompositor.cpp
     gl/NativeSurfaceSlotManager.cpp

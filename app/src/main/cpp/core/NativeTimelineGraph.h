@@ -31,6 +31,8 @@ struct NativeSnapshotDiff {
     uint64_t newVersion = 0;
     std::vector<NativeClipDiffEntry> videoChanges;
     bool audioTopologyChanged = false;
+    bool transitionsChanged = false;
+    bool overlayEffectsChanged = false;
 
     int32_t addedCount = 0;
     int32_t removedCount = 0;

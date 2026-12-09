@@ -409,6 +409,21 @@ bool NativeDeviceQuirkRegistry::isRuntimeForcedSoftware(
     return false;
 }
 
+void NativeDeviceQuirkRegistry::clearRuntimeFailureForTest(
+    const std::string& mimeType,
+    int32_t width,
+    int32_t height,
+    int32_t layerId
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!mimeType.empty()) {
+        codecFailureCounts_.erase(makeFailureKey(mimeType, width, height));
+    }
+    if (layerId != 0) {
+        layerFailureCounts_.erase(layerId);
+    }
+}
+
 void NativeDeviceQuirkRegistry::resetRuntimeLearned() {
     std::lock_guard<std::mutex> lock(mutex_);
     codecFailureCounts_.clear();

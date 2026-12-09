@@ -1,7 +1,11 @@
 package com.flowcut.app.engine.nativeengine
 
+import android.content.Context
 import android.graphics.SurfaceTexture
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.view.Surface
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.roundToLong
 
@@ -199,6 +203,47 @@ object NativeEngineBridge {
         try { nativeDestroySession(handle) } catch (_: Throwable) {}
     }
 
+    /**
+     * Suspends preview video decoders, Oboe audio, and vsync rendering for [handle] before export
+     * starts so hardware MediaCodec slots & RAM never collide. Preserves snapshot & playhead.
+     */
+    fun suspendForExport(handle: Long) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeSuspendForExport(handle) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Restores preview readiness on [handle] at the preserved playhead after export finishes,
+     * cancels, or fails.
+     */
+    fun resumeAfterExport(handle: Long) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeResumeAfterExport(handle) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Runs the 5-layer real-device C++ foundation self-test suite (must be called off the UI thread).
+     * Returns a formatted PASS/FAIL diagnostic report.
+     */
+    fun runFoundationDiagnostics(): String {
+        if (!ensureLoaded()) {
+            return buildString {
+                appendLine("=== FlowCut 5-Layer Native Foundation Diagnostics ===")
+                appendLine("[LAYER 1&2] FAIL - libflowcut_native.so not loaded")
+                appendLine("[LAYER 3A]  FAIL - libflowcut_native.so not loaded")
+                appendLine("[LAYER 3B]  FAIL - libflowcut_native.so not loaded")
+                appendLine("[LAYER 4]   FAIL - libflowcut_native.so not loaded")
+                appendLine("[LAYER 5]   FAIL - libflowcut_native.so not loaded")
+                append("OVERALL: FAIL (native library unavailable)")
+            }
+        }
+        return try {
+            nativeRunFoundationDiagnostics() ?: "OVERALL: FAIL (empty native diagnostic report)"
+        } catch (t: Throwable) {
+            "OVERALL: FAIL (${t.javaClass.simpleName}: ${t.message})"
+        }
+    }
+
     private fun ensureDefaultSessionLocked(): Long {
         if (!libraryLoaded) return 0L
         if (defaultSessionHandle == 0L) {
@@ -242,6 +287,81 @@ object NativeEngineBridge {
     fun probeMediaMetadata(fd: Int, length: Long = -1L): NativeMediaMetadata? {
         if (fd < 0 || !ensureLoaded()) return null
         return try { nativeProbeMediaMetadata(fd, length) } catch (_: Throwable) { null }
+    }
+
+    /**
+     * Opens a read-only [ParcelFileDescriptor] for a local file path (or `file://` URI),
+     * invokes header-only native FFmpeg metadata probing, and closes the PFD in `finally`.
+     */
+    fun probeMediaMetadataFromPath(filePath: String): NativeMediaMetadata? {
+        if (filePath.isBlank() || !ensureLoaded()) return null
+        val cleanPath = if (filePath.startsWith("file://")) {
+            Uri.parse(filePath).path ?: filePath.removePrefix("file://")
+        } else {
+            filePath
+        }
+        val file = File(cleanPath)
+        if (!file.exists()) return null
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            nativeProbeMediaMetadata(pfd.fd, pfd.statSize)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Opens a read-only [ParcelFileDescriptor] for a `content://` URI, `file://` URI, or raw path,
+     * invokes header-only native FFmpeg metadata probing (C++ `::dup()`s the FD synchronously),
+     * and closes the PFD in `finally` with zero FD leaks.
+     */
+    fun probeMediaMetadataFromPathOrUri(context: Context, pathOrUri: String): NativeMediaMetadata? {
+        if (pathOrUri.isBlank() || !ensureLoaded()) return null
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = openReadOnlyPfd(context, pathOrUri) ?: return null
+            nativeProbeMediaMetadata(pfd.fd, pfd.statSize)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun probeMediaMetadataFromUri(context: Context, uri: Uri): NativeMediaMetadata? {
+        if (!ensureLoaded()) return null
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = if (uri.scheme == "content") {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } else {
+                openReadOnlyPfd(context, uri.toString())
+            } ?: return null
+            nativeProbeMediaMetadata(pfd.fd, pfd.statSize)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun openReadOnlyPfd(context: Context, pathOrUri: String): ParcelFileDescriptor? = try {
+        when {
+            pathOrUri.startsWith("content://") ->
+                context.contentResolver.openFileDescriptor(Uri.parse(pathOrUri), "r")
+            pathOrUri.startsWith("file://") ->
+                Uri.parse(pathOrUri).path?.let(::File)
+                    ?.takeIf { it.exists() && it.canRead() }
+                    ?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }
+            else ->
+                File(pathOrUri).takeIf { it.exists() && it.canRead() }
+                    ?.let { ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     /** Extracts normalized `[0f..1f]` audio waveform peaks via FFmpeg `libavformat`+`libswresample`. */
@@ -519,12 +639,25 @@ object NativeEngineBridge {
         return try { nativeHasFirstMainFrame(handle) } catch (_: Throwable) { false }
     }
 
+    /**
+     * Registers a read-only FD for a still image, `.fcolor` file, or freeze-frame video segment
+     * so `NativeImageTextureCache` can decode it off-thread without consuming any HW decoder slot.
+     * C++ duplicates the FD synchronously via `::dup()`.
+     */
+    fun registerStaticMediaFd(handle: Long, cacheKey: String, fd: Int, length: Long = -1L): Boolean {
+        if (handle == 0L || cacheKey.isBlank() || fd < 0 || !ensureLoaded()) return false
+        return try { nativeRegisterStaticMediaFd(handle, cacheKey, fd, length) } catch (_: Throwable) { false }
+    }
+
     // =========================================================================
     // Consolidated JNI Native Method Declarations (ONLY place in Kotlin codebase)
     // =========================================================================
 
     private external fun nativeCreateSession(): Long
     private external fun nativeDestroySession(handle: Long)
+    private external fun nativeSuspendForExport(handle: Long)
+    private external fun nativeResumeAfterExport(handle: Long)
+    private external fun nativeRunFoundationDiagnostics(): String?
     private external fun nativeGetCapabilities(handle: Long): NativeCapabilities?
     private external fun nativeProbeMediaMetadata(fd: Int, length: Long): NativeMediaMetadata?
     private external fun nativeExtractWaveformPeaks(fd: Int, length: Long, targetSamples: Int): FloatArray?
@@ -611,4 +744,10 @@ object NativeEngineBridge {
     private external fun nativeReleaseGl(handle: Long)
     private external fun nativeMarkSlotFrameAvailable(handle: Long, slotIndex: Int)
     private external fun nativeHasFirstMainFrame(handle: Long): Boolean
+    private external fun nativeRegisterStaticMediaFd(
+        handle: Long,
+        cacheKey: String,
+        fd: Int,
+        length: Long
+    ): Boolean
 }

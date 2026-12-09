@@ -1,6 +1,7 @@
 package com.flowcut.app.engine
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Single thread-safe source of truth for real-time render and audio state shared across
@@ -36,6 +37,25 @@ object RenderStateStore {
     val junctionTransitionTypes = ConcurrentHashMap<Int, Int>()
     val clipVolumes = ConcurrentHashMap<String, Float>()
     val overlayTextures = ConcurrentHashMap<String, Int>()
+
+    private val stateChangeListeners = CopyOnWriteArraySet<() -> Unit>()
+
+    fun addStateChangeListener(listener: () -> Unit) {
+        stateChangeListeners.add(listener)
+    }
+
+    fun removeStateChangeListener(listener: () -> Unit) {
+        stateChangeListeners.remove(listener)
+    }
+
+    private fun notifyStateChanged() {
+        for (listener in stateChangeListeners) {
+            try {
+                listener()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun resolveEffectiveAspect(mode: AspectRatioMode, firstClip: Any? = null): Float {
         if (mode == AspectRatioMode.ORIGINAL) {
@@ -80,11 +100,13 @@ object RenderStateStore {
         if (aspect > 0f) {
             _canvasAspectRatio = aspect
             TransitionRenderer.canvasAspect = aspect
+            notifyStateChanged()
         }
     }
 
     fun setLayerPlan(plan: CompiledLayerPlan) {
         currentLayerPlan = plan
+        notifyStateChanged()
     }
 
     fun setOverlayTextureId(itemId: String, texId: Int) {
@@ -108,11 +130,13 @@ object RenderStateStore {
 
     fun setClipTransform(clipId: String, transform: ClipTransform) {
         clipTransforms[clipId] = transform
+        notifyStateChanged()
     }
 
     fun syncTransforms(transforms: Map<String, ClipTransform>) {
         clipTransforms.clear()
         clipTransforms.putAll(transforms)
+        notifyStateChanged()
     }
 
     fun getClipColorAdjust(clipId: String?): ClipColorAdjust {
@@ -122,11 +146,13 @@ object RenderStateStore {
 
     fun setClipColorAdjust(clipId: String, adjust: ClipColorAdjust) {
         clipColorAdjusts[clipId] = adjust
+        notifyStateChanged()
     }
 
     fun syncColorAdjusts(adjusts: Map<String, ClipColorAdjust>) {
         clipColorAdjusts.clear()
         clipColorAdjusts.putAll(adjusts)
+        notifyStateChanged()
     }
 
     fun getClipBackground(clipId: String?): ClipBackground {
@@ -136,11 +162,13 @@ object RenderStateStore {
 
     fun setClipBackground(clipId: String, bg: ClipBackground) {
         clipBackgrounds[clipId] = bg
+        notifyStateChanged()
     }
 
     fun syncBackgrounds(bgs: Map<String, ClipBackground>) {
         clipBackgrounds.clear()
         clipBackgrounds.putAll(bgs)
+        notifyStateChanged()
     }
 
     fun getClipChromaKey(clipId: String?): ClipChromaKey {
@@ -150,11 +178,13 @@ object RenderStateStore {
 
     fun setClipChromaKey(clipId: String, chroma: ClipChromaKey) {
         clipChromaKeys[clipId] = chroma
+        notifyStateChanged()
     }
 
     fun syncChromaKeys(chromaKeys: Map<String, ClipChromaKey>) {
         clipChromaKeys.clear()
         clipChromaKeys.putAll(chromaKeys)
+        notifyStateChanged()
     }
 
     fun getClipAnimation(clipId: String?): ClipAnimation {
@@ -168,15 +198,18 @@ object RenderStateStore {
         } else {
             clipAnimations.remove(clipId)
         }
+        notifyStateChanged()
     }
 
     fun syncAnimations(animations: Map<String, ClipAnimation>) {
         clipAnimations.clear()
         clipAnimations.putAll(animations)
+        notifyStateChanged()
     }
 
     fun setLiveFilterOverride(clipId: String, filter: ClipFilterState) {
         liveFilterOverrides[clipId] = filter
+        notifyStateChanged()
     }
 
     fun clearLiveFilterOverride(clipId: String? = null) {
@@ -185,6 +218,7 @@ object RenderStateStore {
         } else {
             liveFilterOverrides.clear()
         }
+        notifyStateChanged()
     }
 
     fun getJunctionTransitionType(junctionIndex: Int): Int =
@@ -196,11 +230,13 @@ object RenderStateStore {
         } else {
             junctionTransitionTypes[junctionIndex] = type
         }
+        notifyStateChanged()
     }
 
     fun syncJunctionTransitions(types: Map<Int, Int>) {
         junctionTransitionTypes.clear()
         junctionTransitionTypes.putAll(types)
+        notifyStateChanged()
     }
 
     fun getClipVolume(clipId: String): Float = clipVolumes[clipId] ?: 1.0f
@@ -211,11 +247,13 @@ object RenderStateStore {
         if (clamped > 0.0001f) {
             isMainTrackMuted = false
         }
+        notifyStateChanged()
     }
 
     fun syncVolumes(volumes: Map<String, Float>) {
         clipVolumes.clear()
         clipVolumes.putAll(volumes)
+        notifyStateChanged()
     }
 
     /**
@@ -229,6 +267,7 @@ object RenderStateStore {
         clipAnimations.remove(clipId)
         liveFilterOverrides.remove(clipId)
         clipVolumes.remove(clipId)
+        notifyStateChanged()
     }
 
     /**
@@ -246,6 +285,7 @@ object RenderStateStore {
             clipAnimations.remove(targetClipId)
         }
         clipVolumes[targetClipId] = (overrideVolume ?: getClipVolume(sourceClipId)).coerceIn(0.0f, 2.0f)
+        notifyStateChanged()
     }
 
     /**

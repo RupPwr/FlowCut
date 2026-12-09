@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -725,11 +726,15 @@ private fun VideoSettingsSubScreen(
             )
 
             val settingsContext = LocalContext.current
+            val diagnosticsScope = rememberCoroutineScope()
             var nativeEngineEnabled by remember {
                 mutableStateOf(
                     com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineEnabled(settingsContext)
                 )
             }
+            var isRunningDiagnostics by remember { mutableStateOf(false) }
+            var diagnosticsReport by remember { mutableStateOf<String?>(null) }
+
             SettingsSwitchRow(
                 title = "Native C++ Preview Engine (Beta)",
                 subtitle = "Single-pass GLES 3.0 5-OES compositor & Oboe audio (for field A/B testing)",
@@ -742,6 +747,98 @@ private fun VideoSettingsSubScreen(
                     )
                 }
             )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(FlowCutShapes.Control)
+                    .background(colors.surface1)
+                    .border(1.dp, colors.border, FlowCutShapes.Control)
+                    .clickable(enabled = !isRunningDiagnostics) {
+                        isRunningDiagnostics = true
+                        diagnosticsScope.launch {
+                            val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                com.flowcut.app.engine.nativeengine.NativeEngineBridge.runFoundationDiagnostics()
+                            }
+                            diagnosticsReport = report
+                            isRunningDiagnostics = false
+                        }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isRunningDiagnostics) "Running 5-Layer Diagnostics..." else "Run Foundation Diagnostics",
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Verifies C++20 Graph, FFmpeg, Oboe, MediaCodec & EGL/GLES3 on this device",
+                        color = colors.textMuted,
+                        fontSize = 11.5.sp
+                    )
+                }
+                if (isRunningDiagnostics) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.accent
+                    )
+                } else {
+                    Text(
+                        text = "RUN",
+                        color = colors.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            diagnosticsReport?.let { report ->
+                val overallPass = report.contains("OVERALL: PASS")
+                FlowCutCustomDialog(
+                    onDismissRequest = { diagnosticsReport = null },
+                    title = if (overallPass) "Native Foundation: PASS" else "Native Foundation: CHECK",
+                    confirmAction = FlowCutDialogAction(
+                        label = "Copy Report",
+                        role = FlowCutDialogActionRole.PRIMARY,
+                        onClick = {
+                            copyTextToClipboard(settingsContext, "FlowCut Native Diagnostics", report)
+                            android.widget.Toast.makeText(
+                                settingsContext,
+                                "Diagnostics report copied",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    ),
+                    dismissAction = FlowCutDialogAction(
+                        label = "Close",
+                        role = FlowCutDialogActionRole.NEUTRAL,
+                        onClick = { diagnosticsReport = null }
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 340.dp)
+                            .verticalScroll(rememberScrollState())
+                            .clip(FlowCutShapes.Control)
+                            .background(colors.surface0)
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = report,
+                            color = colors.textPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
         }

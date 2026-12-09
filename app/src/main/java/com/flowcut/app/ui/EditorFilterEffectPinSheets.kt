@@ -707,7 +707,7 @@ internal fun FilterPinLayerSheet(
     isNewItem: Boolean,
     playheadUs: Long,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -734,7 +734,7 @@ internal fun FilterPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -749,7 +749,7 @@ internal fun FilterPinLayerSheet(
             }
             vm.updateSelectedFilterLayer(presetId, preservedIntensity)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -757,7 +757,7 @@ internal fun FilterPinLayerSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -774,7 +774,7 @@ internal fun FilterPinLayerSheet(
                 }
                 vm.commitSelectedFilterLayer(selectedPresetId, preservedIntensity)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -787,7 +787,7 @@ internal fun FilterPinLayerSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -815,7 +815,7 @@ internal fun FilterIntensityAdjustSheet(
     presetId: Int,
     initialIntensity: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -847,7 +847,7 @@ internal fun FilterIntensityAdjustSheet(
             }
             vm.updateSelectedFilterLayer(safePresetId, clamped)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -855,7 +855,7 @@ internal fun FilterIntensityAdjustSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -871,7 +871,7 @@ internal fun FilterIntensityAdjustSheet(
                 }
                 vm.commitSelectedFilterLayer(safePresetId, currentIntensity)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -884,7 +884,7 @@ internal fun FilterIntensityAdjustSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1113,7 +1113,7 @@ internal fun EffectPinLayerSheet(
     isNewItem: Boolean,
     playheadUs: Long,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -1140,7 +1140,7 @@ internal fun EffectPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1155,7 +1155,7 @@ internal fun EffectPinLayerSheet(
             }
             vm.updateSelectedEffectLayer(presetId, preservedIntensity)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -1163,7 +1163,7 @@ internal fun EffectPinLayerSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1180,7 +1180,7 @@ internal fun EffectPinLayerSheet(
                 }
                 vm.commitSelectedEffectLayer(selectedPresetId, preservedIntensity)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1193,7 +1193,7 @@ internal fun EffectPinLayerSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1221,7 +1221,7 @@ internal fun EffectIntensityAdjustSheet(
     presetId: Int,
     initialIntensity: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -1261,7 +1261,7 @@ internal fun EffectIntensityAdjustSheet(
             }
             vm.updateSelectedEffectLayer(safePresetId, clamped)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -1269,7 +1269,7 @@ internal fun EffectIntensityAdjustSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1285,7 +1285,7 @@ internal fun EffectIntensityAdjustSheet(
                 }
                 vm.commitSelectedEffectLayer(safePresetId, currentIntensity)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1298,7 +1298,7 @@ internal fun EffectIntensityAdjustSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1712,7 +1712,7 @@ internal fun MosaicPinLayerSheet(
     isNewItem: Boolean,
     playheadUs: Long,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -1745,7 +1745,7 @@ internal fun MosaicPinLayerSheet(
                     recordUndo = false
                 )
                 activeId = created?.id
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1760,7 +1760,7 @@ internal fun MosaicPinLayerSheet(
             }
             vm.updateSelectedMosaicLayer(style, preservedIntensity, preservedFeather)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -1768,7 +1768,7 @@ internal fun MosaicPinLayerSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1785,7 +1785,7 @@ internal fun MosaicPinLayerSheet(
                 }
                 vm.commitSelectedMosaicLayer(selectedStyle, preservedIntensity, preservedFeather)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1798,7 +1798,7 @@ internal fun MosaicPinLayerSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1828,7 +1828,7 @@ internal fun MosaicIntensityAdjustSheet(
     initialIntensity: Float,
     initialFeather: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -1865,7 +1865,7 @@ internal fun MosaicIntensityAdjustSheet(
             }
             vm.updateSelectedMosaicLayer(safeStyleId, clampedIntensity, clampedFeather)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -1873,7 +1873,7 @@ internal fun MosaicIntensityAdjustSheet(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel?.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1889,7 +1889,7 @@ internal fun MosaicIntensityAdjustSheet(
                 }
                 vm.commitSelectedMosaicLayer(safeStyleId, currentIntensity, currentFeather)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1902,7 +1902,7 @@ internal fun MosaicIntensityAdjustSheet(
             if (!isCommitted) {
                 isCommitted = true
                 resolvedViewModel?.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -2230,7 +2230,7 @@ internal fun FilterAndEffectSheetsHost(
     state: FilterEffectSheetState,
     playheadUs: Long,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit
 ) {
     if (state.isFilterSheetVisible) {

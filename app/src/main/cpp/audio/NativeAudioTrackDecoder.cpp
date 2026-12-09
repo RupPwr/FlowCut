@@ -63,6 +63,27 @@ float NativeAudioTrackDecoder::computeEnvelopeGain(
     return clampedVol * std::clamp(env, 0.0f, 1.0f);
 }
 
+float NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
+    int64_t timelineUs,
+    int64_t transStartUs,
+    int64_t transEndUs,
+    bool isOutgoing
+) noexcept {
+    const int64_t durUs = transEndUs - transStartUs;
+    if (durUs <= 0 || timelineUs < transStartUs || timelineUs > transEndUs) {
+        return 1.0f;
+    }
+    const double p = std::clamp(
+        static_cast<double>(timelineUs - transStartUs) / static_cast<double>(durUs),
+        0.0,
+        1.0
+    );
+    const double angle = p * (static_cast<double>(kPi) * 0.5);
+    return isOutgoing
+        ? static_cast<float>(std::cos(angle))
+        : static_cast<float>(std::sin(angle));
+}
+
 bool NativeAudioTrackDecoder::open(int fd, int64_t length) {
     close();
     if (fd < 0) return false;

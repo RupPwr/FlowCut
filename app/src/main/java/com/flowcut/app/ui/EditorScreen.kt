@@ -278,10 +278,14 @@ fun EditorScreen(
     val useNativePreviewEngine by com.flowcut.app.engine.nativeengine.NativeEngineConfig
         .nativeEngineEnabledFlow
         .collectAsState()
+    val allocateLegacyEngine = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+        .shouldAllocateLegacyEngine(useNativePreviewEngine)
+    val allocateNativeEngine = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+        .shouldAllocateNativeEngine(useNativePreviewEngine)
     val useNativePreviewEngineState = rememberUpdatedState(useNativePreviewEngine)
     var nativeFirstFrameLatched by remember(useNativePreviewEngine) { mutableStateOf(false) }
-    val nativePreviewController = remember(useNativePreviewEngine, context) {
-        if (useNativePreviewEngine) {
+    val nativePreviewController = remember(allocateNativeEngine, context) {
+        if (allocateNativeEngine) {
             com.flowcut.app.engine.nativeengine.NativePreviewController(
                 context = context,
                 onFirstFrameLatched = { nativeFirstFrameLatched = true }
@@ -297,7 +301,7 @@ fun EditorScreen(
     LaunchedEffect(useNativePreviewEngine) {
         android.util.Log.d(
             "FlowCutNativeDiag",
-            "Engine mode active: ${if (useNativePreviewEngine) "NATIVE (legacy AudioEngine & decoders suspended)" else "LEGACY"}"
+            "Engine mode active: ${if (useNativePreviewEngine) "NATIVE (zero legacy engine allocation)" else "LEGACY (zero native session allocation)"}"
         )
     }
 
@@ -320,26 +324,41 @@ fun EditorScreen(
     }
 
     val snapshotHolder = remember { SnapshotHolder(TimelineSnapshot(1L, coreProject)) }
-    val audioContributor = remember(snapshotHolder) { ClipAudioContributor(snapshotHolder) }
-    val featureRegistry = remember(audioContributor) {
-        DefaultFeatureRegistry().apply {
-            ALL_FEATURES.forEach { feature ->
-                if (feature is AudioFeature) {
-                    feature.contributor = audioContributor
+    val audioContributor = remember(allocateLegacyEngine, snapshotHolder) {
+        if (allocateLegacyEngine) ClipAudioContributor(snapshotHolder) else null
+    }
+    val featureRegistry = remember(allocateLegacyEngine, audioContributor) {
+        if (!allocateLegacyEngine || audioContributor == null) {
+            null
+        } else {
+            DefaultFeatureRegistry().apply {
+                ALL_FEATURES.forEach { feature ->
+                    if (feature is AudioFeature) {
+                        feature.contributor = audioContributor
+                    }
+                    feature.register(this)
                 }
-                feature.register(this)
             }
         }
     }
-    val audioEngine = remember(featureRegistry) {
-        AudioEngine(featureRegistry, context.applicationContext).apply {
-            onPlaybackStarted = { fromUs -> audioContributor.onPlaybackStarting(fromUs) }
-            onPlaybackStopped = { audioContributor.onPlaybackStopped() }
+    val audioEngine = remember(allocateLegacyEngine, featureRegistry, audioContributor) {
+        if (!allocateLegacyEngine || featureRegistry == null || audioContributor == null) {
+            null
+        } else {
+            AudioEngine(featureRegistry, context.applicationContext).apply {
+                onPlaybackStarted = { fromUs -> audioContributor.onPlaybackStarting(fromUs) }
+                onPlaybackStopped = { audioContributor.onPlaybackStopped() }
+            }
         }
     }
 
     val playbackController = remember(audioEngine, snapshotHolder) {
-        PlaybackController(clock = audioEngine.clock, holder = snapshotHolder).apply {
+        val controller = if (audioEngine != null) {
+            PlaybackController(clock = audioEngine.clock, holder = snapshotHolder)
+        } else {
+            PlaybackController(holder = snapshotHolder)
+        }
+        controller.apply {
             val initialUs = msToUs(currentMs).coerceIn(0L, msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L))
             if (initialUs > 0L) {
                 seekTo(initialUs)
@@ -362,6 +381,7 @@ fun EditorScreen(
     val zoomState = remember { TimelineZoomState() }
     val frameTick = remember { mutableLongStateOf(0L) }
     val displayedMs = remember { mutableLongStateOf(currentMs) }
+    val nativeScrubTickerPulse = remember { mutableLongStateOf(0L) }
 
     val isTimelineScrollingState = remember { mutableStateOf(false) }
     var isTimelineScrolling by isTimelineScrollingState
@@ -385,64 +405,55 @@ fun EditorScreen(
         }
     }
 
-    val previewRenderer = remember {
-        PreviewRenderer(
-            holder = snapshotHolder,
-            playhead = playbackController.playhead,
-            context = context,
-            featureRegistry = featureRegistry
-        ).apply {
-            onRenderRequested = {
-                if (!useNativePreviewEngineState.value) {
-                    stateDirtyCounter.incrementAndGet()
-                    this.glSurfaceView?.requestRender()
+    val previewRenderer = remember(allocateLegacyEngine, playbackController, featureRegistry) {
+        if (!allocateLegacyEngine || featureRegistry == null) {
+            null
+        } else {
+            PreviewRenderer(
+                holder = snapshotHolder,
+                playhead = playbackController.playhead,
+                context = context,
+                featureRegistry = featureRegistry
+            ).apply {
+                onRenderRequested = {
+                    if (!useNativePreviewEngineState.value) {
+                        stateDirtyCounter.incrementAndGet()
+                        this.glSurfaceView?.requestRender()
+                    }
                 }
             }
         }
     }
 
-    val frameDriver = remember(playbackController, previewRenderer) {
-        var lastReportedSec = -1L
-        var lastReportedMode = PlayMode.PAUSED
-        var lastInteractiveActive = false
-        var lastRequestedTimeUs = -1L
-        var lastRequestedTrimPreviewUs = -1L
-        var lastRequestedMode = PlayMode.PAUSED
-        var lastRenderDirtyVersion = -1L
-        var lastGlRenderRequestNs = 0L
+    val frameDriver = remember(allocateLegacyEngine, playbackController, previewRenderer) {
+        if (!allocateLegacyEngine || previewRenderer == null) {
+            null
+        } else {
+            var lastReportedSec = -1L
+            var lastReportedMode = PlayMode.PAUSED
+            var lastInteractiveActive = false
+            var lastRequestedTimeUs = -1L
+            var lastRequestedTrimPreviewUs = -1L
+            var lastRequestedMode = PlayMode.PAUSED
+            var lastRenderDirtyVersion = -1L
+            var lastGlRenderRequestNs = 0L
 
-        FrameDriver(
-            controller = playbackController,
-            frameTick = frameTick,
-            onRequestRender = {
-                if (useNativePreviewEngineState.value) {
+            FrameDriver(
+                controller = playbackController,
+                frameTick = frameTick,
+                onRequestRender = {
                     val tUs = playbackController.playhead.timeUs
                     val tMs = usToMs(tUs)
+                    val curSec = tMs / 1000L
                     val mode = playbackController.playhead.mode
-                    if (!isPlayingState.value) {
-                        displayedMs.longValue = tMs
-                        if (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING) {
-                            nativePreviewControllerState.value?.seekToMs(tMs)
-                        } else if (lastReportedMode == PlayMode.SCRUBBING || lastReportedMode == PlayMode.FLINGING) {
-                            nativePreviewControllerState.value?.seekToMs(tMs)
-                            onPlayheadUpdateState.value.invoke(tMs)
-                        }
-                        lastReportedMode = mode
-                    }
-                    return@FrameDriver
-                }
-                val tUs = playbackController.playhead.timeUs
-                val tMs = usToMs(tUs)
-                val curSec = tMs / 1000L
-                val mode = playbackController.playhead.mode
 
-                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
-                        previewRenderer.trimPreviewMode != PlayMode.PAUSED
-                val interactiveActive = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING || trimInteractiveActive)
-                if (interactiveActive != lastInteractiveActive) {
-                    lastInteractiveActive = interactiveActive
-                    com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(interactiveActive)
-                }
+                    val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
+                            previewRenderer.trimPreviewMode != PlayMode.PAUSED
+                    val interactiveActive = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING || mode == PlayMode.PLAYING || trimInteractiveActive)
+                    if (interactiveActive != lastInteractiveActive) {
+                        lastInteractiveActive = interactiveActive
+                        com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(interactiveActive)
+                    }
 
                 if (mode != PlayMode.FLINGING && mode != PlayMode.SCRUBBING) {
                     if (isTimelineScrollingState.value) {
@@ -558,11 +569,53 @@ fun EditorScreen(
                             previewRenderer.requestRender()
                         }
                     }
+                    }
                 }
-            }
-        )
+            )
+        }
     }
-    frameDriver.keepAlive = { !useNativePreviewEngineState.value && previewRenderer.owesFrame }
+    frameDriver?.keepAlive = { !useNativePreviewEngineState.value && (previewRenderer?.owesFrame == true) }
+
+    // Lightweight Compose scrub/fling ticker active ONLY in Native C++ mode (zero FrameDriver allocation)
+    val wakeNativeScrubTicker: () -> Unit = remember {
+        { nativeScrubTickerPulse.longValue = nativeScrubTickerPulse.longValue + 1L }
+    }
+    LaunchedEffect(useNativePreviewEngine, nativePreviewController, playbackController, nativeScrubTickerPulse.longValue) {
+        if (!useNativePreviewEngine) return@LaunchedEffect
+        val controller = nativePreviewController ?: return@LaunchedEffect
+        var wasScrubbing = false
+        while (kotlinx.coroutines.currentCoroutineContext().isActive && playbackController.needsFrames()) {
+            androidx.compose.runtime.withFrameNanos { nowNs ->
+                playbackController.tick(nowNs)
+                frameTick.longValue = frameTick.longValue + 1L
+            }
+            val mode = playbackController.playhead.mode
+            val tMs = usToMs(playbackController.playhead.timeUs)
+            if (mode != PlayMode.FLINGING && mode != PlayMode.SCRUBBING && isTimelineScrollingState.value) {
+                isTimelineScrollingState.value = false
+            }
+            if (!isPlayingState.value) {
+                displayedMs.longValue = tMs
+                val isScrubNow = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING)
+                if (isScrubNow && !wasScrubbing) {
+                    controller.setScrubbing(true)
+                    wasScrubbing = true
+                } else if (!isScrubNow && wasScrubbing) {
+                    controller.setScrubbing(false)
+                    wasScrubbing = false
+                    onPlayheadUpdateState.value.invoke(tMs)
+                }
+                controller.seekToMs(tMs)
+            }
+        }
+        if (wasScrubbing) {
+            controller.setScrubbing(false)
+            val settledMs = usToMs(playbackController.playhead.timeUs)
+            displayedMs.longValue = settledMs
+            controller.seekToMs(settledMs)
+            onPlayheadUpdateState.value.invoke(settledMs)
+        }
+    }
 
     val postScrubPrepState = remember {
         object {
@@ -609,24 +662,26 @@ fun EditorScreen(
     }
     val schedulePostScrubPrepMonitor: (Long) -> Unit = { targetUs ->
         cancelPostScrubPrep()
+        val renderer = previewRenderer
+        val contributor = audioContributor
         val safeTargetUs = targetUs.coerceAtLeast(0L)
         val snapshot = snapshotHolder.current
         val hasMainClips = snapshot.project.clips.isNotEmpty()
-        val glAttached = previewRenderer.glSurfaceView != null
-        if (glAttached && !isTimelineScrollingState.value && playbackController.playhead.mode == PlayMode.PAUSED) {
+        val glAttached = renderer?.glSurfaceView != null
+        if (renderer != null && contributor != null && glAttached && !isTimelineScrollingState.value && playbackController.playhead.mode == PlayMode.PAUSED) {
             val layerPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
-            val activePipCount = previewRenderer.overlayTextureCache.countActivePipsAt(safeTargetUs, layerPlan)
-            val activeAudioOverlayCount = audioContributor.countActiveAudibleOverlaysAt(safeTargetUs)
+            val activePipCount = renderer.overlayTextureCache.countActivePipsAt(safeTargetUs, layerPlan)
+            val activeAudioOverlayCount = contributor.countActiveAudibleOverlaysAt(safeTargetUs)
             val isHeavyMultiLayer = (activePipCount > 0 || activeAudioOverlayCount > 0)
             val budget = com.flowcut.app.engine.PlaybackReadinessPolicy.resolveBudget(
                 tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
                 activePipCount = activePipCount,
                 governorLevel = com.flowcut.app.engine.OverlayTextureCache.defaultGovernorLevel
             )
-            val mainReady = !hasMainClips || (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
+            val mainReady = !hasMainClips || (renderer.isFirstFrameLatched && !renderer.owesFrame)
             val pipsReady = activePipCount == 0 ||
-                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(safeTargetUs, layerPlan)
-            val audioReady = audioContributor.isAudioReadyForPlayback(safeTargetUs, budget.minAudioBufferedMs)
+                renderer.overlayTextureCache.areActivePipsReadyForPlayback(safeTargetUs, layerPlan)
+            val audioReady = contributor.isAudioReadyForPlayback(safeTargetUs, budget.minAudioBufferedMs)
             if (com.flowcut.app.engine.PlaybackReadinessPolicy.shouldMonitorPostScrubProcessing(
                     hasMainClips = hasMainClips,
                     isHeavyMultiLayer = isHeavyMultiLayer,
@@ -655,10 +710,10 @@ fun EditorScreen(
                             val curPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
                             val curHasClips = curSnapshot.project.clips.isNotEmpty()
                             val curMainReady = !curHasClips ||
-                                (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
+                                (renderer.isFirstFrameLatched && !renderer.owesFrame)
                             val curPipsReady = activePipCount == 0 ||
-                                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(safeTargetUs, curPlan)
-                            val curAudioReady = audioContributor.isAudioReadyForPlayback(safeTargetUs, budget.minAudioBufferedMs)
+                                renderer.overlayTextureCache.areActivePipsReadyForPlayback(safeTargetUs, curPlan)
+                            val curAudioReady = contributor.isAudioReadyForPlayback(safeTargetUs, budget.minAudioBufferedMs)
 
                             val keepWaiting = com.flowcut.app.engine.PlaybackReadinessPolicy.shouldKeepWaiting(
                                 hasMainClips = curHasClips,
@@ -671,7 +726,7 @@ fun EditorScreen(
                             if (!keepWaiting) break
 
                             if (!curMainReady || !curPipsReady) {
-                                previewRenderer.requestRender()
+                                renderer.requestRender()
                             }
                             delay(budget.pollIntervalMs)
                         }
@@ -686,29 +741,31 @@ fun EditorScreen(
         }
     }
     val prepareSettledPositionIfNeeded: (Long, Boolean) -> Unit = { settledUs, forceMainSeek ->
+        val renderer = previewRenderer
+        val contributor = audioContributor
         val safeUs = settledUs.coerceAtLeast(0L)
-        if (!isSettledPrepCacheValidFor(safeUs)) {
+        if (renderer != null && contributor != null && !isSettledPrepCacheValidFor(safeUs)) {
             markSettledPrepCache(safeUs)
             val snapshot = snapshotHolder.current
             val hasMainClips = snapshot.project.clips.isNotEmpty()
             val layerPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
-            val activePipCount = previewRenderer.overlayTextureCache.countActivePipsAt(safeUs, layerPlan)
+            val activePipCount = renderer.overlayTextureCache.countActivePipsAt(safeUs, layerPlan)
             val budget = com.flowcut.app.engine.PlaybackReadinessPolicy.resolveBudget(
                 tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
                 activePipCount = activePipCount,
                 governorLevel = com.flowcut.app.engine.OverlayTextureCache.defaultGovernorLevel
             )
-            val mainReady = !hasMainClips || (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
+            val mainReady = !hasMainClips || (renderer.isFirstFrameLatched && !renderer.owesFrame)
             if (forceMainSeek || !mainReady) {
-                previewRenderer.requestAccurateSeek()
+                renderer.requestAccurateSeek()
             }
             if (activePipCount > 0 &&
-                !previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(safeUs, layerPlan)
+                !renderer.overlayTextureCache.areActivePipsReadyForPlayback(safeUs, layerPlan)
             ) {
-                previewRenderer.overlayTextureCache.prepareActivePipsForPlayback(safeUs, layerPlan)
+                renderer.overlayTextureCache.prepareActivePipsForPlayback(safeUs, layerPlan)
             }
-            if (!audioContributor.isAudioReadyForPlayback(safeUs, budget.minAudioBufferedMs)) {
-                audioContributor.prewarmForScrubEnd(safeUs)
+            if (!contributor.isAudioReadyForPlayback(safeUs, budget.minAudioBufferedMs)) {
+                contributor.prewarmForScrubEnd(safeUs)
             }
             schedulePostScrubPrepMonitor(safeUs)
         }
@@ -723,18 +780,18 @@ fun EditorScreen(
 
     val startPlaybackLockstep: (Long) -> Unit = { startUs ->
         invalidateSettledPrepCache()
-        previewRenderer.onPlaybackStarted(startUs)
+        previewRenderer?.onPlaybackStarted(startUs)
         playbackController.play()
         previewLoadingCoordinator.onModeChanged(
             mode = PlayMode.PLAYING,
             targetTimeUs = startUs,
             isTimelineScrolling = false
         )
-        previewRenderer.isWaitingForFrame = false
+        previewRenderer?.isWaitingForFrame = false
         localLoadingManager.setLoading(LoadingSources.SEEKING, false)
         localLoadingManager.stopLoading(LoadingSources.PLAYBACK_PREP)
-        previewRenderer.requestRender()
-        frameDriver.wake()
+        previewRenderer?.requestRender()
+        frameDriver?.wake()
         onPlaybackStateChange(true)
     }
 
@@ -774,11 +831,13 @@ fun EditorScreen(
                 targetTimeUs = pausedUs,
                 isTimelineScrolling = isTimelineScrolling
             )
-            previewRenderer.onPausedFromPlayback()
+            previewRenderer?.onPausedFromPlayback()
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-            frameDriver.wake()
+            frameDriver?.wake()
             onPlaybackStateChange(false)
         } else {
+            val renderer = previewRenderer
+            val contributor = audioContributor
             cancelPostScrubPrep()
             val rawPlayheadUs = playbackController.playhead.timeUs
             val alreadySettledAtPlayhead = playbackController.playhead.mode == PlayMode.PAUSED &&
@@ -805,125 +864,135 @@ fun EditorScreen(
                 playbackController.seekTo(0L)
             }
             val startUs = playbackController.playhead.timeUs
-            val snapshot = snapshotHolder.current
-            val hasMainClips = snapshot.project.clips.isNotEmpty()
-            val layerPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
-            val activePipCount = previewRenderer.overlayTextureCache.countActivePipsAt(startUs, layerPlan)
-            val activeAudioOverlayCount = audioContributor.countActiveAudibleOverlaysAt(startUs)
-            val isHeavyMultiLayer = (activePipCount > 0 || activeAudioOverlayCount > 0)
-            val readinessBudget = com.flowcut.app.engine.PlaybackReadinessPolicy.resolveBudget(
-                tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
-                activePipCount = activePipCount,
-                governorLevel = com.flowcut.app.engine.OverlayTextureCache.defaultGovernorLevel
-            )
-            val mainReadyNow = !hasMainClips || (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
-            val pipsReadyNow = activePipCount == 0 ||
-                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, layerPlan)
-            val audioReadyNow = audioContributor.isAudioReadyForPlayback(startUs, readinessBudget.minAudioBufferedMs)
-            val decision = com.flowcut.app.engine.PlaybackReadinessPolicy.decidePlayStart(
-                hasMainClips = hasMainClips,
-                wasScrubbingOrFlinging = wasScrubbingOrFlinging,
-                didWrapToStart = didWrapToStart,
-                isMainVideoReady = mainReadyNow,
-                areActivePipsReady = pipsReadyNow,
-                isAudioReady = audioReadyNow,
-                isHeavyMultiLayer = isHeavyMultiLayer
-            )
-            if (decision == com.flowcut.app.engine.PlayStartDecision.START_IMMEDIATELY ||
-                previewRenderer.glSurfaceView == null
-            ) {
+            if (renderer == null || contributor == null) {
                 startPlaybackLockstep(startUs)
             } else {
-                // Prepare ONLY missing/invalid subsystems; reuse all resources already synced by scrubbing/pause.
-                val myGen = postScrubPrepState.gen.incrementAndGet()
-                val prepWork = com.flowcut.app.engine.PlaybackReadinessPolicy.computeMissingPlayPrepWork(
+                val snapshot = snapshotHolder.current
+                val hasMainClips = snapshot.project.clips.isNotEmpty()
+                val layerPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
+                val activePipCount = renderer.overlayTextureCache.countActivePipsAt(startUs, layerPlan)
+                val activeAudioOverlayCount = contributor.countActiveAudibleOverlaysAt(startUs)
+                val isHeavyMultiLayer = (activePipCount > 0 || activeAudioOverlayCount > 0)
+                val readinessBudget = com.flowcut.app.engine.PlaybackReadinessPolicy.resolveBudget(
+                    tier = com.flowcut.app.engine.OverlayTextureCache.defaultTier,
+                    activePipCount = activePipCount,
+                    governorLevel = com.flowcut.app.engine.OverlayTextureCache.defaultGovernorLevel
+                )
+                val mainReadyNow = !hasMainClips || (renderer.isFirstFrameLatched && !renderer.owesFrame)
+                val pipsReadyNow = activePipCount == 0 ||
+                    renderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, layerPlan)
+                val audioReadyNow = contributor.isAudioReadyForPlayback(startUs, readinessBudget.minAudioBufferedMs)
+                val decision = com.flowcut.app.engine.PlaybackReadinessPolicy.decidePlayStart(
                     hasMainClips = hasMainClips,
                     wasScrubbingOrFlinging = wasScrubbingOrFlinging,
                     didWrapToStart = didWrapToStart,
                     isMainVideoReady = mainReadyNow,
-                    activePipCount = activePipCount,
                     areActivePipsReady = pipsReadyNow,
-                    isAudioReady = audioReadyNow
+                    isAudioReady = audioReadyNow,
+                    isHeavyMultiLayer = isHeavyMultiLayer
                 )
-                if (prepWork.needMainSeek) {
-                    previewRenderer.requestAccurateSeek()
-                }
-                if (prepWork.needPipPrep) {
-                    previewRenderer.overlayTextureCache.prepareActivePipsForPlayback(startUs, layerPlan)
-                }
-                if (prepWork.needAudioPrep) {
-                    audioContributor.prewarmForScrubEnd(startUs)
-                }
-                if (prepWork.needMainSeek || prepWork.needPipPrep) {
-                    previewRenderer.requestRender()
-                }
-                localLoadingManager.startLoading(
-                    source = LoadingSources.PLAYBACK_PREP,
-                    message = "Processing...",
-                    immediate = false
-                )
-                postScrubPrepState.job = coroutineScope.launch {
-                    val startMs = android.os.SystemClock.elapsedRealtime()
-                    var shouldStart = false
-                    try {
-                        while (isActive &&
+                if (decision == com.flowcut.app.engine.PlayStartDecision.START_IMMEDIATELY ||
+                    renderer.glSurfaceView == null
+                ) {
+                    startPlaybackLockstep(startUs)
+                } else {
+                    // Prepare ONLY missing/invalid subsystems; reuse all resources already synced by scrubbing/pause.
+                    val myGen = postScrubPrepState.gen.incrementAndGet()
+                    val prepWork = com.flowcut.app.engine.PlaybackReadinessPolicy.computeMissingPlayPrepWork(
+                        hasMainClips = hasMainClips,
+                        wasScrubbingOrFlinging = wasScrubbingOrFlinging,
+                        didWrapToStart = didWrapToStart,
+                        isMainVideoReady = mainReadyNow,
+                        activePipCount = activePipCount,
+                        areActivePipsReady = pipsReadyNow,
+                        isAudioReady = audioReadyNow
+                    )
+                    if (prepWork.needMainSeek) {
+                        renderer.requestAccurateSeek()
+                    }
+                    if (prepWork.needPipPrep) {
+                        renderer.overlayTextureCache.prepareActivePipsForPlayback(startUs, layerPlan)
+                    }
+                    if (prepWork.needAudioPrep) {
+                        contributor.prewarmForScrubEnd(startUs)
+                    }
+                    if (prepWork.needMainSeek || prepWork.needPipPrep) {
+                        renderer.requestRender()
+                    }
+                    localLoadingManager.startLoading(
+                        source = LoadingSources.PLAYBACK_PREP,
+                        message = "Processing...",
+                        immediate = false
+                    )
+                    postScrubPrepState.job = coroutineScope.launch {
+                        val startMs = android.os.SystemClock.elapsedRealtime()
+                        var shouldStart = false
+                        try {
+                            while (isActive &&
+                                postScrubPrepState.gen.get() == myGen &&
+                                !isTimelineScrollingState.value &&
+                                playbackController.playhead.mode == PlayMode.PAUSED
+                            ) {
+                                val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                                val curSnapshot = snapshotHolder.current
+                                val curPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
+                                val curHasClips = curSnapshot.project.clips.isNotEmpty()
+                                val curMainReady = !curHasClips ||
+                                    (renderer.isFirstFrameLatched && !renderer.owesFrame)
+                                val curPipsReady = activePipCount == 0 ||
+                                    renderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, curPlan)
+                                val curAudioReady = contributor.isAudioReadyForPlayback(
+                                    startUs,
+                                    readinessBudget.minAudioBufferedMs
+                                )
+                                val keepWaiting = com.flowcut.app.engine.PlaybackReadinessPolicy.shouldKeepWaiting(
+                                    hasMainClips = curHasClips,
+                                    isMainVideoReady = curMainReady,
+                                    areActivePipsReady = curPipsReady,
+                                    isAudioReady = curAudioReady,
+                                    elapsedMs = elapsedMs,
+                                    maxWaitMs = readinessBudget.maxWaitMs
+                                )
+                                if (!keepWaiting) {
+                                    shouldStart = true
+                                    break
+                                }
+                                if (!curMainReady || !curPipsReady) {
+                                    renderer.requestRender()
+                                }
+                                delay(readinessBudget.pollIntervalMs)
+                            }
+                        } finally {
+                            if (postScrubPrepState.gen.get() == myGen) {
+                                postScrubPrepState.job = null
+                                localLoadingManager.stopLoading(LoadingSources.PLAYBACK_PREP)
+                            }
+                        }
+                        if (shouldStart &&
                             postScrubPrepState.gen.get() == myGen &&
                             !isTimelineScrollingState.value &&
                             playbackController.playhead.mode == PlayMode.PAUSED
                         ) {
-                            val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
-                            val curSnapshot = snapshotHolder.current
-                            val curPlan = com.flowcut.app.engine.PreviewRenderer.currentLayerPlan
-                            val curHasClips = curSnapshot.project.clips.isNotEmpty()
-                            val curMainReady = !curHasClips ||
-                                (previewRenderer.isFirstFrameLatched && !previewRenderer.owesFrame)
-                            val curPipsReady = activePipCount == 0 ||
-                                previewRenderer.overlayTextureCache.areActivePipsReadyForPlayback(startUs, curPlan)
-                            val curAudioReady = audioContributor.isAudioReadyForPlayback(
-                                startUs,
-                                readinessBudget.minAudioBufferedMs
-                            )
-                            val keepWaiting = com.flowcut.app.engine.PlaybackReadinessPolicy.shouldKeepWaiting(
-                                hasMainClips = curHasClips,
-                                isMainVideoReady = curMainReady,
-                                areActivePipsReady = curPipsReady,
-                                isAudioReady = curAudioReady,
-                                elapsedMs = elapsedMs,
-                                maxWaitMs = readinessBudget.maxWaitMs
-                            )
-                            if (!keepWaiting) {
-                                shouldStart = true
-                                break
-                            }
-                            if (!curMainReady || !curPipsReady) {
-                                previewRenderer.requestRender()
-                            }
-                            delay(readinessBudget.pollIntervalMs)
+                            startPlaybackLockstep(playbackController.playhead.timeUs)
                         }
-                    } finally {
-                        if (postScrubPrepState.gen.get() == myGen) {
-                            postScrubPrepState.job = null
-                            localLoadingManager.stopLoading(LoadingSources.PLAYBACK_PREP)
-                        }
-                    }
-                    if (shouldStart &&
-                        postScrubPrepState.gen.get() == myGen &&
-                        !isTimelineScrollingState.value &&
-                        playbackController.playhead.mode == PlayMode.PAUSED
-                    ) {
-                        startPlaybackLockstep(playbackController.playhead.timeUs)
                     }
                 }
             }
         }
     }
 
-    val stopTimelineScrollNow = {
+    val stopTimelineScrollNow: () -> Unit = {
         cancelPostScrubPrep()
         val wasScrolling = isTimelineScrolling
         playbackController.pause()
         isTimelineScrolling = false
-        if (wasScrolling) {
+        if (useNativePreviewEngineState.value) {
+            nativePreviewControllerState.value?.setScrubbing(false)
+            val settledMs = usToMs(playbackController.playhead.timeUs)
+            displayedMs.longValue = settledMs
+            nativePreviewControllerState.value?.seekToMs(settledMs)
+            onPlayheadUpdateState.value.invoke(settledMs)
+        } else if (wasScrolling) {
             val settledUs = playbackController.playhead.timeUs
             previewLoadingCoordinator.onExplicitSeekRequested(
                 targetTimeUs = settledUs,
@@ -931,9 +1000,9 @@ fun EditorScreen(
             )
             prepareSettledPositionIfNeeded(settledUs, true)
         } else {
-            previewRenderer.onPausedFromPlayback()
+            previewRenderer?.onPausedFromPlayback()
         }
-        frameDriver.wake()
+        frameDriver?.wake()
     }
     val currentStopTimelineScrollNow by rememberUpdatedState(stopTimelineScrollNow)
 
@@ -960,10 +1029,13 @@ fun EditorScreen(
     var isStickerReplaceMode by remember { mutableStateOf(false) }
 
     val handleSplit: () -> Unit = {
-        if (playbackController.playhead.mode == PlayMode.PLAYING) {
+        if (useNativePreviewEngineState.value && isPlayingState.value) {
+            nativePreviewControllerState.value?.setPlaying(false)
+            onPlaybackStateChange(false)
+        } else if (playbackController.playhead.mode == PlayMode.PLAYING) {
             playbackController.pause()
-            previewRenderer.onPausedFromPlayback()
-            frameDriver.wake()
+            previewRenderer?.onPausedFromPlayback()
+            frameDriver?.wake()
             onPlaybackStateChange(false)
         }
         val currentPlayheadUs = playbackController.playhead.timeUs
@@ -978,8 +1050,8 @@ fun EditorScreen(
                 targetTimeUs = currentPlayheadUs,
                 clearSettledUnconditionally = true
             )
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
         }
     }
 
@@ -1095,7 +1167,7 @@ fun EditorScreen(
             } else {
                 if (playbackController.playhead.mode == PlayMode.PLAYING) {
                     playbackController.pause()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                     onPlaybackStateChange(false)
                 }
                 val playheadUs = playbackController.playhead.timeUs
@@ -1112,8 +1184,8 @@ fun EditorScreen(
                     isStickerSheetVisible = false
                     isTextSheetVisible = true
                     isTextToolbarActive = true
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 }
             }
         }
@@ -1127,7 +1199,7 @@ fun EditorScreen(
             } else {
                 if (playbackController.playhead.mode == PlayMode.PLAYING) {
                     playbackController.pause()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                     onPlaybackStateChange(false)
                 }
                 isStickerReplaceMode = false
@@ -1149,7 +1221,7 @@ fun EditorScreen(
             if (playbackController.playhead.mode != PlayMode.PAUSED) {
                 playbackController.pause()
                 isTimelineScrolling = false
-                frameDriver.wake()
+                frameDriver?.wake()
                 onPlaybackStateChange(false)
             }
             trimTargetClipIndex = selectedClipIndex ?: -1
@@ -1212,7 +1284,7 @@ fun EditorScreen(
             } else {
                 if (playbackController.playhead.mode == PlayMode.PLAYING) {
                     playbackController.pause()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                     onPlaybackStateChange(false)
                 }
                 isTrimSheetVisible = false
@@ -1242,7 +1314,7 @@ fun EditorScreen(
     // so tapping Play starts instantaneously with zero unnecessary loading or buffering delay.
     LaunchedEffect(useNativePreviewEngine, clips.size, clips.firstOrNull()?.id) {
         if (!useNativePreviewEngine && clips.isNotEmpty() && playbackController.playhead.mode == PlayMode.PAUSED) {
-            audioContributor.prewarmForScrubEnd(playbackController.playhead.timeUs.coerceAtLeast(0L))
+            audioContributor?.prewarmForScrubEnd(playbackController.playhead.timeUs.coerceAtLeast(0L))
         }
     }
 
@@ -1341,8 +1413,8 @@ fun EditorScreen(
     LaunchedEffect(anyClipParamSheetOpen) {
         if (hadClipSheetOpen && !anyClipParamSheetOpen) {
             resolvedViewModel?.resyncActiveRenderAndAudioState()
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
         }
         hadClipSheetOpen = anyClipParamSheetOpen
     }
@@ -1385,7 +1457,7 @@ fun EditorScreen(
                 onStopScroll = currentStopTimelineScrollNow,
                 onPausePlayback = {
                     playbackController.pause()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                     onPlaybackStateChange(false)
                 }
             )
@@ -1430,14 +1502,16 @@ fun EditorScreen(
 
                 LaunchedEffect(
                     useNativePreviewEngine,
+                    previewRenderer,
                     targetCanvasAspect,
                     currentAspectRatioMode,
                     timeline.project.clips.firstOrNull()?.id,
                     hasVideoPipsInTimeline
                 ) {
+                    val renderer = previewRenderer ?: return@LaunchedEffect
                     if (useNativePreviewEngine) return@LaunchedEffect
                     val firstClip = timeline.project.clips.firstOrNull()
-                    previewRenderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
+                    renderer.setAspectRatioMode(currentAspectRatioMode, firstClip)
                     if (firstClip != null) {
                         val adaptiveShortSide = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolvePreviewSurfaceShortSidePx(
                             device = com.flowcut.app.engine.OverlayTextureCache.defaultDeviceProfile,
@@ -1449,8 +1523,8 @@ fun EditorScreen(
                             targetAspect = targetCanvasAspect,
                             shortSidePx = adaptiveShortSide
                         )
-                        val activeSurface = if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
-                            previewRenderer.glSurfaceView
+                        val activeSurface = if (USE_NEW_CORE && renderer.glSurfaceView != null) {
+                            renderer.glSurfaceView
                         } else {
                             glSurfaceView
                         }
@@ -1459,8 +1533,8 @@ fun EditorScreen(
                             bufferSize.height
                         )
                     }
-                    previewRenderer.glSurfaceView?.requestRender()
-                    frameDriver.wake()
+                    renderer.glSurfaceView?.requestRender()
+                    frameDriver?.wake()
                 }
 
                 // Android 11-16 (API 30-36) seamless preview Surface frame-rate voting:
@@ -1470,8 +1544,8 @@ fun EditorScreen(
                 LaunchedEffect(isPlaying, useNativePreviewEngine) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                         val activeSurface = (nativePreviewController?.surfaceView
-                            ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
-                                previewRenderer.glSurfaceView
+                            ?: if (USE_NEW_CORE && previewRenderer?.glSurfaceView != null) {
+                                previewRenderer?.glSurfaceView
                             } else {
                                 glSurfaceView
                             }) as? android.view.SurfaceView
@@ -1596,8 +1670,8 @@ fun EditorScreen(
                     }
                 }
                 val activePreviewSurfaceView = nativePreviewController?.surfaceView
-                    ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
-                        previewRenderer.glSurfaceView
+                    ?: if (USE_NEW_CORE && previewRenderer?.glSurfaceView != null) {
+                        previewRenderer?.glSurfaceView
                     } else {
                         glSurfaceView
                     }
@@ -1777,8 +1851,8 @@ fun EditorScreen(
                             if (USE_NEW_CORE) {
                                 snapshotHolder.current = vm.getSnapshot()
                             }
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                     },
                     isTextToolbarActive = isTextToolbarActive,
@@ -1786,9 +1860,9 @@ fun EditorScreen(
                         isTextToolbarActive = false
                         isPipCutoutMenuActive = false
                         resolvedViewModel?.deselectAll()
-                        previewRenderer.selectedOverlayIdForPreview = null
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.selectedOverlayIdForPreview = null
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     },
                     onDeleteOverlayFromPreview = {
                         isTextSheetVisible = false
@@ -1799,15 +1873,15 @@ fun EditorScreen(
                         isOpacitySheetVisible = false
                         editingTextOverlayId = null
                         activeTextOverlayId = null
-                        previewRenderer.selectedOverlayIdForPreview = null
+                        previewRenderer?.selectedOverlayIdForPreview = null
                         resolvedViewModel?.deleteSelectedOverlay()
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     },
                     onEditTextOverlayFromPreview = { overlayId ->
                         if (playbackController.playhead.mode == PlayMode.PLAYING) {
                             playbackController.pause()
-                            frameDriver.wake()
+                            frameDriver?.wake()
                             onPlaybackStateChange(false)
                         }
                         isVolumeSheetVisible = false
@@ -1832,13 +1906,13 @@ fun EditorScreen(
                         }
                         val copied = resolvedViewModel?.duplicateSelectedOverlayInPlace()
                         if (copied != null) {
-                            previewRenderer.selectedOverlayIdForPreview = copied.id
+                            previewRenderer?.selectedOverlayIdForPreview = copied.id
                             if (copied.type == com.flowcut.app.engine.LayerType.TEXT && activeTextOverlayId != null) {
                                 activeTextOverlayId = copied.id
                             }
                         }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -1863,6 +1937,7 @@ fun EditorScreen(
                     displayedMs = displayedMs,
                     previewRenderer = previewRenderer,
                     frameDriver = frameDriver,
+                    onWakeNativeTicker = wakeNativeScrubTicker,
                     previewLoadingCoordinator = previewLoadingCoordinator,
                     localLoadingManager = localLoadingManager,
                     density = density,
@@ -1908,7 +1983,7 @@ fun EditorScreen(
                         hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (playbackController.playhead.mode == PlayMode.PLAYING) {
                             playbackController.pause()
-                            frameDriver.wake()
+                            frameDriver?.wake()
                             onPlaybackStateChange(false)
                         }
                         filterEffectSheets.dismissAll()
@@ -2302,8 +2377,8 @@ private fun EditorBottomToolbarHost(
     resolvedViewModel: EditorViewModel?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     filterEffectSheets: FilterEffectSheetState,
     chromaKeySession: ChromaKeySessionState,
     animationSession: LayerAnimationSessionState,
@@ -2378,7 +2453,7 @@ private fun EditorBottomToolbarHost(
     val pauseIfPlaying: () -> Unit = {
         if (playbackController.playhead.mode == PlayMode.PLAYING) {
             playbackController.pause()
-            frameDriver.wake()
+            frameDriver?.wake()
             onPlaybackStateChange(false)
         }
     }
@@ -2616,8 +2691,8 @@ private fun EditorBottomToolbarHost(
             },
             onDeleteAudioClick = {
                 resolvedViewModel?.deleteSelectedOverlay()
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onSplitClick = onSplitClick ?: {
                 if (isTextToolbarMode) {
@@ -2625,17 +2700,18 @@ private fun EditorBottomToolbarHost(
                     if (textItem != null) {
                         val playheadUs = playbackController.playhead.timeUs
                         resolvedViewModel?.splitOverlay(textItem.id, playheadUs)
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 } else if (vmUiState?.selectedOverlayId != null) {
                     val playheadUs = playbackController.playhead.timeUs
                     resolvedViewModel?.splitSelectedOverlayAtPlayhead(playheadUs)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 } else {
                     handleSplit()
                 }
+                Unit
             },
             onTrimClick = handleOpenTrim,
             onCropClick = {
@@ -2707,8 +2783,8 @@ private fun EditorBottomToolbarHost(
             onRotateClick = onRotateClip ?: {
                 if (vmUiState?.selectedOverlayId != null) {
                     resolvedViewModel?.rotateSelectedOverlay(playbackController.playhead.timeUs)
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 } else {
                     resolvedViewModel?.rotateSelectedClip()
                     if (USE_NEW_CORE) {
@@ -2716,16 +2792,17 @@ private fun EditorBottomToolbarHost(
                             snapshotHolder.current = vm.getSnapshot()
                         }
                     }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                     triggerApplyToAllPill()
                 }
+                Unit
             },
             onFlipClick = onFlipClip ?: {
                 if (vmUiState?.selectedOverlayId != null) {
                     resolvedViewModel?.flipSelectedOverlay()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 } else {
                     resolvedViewModel?.flipSelectedClip()
                     if (USE_NEW_CORE) {
@@ -2733,10 +2810,11 @@ private fun EditorBottomToolbarHost(
                             snapshotHolder.current = vm.getSnapshot()
                         }
                     }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                     triggerApplyToAllPill()
                 }
+                Unit
             },
             onOpacityClick = {
                 pauseIfPlaying()
@@ -2754,13 +2832,13 @@ private fun EditorBottomToolbarHost(
                     val textItem = resolveTextOverlayOrToast()
                     if (textItem != null) {
                         resolvedViewModel?.copySelectedOverlay()
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 } else if (vmUiState?.selectedOverlayId != null) {
                     resolvedViewModel?.copySelectedOverlay()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 } else if (selectedClipIndex != null) {
                     val result = resolvedViewModel?.duplicateClip(selectedClipIndex)
                     if (result != null) {
@@ -2768,8 +2846,8 @@ private fun EditorBottomToolbarHost(
                             snapshotHolder.current = result.newSnapshot
                         }
                         playbackController.seekTo(msToUs(result.newStartMs))
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 }
             },
@@ -2787,8 +2865,8 @@ private fun EditorBottomToolbarHost(
                             snapshotHolder.current = result.newSnapshot
                         }
                         playbackController.seekTo(msToUs(result.freezeStartMs))
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 }
             },
@@ -2797,15 +2875,15 @@ private fun EditorBottomToolbarHost(
                     val textItem = resolveTextOverlayOrToast()
                     if (textItem != null) {
                         resolvedViewModel?.removeLayerItem(textItem.id)
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                     }
                 }
             } else if (vmUiState?.selectedOverlayId != null) {
                 {
                     resolvedViewModel?.deleteSelectedOverlay()
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 }
             } else selectedClipIndex?.let { k ->
                 {
@@ -2820,9 +2898,9 @@ private fun EditorBottomToolbarHost(
                                 playbackController.seekTo(clampedUs)
                                 onPlayheadUpdate(usToMs(clampedUs))
                             }
-                            previewRenderer.requestAccurateSeek()
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestAccurateSeek()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                     }
                 }
@@ -2922,10 +3000,10 @@ private fun EditorEngineSideEffects(
     currentMs: Long,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: PlaybackController,
-    audioEngine: com.flowcut.app.audio.AudioEngine,
-    audioContributor: com.flowcut.app.audio.ClipAudioContributor,
-    frameDriver: FrameDriver,
-    previewRenderer: PreviewRenderer,
+    audioEngine: com.flowcut.app.audio.AudioEngine?,
+    audioContributor: com.flowcut.app.audio.ClipAudioContributor?,
+    frameDriver: FrameDriver?,
+    previewRenderer: PreviewRenderer?,
     previewLoadingCoordinator: com.flowcut.app.engine.PreviewLoadingCoordinator,
     displayedMs: androidx.compose.runtime.MutableLongState,
     coroutineScope: kotlinx.coroutines.CoroutineScope,
@@ -2935,34 +3013,12 @@ private fun EditorEngineSideEffects(
     useNativePreviewEngine: Boolean = false,
     nativePreviewController: com.flowcut.app.engine.nativeengine.NativePreviewController? = null
 ) {
-    var hadSuspendedLegacyForNative by remember { mutableStateOf(false) }
-
-    LaunchedEffect(useNativePreviewEngine) {
-        if (useNativePreviewEngine) {
-            hadSuspendedLegacyForNative = true
-            onCancelPlayPrep()
-            playbackController.pause()
-            audioEngine.clock.stop()
-            audioContributor.onPlaybackStopped()
-            frameDriver.stop()
-            previewRenderer.suspendForLifecycle()
-            try { previewRenderer.glSurfaceView?.onPause() } catch (_: Throwable) {}
-        } else if (hadSuspendedLegacyForNative) {
-            hadSuspendedLegacyForNative = false
-            try { previewRenderer.glSurfaceView?.onResume() } catch (_: Throwable) {}
-            previewRenderer.startPrefetch(coroutineScope)
-            previewRenderer.resumeFromLifecycle()
-            previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
-            frameDriver.wake()
-        }
-    }
-
-    LaunchedEffect(coreProject, useNativePreviewEngine) {
+    LaunchedEffect(coreProject, useNativePreviewEngine, previewRenderer, frameDriver) {
         com.flowcut.app.engine.perf.PreviewEventLog.log(com.flowcut.app.engine.perf.PreviewEventType.SEEK_ENTER, reason = "coreProject_edit")
         snapshotHolder.current = TimelineSnapshot(System.nanoTime(), coreProject)
         if (!useNativePreviewEngine) {
-            previewRenderer.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
-            frameDriver.wake()
+            previewRenderer?.requestRender(com.flowcut.app.engine.RenderRequestCaller.LAUNCHED_EFFECT_PROJECT)
+            frameDriver?.wake()
         }
     }
 
@@ -2985,7 +3041,7 @@ private fun EditorEngineSideEffects(
 
     DisposableEffect(frameDriver, previewRenderer, audioEngine, audioContributor, playbackController) {
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        audioEngine.onAudioFocusLost = {
+        audioEngine?.onAudioFocusLost = {
             val pauseAction = {
                 if (playbackController.playhead.mode == PlayMode.PLAYING) {
                     playbackController.pause()
@@ -2999,27 +3055,28 @@ private fun EditorEngineSideEffects(
             }
         }
         if (!useNativePreviewEngine) {
-            previewRenderer.startPrefetch(coroutineScope)
+            previewRenderer?.startPrefetch(coroutineScope)
         }
         onDispose {
             onCancelPlayPrep()
             com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
-            audioEngine.onAudioFocusLost = null
-            frameDriver.stop()
-            previewRenderer.release()
-            audioEngine.release()
-            audioContributor.release()
+            audioEngine?.onAudioFocusLost = null
+            frameDriver?.stop()
+            previewRenderer?.release()
+            audioEngine?.release()
+            audioContributor?.release()
         }
     }
 
     LaunchedEffect(previewRenderer, useNativePreviewEngine) {
+        val renderer = previewRenderer ?: return@LaunchedEffect
         if (useNativePreviewEngine) return@LaunchedEffect
-        if (snapshotHolder.current.project.clips.isNotEmpty() && !previewRenderer.isFirstFrameLatched) {
+        if (snapshotHolder.current.project.clips.isNotEmpty() && !renderer.isFirstFrameLatched) {
             com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(true)
             try {
                 var waitedMs = 0L
                 while (snapshotHolder.current.project.clips.isNotEmpty() &&
-                    !previewRenderer.isFirstFrameLatched &&
+                    !renderer.isFirstFrameLatched &&
                     waitedMs < 1200L
                 ) {
                     delay(50L)
@@ -3027,8 +3084,8 @@ private fun EditorEngineSideEffects(
                 }
             } finally {
                 val modeNow = playbackController.playhead.mode
-                val trimInteractiveActive = previewRenderer.trimPreviewTimeUs >= 0L &&
-                    previewRenderer.trimPreviewMode != PlayMode.PAUSED
+                val trimInteractiveActive = renderer.trimPreviewTimeUs >= 0L &&
+                    renderer.trimPreviewMode != PlayMode.PAUSED
                 if (modeNow == PlayMode.PAUSED && !trimInteractiveActive) {
                     com.flowcut.app.shared.BackgroundWorkGate.setInteractiveActive(false)
                 }
@@ -3036,17 +3093,17 @@ private fun EditorEngineSideEffects(
         }
     }
 
-    LaunchedEffect(isPlaying, useNativePreviewEngine) {
+    LaunchedEffect(isPlaying, useNativePreviewEngine, frameDriver) {
         if (useNativePreviewEngine) return@LaunchedEffect
         if (isPlaying) {
             if (playbackController.playhead.mode != PlayMode.PLAYING) {
                 playbackController.play()
-                frameDriver.wake()
+                frameDriver?.wake()
             }
         } else {
             if (playbackController.playhead.mode == PlayMode.PLAYING) {
                 playbackController.pause()
-                frameDriver.wake()
+                frameDriver?.wake()
             }
         }
     }
@@ -3066,8 +3123,9 @@ private fun EditorTransportAndTimelineSection(
     zoomState: TimelineZoomState,
     frameTick: androidx.compose.runtime.MutableLongState,
     displayedMs: androidx.compose.runtime.MutableLongState,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
+    onWakeNativeTicker: () -> Unit = {},
     previewLoadingCoordinator: com.flowcut.app.engine.PreviewLoadingCoordinator,
     localLoadingManager: com.flowcut.app.editor.LoadingStateManager,
     density: Float,
@@ -3175,6 +3233,7 @@ private fun EditorTransportAndTimelineSection(
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
             frameDriver = frameDriver,
+            onWakeNativeTicker = onWakeNativeTicker,
             isMainTrackMuted = isMainTrackMuted,
             onPositionTimeline = onPositionTimeline,
             onScrollingStateChanged = onScrollingStateChanged,
@@ -3247,8 +3306,8 @@ private fun EditorPrimarySheetsHost(
     clipCropSheet: ClipCropSheetState,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     resolvedViewModel: EditorViewModel?,
     coroutineScope: kotlinx.coroutines.CoroutineScope,
     fontPickerLauncher: androidx.activity.compose.ManagedActivityResultLauncher<Array<String>, android.net.Uri?>,
@@ -3333,7 +3392,7 @@ private fun EditorPrimarySheetsHost(
         playheadUs = playbackController.playhead.timeUs,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onDismiss = onDismissOpacity
     )
 
@@ -3343,7 +3402,7 @@ private fun EditorPrimarySheetsHost(
         timeline = timeline,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onDismiss = onDismissAspectRatio
     )
 
@@ -3355,7 +3414,7 @@ private fun EditorPrimarySheetsHost(
         previewRenderer = previewRenderer,
         snapshotHolder = snapshotHolder,
         useNewCore = USE_NEW_CORE,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onCropCommitted = {
             val clipIdx = selectedClipIndex
             val clipId = clipIdx?.let { currentProject.clips.getOrNull(it)?.id }
@@ -3385,7 +3444,7 @@ private fun EditorPrimarySheetsHost(
         playheadUs = playbackController.playhead.timeUs,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onCloseTextEditor = onCloseTextEditor,
         onCloseStickerPicker = onCloseStickerPicker,
         onCloseTextColor = onCloseTextColor,
@@ -3423,8 +3482,8 @@ private fun EditorAuxSheetsHost(
     resolvedViewModel: EditorViewModel?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     galleryCoverPicker: androidx.activity.compose.ManagedActivityResultLauncher<androidx.activity.result.PickVisualMediaRequest, android.net.Uri?>,
     onPlaybackStateChange: (Boolean) -> Unit,
     onPlayheadUpdate: (Long) -> Unit,
@@ -3452,7 +3511,7 @@ private fun EditorAuxSheetsHost(
         playheadUs = playbackController.playhead.timeUs,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onDismissOverlayAdjust = onDismissOverlayAdjust,
         onDismissAutoCaptions = onDismissAutoCaptions
     )
@@ -3463,7 +3522,7 @@ private fun EditorAuxSheetsHost(
         playheadUs = playbackController.playhead.timeUs,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() }
+        onWakeFrameDriver = { frameDriver?.wake() }
     )
 
     // PIP Advanced GPU Tools BottomSheets (Mask, Crop, Cutout)
@@ -3474,7 +3533,7 @@ private fun EditorAuxSheetsHost(
         selectedOverlayId = selectedOverlayId,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onDismissMask = onDismissPipMask,
         onDismissCrop = onDismissPipCrop,
         onDismissCutout = onDismissPipCutout
@@ -3485,7 +3544,7 @@ private fun EditorAuxSheetsHost(
         state = chromaKeySession,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() }
+        onWakeFrameDriver = { frameDriver?.wake() }
     )
 
     // Unified Animation BottomSheet (Main Video, Text/Pin, Sticker, PIP, Mosaic, Filter/Effect, Music/Audio)
@@ -3495,7 +3554,7 @@ private fun EditorAuxSheetsHost(
         playbackController = playbackController,
         resolvedViewModel = resolvedViewModel,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onPlaybackStateChange = onPlaybackStateChange,
         onPlayheadUpdate = onPlayheadUpdate
     )
@@ -3508,7 +3567,7 @@ private fun EditorAuxSheetsHost(
         snapshotHolder = snapshotHolder,
         playbackController = playbackController,
         previewRenderer = previewRenderer,
-        onWakeFrameDriver = { frameDriver.wake() },
+        onWakeFrameDriver = { frameDriver?.wake() },
         onSeek = onSeekScrub,
         onSelectClip = onSelectClip
     )
@@ -3581,9 +3640,9 @@ private fun EditorPreviewSection(
     selectedClipIndex: Int?,
     vmUiState: com.flowcut.app.editor.EditorUiState?,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     playbackController: PlaybackController,
-    frameDriver: FrameDriver,
+    frameDriver: FrameDriver?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     frameTick: androidx.compose.runtime.MutableLongState,
     density: Float,
@@ -3617,7 +3676,7 @@ private fun EditorPreviewSection(
 
         // Instant thumbnail placeholder ONLY on initial cold launch before first GL frame ever latches
         FirstClipThumbnailOverlay(
-            isFirstFrameLatched = isFirstFrameLatchedOverride ?: (previewRenderer.hasEverLatchedPreviewFrame || previewRenderer.isFirstFrameLatched),
+            isFirstFrameLatched = isFirstFrameLatchedOverride ?: (previewRenderer?.hasEverLatchedPreviewFrame == true || previewRenderer?.isFirstFrameLatched == true),
             clips = clips,
             targetCanvasAspect = targetCanvasAspect
         )
@@ -3698,7 +3757,7 @@ private fun EditorPreviewSection(
             targetCanvasAspect = targetCanvasAspect,
             resolvedViewModel = resolvedViewModel,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
+            onWakeFrameDriver = { frameDriver?.wake() },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -3737,8 +3796,8 @@ private fun PreviewSpatialOverlayLayer(
     targetCanvasAspect: Float,
     density: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: com.flowcut.app.engine.FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: com.flowcut.app.engine.FrameDriver?,
     playbackController: PlaybackController,
     frameTick: MutableLongState,
     isTextToolbarActive: Boolean,
@@ -3797,8 +3856,8 @@ private fun PreviewSpatialOverlayLayer(
                                 canvasAspect = currentTapAspectState,
                                 density = density,
                                 bakedAspectProvider = { ov ->
-                                    previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
-                                        ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
+                                    previewRenderer?.overlayTextureCache?.getBakedAspectRatio(ov)
+                                        ?: runCatching { previewRenderer?.overlayTextureCache?.measureTextAspectRatio(ov) }.getOrNull()
                                 }
                             )
                             if (hit != null) {
@@ -3815,9 +3874,9 @@ private fun PreviewSpatialOverlayLayer(
                                 }
                                 curVm?.selectOverlay(hit.id)
                                 curVm?.setFocusMode(newFocus)
-                                previewRenderer.selectedOverlayIdForPreview = hit.id
-                                previewRenderer.requestRender()
-                                frameDriver.wake()
+                                previewRenderer?.selectedOverlayIdForPreview = hit.id
+                                previewRenderer?.requestRender()
+                                frameDriver?.wake()
                             } else if (shouldDeselectOverlayOnEmptyPreviewTap(
                                     hasHitOverlay = false,
                                     isInsideSelectedBox = false,
@@ -3863,8 +3922,8 @@ private fun AudioCreationSheetsHost(
     isRecordVisible: Boolean,
     playbackController: PlaybackController,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     onDismissSounds: () -> Unit,
     onDismissEffects: () -> Unit,
     onDismissRecord: () -> Unit
@@ -3890,8 +3949,8 @@ private fun AudioCreationSheetsHost(
                 } else {
                     vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                 }
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 onDismissSounds()
             },
             onDismiss = onDismissSounds
@@ -3917,8 +3976,8 @@ private fun AudioCreationSheetsHost(
                 } else {
                     vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                 }
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 onDismissEffects()
             },
             onDismiss = onDismissEffects
@@ -3943,8 +4002,8 @@ private fun AudioCreationSheetsHost(
                 } else {
                     vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                 }
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 onDismissRecord()
             },
             onDismiss = onDismissRecord
@@ -3966,8 +4025,9 @@ private fun EditorTimelineCanvasHost(
     selectedClipIndex: Int?,
     timelineTransitions: List<com.flowcut.app.model.Transition>,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: com.flowcut.app.engine.FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: com.flowcut.app.engine.FrameDriver?,
+    onWakeNativeTicker: () -> Unit = {},
     isMainTrackMuted: Boolean,
     onPositionTimeline: (androidx.compose.ui.geometry.Rect) -> Unit,
     onScrollingStateChanged: (Boolean) -> Unit,
@@ -4073,21 +4133,23 @@ private fun EditorTimelineCanvasHost(
     }
     val onCommitTrimCached = remember(resolvedViewModel, previewRenderer, snapshotHolder, frameDriver) {
         { k: Int, inUs: Long, outUs: Long, durMs: Long ->
-            previewRenderer.clearTrimPreview()
+            previewRenderer?.clearTrimPreview()
             resolvedViewModel?.commitClipTrim(k, inUs, outUs, durMs)
             if (USE_NEW_CORE) {
                 resolvedViewModel?.let { vm -> snapshotHolder.current = vm.getSnapshot() }
             }
             currentOnCommitTrim(k, inUs, outUs, durMs)
-            previewRenderer.requestAccurateSeek()
-            frameDriver.wake()
+            previewRenderer?.requestAccurateSeek()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onCommitOverlayTrimCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         { id: String, startUs: Long, endUs: Long ->
             resolvedViewModel?.commitOverlayTrim(id, startUs, endUs)
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onLiveOverlayTrimCached = remember(resolvedViewModel, previewRenderer, playbackController, frameDriver) {
@@ -4099,67 +4161,74 @@ private fun EditorTimelineCanvasHost(
                 currentPlayheadUs = playbackController.playhead.timeUs
             ) ?: false
             if (needsRender) {
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
             }
-            frameDriver.wake()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onCancelOverlayTrimCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         {
             resolvedViewModel?.cancelLiveOverlayTrim()
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onCommitOverlayMoveCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         { id: String, laneIndex: Int, startUs: Long, endUs: Long ->
             resolvedViewModel?.commitOverlayMove(id, laneIndex, startUs, endUs)
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onLiveOverlayMoveCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         { id: String, laneIndex: Int, startUs: Long, endUs: Long ->
             resolvedViewModel?.liveOverlayMove(id, laneIndex, startUs, endUs)
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onLiveMoveKeyframeCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         { id: String, keyframeIndex: Int, newOffsetUs: Long ->
             resolvedViewModel?.liveMoveKeyframe(id, keyframeIndex, newOffsetUs)
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onCommitMoveKeyframeCached = remember(resolvedViewModel, previewRenderer, frameDriver) {
         { id: String, keyframeIndex: Int, newOffsetUs: Long ->
             resolvedViewModel?.commitMoveKeyframe(id, keyframeIndex, newOffsetUs)
-            previewRenderer.requestAccurateSeek()
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestAccurateSeek()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
     val onKeyframeSeekCached = remember(previewRenderer, frameDriver) {
         { _: Long ->
-            previewRenderer.requestAccurateSeek()
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestAccurateSeek()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
+            Unit
         }
     }
-    val onTrimPreviewCached = remember(previewRenderer, frameDriver) {
+    val onTrimPreviewCached = remember(previewRenderer, frameDriver, onWakeNativeTicker) {
         { previewUs: Long ->
-            val prev = previewRenderer.trimPreviewTimeUs
-            previewRenderer.trimPreviewMode = if (previewUs >= 0L) PlayMode.SCRUBBING else PlayMode.PAUSED
-            previewRenderer.trimPreviewTimeUs = previewUs
+            val prev = previewRenderer?.trimPreviewTimeUs ?: -1L
+            previewRenderer?.trimPreviewMode = if (previewUs >= 0L) PlayMode.SCRUBBING else PlayMode.PAUSED
+            previewRenderer?.trimPreviewTimeUs = previewUs
             if (previewUs >= 0L) {
                 if (previewUs != prev) {
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                 }
             } else if (prev >= 0L) {
-                previewRenderer.requestAccurateSeek()
+                previewRenderer?.requestAccurateSeek()
             }
-            frameDriver.wake()
+            if (frameDriver != null) frameDriver.wake() else onWakeNativeTicker()
         }
     }
     val getClipNaturalDurationUsCached = remember(snapshotHolder, resolvedViewModel) {
@@ -4167,7 +4236,9 @@ private fun EditorTimelineCanvasHost(
             resolveClipNaturalDurationUs(snapshotHolder.current.project.clips.getOrNull(k), resolvedViewModel, k)
         }
     }
-    val onWakeFrameDriverCached = remember(frameDriver) { { frameDriver.wake() } }
+    val onWakeFrameDriverCached = remember(frameDriver, onWakeNativeTicker) {
+        { if (frameDriver != null) frameDriver.wake() else onWakeNativeTicker() }
+    }
     val onToggleTrackMuteCached = remember(resolvedViewModel) { { resolvedViewModel?.toggleTrackMute(); Unit } }
     val onToastCached = remember(resolvedViewModel) { { msg: String -> resolvedViewModel?.showToast(msg); Unit } }
 
@@ -4267,8 +4338,8 @@ private fun EditorTimelineCanvasHost(
                                         snapshotHolder.current = vm.getSnapshot()
                                     }
                                 }
-                                previewRenderer.requestRender()
-                                frameDriver.wake()
+                                previewRenderer?.requestRender()
+                                frameDriver?.wake()
                             }
                             showOverlayTrimMenu = false
                         }
@@ -4432,8 +4503,8 @@ private fun AudioAdjustmentSheetsHost(
     isSpeedVisible: Boolean,
     currentAudioItem: com.flowcut.app.engine.OverlayItem?,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: com.flowcut.app.engine.FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: com.flowcut.app.engine.FrameDriver?,
     onDismissFade: () -> Unit,
     onDismissVolume: () -> Unit,
     onDismissSpeed: () -> Unit
@@ -4444,8 +4515,8 @@ private fun AudioAdjustmentSheetsHost(
             item = currentAudioItem,
             onUpdateFade = { inUs, outUs ->
                 resolvedViewModel?.updateAudioFade(currentAudioItem.id, inUs, outUs)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onDismiss = onDismissFade
         )
@@ -4455,8 +4526,8 @@ private fun AudioAdjustmentSheetsHost(
             item = currentAudioItem,
             onUpdateVolume = { vol ->
                 resolvedViewModel?.updateAudioVolume(currentAudioItem.id, vol)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onDismiss = onDismissVolume
         )
@@ -4466,8 +4537,8 @@ private fun AudioAdjustmentSheetsHost(
             item = currentAudioItem,
             onUpdateSpeed = { spd ->
                 resolvedViewModel?.updateAudioSpeed(currentAudioItem.id, spd)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onDismiss = onDismissSpeed
         )
@@ -4557,8 +4628,8 @@ private fun TransportControlsRow(
     frameTick: MutableLongState,
     displayedMs: MutableLongState,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     density: Float,
     canUndo: Boolean,
     canRedo: Boolean,
@@ -4626,8 +4697,8 @@ private fun TransportControlsRow(
                 if (USE_NEW_CORE) {
                     resolvedViewModel?.let { vm ->
                         snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
-                        previewRenderer.requestRender()
+                        frameDriver?.wake()
+                        previewRenderer?.requestRender()
                     }
                 }
             },
@@ -4636,8 +4707,8 @@ private fun TransportControlsRow(
                 if (USE_NEW_CORE) {
                     resolvedViewModel?.let { vm ->
                         snapshotHolder.current = vm.getSnapshot()
-                        frameDriver.wake()
-                        previewRenderer.requestRender()
+                        frameDriver?.wake()
+                        previewRenderer?.requestRender()
                     }
                 }
             },
@@ -4664,9 +4735,9 @@ private fun TransportControlsRow(
                         targetTimeUs = playbackController.playhead.timeUs,
                         isTimelineScrolling = false
                     )
-                    previewRenderer.isWaitingForFrame = false
+                    previewRenderer?.isWaitingForFrame = false
                     localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 }
             },
             onSeekScrub = { targetMs ->
@@ -4688,7 +4759,7 @@ private fun TransportControlsRow(
                         playbackController.seekTo(targetUs)
                         previewLoadingCoordinator.onExplicitSeekRequested(targetUs)
                     }
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 } else {
                     onSeekScrub(targetMs)
                 }
@@ -4708,7 +4779,7 @@ private fun TransportControlsRow(
                         clearSettledUnconditionally = true
                     )
                     onScrubPrewarm(settledUs)
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 }
             }
         )
@@ -4724,8 +4795,8 @@ private fun KeyframeDiamondButton(
     frameTick: MutableLongState,
     playbackController: PlaybackController,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     density: Float
 ) {
     val context = LocalContext.current
@@ -4771,7 +4842,7 @@ private fun KeyframeDiamondButton(
                     }
                     if (currentPlayheadUs != effectivePlayheadUs) {
                         playbackController.seekTo(effectivePlayheadUs)
-                        previewRenderer.requestAccurateSeek()
+                        previewRenderer?.requestAccurateSeek()
                     }
                     val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
                     val hasMatch = com.flowcut.app.editor.KeyframeOps.findClosestIndex(
@@ -4785,8 +4856,8 @@ private fun KeyframeDiamondButton(
                     } else {
                         resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
                     }
-                    previewRenderer.requestRender()
-                    frameDriver.wake()
+                    previewRenderer?.requestRender()
+                    frameDriver?.wake()
                 } else {
                     Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
                 }
@@ -4866,7 +4937,7 @@ private fun PipAdvancedSheetsHost(
     isCutoutVisible: Boolean,
     selectedOverlayId: String?,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onDismissMask: () -> Unit,
     onDismissCrop: () -> Unit,
@@ -4885,19 +4956,19 @@ private fun PipAdvancedSheetsHost(
             initialMaskInvert = overlayItem.maskInvert,
             onLiveChange = { maskType, feather, invert ->
                 resolvedViewModel?.liveUpdatePipMask(selectedOverlayId, maskType, feather, invert)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onDone = { maskType, feather, invert ->
                 resolvedViewModel?.updatePipMask(selectedOverlayId, maskType, feather, invert)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissMask()
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipMask(selectedOverlayId, origMaskType, origMaskFeather, origMaskInvert)
                 resolvedViewModel?.discardPendingOverlayUndo()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissMask()
             }
@@ -4919,19 +4990,19 @@ private fun PipAdvancedSheetsHost(
             rotation = (overlayItem.transform.rotationDeg.toInt() % 360 + 360) % 360,
             onLiveChange = { left, top, right, bottom ->
                 resolvedViewModel?.liveUpdatePipCrop(selectedOverlayId, left, top, right, bottom)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onDone = { left, top, right, bottom ->
                 resolvedViewModel?.updatePipCrop(selectedOverlayId, left, top, right, bottom)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissCrop()
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipCrop(selectedOverlayId, origLeft, origTop, origRight, origBottom)
                 resolvedViewModel?.discardPendingOverlayUndo()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissCrop()
             }
@@ -4950,19 +5021,19 @@ private fun PipAdvancedSheetsHost(
             initialChromaBlend = overlayItem.chromaBlend,
             onLiveChange = { enabled, colorArgb, threshold, blend ->
                 resolvedViewModel?.liveUpdatePipCutout(selectedOverlayId, enabled, colorArgb, threshold, blend)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onDone = { enabled, colorArgb, threshold, blend ->
                 resolvedViewModel?.updatePipCutout(selectedOverlayId, enabled, colorArgb, threshold, blend)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissCutout()
             },
             onCancel = {
                 resolvedViewModel?.liveUpdatePipCutout(selectedOverlayId, origEnabled, origColor, origThreshold, origBlend)
                 resolvedViewModel?.discardPendingOverlayUndo()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onDismissCutout()
             }
@@ -4981,7 +5052,7 @@ private fun OverlayOpacitySheetHost(
     selectedOverlayId: String?,
     playheadUs: Long,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -5005,7 +5076,7 @@ private fun OverlayOpacitySheetHost(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -5015,7 +5086,7 @@ private fun OverlayOpacitySheetHost(
         onDispose {
             if (!isCommitted) {
                 resolvedViewModel.cancelOverlayEditSession()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -5025,7 +5096,7 @@ private fun OverlayOpacitySheetHost(
         if (!isCommitted) {
             isCommitted = true
             resolvedViewModel.cancelOverlayEditSession()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -5056,7 +5127,7 @@ private fun OverlayOpacitySheetHost(
                 onValueChange = { newOp ->
                     sliderOpacity = newOp
                     resolvedViewModel.setOverlayOpacityLive(activeOverlayId, newOp, sessionPlayheadUs)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 },
                 valueRange = 0.0f..1.0f,
@@ -5070,7 +5141,7 @@ private fun OverlayOpacitySheetHost(
                 onConfirm = {
                     isCommitted = true
                     resolvedViewModel.commitOverlayOpacity(activeOverlayId, sliderOpacity, sessionPlayheadUs)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onDismiss()
                 },
@@ -5082,7 +5153,7 @@ private fun OverlayOpacitySheetHost(
                         onClick = {
                             sliderOpacity = 1.0f
                             resolvedViewModel.setOverlayOpacityLive(activeOverlayId, 1.0f, sessionPlayheadUs)
-                            previewRenderer.requestRender()
+                            previewRenderer?.requestRender()
                             onWakeFrameDriver()
                         }
                     )
@@ -5110,7 +5181,7 @@ private fun TextAndStickerSheetsHost(
     customFontPaths: List<String>,
     playheadUs: Long,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onCloseTextEditor: () -> Unit,
     onCloseStickerPicker: () -> Unit,
@@ -5190,12 +5261,12 @@ private fun TextAndStickerSheetsHost(
                 initialBgStyle = textItem.bgStyle,
                 onLiveChange = { txt, col, sty ->
                     resolvedViewModel?.liveUpdateTextOverlay(targetId, txt, col, sty)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { txt, col, sty ->
                     resolvedViewModel?.updateTextOverlay(targetId, txt, col, sty)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextEditor()
                 },
@@ -5207,7 +5278,7 @@ private fun TextAndStickerSheetsHost(
                         resolvedViewModel?.liveUpdateTextOverlay(targetId, origText, origColor, origStyle)
                         resolvedViewModel?.discardPendingOverlayUndo()
                     }
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextEditor()
                 }
@@ -5225,7 +5296,7 @@ private fun TextAndStickerSheetsHost(
             onDispose {
                 if (!didCommitSticker) {
                     resolvedViewModel?.clearTemporaryStickerPreview()
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 }
             }
@@ -5239,7 +5310,7 @@ private fun TextAndStickerSheetsHost(
                     isReplaceMode = isStickerReplaceMode,
                     playheadUs = playheadUs
                 )
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onPreviewImageSticker = { filePath ->
@@ -5249,12 +5320,12 @@ private fun TextAndStickerSheetsHost(
                     isReplaceMode = isStickerReplaceMode,
                     playheadUs = playheadUs
                 )
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onClearPreview = {
                 resolvedViewModel?.clearTemporaryStickerPreview()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             },
             onSelectSticker = { glyph ->
@@ -5269,7 +5340,7 @@ private fun TextAndStickerSheetsHost(
                     playheadUs = playheadUs,
                     durationUs = 3_000_000L
                 )
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onCloseStickerPicker()
             },
@@ -5289,7 +5360,7 @@ private fun TextAndStickerSheetsHost(
             onDismiss = {
                 didCommitSticker = false
                 resolvedViewModel?.clearTemporaryStickerPreview()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onCloseStickerPicker()
             },
@@ -5308,7 +5379,7 @@ private fun TextAndStickerSheetsHost(
                     playheadUs = playheadUs,
                     durationUs = 3_000_000L
                 )
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
                 onCloseStickerPicker()
             },
@@ -5358,12 +5429,12 @@ private fun TextAndStickerSheetsHost(
                 initialShadowAlpha = textItem.shadowAlpha,
                 onLiveChange = { tc, ta, lc, la, bc, ba, bt, sc, sa ->
                     resolvedViewModel?.liveUpdateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa, bt)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { tc, ta, lc, la, bc, ba, bt, sc, sa ->
                     resolvedViewModel?.updateTextColorAndAlpha(targetId, tc, ta, lc, la, bc, ba, sc, sa, bt)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextColor()
                 },
@@ -5376,7 +5447,7 @@ private fun TextAndStickerSheetsHost(
                         origShadowColor, origShadowAlpha,
                         origBorderThickness
                     )
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextColor()
                 }
@@ -5401,18 +5472,18 @@ private fun TextAndStickerSheetsHost(
                 onPickCustomFont = onPickCustomFont,
                 onLiveChange = { fontName, customFontPath ->
                     resolvedViewModel?.updateTextFont(targetId, fontName, customFontPath)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { fontName, customFontPath ->
                     resolvedViewModel?.updateTextFont(targetId, fontName, customFontPath)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextFont()
                 },
                 onCancel = {
                     resolvedViewModel?.updateTextFont(targetId, origFontName, origCustomPath)
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextFont()
                 }
@@ -5450,7 +5521,7 @@ private fun TextAndStickerSheetsHost(
                         bold, italic, underline, uppercase,
                         playheadUs = sessionPlayheadUs
                     )
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 },
                 onDone = { align, letter, line, alpha, bold, italic, underline, uppercase ->
@@ -5459,13 +5530,13 @@ private fun TextAndStickerSheetsHost(
                         bold, italic, underline, uppercase,
                         playheadUs = sessionPlayheadUs
                     )
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextAdjust()
                 },
                 onCancel = {
                     resolvedViewModel.cancelOverlayEditSession()
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                     onCloseTextAdjust()
                 }
@@ -5487,7 +5558,7 @@ private fun Phase8SheetsHost(
     selectedOverlayId: String?,
     playheadUs: Long,
     resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onDismissOverlayAdjust: () -> Unit,
     onDismissAutoCaptions: () -> Unit
@@ -5517,12 +5588,12 @@ private fun Phase8SheetsHost(
                             applyToAllPip = applyToAll,
                             originalPipAdjusts = originalPipAdjusts
                         )
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                     },
                     onRevertUncommitted = {
                         resolvedViewModel.cancelOverlayEditSession()
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                     },
                     onDone = { adjust, applyToAll ->
@@ -5531,7 +5602,7 @@ private fun Phase8SheetsHost(
                             adjust = adjust,
                             applyToAllPip = applyToAll
                         )
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                         onDismissOverlayAdjust()
                     },
@@ -5555,7 +5626,7 @@ private fun Phase8SheetsHost(
                             selectedOverlayId, op, br, co, sa, cl, uh,
                             playheadUs = sessionPlayheadUs
                         )
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                     },
                     onDone = { op, br, co, sa, cl, uh ->
@@ -5563,13 +5634,13 @@ private fun Phase8SheetsHost(
                             selectedOverlayId, op, br, co, sa, cl, uh,
                             playheadUs = sessionPlayheadUs
                         )
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                         onDismissOverlayAdjust()
                     },
                     onCancel = {
                         resolvedViewModel.cancelOverlayEditSession()
-                        previewRenderer.requestRender()
+                        previewRenderer?.requestRender()
                         onWakeFrameDriver()
                         onDismissOverlayAdjust()
                     },
@@ -5595,14 +5666,14 @@ private fun Phase8SheetsHost(
             onGenerateCaptions = { phrases ->
                 val added = resolvedViewModel?.generateCaptions(phrases, spanStartUs, spanEndUs) ?: 0
                 if (added > 0) {
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 }
             },
             onGenerateFromText = { rawText ->
                 val added = resolvedViewModel?.generateCaptionsFromText(rawText, spanStartUs, spanEndUs) ?: 0
                 if (added > 0) {
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 }
             },
@@ -5610,7 +5681,7 @@ private fun Phase8SheetsHost(
                 val offsetUs = if (applySpanOffset && audioItem != null) spanStartUs else 0L
                 val added = resolvedViewModel?.generateTimedCaptions(cues, offsetUs = offsetUs) ?: 0
                 if (added > 0) {
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 }
             },
@@ -5840,8 +5911,8 @@ private fun TransitionSheetHost(
     resolvedViewModel: EditorViewModel?,
     snapshotHolder: SnapshotHolder,
     playbackController: PlaybackController,
-    frameDriver: FrameDriver,
-    previewRenderer: PreviewRenderer,
+    frameDriver: FrameDriver?,
+    previewRenderer: PreviewRenderer?,
     coroutineScope: CoroutineScope,
     applyToAllState: UniversalApplyToAllState,
     onTriggerApplyToAll: (ApplyToAllRequest) -> Unit,
@@ -5895,8 +5966,8 @@ private fun TransitionSheetHost(
             val previewStopUs = (transEndUs + 400_000L).coerceAtMost(totalUs)
             playbackController.pause()
             playbackController.seekTo(previewStartUs)
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             previewJob = coroutineScope.launch {
                 // Allow the seek tick and standby Slot B prewarm to settle before starting playback
                 withFrameNanos { }
@@ -5904,7 +5975,7 @@ private fun TransitionSheetHost(
                 delay(90L)
                 if (!isActive) return@launch
                 playbackController.play()
-                frameDriver.wake()
+                frameDriver?.wake()
                 while (isActive) {
                     withFrameNanos { }
                     if (playbackController.playhead.mode != PlayMode.PLAYING) {
@@ -5912,7 +5983,7 @@ private fun TransitionSheetHost(
                     }
                     if (playbackController.playhead.timeUs >= previewStopUs) {
                         playbackController.pause()
-                        frameDriver.wake()
+                        frameDriver?.wake()
                         break
                     }
                 }
@@ -5930,8 +6001,8 @@ private fun TransitionSheetHost(
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onTriggerApplyToAll(
                 ApplyToAllRequest(
                     operation = ApplyToAllOperation.TRANSITION,
@@ -5959,8 +6030,8 @@ private fun TransitionSheetHost(
                     playbackController.seekTo(midUs)
                 }
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onTriggerApplyToAll(
                 ApplyToAllRequest(
                     operation = ApplyToAllOperation.TRANSITION,
@@ -5980,8 +6051,8 @@ private fun TransitionSheetHost(
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onAppliedToAllExternally(
                 ApplyToAllRequest(
                     operation = ApplyToAllOperation.TRANSITION,
@@ -6001,8 +6072,8 @@ private fun TransitionSheetHost(
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onTriggerApplyToAll(
                 ApplyToAllRequest(
                     operation = ApplyToAllOperation.TRANSITION,
@@ -6024,8 +6095,8 @@ private fun TransitionSheetHost(
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onDeselectAll()
         },
         onDismiss = {
@@ -6039,8 +6110,8 @@ private fun TransitionSheetHost(
             resolvedViewModel?.let { vm ->
                 snapshotHolder.current = vm.getSnapshot()
             }
-            previewRenderer.requestRender()
-            frameDriver.wake()
+            previewRenderer?.requestRender()
+            frameDriver?.wake()
             onDeselectAll()
         }
     )
@@ -6217,8 +6288,8 @@ private fun PreviewClipTransformOverlay(
     activeClip: com.flowcut.app.model.Clip?,
     selectedClipIndex: Int,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
-    frameDriver: FrameDriver,
+    previewRenderer: PreviewRenderer?,
+    frameDriver: FrameDriver?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     triggerApplyToAllPill: () -> Unit,
     targetCanvasAspect: Float = 9f / 16f,
@@ -6462,8 +6533,8 @@ private fun PreviewClipTransformOverlay(
                                 isFlippedH = isFlippedH
                             )
                             PreviewRenderer.setClipTransform(activeClipId, currentTransform)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                     } while (true)
 
@@ -6485,8 +6556,8 @@ private fun PreviewClipTransformOverlay(
                                 snapshotHolder.current = vm.getSnapshot()
                             }
                         }
-                        previewRenderer.requestRender()
-                        frameDriver.wake()
+                        previewRenderer?.requestRender()
+                        frameDriver?.wake()
                         triggerApplyToAllPill()
                     } else {
                         // Check for double-tap
@@ -6509,8 +6580,8 @@ private fun PreviewClipTransformOverlay(
                                 }
                             }
                             PreviewRenderer.setClipTransform(activeClipId, resetTransform)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                             triggerApplyToAllPill()
                             lastTapTimeMs = 0L
                         } else if (tapDuration < 300L) {
@@ -6617,8 +6688,8 @@ private fun PreviewOverlayTransformBox(
     activeOverlay: com.flowcut.app.engine.OverlayItem,
     targetCanvasAspect: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: com.flowcut.app.engine.PreviewRenderer,
-    frameDriver: com.flowcut.app.engine.FrameDriver,
+    previewRenderer: com.flowcut.app.engine.PreviewRenderer?,
+    frameDriver: com.flowcut.app.engine.FrameDriver?,
     playbackController: com.flowcut.app.core.playback.PlaybackController,
     animEvaluator: com.flowcut.app.engine.AnimatedTransformEvaluator,
     frameTick: androidx.compose.runtime.MutableLongState,
@@ -6640,12 +6711,12 @@ private fun PreviewOverlayTransformBox(
     var guideBadgeText by remember { mutableStateOf<String?>(null) }
 
     val activeOverlayContentHash = remember(activeOverlay) {
-        previewRenderer.overlayTextureCache.computeContentHash(activeOverlay)
+        previewRenderer?.overlayTextureCache?.computeContentHash(activeOverlay) ?: activeOverlay.hashCode()
     }
     val measuredActiveTextAspect = remember(activeOverlay.id, activeOverlayContentHash) {
         if (activeOverlay.type == com.flowcut.app.engine.LayerType.TEXT) {
-            previewRenderer.overlayTextureCache.getBakedAspectRatio(activeOverlay)
-                ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(activeOverlay) }.getOrNull()
+            previewRenderer?.overlayTextureCache?.getBakedAspectRatio(activeOverlay)
+                ?: runCatching { previewRenderer?.overlayTextureCache?.measureTextAspectRatio(activeOverlay) }.getOrNull()
         } else {
             null
         }
@@ -6711,7 +6782,7 @@ private fun PreviewOverlayTransformBox(
                     val previewH = viewport.height
 
                     val aTex = PreviewOverlayBoxMath.resolveOverlayTextureAspect(curOverlay) { ov ->
-                        previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                        previewRenderer?.overlayTextureCache?.getBakedAspectRatio(ov)
                             ?: currentMeasuredTextAspectState
                     }
                     val textPadPx = 4.dp.toPx()
@@ -6753,7 +6824,7 @@ private fun PreviewOverlayTransformBox(
                     val isTextWrapDrag = activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE &&
                         curOverlay.type == com.flowcut.app.engine.LayerType.TEXT
                     val initialTextLayout = if (isTextWrapDrag) {
-                        runCatching { previewRenderer.overlayTextureCache.measureTextLayoutMetrics(curOverlay) }.getOrNull()
+                        runCatching { previewRenderer?.overlayTextureCache?.measureTextLayoutMetrics(curOverlay) }.getOrNull()
                     } else {
                         null
                     }
@@ -6832,7 +6903,7 @@ private fun PreviewOverlayTransformBox(
                                             )
                                             if (!didUpdateTextWrap || desiredWrapWidthPx != lastAppliedWrapWidthPx) {
                                                 val newLayout = runCatching {
-                                                    previewRenderer.overlayTextureCache.measureTextLayoutMetrics(
+                                                    previewRenderer?.overlayTextureCache?.measureTextLayoutMetrics(
                                                         curOverlay,
                                                         overrideWrapWidthPx = desiredWrapWidthPx
                                                     )
@@ -6871,8 +6942,8 @@ private fun PreviewOverlayTransformBox(
                                                         baseKeyframes = initialKeyframes,
                                                         scaleMultiplier = scaleMultiplier
                                                     )
-                                                    previewRenderer.requestRender()
-                                                    frameDriver.wake()
+                                                    previewRenderer?.requestRender()
+                                                    frameDriver?.wake()
                                                 }
                                             } else {
                                                 isTransforming = true
@@ -7022,8 +7093,8 @@ private fun PreviewOverlayTransformBox(
                                 isFlippedH = isFlippedH
                             )
                             curVm?.setOverlayTransformLive(activeOverlayId, currentTransform, currentPlayheadUs)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                     } while (true)
 
@@ -7047,14 +7118,14 @@ private fun PreviewOverlayTransformBox(
                                 baseKeyframes = initialKeyframes,
                                 scaleMultiplier = lastWrapScaleMultiplier
                             )
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         } else if (activeHandle == PreviewOverlayBoxMath.HANDLE_BODY ||
                             activeHandle == PreviewOverlayBoxMath.HANDLE_SCALE_ROTATE ||
                             (activeHandle == PreviewOverlayBoxMath.HANDLE_RIGHT_SCALE && !isTextWrapDrag)) {
                             curVm?.commitOverlayTransform(activeOverlayId, currentTransform, currentPlayheadUs)
-                            previewRenderer.requestRender()
-                            frameDriver.wake()
+                            previewRenderer?.requestRender()
+                            frameDriver?.wake()
                         }
                     } else {
                         val upTime = System.currentTimeMillis()
@@ -7095,8 +7166,8 @@ private fun PreviewOverlayTransformBox(
                                             rotationDeg = 0f
                                         )
                                         curVm?.commitOverlayTransform(activeOverlayId, resetTransform, currentPlayheadUs)
-                                        previewRenderer.requestRender()
-                                        frameDriver.wake()
+                                        previewRenderer?.requestRender()
+                                        frameDriver?.wake()
                                         lastTapTimeMs = 0L
                                     } else {
                                         lastTapTimeMs = if (insideSelectedBox) upTime else 0L
@@ -7114,8 +7185,8 @@ private fun PreviewOverlayTransformBox(
                                             canvasAspect = curAspect,
                                             density = density,
                                             bakedAspectProvider = { ov ->
-                                                previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
-                                                    ?: runCatching { previewRenderer.overlayTextureCache.measureTextAspectRatio(ov) }.getOrNull()
+                                                previewRenderer?.overlayTextureCache?.getBakedAspectRatio(ov)
+                                                    ?: runCatching { previewRenderer?.overlayTextureCache?.measureTextAspectRatio(ov) }.getOrNull()
                                             }
                                         )
                                         if (hit != null && hit.id != activeOverlayId) {
@@ -7130,9 +7201,9 @@ private fun PreviewOverlayTransformBox(
                                             }
                                             curVm?.selectOverlay(hit.id)
                                             curVm?.setFocusMode(newFocus)
-                                            previewRenderer.selectedOverlayIdForPreview = hit.id
-                                            previewRenderer.requestRender()
-                                            frameDriver.wake()
+                                            previewRenderer?.selectedOverlayIdForPreview = hit.id
+                                            previewRenderer?.requestRender()
+                                            frameDriver?.wake()
                                         } else if (shouldDeselectOverlayOnEmptyPreviewTap(
                                                 hasHitOverlay = hit != null,
                                                 isInsideSelectedBox = insideSelectedBox,
@@ -7182,7 +7253,7 @@ private fun PreviewOverlayTransformBox(
                         selOverlay.transform
                     }
                     val aTex = PreviewOverlayBoxMath.resolveOverlayTextureAspect(selOverlay) { ov ->
-                        previewRenderer.overlayTextureCache.getBakedAspectRatio(ov)
+                        previewRenderer?.overlayTextureCache?.getBakedAspectRatio(ov)
                             ?: measuredActiveTextAspect
                     }
                     val canvasViewport = PreviewOverlayBoxMath.PreviewViewportRect(
@@ -7521,7 +7592,7 @@ private fun AspectRatioSheetHost(
     activeRatioMode: AspectRatioMode,
     timeline: ProgramTimeline,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -7530,8 +7601,8 @@ private fun AspectRatioSheetHost(
         resolvedViewModel?.cancelAspectRatio()
         val restored = resolvedViewModel?.uiState?.value?.aspectRatioMode
             ?: PreviewRenderer.currentAspectRatioMode
-        previewRenderer.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
-        previewRenderer.requestRender()
+        previewRenderer?.setAspectRatioMode(restored, timeline.project.clips.firstOrNull())
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
         onDismiss()
     }
@@ -7539,14 +7610,14 @@ private fun AspectRatioSheetHost(
         activeRatio = activeRatioMode,
         onRatioChanged = { mode ->
             resolvedViewModel?.setAspectRatioLive(mode)
-            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
-            previewRenderer.requestRender()
+            previewRenderer?.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         },
         onDone = { mode ->
             resolvedViewModel?.commitAspectRatio(mode)
-            previewRenderer.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
-            previewRenderer.requestRender()
+            previewRenderer?.setAspectRatioMode(mode, timeline.project.clips.firstOrNull())
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
             onDismiss()
         },
@@ -7635,8 +7706,8 @@ private fun ClipActionSheetsHost(
     currentProject: com.flowcut.app.model.Project,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: com.flowcut.app.core.playback.PlaybackController,
-    previewRenderer: com.flowcut.app.engine.PreviewRenderer,
-    frameDriver: com.flowcut.app.engine.FrameDriver,
+    previewRenderer: com.flowcut.app.engine.PreviewRenderer?,
+    frameDriver: com.flowcut.app.engine.FrameDriver?,
     resolvedViewModel: EditorViewModel?,
     onCommitTrim: (clipIndex: Int, inUs: Long, outUs: Long, newDurationMs: Long) -> Unit,
     onPlayheadUpdate: (Long) -> Unit,
@@ -7679,9 +7750,9 @@ private fun ClipActionSheetsHost(
                     val fallbackDurMs = usToMs((outUs - inUs).coerceAtLeast(0L))
                     onCommitTrim(k, inUs, outUs, fallbackDurMs)
                 }
-                previewRenderer.requestAccurateSeek()
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestAccurateSeek()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onCommitGlobalTrim = { startUs, endUs ->
                 val vm = resolvedViewModel
@@ -7697,9 +7768,9 @@ private fun ClipActionSheetsHost(
                         onPlayheadUpdate(usToMs(targetPlayheadUs))
                     }
                 }
-                previewRenderer.requestAccurateSeek()
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestAccurateSeek()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
             },
             onDismiss = onDismissTrim
         )
@@ -7788,7 +7859,7 @@ private fun ClipActionSheetsHost(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
             previewRenderer = previewRenderer,
-            onWakeFrameDriver = { frameDriver.wake() },
+            onWakeFrameDriver = { frameDriver?.wake() },
             getClipSpeed = { id -> resolvedViewModel?.getClipSpeed(id) ?: 1.0f },
             getMaxSpeedForClip = { k -> resolvedViewModel?.getMaxSpeedForClip(k) ?: 4.0f },
             onSetLiveSpeed = { k, spd ->
@@ -7813,7 +7884,7 @@ private fun ClipActionSheetsHost(
                 resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 }
                 val clipId = currentProject.clips.getOrNull(k)?.id ?: activeClipId
                 if (clipId != null) {
@@ -7835,7 +7906,7 @@ private fun ClipActionSheetsHost(
                 resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 }
                 if (activeClipId != null) {
                     onAppliedToAllExternally(
@@ -7858,7 +7929,7 @@ private fun ClipActionSheetsHost(
                 }
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
-                    frameDriver.wake()
+                    frameDriver?.wake()
                 }
             },
             initialProject = initialProject,
@@ -7886,7 +7957,7 @@ private fun ClipActionSheetsHost(
             snapshotHolder = snapshotHolder,
             previewRenderer = previewRenderer,
             onWakeFrameDriver = {
-                frameDriver.wake()
+                frameDriver?.wake()
                 if (!adjustCommitted && activeClipId != null) {
                     val liveAdjust = PreviewRenderer.getClipColorAdjust(activeClipId)
                     if (liveAdjust != lastObservedAdjust) {
@@ -7906,8 +7977,8 @@ private fun ClipActionSheetsHost(
             onCommitSingleAdjust = { idx, adj ->
                 adjustCommitted = true
                 resolvedViewModel?.commitClipColorAdjust(idx, adj)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
                 if (clipId != null) {
                     onTriggerApplyToAll(
@@ -7928,8 +7999,8 @@ private fun ClipActionSheetsHost(
                     }
                 }
                 resolvedViewModel?.commitApplyColorAdjustToAll(adj)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 if (activeClipId != null) {
                     onAppliedToAllExternally(
                         ApplyToAllRequest(
@@ -7965,7 +8036,7 @@ private fun ClipActionSheetsHost(
             snapshotHolder = snapshotHolder,
             previewRenderer = previewRenderer,
             onWakeFrameDriver = {
-                frameDriver.wake()
+                frameDriver?.wake()
                 if (!backgroundCommitted && activeClipId != null) {
                     val liveBg = PreviewRenderer.getClipBackground(activeClipId)
                     if (liveBg != lastObservedBackground) {
@@ -7985,8 +8056,8 @@ private fun ClipActionSheetsHost(
             onCommitSingleBackground = { idx, bg ->
                 backgroundCommitted = true
                 resolvedViewModel?.commitClipBackground(idx, bg)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
                 if (clipId != null) {
                     onTriggerApplyToAll(
@@ -8007,8 +8078,8 @@ private fun ClipActionSheetsHost(
                     }
                 }
                 resolvedViewModel?.commitApplyBackgroundToAll(bg)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 if (activeClipId != null) {
                     onAppliedToAllExternally(
                         ApplyToAllRequest(
@@ -8049,8 +8120,8 @@ private fun ClipActionSheetsHost(
             },
             onSetLiveOpacity = { id, opacity ->
                 resolvedViewModel?.setClipOpacityLive(id, opacity)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 if (activeClipId != null && id == activeClipId && kotlin.math.abs(opacity - lastObservedOpacity) > 0.0005f) {
                     lastObservedOpacity = opacity
                     onTriggerApplyToAll(
@@ -8066,8 +8137,8 @@ private fun ClipActionSheetsHost(
             onCommitSingleOpacity = { idx, opacity ->
                 opacityCommitted = true
                 resolvedViewModel?.commitClipOpacity(idx, opacity)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
                 if (clipId != null) {
                     onTriggerApplyToAll(
@@ -8088,8 +8159,8 @@ private fun ClipActionSheetsHost(
                     }
                 }
                 resolvedViewModel?.applyOpacityToAll(opacity)
-                previewRenderer.requestRender()
-                frameDriver.wake()
+                previewRenderer?.requestRender()
+                frameDriver?.wake()
                 if (activeClipId != null) {
                     onAppliedToAllExternally(
                         ApplyToAllRequest(

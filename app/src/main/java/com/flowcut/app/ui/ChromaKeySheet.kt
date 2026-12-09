@@ -172,7 +172,7 @@ class ChromaKeySessionState {
 fun ChromaKeySheetHost(
     state: ChromaKeySessionState,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit
 ) {
     if (!state.isVisible) return
@@ -202,7 +202,7 @@ fun ChromaKeySheetHost(
                 )
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -235,7 +235,7 @@ fun ChromaKeySheetHost(
                 }
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
         state.dismiss()
     }
@@ -288,7 +288,7 @@ fun PreviewChromaColorPickerHost(
     state: ChromaKeySessionState,
     targetCanvasAspect: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -303,7 +303,7 @@ fun PreviewChromaColorPickerHost(
             state.pickerNormX = nx
             state.pickerNormY = ny
             val includeOverlays = state.targetType == ChromaKeyTargetType.PIP_OVERLAY
-            previewRenderer.requestPreviewColorSample(
+            previewRenderer?.requestPreviewColorSample(
                 normX = nx,
                 normY = ny,
                 includeOverlays = includeOverlays
@@ -338,7 +338,7 @@ fun PreviewChromaColorPickerHost(
                         }
                     }
                 }
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         },

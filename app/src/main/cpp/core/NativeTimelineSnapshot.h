@@ -22,7 +22,68 @@ struct NativeClipTransform {
     float opacity = 1.0f;
     bool visible = true;
 
+    // Phase 3A (v3) full ClipTransform parity fields
+    float panX = 0.0f;
+    float panY = 0.0f;
+    float userScale = 1.0f;
+    float rotationDeg = 0.0f;
+    bool isFlippedH = false;
+    bool isFlippedV = false;
+    bool customCropEnabled = false;
+    float targetCropAspect = 0.0f; // 0 = ORIGINAL, >0 = resolved aspect ratio (e.g. 1.0, 16/9, 9/16)
+
     bool operator==(const NativeClipTransform& other) const noexcept = default;
+};
+
+/**
+ * Full 12-parameter Color Adjustments matching `ClipColorAdjust` ([-1..1] / [0..1] neutral = 0.0f).
+ */
+struct NativeColorAdjust {
+    float brightness = 0.0f;
+    float contrast = 0.0f;
+    float saturation = 0.0f;
+    float exposure = 0.0f;
+    float warmth = 0.0f;
+    float tint = 0.0f;
+    float highlights = 0.0f;
+    float shadows = 0.0f;
+    float sharpness = 0.0f;
+    float vignette = 0.0f;
+    float clarity = 0.0f;
+    float uhd = 0.0f; // sharpPlus
+
+    [[nodiscard]] bool isNeutral() const noexcept {
+        return brightness == 0.0f && contrast == 0.0f && saturation == 0.0f && exposure == 0.0f &&
+               warmth == 0.0f && tint == 0.0f && highlights == 0.0f && shadows == 0.0f &&
+               sharpness == 0.0f && vignette == 0.0f && clarity == 0.0f && uhd == 0.0f;
+    }
+
+    bool operator==(const NativeColorAdjust& other) const noexcept = default;
+};
+
+/**
+ * Canvas background configuration matching `ClipBackground` & `PreviewRenderer.packBackground`.
+ * mode: 0 = Black/None, 1 = Solid Color (colorArgb), 2 = Blurred Video (blurLevel), 3 = Gradient (gradientIndex 0..5).
+ */
+struct NativeBackgroundSpec {
+    int32_t mode = 0;
+    int32_t colorArgb = static_cast<int32_t>(0xFF000000u);
+    float blurLevel = 0.5f;
+    int32_t gradientIndex = -1;
+
+    bool operator==(const NativeBackgroundSpec& other) const noexcept = default;
+};
+
+/**
+ * Chroma key parameters matching `ClipChromaKey`.
+ */
+struct NativeChromaKeySpec {
+    bool enabled = false;
+    int32_t keyColorArgb = static_cast<int32_t>(0xFF00FF00u);
+    float threshold = 0.35f;
+    float shadow = 0.2f;
+
+    bool operator==(const NativeChromaKeySpec& other) const noexcept = default;
 };
 
 struct NativeEffectParams {
@@ -30,21 +91,44 @@ struct NativeEffectParams {
     float filterIntensity = 0.8f;
     int32_t effectPresetId = 0;
     float effectIntensity = 0.7f;
+    // Legacy v1/v2 fields preserved for wire compatibility
     float brightness = 0.0f;
     float contrast = 1.0f;
     float saturation = 1.0f;
+    // Phase 3A (v3) full 12-param color adjustments, background & chroma key
+    NativeColorAdjust colorAdjust;
+    NativeBackgroundSpec background;
+    NativeChromaKeySpec chromaKey;
 
     bool operator==(const NativeEffectParams& other) const noexcept = default;
 };
 
 struct NativeTransitionItem {
     int32_t junctionIndex = 0;
-    int32_t typeGlId = 0;
+    int32_t typeGlId = 0; // 0..8 matching TransitionRenderer.kt uType
     int64_t durationUs = 0;
     int64_t timelineStartUs = 0;
     int64_t timelineEndUs = 0;
 
     bool operator==(const NativeTransitionItem& other) const noexcept = default;
+};
+
+/**
+ * Timeline overlay-lane Filter (`LayerType.FILTER`) or Visual Effect (`LayerType.EFFECT`) item.
+ * Overrides per-clip filter/effect during `[timelineStartUs, timelineEndUs)` just like
+ * `PreviewRenderer.resolveFilterAndEffectInto`.
+ */
+struct NativeOverlayEffectItem {
+    int32_t itemId = 0;
+    std::string stableKey;
+    bool isEffect = false; // false = LayerType.FILTER, true = LayerType.EFFECT
+    int32_t zIndex = 0;
+    int64_t timelineStartUs = 0;
+    int64_t timelineEndUs = 0;
+    int32_t presetId = 0;
+    float intensity = 1.0f;
+
+    bool operator==(const NativeOverlayEffectItem& other) const noexcept = default;
 };
 
 struct NativeVideoItem {
@@ -64,9 +148,18 @@ struct NativeVideoItem {
     NativeClipTransform transform;
     NativeEffectParams effects;
 
+    [[nodiscard]] bool isFreezeFrame() const noexcept {
+        return !isStill && timeMap.isFreezeAt(0);
+    }
+
+    [[nodiscard]] bool usesStaticTextureCache() const noexcept {
+        return isStill || isFreezeFrame();
+    }
+
     [[nodiscard]] bool hasSameMediaIdentity(const NativeVideoItem& other) const noexcept {
         return isMain == other.isMain &&
                isStill == other.isStill &&
+               isFreezeFrame() == other.isFreezeFrame() &&
                mediaUri == other.mediaUri;
     }
 
@@ -106,13 +199,14 @@ struct NativeAudioItem {
 
 /**
  * Immutable versioned timeline snapshot pushed from Kotlin across the single JNI gateway.
- * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v2; backward
- * compatible with v1).
+ * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v3; fully
+ * backward compatible with v1 and v2).
  */
 struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireMagic = 0x4E534346u; // 'FCSN' little-endian
     static constexpr uint32_t kWireFormatVersionV1 = 1u;
-    static constexpr uint32_t kWireFormatVersion = 2u;
+    static constexpr uint32_t kWireFormatVersionV2 = 2u;
+    static constexpr uint32_t kWireFormatVersion = 3u;
 
     uint64_t version = 0;
     int64_t totalDurationUs = 0;
@@ -124,6 +218,7 @@ struct NativeTimelineSnapshot {
     std::vector<NativeVideoItem> overlayClips;
     std::vector<NativeAudioItem> audioItems;
     std::vector<NativeTransitionItem> transitions;
+    std::vector<NativeOverlayEffectItem> overlayEffects;
 
     /** Parses a packed binary snapshot buffer produced by Kotlin `NativeTimelineSnapshotMapper`. */
     static bool deserialize(const uint8_t* data, size_t sizeBytes, NativeTimelineSnapshot& out);

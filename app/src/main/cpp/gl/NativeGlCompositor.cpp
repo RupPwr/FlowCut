@@ -6,266 +6,276 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <sstream>
 
 namespace flowcut {
 namespace {
 
 constexpr const char* kDiagTag = "FlowCutNativeDiag";
+constexpr float kPi = 3.14159265358979323846f;
 
-constexpr const char* kVertexShaderEssl3 = R"(#version 300 es
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aUv;
-out vec2 vUv;
-void main() {
-    vUv = aUv;
-    gl_Position = vec4(aPos, 0.0, 1.0);
-}
-)";
-
-constexpr const char* kFragmentShaderEssl3 = R"(#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
-
-in vec2 vUv;
-out vec4 fragColor;
-
-uniform samplerExternalOES uMainTex;
-uniform samplerExternalOES uPipTex0;
-uniform samplerExternalOES uPipTex1;
-uniform samplerExternalOES uPipTex2;
-uniform samplerExternalOES uPipTex3;
-
-uniform sampler2D uSwTex0;
-uniform sampler2D uSwTex1;
-uniform sampler2D uSwTex2;
-uniform sampler2D uSwTex3;
-uniform sampler2D uSwTex4;
-
-uniform float uSlotIs2D[5];
-uniform mat4 uStMatrix[5];
-uniform vec4 uLayerRect[5]; // centerX, centerY, scaleX, scaleY
-uniform vec4 uLayerCrop[5]; // cropL, cropT, cropR, cropB
-uniform vec4 uLayerMeta[5]; // cosRot, sinRot, opacity, visible
-
-bool computeLayerUv(int idx, out vec2 stUv) {
-    vec4 meta = uLayerMeta[idx];
-    if (meta.w < 0.5 || meta.z <= 0.001) return false;
-    vec4 rect = uLayerRect[idx];
-    vec2 d = vUv - rect.xy;
-    vec2 r = vec2(d.x * meta.x + d.y * meta.y, -d.x * meta.y + d.y * meta.x);
-    vec2 local = r / max(rect.zw, vec2(0.0001)) + vec2(0.5);
-    vec4 crop = uLayerCrop[idx];
-    if (local.x < crop.x || local.x > crop.z || local.y < crop.y || local.y > crop.w) {
-        return false;
-    }
-    vec4 transformed = uStMatrix[idx] * vec4(local.x, 1.0 - local.y, 0.0, 1.0);
-    stUv = transformed.xy;
-    return true;
-}
-
-void main() {
-    vec3 acc = vec3(0.0);
-    vec2 uv;
-
-    if (computeLayerUv(0, uv)) {
-        vec4 s = (uSlotIs2D[0] > 0.5) ? texture(uSwTex0, uv) : texture(uMainTex, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[0].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(1, uv)) {
-        vec4 s = (uSlotIs2D[1] > 0.5) ? texture(uSwTex1, uv) : texture(uPipTex0, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[1].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(2, uv)) {
-        vec4 s = (uSlotIs2D[2] > 0.5) ? texture(uSwTex2, uv) : texture(uPipTex1, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[2].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(3, uv)) {
-        vec4 s = (uSlotIs2D[3] > 0.5) ? texture(uSwTex3, uv) : texture(uPipTex2, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[3].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(4, uv)) {
-        vec4 s = (uSlotIs2D[4] > 0.5) ? texture(uSwTex4, uv) : texture(uPipTex3, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[4].z, 0.0, 1.0));
-    }
-
-    fragColor = vec4(acc, 1.0);
-}
-)";
-
-constexpr const char* kDisplayFragmentShaderEssl3 = R"(#version 300 es
-precision mediump float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform sampler2D uFboTex;
-void main() {
-    fragColor = texture(uFboTex, vec2(vUv.x, 1.0 - vUv.y));
-}
-)";
-
-// Fallback ESSL 1.00 shaders for OEM drivers missing GL_OES_EGL_image_external_essl3
-constexpr const char* kVertexShaderEssl1 = R"(#version 100
-attribute vec2 aPos;
-attribute vec2 aUv;
-varying vec2 vUv;
-void main() {
-    vUv = aUv;
-    gl_Position = vec4(aPos, 0.0, 1.0);
-}
-)";
-
-constexpr const char* kFragmentShaderEssl1 = R"(#version 100
-#extension GL_OES_EGL_image_external : require
-precision mediump float;
-
-varying vec2 vUv;
-
-uniform samplerExternalOES uMainTex;
-uniform samplerExternalOES uPipTex0;
-uniform samplerExternalOES uPipTex1;
-uniform samplerExternalOES uPipTex2;
-uniform samplerExternalOES uPipTex3;
-
-uniform sampler2D uSwTex0;
-uniform sampler2D uSwTex1;
-uniform sampler2D uSwTex2;
-uniform sampler2D uSwTex3;
-uniform sampler2D uSwTex4;
-
-uniform float uSlotIs2D[5];
-uniform mat4 uStMatrix[5];
-uniform vec4 uLayerRect[5];
-uniform vec4 uLayerCrop[5];
-uniform vec4 uLayerMeta[5];
-
-bool computeLayerUv(int idx, out vec2 stUv) {
-    vec4 meta = uLayerMeta[idx];
-    if (meta.w < 0.5 || meta.z <= 0.001) return false;
-    vec4 rect = uLayerRect[idx];
-    vec2 d = vUv - rect.xy;
-    vec2 r = vec2(d.x * meta.x + d.y * meta.y, -d.x * meta.y + d.y * meta.x);
-    vec2 local = r / max(rect.zw, vec2(0.0001)) + vec2(0.5);
-    vec4 crop = uLayerCrop[idx];
-    if (local.x < crop.x || local.x > crop.z || local.y < crop.y || local.y > crop.w) {
-        return false;
-    }
-    vec4 transformed = uStMatrix[idx] * vec4(local.x, 1.0 - local.y, 0.0, 1.0);
-    stUv = transformed.xy;
-    return true;
-}
-
-void main() {
-    vec3 acc = vec3(0.0);
-    vec2 uv;
-
-    if (computeLayerUv(0, uv)) {
-        vec4 s = (uSlotIs2D[0] > 0.5) ? texture2D(uSwTex0, uv) : texture2D(uMainTex, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[0].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(1, uv)) {
-        vec4 s = (uSlotIs2D[1] > 0.5) ? texture2D(uSwTex1, uv) : texture2D(uPipTex0, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[1].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(2, uv)) {
-        vec4 s = (uSlotIs2D[2] > 0.5) ? texture2D(uSwTex2, uv) : texture2D(uPipTex1, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[2].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(3, uv)) {
-        vec4 s = (uSlotIs2D[3] > 0.5) ? texture2D(uSwTex3, uv) : texture2D(uPipTex2, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[3].z, 0.0, 1.0));
-    }
-    if (computeLayerUv(4, uv)) {
-        vec4 s = (uSlotIs2D[4] > 0.5) ? texture2D(uSwTex4, uv) : texture2D(uPipTex3, uv);
-        acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[4].z, 0.0, 1.0));
-    }
-
-    gl_FragColor = vec4(acc, 1.0);
-}
-)";
-
-constexpr const char* kDisplayFragmentShaderEssl1 = R"(#version 100
-precision mediump float;
-varying vec2 vUv;
-uniform sampler2D uFboTex;
-void main() {
-    gl_FragColor = texture2D(uFboTex, vec2(vUv.x, 1.0 - vUv.y));
-}
-)";
-
-constexpr float kFullscreenQuad[16] = {
-    -1.0f, -1.0f, 0.0f, 1.0f,
-     1.0f, -1.0f, 1.0f, 1.0f,
-    -1.0f,  1.0f, 0.0f, 0.0f,
-     1.0f,  1.0f, 1.0f, 0.0f,
+// Fullscreen triangle strip with standard GL bottom-up UV: (0,0)=bottom-left, (1,1)=top-right
+constexpr float kFullscreenQuadBottomUp[16] = {
+    -1.0f, -1.0f, 0.0f, 0.0f,
+     1.0f, -1.0f, 1.0f, 0.0f,
+    -1.0f,  1.0f, 0.0f, 1.0f,
+     1.0f,  1.0f, 1.0f, 1.0f,
 };
-
-GLuint compileShader(GLenum type, const char* src, const char* label) {
-    GLuint shader = glCreateShader(type);
-    if (shader == 0) return 0;
-    glShaderSource(shader, 1, &src, nullptr);
-    glCompileShader(shader);
-    GLint compiled = GL_FALSE;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-    if (compiled == GL_TRUE) return shader;
-
-    char logBuf[512];
-    GLsizei len = 0;
-    glGetShaderInfoLog(shader, sizeof(logBuf), &len, logBuf);
-    __android_log_print(
-        ANDROID_LOG_WARN, kDiagTag,
-        "GL shader compile failed (%s type=%u): %s", label, type, logBuf
-    );
-    glDeleteShader(shader);
-    return 0;
-}
-
-GLuint linkProgram(const char* vsSrc, const char* fsSrc, bool bindAttribLocations, const char* label) {
-    GLuint vs = compileShader(GL_VERTEX_SHADER, vsSrc, label);
-    if (vs == 0) return 0;
-    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fsSrc, label);
-    if (fs == 0) {
-        glDeleteShader(vs);
-        return 0;
-    }
-    GLuint prog = glCreateProgram();
-    if (prog == 0) {
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-        return 0;
-    }
-    glAttachShader(prog, vs);
-    glAttachShader(prog, fs);
-    if (bindAttribLocations) {
-        glBindAttribLocation(prog, 0, "aPos");
-        glBindAttribLocation(prog, 1, "aUv");
-    }
-    glLinkProgram(prog);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-
-    GLint linked = GL_FALSE;
-    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
-    if (linked == GL_TRUE) return prog;
-
-    char logBuf[512];
-    GLsizei len = 0;
-    glGetProgramInfoLog(prog, sizeof(logBuf), &len, logBuf);
-    __android_log_print(
-        ANDROID_LOG_WARN, kDiagTag,
-        "GL program link failed (%s): %s", label, logBuf
-    );
-    glDeleteProgram(prog);
-    return 0;
-}
 
 int32_t alignEven(int32_t v) noexcept {
     return std::max<int32_t>(2, (v + 1) & ~1);
 }
 
-void logGlErrorIfAny(const char* stage) {
-    const GLenum err = glGetError();
-    if (err != GL_NO_ERROR) {
-        __android_log_print(ANDROID_LOG_WARN, kDiagTag, "GL error at %s: 0x%x", stage, err);
+void setIdentity4x4(float* m) noexcept {
+    std::memset(m, 0, 16 * sizeof(float));
+    m[0] = 1.0f;
+    m[5] = 1.0f;
+    m[10] = 1.0f;
+    m[15] = 1.0f;
+}
+
+// Column-major 4x4 matrix multiply: out = a * b (identical to android.opengl.Matrix.multiplyMM)
+void multiply4x4(float* out, const float* a, const float* b) noexcept {
+    float r[16];
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r[col * 4 + row] =
+                a[0 * 4 + row] * b[col * 4 + 0] +
+                a[1 * 4 + row] * b[col * 4 + 1] +
+                a[2 * 4 + row] * b[col * 4 + 2] +
+                a[3 * 4 + row] * b[col * 4 + 3];
+        }
     }
+    std::memcpy(out, r, sizeof(r));
+}
+
+void translate4x4(float* m, float x, float y, float z) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        m[12 + i] += m[0 + i] * x + m[4 + i] * y + m[8 + i] * z;
+    }
+}
+
+void scale4x4(float* m, float sx, float sy, float sz) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        m[0 + i] *= sx;
+        m[4 + i] *= sy;
+        m[8 + i] *= sz;
+    }
+}
+
+void rotateZ4x4(float* m, float angleDeg) noexcept {
+    const float rad = angleDeg * (kPi / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    float rot[16];
+    setIdentity4x4(rot);
+    rot[0] = c;  rot[4] = -s;
+    rot[1] = s;  rot[5] = c;
+    multiply4x4(m, m, rot);
+}
+
+bool shouldSnapCoverMicroMismatch(float videoAspect, float canvasAspect, float rotationDeg) noexcept {
+    const float normRot = std::fmod(std::fmod(rotationDeg, 360.0f) + 360.0f, 360.0f);
+    const float nearestCardinal = std::fmod(std::round(normRot / 90.0f) * 90.0f, 360.0f);
+    if (std::fabs(normRot - nearestCardinal) > 0.05f) return false;
+    const float effAspect = (std::fabs(nearestCardinal - 90.0f) < 1.0f ||
+                             std::fabs(nearestCardinal - 270.0f) < 1.0f)
+        ? (1.0f / std::max(0.01f, videoAspect))
+        : videoAspect;
+    const float ratio = std::max(effAspect, canvasAspect) / std::max(0.0001f, std::min(effAspect, canvasAspect));
+    return ratio <= 1.025f;
+}
+
+float computeEffectiveVideoAspect(const NativeVideoItem& clip) noexcept {
+    const float rawW = (clip.displayWidth > 0) ? static_cast<float>(clip.displayWidth) : 1080.0f;
+    const float rawH = (clip.displayHeight > 0) ? static_cast<float>(clip.displayHeight) : 1920.0f;
+    float cropW = 1.0f;
+    float cropH = 1.0f;
+
+    if (clip.transform.customCropEnabled) {
+        const float l = std::clamp(clip.transform.cropL, 0.0f, 0.9f);
+        const float t = std::clamp(clip.transform.cropT, 0.0f, 0.9f);
+        const float r = std::clamp(clip.transform.cropR, l + 0.1f, 1.0f);
+        const float b = std::clamp(clip.transform.cropB, t + 0.1f, 1.0f);
+        cropW = std::clamp(r - l, 0.05f, 1.0f);
+        cropH = std::clamp(b - t, 0.05f, 1.0f);
+    } else if (clip.transform.targetCropAspect > 0.01f) {
+        const float srcAspect = std::clamp(rawW / rawH, 0.01f, 100.0f);
+        const float targetAspect = clip.transform.targetCropAspect;
+        if (srcAspect > targetAspect) {
+            cropW = std::clamp(targetAspect / srcAspect, 0.05f, 1.0f);
+            cropH = 1.0f;
+        } else {
+            cropW = 1.0f;
+            cropH = std::clamp(srcAspect / targetAspect, 0.05f, 1.0f);
+        }
+    }
+    return std::clamp((rawW * cropW) / std::max(0.0001f, rawH * cropH), 0.01f, 100.0f);
+}
+
+// Exact 1-to-1 port of PreviewRenderer.applyClipCropToTexMatrix
+void composeCropOntoStMatrix(
+    const float* rawStMat,
+    float* outMat,
+    const NativeVideoItem& clip
+) noexcept {
+    if (clip.transform.customCropEnabled) {
+        const float l = std::clamp(clip.transform.cropL, 0.0f, 0.9f);
+        const float t = std::clamp(clip.transform.cropT, 0.0f, 0.9f);
+        const float r = std::clamp(clip.transform.cropR, l + 0.1f, 1.0f);
+        const float b = std::clamp(clip.transform.cropB, t + 0.1f, 1.0f);
+        const float cw = std::clamp(r - l, 0.05f, 1.0f);
+        const float ch = std::clamp(b - t, 0.05f, 1.0f);
+        if (std::fabs(cw - 1.0f) < 0.0001f && std::fabs(ch - 1.0f) < 0.0001f) {
+            std::memcpy(outMat, rawStMat, 16 * sizeof(float));
+            return;
+        }
+        float cropMat[16];
+        setIdentity4x4(cropMat);
+        cropMat[0] = cw;
+        cropMat[5] = ch;
+        cropMat[12] = l;
+        cropMat[13] = 1.0f - b; // GL bottom-up UV vs top-down cropTop/cropBottom
+        multiply4x4(outMat, rawStMat, cropMat);
+        return;
+    }
+
+    if (clip.transform.targetCropAspect > 0.01f) {
+        const float rawW = (clip.displayWidth > 0) ? static_cast<float>(clip.displayWidth) : 1080.0f;
+        const float rawH = (clip.displayHeight > 0) ? static_cast<float>(clip.displayHeight) : 1920.0f;
+        const float srcAspect = std::clamp(rawW / rawH, 0.01f, 100.0f);
+        const float targetAspect = clip.transform.targetCropAspect;
+        float cw = 1.0f;
+        float ch = 1.0f;
+        if (srcAspect > targetAspect) {
+            cw = std::clamp(targetAspect / srcAspect, 0.05f, 1.0f);
+        } else {
+            ch = std::clamp(srcAspect / targetAspect, 0.05f, 1.0f);
+        }
+        if (std::fabs(cw - 1.0f) < 0.0001f && std::fabs(ch - 1.0f) < 0.0001f) {
+            std::memcpy(outMat, rawStMat, 16 * sizeof(float));
+            return;
+        }
+        float cropMat[16];
+        setIdentity4x4(cropMat);
+        cropMat[0] = cw;
+        cropMat[5] = ch;
+        cropMat[12] = 0.5f * (1.0f - cw);
+        cropMat[13] = 0.5f * (1.0f - ch);
+        multiply4x4(outMat, rawStMat, cropMat);
+        return;
+    }
+
+    std::memcpy(outMat, rawStMat, 16 * sizeof(float));
+}
+
+// Exact 1-to-1 port of PreviewRenderer.computeFgNormMatrix
+void computeFgNormMatrix(float* outMat, const NativeVideoItem& clip, float canvasAspect) noexcept {
+    setIdentity4x4(outMat);
+    const float aScreen = (canvasAspect > 0.01f) ? canvasAspect : (9.0f / 16.0f);
+    const float videoAspect = computeEffectiveVideoAspect(clip);
+    const float rotDeg = clip.transform.rotationDeg;
+
+    const float rad = rotDeg * (kPi / 180.0f);
+    const float c = std::fabs(std::cos(rad));
+    const float s = std::fabs(std::sin(rad));
+
+    const float maxBaseW = (0.5f * aScreen) / std::max(0.0001f, videoAspect * c + s);
+    const float maxBaseH = 0.5f / std::max(0.0001f, videoAspect * s + c);
+    const bool snapCover = shouldSnapCoverMicroMismatch(videoAspect, aScreen, rotDeg);
+    const float baseSize = snapCover ? std::max(maxBaseW, maxBaseH) : std::min(maxBaseW, maxBaseH);
+
+    const float wv = baseSize * videoAspect;
+    const float hv = baseSize;
+    const float scaleVidX = 0.5f / std::max(0.0001f, wv);
+    const float scaleVidY = 0.5f / std::max(0.0001f, hv);
+
+    translate4x4(outMat, 0.5f, 0.5f, 0.0f);
+    scale4x4(outMat, scaleVidX, scaleVidY, 1.0f);
+    const float userScale = std::clamp(clip.transform.userScale, 0.1f, 10.0f);
+    const float sInv = 1.0f / userScale;
+    scale4x4(outMat, sInv, sInv, 1.0f);
+    if (std::fabs(rotDeg) > 0.001f) {
+        rotateZ4x4(outMat, rotDeg);
+    }
+    if (clip.transform.isFlippedH) {
+        scale4x4(outMat, -1.0f, 1.0f, 1.0f);
+    }
+    scale4x4(outMat, aScreen, 1.0f, 1.0f);
+    translate4x4(outMat, -0.5f - clip.transform.panX, -0.5f - clip.transform.panY, 0.0f);
+}
+
+// Exact 1-to-1 port of PreviewRenderer.computeBgNormMatrix
+void computeBgNormMatrix(float* outMat, const NativeVideoItem& clip, float canvasAspect) noexcept {
+    setIdentity4x4(outMat);
+    const float aScreen = (canvasAspect > 0.01f) ? canvasAspect : (9.0f / 16.0f);
+    const int rot = (((static_cast<int>(std::llround(clip.transform.rotationDeg / 90.0f)) * 90) % 360) + 360) % 360;
+    const float rawW = (clip.displayWidth > 0) ? static_cast<float>(clip.displayWidth) : 1080.0f;
+    const float rawH = (clip.displayHeight > 0) ? static_cast<float>(clip.displayHeight) : 1920.0f;
+    const float videoAspect = std::clamp(rawW / rawH, 0.01f, 100.0f);
+
+    const float rad = static_cast<float>(rot) * (kPi / 180.0f);
+    const float c = std::fabs(std::cos(rad));
+    const float s = std::fabs(std::sin(rad));
+
+    const float minBaseW = (0.5f * aScreen) / std::max(0.0001f, videoAspect * c + s);
+    const float minBaseH = 0.5f / std::max(0.0001f, videoAspect * s + c);
+    const float bgBaseSize = std::max(minBaseW, minBaseH);
+
+    const float scaleBgX = 0.5f / std::max(0.0001f, bgBaseSize * videoAspect);
+    const float scaleBgY = 0.5f / std::max(0.0001f, bgBaseSize);
+
+    translate4x4(outMat, 0.5f, 0.5f, 0.0f);
+    scale4x4(outMat, scaleBgX, scaleBgY, 1.0f);
+    if (rot != 0) {
+        rotateZ4x4(outMat, static_cast<float>(rot));
+    }
+    if (clip.transform.isFlippedH) {
+        scale4x4(outMat, -1.0f, 1.0f, 1.0f);
+    }
+    scale4x4(outMat, aScreen, 1.0f, 1.0f);
+    translate4x4(outMat, -0.5f, -0.5f, 0.0f);
+}
+
+// Exact 1-to-1 port of GaussianBlurMath linear-sampled 13-tap Gaussian kernel (7 fetches)
+void buildGaussian13Taps(float sigma, float* outWeights, float* outOffsets, int32_t& outTapCount) noexcept {
+    constexpr int kRadius = 6;
+    const float safeSigma = std::max(0.25f, sigma);
+    const float invTwoSigma2 = 1.0f / (2.0f * safeSigma * safeSigma);
+
+    float discrete[kRadius + 1];
+    float sum = 1.0f;
+    discrete[0] = 1.0f;
+    for (int i = 1; i <= kRadius; ++i) {
+        discrete[i] = std::exp(-static_cast<float>(i * i) * invTwoSigma2);
+        sum += 2.0f * discrete[i];
+    }
+    for (int i = 0; i <= kRadius; ++i) {
+        discrete[i] /= sum;
+    }
+
+    outWeights[0] = discrete[0];
+    outOffsets[0] = 0.0f;
+    int taps = 1;
+    for (int i = 1; i <= kRadius; i += 2) {
+        const float w0 = discrete[i];
+        const float w1 = (i + 1 <= kRadius) ? discrete[i + 1] : 0.0f;
+        const float wCombined = w0 + w1;
+        if (wCombined > 1e-5f) {
+            outWeights[taps] = wCombined;
+            outOffsets[taps] = (w0 * static_cast<float>(i) + w1 * static_cast<float>(i + 1)) / wCombined;
+            ++taps;
+        }
+    }
+    outTapCount = taps;
+}
+
+float resolveEffectiveTransitionProgress(float linearP, bool latchedA, bool latchedB) noexcept {
+    const float p = std::clamp(linearP, 0.0f, 1.0f);
+    if (latchedA && latchedB) return p;
+    if (latchedA && !latchedB) return 0.0f;
+    if (!latchedA && latchedB) return 1.0f;
+    return p;
 }
 
 } // namespace
@@ -277,6 +287,15 @@ NativeGlCompositor::NativeGlCompositor() {
 
 NativeGlCompositor::~NativeGlCompositor() {
     release();
+}
+
+float NativeGlCompositor::easeTransitionProgress(float linearP) noexcept {
+    const float p = std::clamp(linearP, 0.0f, 1.0f);
+    if (p < 0.5f) {
+        return 2.0f * p * p;
+    }
+    const float f = -2.0f * p + 2.0f;
+    return 1.0f - (f * f) * 0.5f;
 }
 
 void NativeGlCompositor::computeCappedFboSize(
@@ -303,22 +322,19 @@ void NativeGlCompositor::computeCappedFboSize(
 }
 
 bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
-    compositeProgram_ = 0;
-    displayProgram_ = 0;
-    vao_ = 0;
-    vbo_ = 0;
-    fbo_ = 0;
-    fboColorTex_ = 0;
-    fboWidth_ = 0;
-    fboHeight_ = 0;
+    release();
     shortSideCapPx_ = std::clamp<int32_t>(shortSideCapPx, 240, 1080);
 
-    const bool ok = buildPrograms();
-    if (!ok) {
+    // Eagerly compile only the lightweight core blit & normalize shaders; heavy effects/transitions compile lazily.
+    const bool coreOk =
+        (shaderCache_.get(ShaderProgramKey::DisplayBlit) != nullptr) &&
+        (shaderCache_.get(ShaderProgramKey::Normalize2D) != nullptr) &&
+        (shaderCache_.get(ShaderProgramKey::NormalizeOes) != nullptr);
+    if (!coreOk) {
         __android_log_print(
             ANDROID_LOG_ERROR, kDiagTag,
-            "GL init failed: compositeProg=%u displayProg=%u",
-            compositeProgram_, displayProgram_
+            "NativeGlCompositor core shader init failed: %s",
+            shaderCache_.lastErrorLog().c_str()
         );
         return false;
     }
@@ -327,67 +343,14 @@ bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
     glGenBuffers(1, &vbo_);
     glBindVertexArray(vao_);
     glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(kFullscreenQuad), kFullscreenQuad, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(kFullscreenQuadBottomUp), kFullscreenQuadBottomUp, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(2 * sizeof(float)));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    logGlErrorIfAny("onSurfaceCreated");
 
-    return true;
-}
-
-bool NativeGlCompositor::buildPrograms() {
-    compositeProgram_ = linkProgram(kVertexShaderEssl3, kFragmentShaderEssl3, false, "composite_essl3");
-    if (compositeProgram_ == 0) {
-        compositeProgram_ = linkProgram(kVertexShaderEssl1, kFragmentShaderEssl1, true, "composite_essl1");
-    }
-    displayProgram_ = linkProgram(kVertexShaderEssl3, kDisplayFragmentShaderEssl3, false, "display_essl3");
-    if (displayProgram_ == 0) {
-        displayProgram_ = linkProgram(kVertexShaderEssl1, kDisplayFragmentShaderEssl1, true, "display_essl1");
-    }
-    if (compositeProgram_ == 0 || displayProgram_ == 0) {
-        destroyProgramsAndGeometry();
-        return false;
-    }
-
-    // Cache all uniform locations once at link time (zero lookups during draw hot-path).
-    uOesTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uMainTex");
-    uOesTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uPipTex0");
-    uOesTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uPipTex1");
-    uOesTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uPipTex2");
-    uOesTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uPipTex3");
-
-    uSwTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uSwTex0");
-    uSwTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uSwTex1");
-    uSwTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uSwTex2");
-    uSwTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uSwTex3");
-    uSwTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uSwTex4");
-
-    uSlotIs2DLoc_ = glGetUniformLocation(compositeProgram_, "uSlotIs2D");
-    uStMatrixLoc_ = glGetUniformLocation(compositeProgram_, "uStMatrix");
-    uLayerRectLoc_ = glGetUniformLocation(compositeProgram_, "uLayerRect");
-    uLayerCropLoc_ = glGetUniformLocation(compositeProgram_, "uLayerCrop");
-    uLayerMetaLoc_ = glGetUniformLocation(compositeProgram_, "uLayerMeta");
-
-    glUseProgram(compositeProgram_);
-    for (int i = 0; i < kMaxSlots; ++i) {
-        if (uOesTexLoc_[i] >= 0) {
-            glUniform1i(uOesTexLoc_[i], i);
-        }
-        if (uSwTexLoc_[i] >= 0) {
-            glUniform1i(uSwTexLoc_[i], kMaxSlots + i);
-        }
-    }
-
-    uDisplayTexLoc_ = glGetUniformLocation(displayProgram_, "uFboTex");
-    glUseProgram(displayProgram_);
-    if (uDisplayTexLoc_ >= 0) {
-        glUniform1i(uDisplayTexLoc_, 0);
-    }
-    glUseProgram(0);
     return true;
 }
 
@@ -397,87 +360,12 @@ void NativeGlCompositor::onSurfaceChanged(int32_t viewWidth, int32_t viewHeight,
     if (shortSideCapPx > 0) {
         shortSideCapPx_ = std::clamp<int32_t>(shortSideCapPx, 240, 1080);
     }
-    ensurePreviewFbo();
+    computeCappedFboSize(viewWidth_, viewHeight_, shortSideCapPx_, fboWidth_, fboHeight_);
     __android_log_print(
-        ANDROID_LOG_INFO,
-        kDiagTag,
+        ANDROID_LOG_INFO, kDiagTag,
         "GL resize: displaySize=%dx%d fboSize=%dx%d cap=%d",
         viewWidth_, viewHeight_, fboWidth_, fboHeight_, shortSideCapPx_
     );
-}
-
-void NativeGlCompositor::ensurePreviewFbo() {
-    if (viewWidth_ <= 0 || viewHeight_ <= 0) return;
-
-    int32_t desiredW = 0;
-    int32_t desiredH = 0;
-    computeCappedFboSize(viewWidth_, viewHeight_, shortSideCapPx_, desiredW, desiredH);
-
-    if (fbo_ != 0 && fboWidth_ == desiredW && fboHeight_ == desiredH) {
-        return;
-    }
-
-    destroyPreviewFbo();
-
-    glGenTextures(1, &fboColorTex_);
-    glBindTexture(GL_TEXTURE_2D, fboColorTex_);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, desiredW, desiredH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-
-    glGenFramebuffers(1, &fbo_);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboColorTex_, 0);
-    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        __android_log_print(
-            ANDROID_LOG_WARN, kDiagTag,
-            "Preview FBO incomplete (status=0x%x); falling back to direct viewport draw", status
-        );
-        destroyPreviewFbo();
-        return;
-    }
-
-    fboWidth_ = desiredW;
-    fboHeight_ = desiredH;
-    logGlErrorIfAny("ensurePreviewFbo");
-}
-
-void NativeGlCompositor::destroyPreviewFbo() {
-    if (fbo_ != 0) {
-        glDeleteFramebuffers(1, &fbo_);
-        fbo_ = 0;
-    }
-    if (fboColorTex_ != 0) {
-        glDeleteTextures(1, &fboColorTex_);
-        fboColorTex_ = 0;
-    }
-    fboWidth_ = 0;
-    fboHeight_ = 0;
-}
-
-void NativeGlCompositor::destroyProgramsAndGeometry() {
-    if (vao_ != 0) {
-        glDeleteVertexArrays(1, &vao_);
-        vao_ = 0;
-    }
-    if (vbo_ != 0) {
-        glDeleteBuffers(1, &vbo_);
-        vbo_ = 0;
-    }
-    if (compositeProgram_ != 0) {
-        glDeleteProgram(compositeProgram_);
-        compositeProgram_ = 0;
-    }
-    if (displayProgram_ != 0) {
-        glDeleteProgram(displayProgram_);
-        displayProgram_ = 0;
-    }
 }
 
 void NativeGlCompositor::updateLayerTransforms(const float* packedTransforms, int32_t slotCount) {
@@ -506,6 +394,673 @@ void NativeGlCompositor::updateLayerTransforms(const float* packedTransforms, in
     }
 }
 
+void NativeGlCompositor::drawFullscreenQuad() const noexcept {
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+NativeFboTarget NativeGlCompositor::renderBlurPyramid(
+    GLuint srcTex2D,
+    int32_t srcW,
+    int32_t srcH,
+    float blurLevel
+) {
+    const auto* progDown = shaderCache_.get(ShaderProgramKey::BlurDown2D);
+    const auto* progGauss = shaderCache_.get(ShaderProgramKey::BlurGauss1D);
+    const auto* progUp = shaderCache_.get(ShaderProgramKey::BlurUp2D);
+    if (!progDown || !progGauss || !progUp || srcTex2D == 0u) {
+        return NativeFboTarget{};
+    }
+
+    const float b = std::clamp(blurLevel, 0.01f, 1.0f);
+    // Exact GaussianBlurMath scaling: L1 max dimension = 384px, L2 = L1/2, L3 = L2/2
+    const float srcAspect = static_cast<float>(std::max(1, srcW)) / static_cast<float>(std::max(1, srcH));
+    int32_t l1W = 384;
+    int32_t l1H = 384;
+    if (srcAspect >= 1.0f) {
+        l1W = 384;
+        l1H = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(384.0f / srcAspect))));
+    } else {
+        l1H = 384;
+        l1W = alignEven(std::max<int32_t>(16, static_cast<int32_t>(std::llround(384.0f * srcAspect))));
+    }
+    const int32_t l2W = alignEven(std::max<int32_t>(16, l1W / 2));
+    const int32_t l2H = alignEven(std::max<int32_t>(16, l1H / 2));
+    const int32_t l3W = alignEven(std::max<int32_t>(16, l2W / 2));
+    const int32_t l3H = alignEven(std::max<int32_t>(16, l2H / 2));
+
+    const float targetSigma = 0.5f + 21.5f * std::pow(b, 1.35f);
+    const int32_t activeLevels = (targetSigma <= 3.0f) ? 1 : ((targetSigma <= 8.0f) ? 2 : 3);
+    const float levelScale = (activeLevels == 1) ? 1.0f : ((activeLevels == 2) ? 2.0f : 4.0f);
+    const float localSigma = std::clamp(targetSigma / levelScale, 0.6f, 4.0f);
+
+    // Downsample src -> L1 -> (L2 -> L3)
+    NativeFboTarget l1 = fboPool_.acquire(l1W, l1H);
+    if (!l1.valid()) return NativeFboTarget{};
+
+    auto runDown = [&](GLuint inTex, int32_t inW, int32_t inH, const NativeFboTarget& dst) {
+        glBindFramebuffer(GL_FRAMEBUFFER, dst.fbo);
+        glViewport(0, 0, dst.width, dst.height);
+        glUseProgram(progDown->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, inTex);
+        if (progDown->uTexelSize >= 0) {
+            glUniform2f(progDown->uTexelSize, 1.0f / static_cast<float>(std::max(1, inW)), 1.0f / static_cast<float>(std::max(1, inH)));
+        }
+        drawFullscreenQuad();
+    };
+
+    runDown(srcTex2D, srcW, srcH, l1);
+    NativeFboTarget current = l1;
+
+    if (activeLevels >= 2) {
+        NativeFboTarget l2 = fboPool_.acquire(l2W, l2H);
+        if (l2.valid()) {
+            runDown(current.tex, current.width, current.height, l2);
+            fboPool_.release(current);
+            current = l2;
+        }
+    }
+    if (activeLevels >= 3) {
+        NativeFboTarget l3 = fboPool_.acquire(l3W, l3H);
+        if (l3.valid()) {
+            runDown(current.tex, current.width, current.height, l3);
+            fboPool_.release(current);
+            current = l3;
+        }
+    }
+
+    // 13-tap separable Gaussian H + V at coarsest pyramid level
+    float weights[7] = {};
+    float offsets[7] = {};
+    int32_t tapCount = 1;
+    buildGaussian13Taps(localSigma, weights, offsets, tapCount);
+
+    NativeFboTarget tempH = fboPool_.acquire(current.width, current.height);
+    if (tempH.valid()) {
+        glBindFramebuffer(GL_FRAMEBUFFER, tempH.fbo);
+        glViewport(0, 0, tempH.width, tempH.height);
+        glUseProgram(progGauss->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, current.tex);
+        if (progGauss->uDir >= 0) glUniform2f(progGauss->uDir, 1.0f / static_cast<float>(current.width), 0.0f);
+        if (progGauss->uWeights >= 0) glUniform1fv(progGauss->uWeights, 7, weights);
+        if (progGauss->uOffsets >= 0) glUniform1fv(progGauss->uOffsets, 7, offsets);
+        if (progGauss->uTapCount >= 0) glUniform1i(progGauss->uTapCount, tapCount);
+        drawFullscreenQuad();
+
+        // Vertical pass back into current
+        glBindFramebuffer(GL_FRAMEBUFFER, current.fbo);
+        glViewport(0, 0, current.width, current.height);
+        glBindTexture(GL_TEXTURE_2D, tempH.tex);
+        if (progGauss->uDir >= 0) glUniform2f(progGauss->uDir, 0.0f, 1.0f / static_cast<float>(current.height));
+        drawFullscreenQuad();
+
+        fboPool_.release(tempH);
+    }
+
+    // Tent upsample back to L1 for silky-smooth backdrop sampling
+    auto runUp = [&](NativeFboTarget& src, int32_t dstW, int32_t dstH) {
+        NativeFboTarget up = fboPool_.acquire(dstW, dstH);
+        if (!up.valid()) return;
+        glBindFramebuffer(GL_FRAMEBUFFER, up.fbo);
+        glViewport(0, 0, up.width, up.height);
+        glUseProgram(progUp->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src.tex);
+        if (progUp->uTexelSize >= 0) {
+            glUniform2f(progUp->uTexelSize, 1.0f / static_cast<float>(src.width), 1.0f / static_cast<float>(src.height));
+        }
+        drawFullscreenQuad();
+        fboPool_.release(src);
+        src = up;
+    };
+
+    if (activeLevels >= 3) runUp(current, l2W, l2H);
+    if (activeLevels >= 2) runUp(current, l1W, l1H);
+
+    return current;
+}
+
+NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
+    const NativeVideoItem& clip,
+    int32_t clipIndexInMain,
+    int32_t workW,
+    int32_t workH,
+    float canvasAspect,
+    const NativeFrameInputs& inputs
+) {
+    ClipRenderOutput out;
+    const auto* progComp = shaderCache_.get(ShaderProgramKey::ClipComposite);
+    if (!progComp) return out;
+
+    GLuint srcTex2D = 0u;
+    int32_t srcW = workW;
+    int32_t srcH = workH;
+    NativeFboTarget ownedNormFbo;
+    bool hasRealFrame = false;
+
+    // 1) Resolve source texture (Static Image / Freeze-Frame Cache OR Live Video Slot)
+    if (clip.usesStaticTextureCache() && inputs.imageCache != nullptr) {
+        const bool isFreeze = clip.isFreezeFrame();
+        const int64_t freezeUs = clip.timeMap.sourceStartUs();
+        const std::string cacheKey = NativeImageTextureCache::makeCacheKey(
+            clip.mediaUri, clip.isStill, isFreeze, freezeUs
+        );
+        const NativeCachedImageTexture cached = inputs.imageCache->resolveOrRequestOnGlThread(
+            cacheKey, clip.mediaUri, clip.isStill, isFreeze, freezeUs, clip.rotation
+        );
+        if (cached.valid()) {
+            hasRealFrame = true;
+            const bool needsCrop = clip.transform.customCropEnabled || clip.transform.targetCropAspect > 0.01f;
+            if (!needsCrop) {
+                // Direct zero-copy sample of bottom-up cached GL_TEXTURE_2D!
+                srcTex2D = cached.texId;
+                srcW = cached.width;
+                srcH = cached.height;
+            } else {
+                const auto* progNorm2D = shaderCache_.get(ShaderProgramKey::Normalize2D);
+                if (progNorm2D) {
+                    ownedNormFbo = fboPool_.acquire(workW, workH);
+                    if (ownedNormFbo.valid()) {
+                        float ident[16];
+                        float croppedMat[16];
+                        setIdentity4x4(ident);
+                        composeCropOntoStMatrix(ident, croppedMat, clip);
+                        glBindFramebuffer(GL_FRAMEBUFFER, ownedNormFbo.fbo);
+                        glViewport(0, 0, ownedNormFbo.width, ownedNormFbo.height);
+                        glUseProgram(progNorm2D->program);
+                        glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, cached.texId);
+                        if (progNorm2D->uStMatrix >= 0) {
+                            glUniformMatrix4fv(progNorm2D->uStMatrix, 1, GL_FALSE, croppedMat);
+                        }
+                        drawFullscreenQuad();
+                        srcTex2D = ownedNormFbo.tex;
+                        srcW = ownedNormFbo.width;
+                        srcH = ownedNormFbo.height;
+                    }
+                }
+            }
+        }
+    } else {
+        int32_t slotIdx = -1;
+        if (inputs.slotIndexForItemId) {
+            slotIdx = inputs.slotIndexForItemId(clip.itemId);
+        }
+        if (slotIdx < 0 || slotIdx >= NativeFrameInputs::kTotalSlots) {
+            slotIdx = (clipIndexInMain % 2 == 0) ? video_policy::kMainSlotA : video_policy::kMainSlotB;
+        }
+        if (!inputs.slots[slotIdx].hasFrame &&
+            inputs.fallbackMainSlot >= 0 &&
+            inputs.fallbackMainSlot < NativeFrameInputs::kTotalSlots &&
+            inputs.slots[inputs.fallbackMainSlot].hasFrame) {
+            slotIdx = inputs.fallbackMainSlot;
+        }
+
+        const NativeSlotFrameInput& slot = inputs.slots[slotIdx];
+        if (slot.hasFrame) {
+            const bool is2D = slot.is2D && slot.swTexId != 0u;
+            const GLuint rawTex = is2D ? slot.swTexId : slot.oesTexId;
+            const auto* progNorm = shaderCache_.get(
+                is2D ? ShaderProgramKey::Normalize2D : ShaderProgramKey::NormalizeOes
+            );
+            if (progNorm && rawTex != 0u) {
+                ownedNormFbo = fboPool_.acquire(workW, workH);
+                if (ownedNormFbo.valid()) {
+                    float croppedSt[16];
+                    composeCropOntoStMatrix(slot.stMatrix.data(), croppedSt, clip);
+
+                    glBindFramebuffer(GL_FRAMEBUFFER, ownedNormFbo.fbo);
+                    glViewport(0, 0, ownedNormFbo.width, ownedNormFbo.height);
+                    glUseProgram(progNorm->program);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(is2D ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, rawTex);
+                    if (progNorm->uStMatrix >= 0) {
+                        glUniformMatrix4fv(progNorm->uStMatrix, 1, GL_FALSE, croppedSt);
+                    }
+                    drawFullscreenQuad();
+                    srcTex2D = ownedNormFbo.tex;
+                    srcW = ownedNormFbo.width;
+                    srcH = ownedNormFbo.height;
+                    hasRealFrame = true;
+                }
+            }
+        }
+    }
+
+    // 2) Optional Dual-Kawase + Gaussian background blur pyramid when bgMode == 2
+    NativeFboTarget blurFbo;
+    const NativeBackgroundSpec& bg = clip.effects.background;
+    if (bg.mode == 2 && srcTex2D != 0u) {
+        blurFbo = renderBlurPyramid(srcTex2D, srcW, srcH, bg.blurLevel);
+    }
+
+    // 3) Composite Clip (Background + Foreground Geometry + 12 Color Adjusts + Chroma Key) into FBO
+    NativeFboTarget clipFbo = fboPool_.acquire(workW, workH);
+    if (!clipFbo.valid()) {
+        if (blurFbo.valid()) fboPool_.release(blurFbo);
+        if (ownedNormFbo.valid()) fboPool_.release(ownedNormFbo);
+        return out;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, clipFbo.fbo);
+    glViewport(0, 0, clipFbo.width, clipFbo.height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (srcTex2D != 0u) {
+        float fgMat[16];
+        float bgMat[16];
+        computeFgNormMatrix(fgMat, clip, canvasAspect);
+        computeBgNormMatrix(bgMat, clip, canvasAspect);
+
+        glUseProgram(progComp->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, srcTex2D);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, blurFbo.valid() ? blurFbo.tex : srcTex2D);
+
+        if (progComp->uFgNormMatrix >= 0) glUniformMatrix4fv(progComp->uFgNormMatrix, 1, GL_FALSE, fgMat);
+        if (progComp->uBgNormMatrix >= 0) glUniformMatrix4fv(progComp->uBgNormMatrix, 1, GL_FALSE, bgMat);
+        if (progComp->uBgMode >= 0) glUniform1i(progComp->uBgMode, bg.mode);
+
+        // Pack uBgParams matching PreviewRenderer.packBackground 1-to-1
+        float bgParams[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (bg.mode == 3 && bg.gradientIndex >= 0 && bg.gradientIndex <= 5) {
+            bgParams[0] = static_cast<float>(bg.gradientIndex);
+        } else if (bg.mode == 1) {
+            const auto argb = static_cast<uint32_t>(bg.colorArgb);
+            bgParams[0] = static_cast<float>((argb >> 16) & 0xFFu) / 255.0f;
+            bgParams[1] = static_cast<float>((argb >> 8) & 0xFFu) / 255.0f;
+            bgParams[2] = static_cast<float>(argb & 0xFFu) / 255.0f;
+            bgParams[3] = static_cast<float>((argb >> 24) & 0xFFu) / 255.0f;
+        } else if (bg.mode == 2) {
+            bgParams[3] = std::clamp(bg.blurLevel, 0.01f, 1.0f);
+        }
+        if (progComp->uBgParams >= 0) glUniform4fv(progComp->uBgParams, 1, bgParams);
+        if (progComp->uBgTexValid >= 0) glUniform1f(progComp->uBgTexValid, blurFbo.valid() ? 1.0f : 0.0f);
+        if (progComp->uFlipV >= 0) glUniform1f(progComp->uFlipV, clip.transform.isFlippedV ? 1.0f : 0.0f);
+        if (progComp->uOpacity >= 0) glUniform1f(progComp->uOpacity, std::clamp(clip.transform.opacity, 0.0f, 1.0f));
+
+        // Pack all 12 Color Adjustments
+        const NativeColorAdjust& a = clip.effects.colorAdjust;
+        if (progComp->uAdjust0 >= 0) glUniform4f(progComp->uAdjust0, a.brightness, a.contrast, a.saturation, a.exposure);
+        if (progComp->uAdjust1 >= 0) glUniform4f(progComp->uAdjust1, a.warmth, a.tint, a.highlights, a.shadows);
+        if (progComp->uAdjust2 >= 0) glUniform4f(progComp->uAdjust2, a.sharpness, a.vignette, a.clarity, a.uhd);
+        if (progComp->uTexelSize >= 0) {
+            glUniform2f(progComp->uTexelSize, 1.0f / static_cast<float>(std::max(1, srcW)), 1.0f / static_cast<float>(std::max(1, srcH)));
+        }
+
+        // Pack Chroma Key
+        const NativeChromaKeySpec& ck = clip.effects.chromaKey;
+        if (progComp->uChromaEnabled >= 0) glUniform1f(progComp->uChromaEnabled, ck.enabled ? 1.0f : 0.0f);
+        if (progComp->uChromaKeyColor >= 0) {
+            const auto argb = static_cast<uint32_t>(ck.keyColorArgb);
+            glUniform3f(
+                progComp->uChromaKeyColor,
+                static_cast<float>((argb >> 16) & 0xFFu) / 255.0f,
+                static_cast<float>((argb >> 8) & 0xFFu) / 255.0f,
+                static_cast<float>(argb & 0xFFu) / 255.0f
+            );
+        }
+        if (progComp->uChromaThreshold >= 0) glUniform1f(progComp->uChromaThreshold, ck.threshold);
+        if (progComp->uChromaShadow >= 0) glUniform1f(progComp->uChromaShadow, ck.shadow);
+
+        drawFullscreenQuad();
+    }
+
+    if (blurFbo.valid()) fboPool_.release(blurFbo);
+    if (ownedNormFbo.valid()) fboPool_.release(ownedNormFbo);
+
+    out.fbo = clipFbo;
+    out.hasRealFrame = hasRealFrame;
+    return out;
+}
+
+NativeFboTarget NativeGlCompositor::renderTransitionPass(
+    GLuint texA,
+    GLuint texB,
+    int32_t typeGlId,
+    float easedP,
+    int32_t workW,
+    int32_t workH
+) {
+    const auto* prog = shaderCache_.get(ShaderProgramKey::TransitionBlend);
+    if (!prog) return NativeFboTarget{};
+
+    NativeFboTarget out = fboPool_.acquire(workW, workH);
+    if (!out.valid()) return out;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glViewport(0, 0, out.width, out.height);
+    glUseProgram(prog->program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texA);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, texB);
+    if (prog->uType >= 0) glUniform1i(prog->uType, typeGlId);
+    if (prog->uP >= 0) glUniform1f(prog->uP, std::clamp(easedP, 0.0f, 1.0f));
+    drawFullscreenQuad();
+    return out;
+}
+
+NativeFboTarget NativeGlCompositor::renderGlobalEffectFilterPass(
+    GLuint srcTex,
+    int32_t filterId,
+    float filterIntensity,
+    int32_t effectId,
+    float effectIntensity,
+    float timeSec,
+    int32_t workW,
+    int32_t workH
+) {
+    const auto* prog = shaderCache_.get(ShaderProgramKey::GlobalEffectFilter);
+    if (!prog) return NativeFboTarget{};
+
+    NativeFboTarget out = fboPool_.acquire(workW, workH);
+    if (!out.valid()) return out;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glViewport(0, 0, out.width, out.height);
+    glUseProgram(prog->program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, srcTex);
+    if (prog->uFilterId >= 0) glUniform1i(prog->uFilterId, filterId);
+    if (prog->uFilterIntensity >= 0) glUniform1f(prog->uFilterIntensity, std::clamp(filterIntensity, 0.0f, 1.0f));
+    if (prog->uEffectId >= 0) glUniform1i(prog->uEffectId, effectId);
+    if (prog->uEffectIntensity >= 0) glUniform1f(prog->uEffectIntensity, std::clamp(effectIntensity, 0.0f, 1.0f));
+    if (prog->uTimeSec >= 0) glUniform1f(prog->uTimeSec, timeSec);
+    drawFullscreenQuad();
+    return out;
+}
+
+NativeFboTarget NativeGlCompositor::renderPipOverlayPass(
+    GLuint baseTex,
+    const NativeTimelineSnapshot& snapshot,
+    int64_t timelineUs,
+    const NativeFrameInputs& inputs,
+    int32_t workW,
+    int32_t workH
+) {
+    // Collect active visible PiP overlays overlapping timelineUs
+    int activePipCount = 0;
+    std::array<GLuint, 4> pipOes{};
+    std::array<GLuint, 4> pipSw{};
+    flatPipIs2D_.fill(0.0f);
+    flatPipMeta_.fill(0.0f);
+    flatPipColor_.fill(0.0f);
+
+    for (size_t i = 0; i < snapshot.overlayClips.size() && activePipCount < 4; ++i) {
+        const auto& ov = snapshot.overlayClips[i];
+        if (!ov.transform.visible || ov.transform.opacity <= 0.001f) continue;
+        if (timelineUs < ov.timelineStartUs || timelineUs >= ov.timelineEndUs) continue;
+
+        int32_t slotIdx = -1;
+        if (inputs.slotIndexForItemId) {
+            slotIdx = inputs.slotIndexForItemId(ov.itemId);
+        }
+        if (slotIdx < 1 || slotIdx > 4) {
+            slotIdx = static_cast<int32_t>(i) + 1;
+        }
+        if (slotIdx < 1 || slotIdx > 4) continue;
+
+        const NativeSlotFrameInput& slot = inputs.slots[slotIdx];
+        if (!slot.hasFrame) continue;
+
+        const int idx = activePipCount++;
+        const bool use2d = slot.is2D && slot.swTexId != 0u;
+        pipOes[idx] = slot.oesTexId;
+        pipSw[idx] = slot.swTexId;
+        flatPipIs2D_[idx] = use2d ? 1.0f : 0.0f;
+        std::memcpy(flatPipStMatrices_.data() + idx * 16, slot.stMatrix.data(), 16 * sizeof(float));
+
+        const int b = idx * 4;
+        flatPipRects_[b + 0] = ov.transform.centerX;
+        flatPipRects_[b + 1] = ov.transform.centerY;
+        flatPipRects_[b + 2] = ov.transform.scaleX;
+        flatPipRects_[b + 3] = ov.transform.scaleY;
+
+        flatPipCrops_[b + 0] = ov.transform.cropL;
+        flatPipCrops_[b + 1] = ov.transform.cropT;
+        flatPipCrops_[b + 2] = ov.transform.cropR;
+        flatPipCrops_[b + 3] = ov.transform.cropB;
+
+        flatPipMeta_[b + 0] = std::cos(ov.transform.rotationRad);
+        flatPipMeta_[b + 1] = std::sin(ov.transform.rotationRad);
+        flatPipMeta_[b + 2] = std::clamp(ov.transform.opacity, 0.0f, 1.0f);
+        flatPipMeta_[b + 3] = 1.0f;
+
+        flatPipColor_[b + 0] = ov.effects.colorAdjust.brightness;
+        flatPipColor_[b + 1] = ov.effects.colorAdjust.contrast;
+        flatPipColor_[b + 2] = ov.effects.colorAdjust.saturation;
+        flatPipColor_[b + 3] = 0.0f;
+    }
+
+    if (activePipCount == 0) {
+        return NativeFboTarget{};
+    }
+
+    const auto* prog = shaderCache_.get(ShaderProgramKey::OverlayComposite);
+    if (!prog) return NativeFboTarget{};
+
+    NativeFboTarget out = fboPool_.acquire(workW, workH);
+    if (!out.valid()) return out;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, out.fbo);
+    glViewport(0, 0, out.width, out.height);
+    glUseProgram(prog->program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, baseTex);
+
+    for (int i = 0; i < 4; ++i) {
+        glActiveTexture(GL_TEXTURE1 + static_cast<GLenum>(i));
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, pipOes[i]);
+        glActiveTexture(GL_TEXTURE5 + static_cast<GLenum>(i));
+        glBindTexture(GL_TEXTURE_2D, pipSw[i]);
+    }
+
+    if (prog->uSlotIs2D >= 0) glUniform1fv(prog->uSlotIs2D, 4, flatPipIs2D_.data());
+    if (prog->uPipStMatrix >= 0) glUniformMatrix4fv(prog->uPipStMatrix, 4, GL_FALSE, flatPipStMatrices_.data());
+    if (prog->uLayerRect >= 0) glUniform4fv(prog->uLayerRect, 4, flatPipRects_.data());
+    if (prog->uLayerCrop >= 0) glUniform4fv(prog->uLayerCrop, 4, flatPipCrops_.data());
+    if (prog->uLayerMeta >= 0) glUniform4fv(prog->uLayerMeta, 4, flatPipMeta_.data());
+    if (prog->uLayerColor >= 0) glUniform4fv(prog->uLayerColor, 4, flatPipColor_.data());
+
+    drawFullscreenQuad();
+    return out;
+}
+
+void NativeGlCompositor::blitToTarget(
+    GLuint srcTex,
+    GLuint targetFbo,
+    int32_t targetW,
+    int32_t targetH,
+    bool flipY
+) {
+    const auto* prog = shaderCache_.get(ShaderProgramKey::DisplayBlit);
+    if (!prog) return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, targetW, targetH);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (srcTex != 0u) {
+        glUseProgram(prog->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, srcTex);
+        if (prog->uFlipY >= 0) glUniform1f(prog->uFlipY, flipY ? 1.0f : 0.0f);
+        drawFullscreenQuad();
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+}
+
+bool NativeGlCompositor::renderFrame(
+    const NativeTimelineSnapshot& snapshot,
+    int64_t timelineUs,
+    GLuint targetFbo,
+    int32_t targetWidth,
+    int32_t targetHeight,
+    const NativeFrameInputs& inputs
+) {
+    if (vao_ == 0u || targetWidth <= 0 || targetHeight <= 0) {
+        return false;
+    }
+
+    fboPool_.beginFrame();
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+
+    // Preview (targetFbo == 0) renders internally at capped 540p/720p; Export renders at full target size.
+    int32_t workW = targetWidth;
+    int32_t workH = targetHeight;
+    if (targetFbo == 0u) {
+        computeCappedFboSize(targetWidth, targetHeight, shortSideCapPx_, workW, workH);
+        fboWidth_ = workW;
+        fboHeight_ = workH;
+    }
+
+    const float canvasAspect = (snapshot.canvasWidth > 0 && snapshot.canvasHeight > 0)
+        ? (static_cast<float>(snapshot.canvasWidth) / static_cast<float>(snapshot.canvasHeight))
+        : (static_cast<float>(targetWidth) / static_cast<float>(std::max(1, targetHeight)));
+
+    if (snapshot.mainClips.empty()) {
+        blitToTarget(0u, targetFbo, targetWidth, targetHeight, false);
+        fboPool_.endFrame();
+        glBindVertexArray(0);
+        glActiveTexture(GL_TEXTURE0);
+        glUseProgram(0);
+        return true;
+    }
+
+    // 1) Resolve active transition or active single main clip at timelineUs
+    const NativeTransitionItem* activeTrans = nullptr;
+    for (const auto& tr : snapshot.transitions) {
+        if (tr.typeGlId > 0 && tr.durationUs > 0 &&
+            timelineUs >= tr.timelineStartUs && timelineUs < tr.timelineEndUs &&
+            tr.junctionIndex >= 0 &&
+            static_cast<size_t>(tr.junctionIndex + 1) < snapshot.mainClips.size()) {
+            activeTrans = &tr;
+            break;
+        }
+    }
+
+    NativeFboTarget sceneFbo;
+    const NativeVideoItem* primaryFilterClip = nullptr;
+    bool mainRendered = false;
+
+    if (activeTrans != nullptr) {
+        const int32_t idxA = activeTrans->junctionIndex;
+        const int32_t idxB = idxA + 1;
+        const NativeVideoItem& clipA = snapshot.mainClips[static_cast<size_t>(idxA)];
+        const NativeVideoItem& clipB = snapshot.mainClips[static_cast<size_t>(idxB)];
+
+        ClipRenderOutput outA = renderSingleClip(clipA, idxA, workW, workH, canvasAspect, inputs);
+        ClipRenderOutput outB = renderSingleClip(clipB, idxB, workW, workH, canvasAspect, inputs);
+        mainRendered = outA.hasRealFrame || outB.hasRealFrame;
+
+        const float linearP = static_cast<float>(timelineUs - activeTrans->timelineStartUs) /
+                              static_cast<float>(std::max<int64_t>(1, activeTrans->durationUs));
+        const float effP = resolveEffectiveTransitionProgress(linearP, outA.hasRealFrame, outB.hasRealFrame);
+        const float easedP = easeTransitionProgress(effP);
+        primaryFilterClip = (easedP < 0.5f) ? &clipA : &clipB;
+
+        if (outA.fbo.valid() && outB.fbo.valid()) {
+            sceneFbo = renderTransitionPass(
+                outA.fbo.tex, outB.fbo.tex, activeTrans->typeGlId, easedP, workW, workH
+            );
+            fboPool_.release(outA.fbo);
+            fboPool_.release(outB.fbo);
+        } else if (outA.fbo.valid()) {
+            sceneFbo = outA.fbo;
+            if (outB.fbo.valid()) fboPool_.release(outB.fbo);
+        } else {
+            sceneFbo = outB.fbo;
+        }
+    } else {
+        size_t activeIdx = snapshot.mainClips.size() - 1;
+        for (size_t i = 0; i < snapshot.mainClips.size(); ++i) {
+            const auto& mc = snapshot.mainClips[i];
+            if (timelineUs >= mc.timelineStartUs && timelineUs < mc.timelineEndUs) {
+                activeIdx = i;
+                break;
+            }
+            if (timelineUs < mc.timelineStartUs) {
+                activeIdx = i;
+                break;
+            }
+        }
+        const NativeVideoItem& activeClip = snapshot.mainClips[activeIdx];
+        primaryFilterClip = &activeClip;
+        ClipRenderOutput outClip = renderSingleClip(
+            activeClip, static_cast<int32_t>(activeIdx), workW, workH, canvasAspect, inputs
+        );
+        sceneFbo = outClip.fbo;
+        mainRendered = outClip.hasRealFrame;
+    }
+
+    if (inputs.outMainFrameRendered != nullptr) {
+        *inputs.outMainFrameRendered = mainRendered;
+    }
+
+    // 2) Global Visual Effect & Filter Pass (per-clip + overlay-lane FILTER / EFFECT override)
+    if (sceneFbo.valid() && primaryFilterClip != nullptr) {
+        int32_t filterId = primaryFilterClip->effects.filterPresetId;
+        float filterInt = (filterId > 0) ? primaryFilterClip->effects.filterIntensity : 0.0f;
+        int32_t effectId = primaryFilterClip->effects.effectPresetId;
+        float effectInt = (effectId > 0) ? primaryFilterClip->effects.effectIntensity : 0.0f;
+
+        for (const auto& fx : snapshot.overlayEffects) {
+            if (timelineUs >= fx.timelineStartUs && timelineUs < fx.timelineEndUs) {
+                if (fx.isEffect) {
+                    effectId = fx.presetId;
+                    effectInt = (fx.presetId > 0) ? fx.intensity : 0.0f;
+                } else {
+                    filterId = fx.presetId;
+                    filterInt = (fx.presetId > 0) ? fx.intensity : 0.0f;
+                }
+            }
+        }
+
+        if ((filterId > 0 && filterInt > 0.001f) || (effectId > 0 && effectInt > 0.001f)) {
+            const float timeSec = static_cast<float>(static_cast<double>(timelineUs) / 1000000.0);
+            NativeFboTarget graded = renderGlobalEffectFilterPass(
+                sceneFbo.tex, filterId, filterInt, effectId, effectInt, timeSec, workW, workH
+            );
+            if (graded.valid()) {
+                fboPool_.release(sceneFbo);
+                sceneFbo = graded;
+            }
+        }
+    }
+
+    // 3) PiP Overlay Pass
+    if (sceneFbo.valid() && !snapshot.overlayClips.empty()) {
+        NativeFboTarget withPip = renderPipOverlayPass(
+            sceneFbo.tex, snapshot, timelineUs, inputs, workW, workH
+        );
+        if (withPip.valid()) {
+            fboPool_.release(sceneFbo);
+            sceneFbo = withPip;
+        }
+    }
+
+    // 4) Final Blit to targetFbo (0 for Preview Window, encoder FBO for Phase 4 Export)
+    blitToTarget(sceneFbo.valid() ? sceneFbo.tex : 0u, targetFbo, targetWidth, targetHeight, false);
+
+    if (sceneFbo.valid()) {
+        fboPool_.release(sceneFbo);
+    }
+    fboPool_.endFrame();
+
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(0);
+    return true;
+}
+
 void NativeGlCompositor::onDrawFrame(
     const std::array<GLuint, kMaxSlots>& oesTexIds,
     const std::array<GLuint, kMaxSlots>& swTexIds,
@@ -513,106 +1068,167 @@ void NativeGlCompositor::onDrawFrame(
     uint32_t readyMask,
     uint32_t sw2dMask
 ) {
-    if (compositeProgram_ == 0 || displayProgram_ == 0 || vao_ == 0 ||
-        viewWidth_ <= 0 || viewHeight_ <= 0) {
-        return;
-    }
+    if (vao_ == 0u || viewWidth_ <= 0 || viewHeight_ <= 0) return;
 
     {
         std::lock_guard<std::mutex> lock(transformMutex_);
         activeTransforms_ = stagedTransforms_;
     }
 
+    // Build a minimal synthetic single-clip snapshot so legacy callers & diagnostics still render cleanly.
+    NativeTimelineSnapshot synth;
+    synth.canvasWidth = viewWidth_;
+    synth.canvasHeight = viewHeight_;
+
+    NativeVideoItem mainClip;
+    mainClip.itemId = 1;
+    mainClip.isMain = true;
+    mainClip.timelineStartUs = 0;
+    mainClip.timelineEndUs = 10000000;
+    mainClip.displayWidth = viewWidth_;
+    mainClip.displayHeight = viewHeight_;
+    mainClip.transform.visible = activeTransforms_[0].visible > 0.5f;
+    mainClip.transform.opacity = activeTransforms_[0].opacity;
+    synth.mainClips.push_back(mainClip);
+
+    NativeFrameInputs inputs;
     for (int i = 0; i < kMaxSlots; ++i) {
-        std::memcpy(flatStMatrices_.data() + (i * 16), stMatrices[i].data(), 16 * sizeof(float));
-        const NativeLayerTransform& t = activeTransforms_[i];
-        const int base = i * 4;
-        flatRects_[base + 0] = t.centerX;
-        flatRects_[base + 1] = t.centerY;
-        flatRects_[base + 2] = t.scaleX;
-        flatRects_[base + 3] = t.scaleY;
+        const bool is2D = ((sw2dMask & (1u << i)) != 0u) && (swTexIds[i] != 0u);
+        const GLuint tex = is2D ? swTexIds[i] : oesTexIds[i];
+        const bool ready = ((readyMask & (1u << i)) != 0u) && (tex != 0u);
+        inputs.slots[i].oesTexId = oesTexIds[i];
+        inputs.slots[i].swTexId = swTexIds[i];
+        inputs.slots[i].stMatrix = stMatrices[i];
+        inputs.slots[i].is2D = is2D;
+        inputs.slots[i].hasFrame = ready;
+    }
+    inputs.fallbackMainSlot = 0;
+    inputs.slotIndexForItemId = [](int32_t) { return 0; };
 
-        flatCrops_[base + 0] = t.cropL;
-        flatCrops_[base + 1] = t.cropT;
-        flatCrops_[base + 2] = t.cropR;
-        flatCrops_[base + 3] = t.cropB;
+    renderFrame(synth, 0, 0u, viewWidth_, viewHeight_, inputs);
+}
 
-        const bool use2d = ((sw2dMask & (1u << i)) != 0u) && (swTexIds[i] != 0u);
-        const GLuint boundTex = use2d ? swTexIds[i] : oesTexIds[i];
-        const bool slotReady = ((readyMask & (1u << i)) != 0u) && (boundTex != 0u);
+bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
+    std::ostringstream oss;
+    while (glGetError() != GL_NO_ERROR) {}
 
-        flatSlotIs2D_[i] = use2d ? 1.0f : 0.0f;
-        flatMeta_[base + 0] = std::cos(t.rotationRad);
-        flatMeta_[base + 1] = std::sin(t.rotationRad);
-        flatMeta_[base + 2] = std::clamp(t.opacity, 0.0f, 1.0f);
-        flatMeta_[base + 3] = (slotReady && t.visible > 0.5f) ? 1.0f : 0.0f;
+    std::string failedShaders;
+    const bool allShadersOk = shaderCache_.compileAllForDiagnostics(failedShaders);
+
+    // Create a tiny 64x64 RGBA8 test texture and execute 2 full multi-pass frames (blur + color + transition + effect/filter)
+    // to verify FBO pool zero-reallocation reuse and 0 GL errors across all passes.
+    GLuint testTex = 0u;
+    glGenTextures(1, &testTex);
+    std::vector<uint8_t> pixels(64u * 64u * 4u, 180u);
+    glBindTexture(GL_TEXTURE_2D, testTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    NativeTimelineSnapshot diagSnap;
+    diagSnap.version = 1;
+    diagSnap.totalDurationUs = 4000000;
+    diagSnap.canvasWidth = 360;
+    diagSnap.canvasHeight = 640;
+
+    NativeVideoItem cA;
+    cA.itemId = 10;
+    cA.isMain = true;
+    cA.timelineStartUs = 0;
+    cA.timelineEndUs = 2500000;
+    cA.displayWidth = 640;
+    cA.displayHeight = 360;
+    cA.effects.background.mode = 2; // Blur pyramid!
+    cA.effects.background.blurLevel = 0.65f;
+    cA.effects.colorAdjust.brightness = 0.1f;
+    cA.effects.colorAdjust.clarity = 0.25f;
+    cA.effects.colorAdjust.uhd = 0.3f;
+    cA.effects.filterPresetId = 4; // Teal & Orange
+    cA.effects.filterIntensity = 0.8f;
+    cA.effects.effectPresetId = 3; // VHS Scanlines
+    cA.effects.effectIntensity = 0.5f;
+
+    NativeVideoItem cB = cA;
+    cB.itemId = 11;
+    cB.timelineStartUs = 1500000;
+    cB.timelineEndUs = 4000000;
+    cB.effects.background.mode = 3; // Gradient
+    cB.effects.background.gradientIndex = 1;
+
+    diagSnap.mainClips.push_back(cA);
+    diagSnap.mainClips.push_back(cB);
+
+    NativeTransitionItem tr;
+    tr.junctionIndex = 0;
+    tr.typeGlId = 4; // Slide Left
+    tr.durationUs = 1000000;
+    tr.timelineStartUs = 1500000;
+    tr.timelineEndUs = 2500000;
+    diagSnap.transitions.push_back(tr);
+
+    NativeFrameInputs inputs;
+    float ident[16];
+    setIdentity4x4(ident);
+    for (int s : {0, 5}) {
+        inputs.slots[s].swTexId = testTex;
+        inputs.slots[s].is2D = true;
+        inputs.slots[s].hasFrame = true;
+        std::memcpy(inputs.slots[s].stMatrix.data(), ident, sizeof(ident));
+    }
+    inputs.fallbackMainSlot = 0;
+    inputs.slotIndexForItemId = [](int32_t id) { return (id == 11) ? 5 : 0; };
+
+    bool draw1Ok = false;
+    bool draw2Ok = false;
+    size_t createdAfter1 = 0;
+    size_t createdAfter2 = 0;
+    size_t reusedAfter2 = 0;
+
+    if (allShadersOk) {
+        draw1Ok = renderFrame(diagSnap, 2000000, 0u, 360, 640, inputs);
+        createdAfter1 = fboPool_.totalCreated();
+        draw2Ok = renderFrame(diagSnap, 2100000, 0u, 360, 640, inputs);
+        createdAfter2 = fboPool_.totalCreated();
+        reusedAfter2 = fboPool_.totalReused();
+        glFinish();
     }
 
-    const bool useCappedFbo = (fbo_ != 0 && fboColorTex_ != 0 && fboWidth_ > 0 && fboHeight_ > 0);
-    if (useCappedFbo) {
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
-        glViewport(0, 0, fboWidth_, fboHeight_);
-    } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, viewWidth_, viewHeight_);
-    }
+    const GLenum glErr = glGetError();
+    glDeleteTextures(1, &testTex);
 
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_SCISSOR_TEST);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    const bool zeroPerFrameAlloc = draw1Ok && draw2Ok && (createdAfter2 == createdAfter1) && (reusedAfter2 > 0);
+    const bool passed = allShadersOk && zeroPerFrameAlloc && (glErr == GL_NO_ERROR);
 
-    glUseProgram(compositeProgram_);
-    for (int i = 0; i < kMaxSlots; ++i) {
-        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexIds[i]);
-        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(kMaxSlots + i));
-        glBindTexture(GL_TEXTURE_2D, swTexIds[i]);
-    }
+    oss << "phase3aShaders=" << (allShadersOk ? "10/10 OK" : ("FAIL(" + failedShaders + ")"))
+        << " fboPool(created=" << createdAfter2 << ",reused=" << reusedAfter2
+        << ",zeroAlloc=" << (zeroPerFrameAlloc ? "OK" : "FAIL") << ")"
+        << " glErr=0x" << std::hex << static_cast<unsigned>(glErr) << std::dec;
+    outSummary = oss.str();
+    return passed;
+}
 
-    if (uSlotIs2DLoc_ >= 0) {
-        glUniform1fv(uSlotIs2DLoc_, kMaxSlots, flatSlotIs2D_.data());
+void NativeGlCompositor::destroyGeometry() {
+    if (vao_ != 0u) {
+        glDeleteVertexArrays(1, &vao_);
+        vao_ = 0u;
     }
-    if (uStMatrixLoc_ >= 0) {
-        glUniformMatrix4fv(uStMatrixLoc_, kMaxSlots, GL_FALSE, flatStMatrices_.data());
+    if (vbo_ != 0u) {
+        glDeleteBuffers(1, &vbo_);
+        vbo_ = 0u;
     }
-    if (uLayerRectLoc_ >= 0) {
-        glUniform4fv(uLayerRectLoc_, kMaxSlots, flatRects_.data());
-    }
-    if (uLayerCropLoc_ >= 0) {
-        glUniform4fv(uLayerCropLoc_, kMaxSlots, flatCrops_.data());
-    }
-    if (uLayerMetaLoc_ >= 0) {
-        glUniform4fv(uLayerMetaLoc_, kMaxSlots, flatMeta_.data());
-    }
-
-    glBindVertexArray(vao_);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    if (useCappedFbo) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, viewWidth_, viewHeight_);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        glUseProgram(displayProgram_);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, fboColorTex_);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-
-    glBindVertexArray(0);
-    glActiveTexture(GL_TEXTURE0);
-    glUseProgram(0);
 }
 
 void NativeGlCompositor::release() {
-    destroyPreviewFbo();
-    destroyProgramsAndGeometry();
+    fboPool_.releaseAll();
+    shaderCache_.releaseAll();
+    destroyGeometry();
     viewWidth_ = 0;
     viewHeight_ = 0;
+    fboWidth_ = 0;
+    fboHeight_ = 0;
 }
 
 } // namespace flowcut

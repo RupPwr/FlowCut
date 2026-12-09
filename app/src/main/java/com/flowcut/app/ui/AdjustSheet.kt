@@ -19,7 +19,7 @@ typealias AdjustTool = FeatureAdjustTool
 fun AdjustSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipColorAdjust: (clipId: String) -> ClipColorAdjust,
     onCommitSingleAdjust: (clipIndex: Int, adjust: ClipColorAdjust) -> Unit,

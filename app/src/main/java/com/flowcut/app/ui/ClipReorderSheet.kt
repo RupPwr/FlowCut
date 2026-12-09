@@ -373,7 +373,7 @@ internal fun ClipReorderSheetHost(
     resolvedViewModel: EditorViewModel?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: com.flowcut.app.core.playback.PlaybackController,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onSeek: (Long) -> Unit,
     onSelectClip: (Int) -> Unit
@@ -401,8 +401,8 @@ internal fun ClipReorderSheetHost(
                 playbackController.seekTo(msToUs(result.syncedPlayheadMs))
                 onSeek(result.syncedPlayheadMs)
                 result.newSelectedClipIndex?.let { onSelectClip(it) }
-                previewRenderer.clearTrimPreview()
-                previewRenderer.requestAccurateSeek()
+                previewRenderer?.clearTrimPreview()
+                previewRenderer?.requestAccurateSeek()
                 onWakeFrameDriver()
             }
             state.dismiss()

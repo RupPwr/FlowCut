@@ -17,10 +17,14 @@ constexpr int kFallbackPlayingPollMs = 16;
 
 NativeRenderThread::NativeRenderThread(
     const NativeMasterClock& masterClock,
+    const NativeTimelineGraph& timelineGraph,
+    NativeImageTextureCache& imageCache,
     NativeDecoderPool& decoderPool,
     NativeGlCompositor& compositor,
     NativeSurfaceSlotManager& surfaceSlots
 ) : masterClock_(masterClock),
+    timelineGraph_(timelineGraph),
+    imageCache_(imageCache),
     decoderPool_(decoderPool),
     compositor_(compositor),
     surfaceSlots_(surfaceSlots) {}
@@ -152,6 +156,7 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
 
     if (glInitialized_) {
         egl_.makeCurrentPbuffer();
+        imageCache_.releaseGl();
         surfaceSlots_.releaseGl();
         compositor_.release();
         glInitialized_ = false;
@@ -198,7 +203,7 @@ void NativeRenderThread::renderOnce(int64_t presentationTimeNs) {
     if (!glInitialized_ || !egl_.hasWindowSurface()) return;
     if (!egl_.makeCurrentWindow()) return;
 
-    surfaceSlots_.renderFrame(masterClock_, decoderPool_, compositor_);
+    surfaceSlots_.renderFrame(masterClock_, timelineGraph_, imageCache_, decoderPool_, compositor_);
     egl_.swapBuffers(presentationTimeNs);
 }
 
@@ -355,6 +360,19 @@ void NativeRenderThread::setPlaying(bool playing) {
 void NativeRenderThread::requestRender() {
     renderRequested_.store(true, std::memory_order_release);
     wakeLooper();
+}
+
+void NativeRenderThread::postGlTask(std::function<void()> fn) {
+    if (!fn) return;
+    postAsync([this, task = std::move(fn)]() {
+        if (!glInitialized_) return;
+        if (egl_.hasWindowSurface()) {
+            egl_.makeCurrentWindow();
+        } else {
+            egl_.makeCurrentPbuffer();
+        }
+        task();
+    });
 }
 
 void NativeRenderThread::stopSync() {

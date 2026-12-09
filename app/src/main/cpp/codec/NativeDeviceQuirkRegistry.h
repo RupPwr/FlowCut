@@ -148,6 +148,13 @@ public:
         int32_t layerId
     ) const;
 
+    void clearRuntimeFailureForTest(
+        const std::string& mimeType,
+        int32_t width,
+        int32_t height,
+        int32_t layerId
+    );
+
     void resetRuntimeLearned();
 
     /** Returns effective concurrent HW decoder budget combining caller hint and SoC quirk cap. */

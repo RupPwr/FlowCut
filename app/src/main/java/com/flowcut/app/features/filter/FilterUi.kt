@@ -70,7 +70,7 @@ import kotlin.math.roundToInt
 fun AdjustSheetUi(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipColorAdjust: (clipId: String) -> ClipColorAdjust,
     onCommitSingleAdjust: (clipIndex: Int, adjust: ClipColorAdjust) -> Unit,
@@ -105,7 +105,7 @@ fun AdjustSheetUi(
                 if (id == clip.id) PreviewRenderer.setClipColorAdjust(id, adjust) else PreviewRenderer.setClipColorAdjust(id, origAdj)
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -113,7 +113,7 @@ fun AdjustSheetUi(
         for ((id, origAdj) in originalAllAdjusts) {
             PreviewRenderer.setClipColorAdjust(id, origAdj)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 

@@ -10,6 +10,7 @@
 
 #include "audio/NativeWaveformExtractor.h"
 #include "core/NativeEngine.h"
+#include "core/NativeFoundationDiagnostics.h"
 #include "core/NativeHandleRegistry.h"
 #include "media/NativeMetadataProbe.h"
 
@@ -74,6 +75,37 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeDestroySession
     flowcut::NativeHandleRegistry::instance().destroyEngine(
         static_cast<flowcut::NativeEngineHandle>(handle)
     );
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSuspendForExport(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->suspendForExport();
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeResumeAfterExport(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->resumeAfterExport();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRunFoundationDiagnostics(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    const std::string report = flowcut::NativeFoundationDiagnostics::runAllChecks();
+    return makeSafeJString(env, report);
 }
 
 JNIEXPORT jobject JNICALL
@@ -773,6 +805,25 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeHasFirstMainFr
     auto engine = lookupEngine(handle);
     if (!engine) return JNI_FALSE;
     return engine->hasFirstMainFrame() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRegisterStaticMediaFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jstring cacheKey,
+    jint fd,
+    jlong length
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine || cacheKey == nullptr || fd < 0) return JNI_FALSE;
+    const char* keyChars = env->GetStringUTFChars(cacheKey, nullptr);
+    if (keyChars == nullptr) return JNI_FALSE;
+    std::string key(keyChars);
+    env->ReleaseStringUTFChars(cacheKey, keyChars);
+    return engine->registerStaticMediaFd(key, static_cast<int>(fd), static_cast<int64_t>(length))
+        ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

@@ -1,5 +1,6 @@
 #include "core/NativeTimelineSnapshot.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace flowcut {
@@ -103,7 +104,7 @@ public:
         return true;
     }
 
-    bool readVideoItem(NativeVideoItem& item) {
+    bool readVideoItem(NativeVideoItem& item, uint32_t formatVersion) {
         uint8_t isMainByte = 0;
         uint8_t isStillByte = 0;
         uint8_t visibleByte = 0;
@@ -143,6 +144,56 @@ public:
         item.isMain = (isMainByte != 0);
         item.isStill = (isStillByte != 0);
         item.transform.visible = (visibleByte != 0);
+
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            uint8_t flipHByte = 0;
+            uint8_t flipVByte = 0;
+            uint8_t customCropByte = 0;
+            uint8_t chromaEnabledByte = 0;
+            if (!readF32(item.transform.panX) ||
+                !readF32(item.transform.panY) ||
+                !readF32(item.transform.userScale) ||
+                !readF32(item.transform.rotationDeg) ||
+                !readU8(flipHByte) ||
+                !readU8(flipVByte) ||
+                !readU8(customCropByte) ||
+                !readF32(item.transform.targetCropAspect) ||
+                !readF32(item.effects.colorAdjust.brightness) ||
+                !readF32(item.effects.colorAdjust.contrast) ||
+                !readF32(item.effects.colorAdjust.saturation) ||
+                !readF32(item.effects.colorAdjust.exposure) ||
+                !readF32(item.effects.colorAdjust.warmth) ||
+                !readF32(item.effects.colorAdjust.tint) ||
+                !readF32(item.effects.colorAdjust.highlights) ||
+                !readF32(item.effects.colorAdjust.shadows) ||
+                !readF32(item.effects.colorAdjust.sharpness) ||
+                !readF32(item.effects.colorAdjust.vignette) ||
+                !readF32(item.effects.colorAdjust.clarity) ||
+                !readF32(item.effects.colorAdjust.uhd) ||
+                !readI32(item.effects.background.mode) ||
+                !readI32(item.effects.background.colorArgb) ||
+                !readF32(item.effects.background.blurLevel) ||
+                !readI32(item.effects.background.gradientIndex) ||
+                !readU8(chromaEnabledByte) ||
+                !readI32(item.effects.chromaKey.keyColorArgb) ||
+                !readF32(item.effects.chromaKey.threshold) ||
+                !readF32(item.effects.chromaKey.shadow)) {
+                return false;
+            }
+            item.transform.isFlippedH = (flipHByte != 0);
+            item.transform.isFlippedV = (flipVByte != 0);
+            item.transform.customCropEnabled = (customCropByte != 0);
+            item.effects.chromaKey.enabled = (chromaEnabledByte != 0);
+        } else {
+            // Derive sensible v3 defaults from v1/v2 fields
+            item.transform.panX = item.transform.centerX - 0.5f;
+            item.transform.panY = item.transform.centerY - 0.5f;
+            item.transform.userScale = 1.0f;
+            item.transform.rotationDeg = item.transform.rotationRad * (180.0f / 3.14159265f);
+            item.effects.colorAdjust.brightness = item.effects.brightness;
+            item.effects.colorAdjust.contrast = item.effects.contrast - 1.0f;
+            item.effects.colorAdjust.saturation = item.effects.saturation - 1.0f;
+        }
         return true;
     }
 
@@ -161,7 +212,7 @@ public:
             return false;
         }
         item.muted = (mutedByte != 0);
-        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersionV2) {
             if (!readI32(item.trackKind)) return false;
         } else {
             item.trackKind = NativeAudioItem::kTrackKindMain;
@@ -175,6 +226,22 @@ public:
                readI64(item.durationUs) &&
                readI64(item.timelineStartUs) &&
                readI64(item.timelineEndUs);
+    }
+
+    bool readOverlayEffectItem(NativeOverlayEffectItem& item) {
+        uint8_t isEffectByte = 0;
+        if (!readI32(item.itemId) ||
+            !readString(item.stableKey) ||
+            !readU8(isEffectByte) ||
+            !readI32(item.zIndex) ||
+            !readI64(item.timelineStartUs) ||
+            !readI64(item.timelineEndUs) ||
+            !readI32(item.presetId) ||
+            !readF32(item.intensity)) {
+            return false;
+        }
+        item.isEffect = (isEffectByte != 0);
+        return true;
     }
 
 private:
@@ -193,7 +260,9 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     uint32_t formatVer = 0;
     if (!reader.readU32(magic) || magic != kWireMagic) return false;
     if (!reader.readU32(formatVer) ||
-        (formatVer != kWireFormatVersionV1 && formatVer != kWireFormatVersion)) {
+        (formatVer != kWireFormatVersionV1 &&
+         formatVer != kWireFormatVersionV2 &&
+         formatVer != kWireFormatVersion)) {
         return false;
     }
 
@@ -202,6 +271,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     uint32_t overlayCount = 0;
     uint32_t audioCount = 0;
     uint32_t transitionCount = 0;
+    uint32_t overlayEffectCount = 0;
 
     if (!reader.readU64(parsed.version) ||
         !reader.readI64(parsed.totalDurationUs) ||
@@ -215,24 +285,29 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
         return false;
     }
 
+    if (formatVer >= kWireFormatVersion) {
+        if (!reader.readU32(overlayEffectCount)) return false;
+    }
+
     if (mainCount > kMaxItemsPerSection ||
         overlayCount > kMaxItemsPerSection ||
         audioCount > kMaxItemsPerSection ||
-        transitionCount > kMaxItemsPerSection) {
+        transitionCount > kMaxItemsPerSection ||
+        overlayEffectCount > kMaxItemsPerSection) {
         return false;
     }
 
     parsed.mainClips.reserve(mainCount);
     for (uint32_t i = 0; i < mainCount; ++i) {
         NativeVideoItem item;
-        if (!reader.readVideoItem(item)) return false;
+        if (!reader.readVideoItem(item, formatVer)) return false;
         parsed.mainClips.push_back(std::move(item));
     }
 
     parsed.overlayClips.reserve(overlayCount);
     for (uint32_t i = 0; i < overlayCount; ++i) {
         NativeVideoItem item;
-        if (!reader.readVideoItem(item)) return false;
+        if (!reader.readVideoItem(item, formatVer)) return false;
         parsed.overlayClips.push_back(std::move(item));
     }
 
@@ -248,6 +323,13 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
         NativeTransitionItem item;
         if (!reader.readTransitionItem(item)) return false;
         parsed.transitions.push_back(item);
+    }
+
+    parsed.overlayEffects.reserve(overlayEffectCount);
+    for (uint32_t i = 0; i < overlayEffectCount; ++i) {
+        NativeOverlayEffectItem item;
+        if (!reader.readOverlayEffectItem(item)) return false;
+        parsed.overlayEffects.push_back(std::move(item));
     }
 
     out = std::move(parsed);

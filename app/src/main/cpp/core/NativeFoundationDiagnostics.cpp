@@ -1,0 +1,756 @@
+#include "core/NativeFoundationDiagnostics.h"
+
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <android/log.h>
+#include <media/NdkMediaCodec.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+#include "audio/NativeAudioMixerPipeline.h"
+#include "audio/NativeMasterClock.h"
+#include "audio/NativeOboeMixer.h"
+#include "codec/NativeDeviceQuirkRegistry.h"
+#include "core/NativeEngine.h"
+#include "core/NativeHandleRegistry.h"
+#include "core/NativeTimeMap.h"
+#include "core/NativeTimelineSnapshot.h"
+#include "gl/NativeEglContext.h"
+#include "gl/NativeGlCompositor.h"
+
+#ifndef FLOWCUT_ABI_NAME
+#define FLOWCUT_ABI_NAME "unknown"
+#endif
+
+namespace flowcut {
+namespace {
+
+constexpr const char* kLogTag = "FlowCutDiagSuite";
+
+std::string formatAvVersion(unsigned ver) {
+    char buf[32];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%u.%u.%u",
+        AV_VERSION_MAJOR(ver),
+        AV_VERSION_MINOR(ver),
+        AV_VERSION_MICRO(ver)
+    );
+    return std::string(buf);
+}
+
+struct MemInfoMb {
+    int64_t totalMb = 0;
+    int64_t availMb = 0;
+};
+
+MemInfoMb readProcMemInfoMb() {
+    MemInfoMb info;
+    std::ifstream in("/proc/meminfo");
+    if (!in.is_open()) return info;
+    std::string line;
+    while (std::getline(in, line)) {
+        long long kb = 0;
+        if (line.rfind("MemTotal:", 0) == 0) {
+            if (std::sscanf(line.c_str(), "MemTotal: %lld kB", &kb) == 1) {
+                info.totalMb = static_cast<int64_t>(kb / 1024);
+            }
+        } else if (line.rfind("MemAvailable:", 0) == 0) {
+            if (std::sscanf(line.c_str(), "MemAvailable: %lld kB", &kb) == 1) {
+                info.availMb = static_cast<int64_t>(kb / 1024);
+            }
+        }
+        if (info.totalMb > 0 && info.availMb > 0) break;
+    }
+    return info;
+}
+
+class SnapshotWriter {
+public:
+    void writeU32(uint32_t v) { appendBytes(&v, sizeof(v)); }
+    void writeI32(int32_t v) { appendBytes(&v, sizeof(v)); }
+    void writeU64(uint64_t v) { appendBytes(&v, sizeof(v)); }
+    void writeI64(int64_t v) { appendBytes(&v, sizeof(v)); }
+    void writeF32(float v) { appendBytes(&v, sizeof(v)); }
+    void writeU8(uint8_t v) { bytes_.push_back(v); }
+    void writeString(const std::string& s) {
+        writeU32(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) {
+            appendBytes(s.data(), s.size());
+        }
+    }
+    const std::vector<uint8_t>& bytes() const noexcept { return bytes_; }
+
+private:
+    void appendBytes(const void* src, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        bytes_.insert(bytes_.end(), p, p + n);
+    }
+    std::vector<uint8_t> bytes_;
+};
+
+std::vector<uint8_t> buildSyntheticSnapshotV2(uint64_t version) {
+    SnapshotWriter w;
+    w.writeU32(NativeTimelineSnapshot::kWireMagic);
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersionV2);
+    w.writeU64(version);
+    w.writeI64(4000000LL); // 4s total duration
+    w.writeI32(1080);
+    w.writeI32(1920);
+    w.writeF32(30.0f);
+    w.writeU32(1u); // 1 main clip
+    w.writeU32(0u); // 0 overlays
+    w.writeU32(1u); // 1 audio item
+    w.writeU32(0u); // 0 transitions
+
+    // Main clip item
+    w.writeI32(101);
+    w.writeString("diag-main-1");
+    w.writeString("file:///diag/main.mp4");
+    w.writeU8(1u); // isMain
+    w.writeI32(0); // zOrder
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    // 1 linear TimeMap segment (1x, source 1s..5s)
+    w.writeU32(1u);
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    w.writeI64(1000000LL);
+    w.writeI64(5000000LL);
+    w.writeI32(1);
+    w.writeI32(1);
+    w.writeU8(0u);
+    w.writeI32(1920);
+    w.writeI32(1080);
+    w.writeI32(0);
+    w.writeI32(30);
+    w.writeU8(0u); // isStill
+    // Transform
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f);
+    w.writeU8(1u); // visible
+    // Effects
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+
+    // Audio item (v2 includes trackKind)
+    w.writeI32(201);
+    w.writeString("diag-audio-1");
+    w.writeString("file:///diag/bgm.m4a");
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    w.writeI32(1);
+    w.writeI32(1);
+    w.writeU8(0u);
+    w.writeF32(0.85f);
+    w.writeU8(0u); // muted
+    w.writeI64(250000LL);
+    w.writeI64(500000LL);
+    w.writeI32(NativeAudioItem::kTrackKindAudioOverlay);
+
+    return w.bytes();
+}
+
+std::vector<uint8_t> buildSyntheticSnapshotV3(uint64_t version, float brightness, int32_t bgMode) {
+    SnapshotWriter w;
+    w.writeU32(NativeTimelineSnapshot::kWireMagic);
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v3
+    w.writeU64(version);
+    w.writeI64(4000000LL);
+    w.writeI32(1080);
+    w.writeI32(1920);
+    w.writeF32(30.0f);
+    w.writeU32(1u); // 1 main clip
+    w.writeU32(0u); // 0 video overlays
+    w.writeU32(1u); // 1 audio item
+    w.writeU32(1u); // 1 transition
+    w.writeU32(1u); // 1 overlay effect/filter item (v3)
+
+    // Main clip item (v3)
+    w.writeI32(101);
+    w.writeString("diag-main-1");
+    w.writeString("file:///diag/main.mp4");
+    w.writeU8(1u);
+    w.writeI32(0);
+    w.writeI64(0LL);
+    w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI64(1000000LL); w.writeI64(5000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1920); w.writeI32(1080); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    // Transform
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f);
+    w.writeU8(1u);
+    // Legacy effect block
+    w.writeI32(2); w.writeF32(0.85f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(brightness); w.writeF32(1.1f); w.writeF32(1.05f);
+    // v3 extended transform
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(0.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    // v3 12 color adjusts
+    w.writeF32(brightness); w.writeF32(0.1f); w.writeF32(0.05f); w.writeF32(0.0f);
+    w.writeF32(0.15f); w.writeF32(-0.05f); w.writeF32(0.1f); w.writeF32(-0.1f);
+    w.writeF32(0.2f); w.writeF32(0.25f); w.writeF32(0.3f); w.writeF32(0.4f);
+    // v3 background
+    w.writeI32(bgMode); w.writeI32(static_cast<int32_t>(0xFF112233u)); w.writeF32(0.6f); w.writeI32(-1);
+    // v3 chroma key
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+
+    // Audio item
+    w.writeI32(201);
+    w.writeString("diag-audio-1");
+    w.writeString("file:///diag/bgm.m4a");
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL); w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeF32(0.85f); w.writeU8(0u);
+    w.writeI64(250000LL); w.writeI64(500000LL);
+    w.writeI32(NativeAudioItem::kTrackKindAudioOverlay);
+
+    // Transition item
+    w.writeI32(0); w.writeI32(4); w.writeI64(500000LL); w.writeI64(1750000LL); w.writeI64(2250000LL);
+
+    // Overlay effect/filter item (v3)
+    w.writeI32(301);
+    w.writeString("diag-fx-1");
+    w.writeU8(1u); // isEffect
+    w.writeI32(10);
+    w.writeI64(500000LL);
+    w.writeI64(2500000LL);
+    w.writeI32(3); // Glitch
+    w.writeF32(0.75f);
+
+    return w.bytes();
+}
+
+struct LayerCheckResult {
+    bool passed = false;
+    std::string summary;
+};
+
+LayerCheckResult checkLayers1And2() {
+    LayerCheckResult res;
+    std::ostringstream oss;
+
+    auto& registry = NativeHandleRegistry::instance();
+    const size_t baselineCount = registry.activeCount();
+
+    // 1. Rapidly create & destroy 5 isolated handles, verifying monotonic non-zero handles
+    std::vector<NativeEngineHandle> handles;
+    handles.reserve(5);
+    bool handlesOk = true;
+    NativeEngineHandle prevHandle = 0;
+    for (int i = 0; i < 5; ++i) {
+        const NativeEngineHandle h = registry.createEngine();
+        if (h <= 0 || h <= prevHandle || !registry.find(h)) {
+            handlesOk = false;
+        }
+        prevHandle = h;
+        handles.push_back(h);
+    }
+    for (NativeEngineHandle h : handles) {
+        if (!registry.destroyEngine(h) || registry.find(h) != nullptr) {
+            handlesOk = false;
+        }
+    }
+    const bool countRestored = (registry.activeCount() == baselineCount);
+
+    // 2. Snapshot v2 + v3 round-trip, zero-teardown param edit diff & Export Suspend Guard
+    bool snapshotV2Ok = false;
+    bool snapshotV3Ok = false;
+    bool zeroTeardownOk = false;
+    bool suspendGuardOk = false;
+    const NativeEngineHandle testHandle = registry.createEngine();
+    if (auto engine = registry.find(testHandle)) {
+        const std::vector<uint8_t> bufV2 = buildSyntheticSnapshotV2(7u);
+        const NativeSnapshotDiff diffV2 = engine->applyTimelineSnapshot(bufV2.data(), bufV2.size());
+        const auto snapV2 = engine->currentTimelineSnapshot();
+        snapshotV2Ok = diffV2.applied &&
+                       snapV2 != nullptr &&
+                       snapV2->version == 7u &&
+                       snapV2->mainClips.size() == 1u &&
+                       snapV2->audioItems.size() == 1u &&
+                       snapV2->audioItems[0].trackKind == NativeAudioItem::kTrackKindAudioOverlay;
+
+        const std::vector<uint8_t> bufV3 = buildSyntheticSnapshotV3(8u, 0.25f, 2);
+        const NativeSnapshotDiff diffV3 = engine->applyTimelineSnapshot(bufV3.data(), bufV3.size());
+        const auto snapV3 = engine->currentTimelineSnapshot();
+        snapshotV3Ok = diffV3.applied &&
+                       snapV3 != nullptr &&
+                       snapV3->version == 8u &&
+                       snapV3->mainClips.size() == 1u &&
+                       std::fabs(snapV3->mainClips[0].effects.colorAdjust.uhd - 0.4f) < 0.001f &&
+                       snapV3->mainClips[0].effects.background.mode == 2 &&
+                       snapV3->transitions.size() == 1u &&
+                       snapV3->transitions[0].typeGlId == 4 &&
+                       snapV3->overlayEffects.size() == 1u &&
+                       snapV3->overlayEffects[0].presetId == 3;
+
+        // Mutating brightness + background mode must produce 0 decoder teardowns.
+        const std::vector<uint8_t> bufV3Edit = buildSyntheticSnapshotV3(9u, 0.65f, 1);
+        const NativeSnapshotDiff diffEdit = engine->applyTimelineSnapshot(bufV3Edit.data(), bufV3Edit.size());
+        zeroTeardownOk = diffEdit.applied &&
+                         diffEdit.addedCount == 0 &&
+                         diffEdit.removedCount == 0 &&
+                         diffEdit.mediaChangedCount == 0 &&
+                         diffEdit.transformOrParamsOnlyCount == 1;
+
+        engine->seekTo(2500000LL);
+        engine->suspendForExport();
+        const bool suspendedStateOk = engine->isSuspendedForExport() &&
+                                      engine->preservedPlayheadUs() == 2500000LL &&
+                                      !engine->play() &&
+                                      engine->currentTimelineSnapshot() != nullptr;
+        engine->resumeAfterExport();
+        const bool resumedStateOk = !engine->isSuspendedForExport() &&
+                                    engine->getMasterClockUs() == 2500000LL;
+        suspendGuardOk = suspendedStateOk && resumedStateOk;
+    }
+    registry.destroyEngine(testHandle);
+    const bool finalCountRestored = (registry.activeCount() == baselineCount);
+
+    // 3. NativeTimeMap microsecond speed/trim/freeze invariants
+    const NativeTimeMap speed2x = NativeTimeMap::fromLinear(1000000LL, 5000000LL, 2, 1, false);
+    const bool linearOk = (speed2x.timelineDurationUs() == 2000000LL) &&
+                          (speed2x.timelineToSourceUs(500000LL) == 2000000LL) &&
+                          (speed2x.sourceToTimelineUs(3000000LL) == 1000000LL);
+
+    std::vector<NativeTimeSegment> freezeSegs(2);
+    freezeSegs[0].localTimelineStartUs = 0LL;
+    freezeSegs[0].localTimelineEndUs = 1000000LL;
+    freezeSegs[0].sourceStartUs = 0LL;
+    freezeSegs[0].sourceEndUs = 1000000LL;
+    freezeSegs[0].speedNum = 1;
+    freezeSegs[0].speedDen = 1;
+    freezeSegs[0].isFreeze = false;
+
+    freezeSegs[1].localTimelineStartUs = 1000000LL;
+    freezeSegs[1].localTimelineEndUs = 2500000LL;
+    freezeSegs[1].sourceStartUs = 1000000LL;
+    freezeSegs[1].sourceEndUs = 1000000LL;
+    freezeSegs[1].speedNum = 0;
+    freezeSegs[1].speedDen = 1;
+    freezeSegs[1].isFreeze = true;
+
+    const NativeTimeMap freezeMap = NativeTimeMap::fromSegments(std::move(freezeSegs));
+    const bool freezeOk = (freezeMap.timelineDurationUs() == 2500000LL) &&
+                          freezeMap.isFreezeAt(1750000LL) &&
+                          (freezeMap.timelineToSourceUs(1750000LL) == 1000000LL);
+
+    res.passed = handlesOk && countRestored && finalCountRestored &&
+                 snapshotV2Ok && snapshotV3Ok && zeroTeardownOk &&
+                 suspendGuardOk && linearOk && freezeOk;
+    oss << "handles5x=" << (handlesOk && countRestored && finalCountRestored ? "OK" : "FAIL")
+        << ", snapV2=" << (snapshotV2Ok ? "OK" : "FAIL")
+        << ", snapV3=" << (snapshotV3Ok ? "OK" : "FAIL")
+        << ", zeroTeardown=" << (zeroTeardownOk ? "OK" : "FAIL")
+        << ", suspendGuard=" << (suspendGuardOk ? "OK" : "FAIL")
+        << ", timeMap(2x+freeze)=" << (linearOk && freezeOk ? "OK" : "FAIL");
+    res.summary = oss.str();
+    return res;
+}
+
+LayerCheckResult checkLayer3AFfmpeg() {
+    LayerCheckResult res;
+    std::ostringstream oss;
+
+    const std::string avfVer = formatAvVersion(avformat_version());
+    const std::string avcVer = formatAvVersion(avcodec_version());
+    const std::string swrVer = formatAvVersion(swresample_version());
+    const std::string swsVer = formatAvVersion(swscale_version());
+    const std::string avuVer = formatAvVersion(avutil_version());
+
+    const bool bsfH264 = (av_bsf_get_by_name("h264_mp4toannexb") != nullptr);
+    const bool bsfHevc = (av_bsf_get_by_name("hevc_mp4toannexb") != nullptr);
+    const bool bsfAac = (av_bsf_get_by_name("aac_adtstoasc") != nullptr);
+    const bool allBsfsOk = bsfH264 && bsfHevc && bsfAac;
+
+    const bool mp4MuxerOk = (av_guess_format("mp4", nullptr, nullptr) != nullptr);
+    const bool aacEncOk = (avcodec_find_encoder(AV_CODEC_ID_AAC) != nullptr);
+
+    // Synthetic SwrContext resample: 44.1kHz stereo S16 -> 48kHz stereo FLT
+    bool swrOk = false;
+    int convertedFrames = 0;
+    {
+        AVChannelLayout inLayout{};
+        AVChannelLayout outLayout{};
+        av_channel_layout_default(&inLayout, 2);
+        av_channel_layout_default(&outLayout, 2);
+
+        SwrContext* swr = nullptr;
+        const int allocRes = swr_alloc_set_opts2(
+            &swr,
+            &outLayout, AV_SAMPLE_FMT_FLT, 48000,
+            &inLayout, AV_SAMPLE_FMT_S16, 44100,
+            0, nullptr
+        );
+        av_channel_layout_uninit(&inLayout);
+        av_channel_layout_uninit(&outLayout);
+
+        if (allocRes >= 0 && swr != nullptr && swr_init(swr) >= 0) {
+            constexpr int kInFrames = 441; // 10ms @ 44.1kHz
+            std::vector<int16_t> inPcm(static_cast<size_t>(kInFrames) * 2);
+            for (int i = 0; i < kInFrames; ++i) {
+                const double phase = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / 44100.0;
+                const auto sample = static_cast<int16_t>(std::sin(phase) * 16000.0);
+                inPcm[static_cast<size_t>(i) * 2] = sample;
+                inPcm[static_cast<size_t>(i) * 2 + 1] = sample;
+            }
+            constexpr int kMaxOutFrames = 640;
+            std::vector<float> outPcm(static_cast<size_t>(kMaxOutFrames) * 2, 0.0f);
+            const uint8_t* inPtrs[1] = {reinterpret_cast<const uint8_t*>(inPcm.data())};
+            uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(outPcm.data())};
+
+            convertedFrames = swr_convert(swr, outPtrs, kMaxOutFrames, inPtrs, kInFrames);
+            if (convertedFrames > 0) {
+                bool anyNonZero = false;
+                bool allFinite = true;
+                for (int i = 0; i < convertedFrames * 2; ++i) {
+                    const float v = outPcm[static_cast<size_t>(i)];
+                    if (!std::isfinite(v)) allFinite = false;
+                    if (std::fabs(v) > 0.01f) anyNonZero = true;
+                }
+                swrOk = anyNonZero && allFinite;
+            }
+        }
+        if (swr != nullptr) {
+            swr_free(&swr);
+        }
+    }
+
+    res.passed = allBsfsOk && mp4MuxerOk && aacEncOk && swrOk;
+    oss << "avf=" << avfVer
+        << " avc=" << avcVer
+        << " swr=" << swrVer
+        << " sws=" << swsVer
+        << " avu=" << avuVer
+        << " | bsf(h264/hevc/aac)=" << (allBsfsOk ? "OK" : "FAIL")
+        << " mp4Mux=" << (mp4MuxerOk ? "OK" : "FAIL")
+        << " aacEnc=" << (aacEncOk ? "OK" : "FAIL")
+        << " swr44.1->48k=" << (swrOk ? "OK" : "FAIL") << "(" << convertedFrames << "f)";
+    res.summary = oss.str();
+    return res;
+}
+
+LayerCheckResult checkLayer3BOboe() {
+    LayerCheckResult res;
+    std::ostringstream oss;
+
+    NativeMasterClock clock;
+    NativeAudioMixerPipeline pipeline(clock);
+    NativeOboeMixer mixer(clock, pipeline);
+
+    clock.seekTo(0);
+    clock.play();
+    const bool started = mixer.startPlayback();
+
+    std::string apiName = "Closed";
+    int32_t sr = 0;
+    int32_t burst = 0;
+    int64_t callbacks = 0;
+    int64_t advancedUs = 0;
+
+    if (started) {
+        apiName = mixer.audioApiName();
+        sr = mixer.activeSampleRate();
+        burst = mixer.activeFramesPerBurst();
+
+        // Wait up to 180ms for real-time Oboe callback & MasterClock advancement
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            callbacks = mixer.callbackCount();
+            advancedUs = clock.getCurrentTimelineUs();
+            if (callbacks >= 2 && advancedUs > 0) {
+                break;
+            }
+        }
+    }
+
+    clock.pause();
+    mixer.release();
+    pipeline.releaseAll();
+
+    res.passed = started && callbacks > 0 && advancedUs > 0;
+    oss << "api=" << apiName
+        << " sr=" << sr << "Hz"
+        << " burst=" << burst
+        << " callbacks=" << callbacks
+        << " clockAdvUs=" << advancedUs;
+    res.summary = oss.str();
+    return res;
+}
+
+bool probeNdkNonSecureDecoder(const char* mime, std::string& outName, bool& outSecureRejected) {
+    outName.clear();
+    outSecureRejected = false;
+    AMediaCodec* codec = AMediaCodec_createDecoderByType(mime);
+    if (codec == nullptr) {
+        return false;
+    }
+    char* rawName = nullptr;
+    if (AMediaCodec_getName(codec, &rawName) == AMEDIA_OK && rawName != nullptr) {
+        outName = rawName;
+        AMediaCodec_releaseName(codec, rawName);
+    } else {
+        outName = "unknown";
+    }
+    AMediaCodec_delete(codec);
+    outSecureRejected = NativeDeviceQuirkRegistry::isSecureCodecName(outName);
+    return !outSecureRejected;
+}
+
+bool probeFfmpegSwDecoder(AVCodecID codecId) {
+    const AVCodec* dec = avcodec_find_decoder(codecId);
+    if (dec == nullptr) return false;
+    AVCodecContext* ctx = avcodec_alloc_context3(dec);
+    if (ctx == nullptr) return false;
+    const bool ok = (avcodec_open2(ctx, dec, nullptr) >= 0);
+    avcodec_free_context(&ctx);
+    return ok;
+}
+
+LayerCheckResult checkLayer4CodecsAndQuirks() {
+    LayerCheckResult res;
+    std::ostringstream oss;
+
+    auto& quirksReg = NativeDeviceQuirkRegistry::instance();
+    const NativeDeviceIdentity id = quirksReg.currentIdentity();
+    const NativeDeviceQuirks q = quirksReg.currentQuirks();
+
+    // 1. Secure codec exclusion policy check
+    const bool secureFilterOk =
+        NativeDeviceQuirkRegistry::isSecureCodecName("c2.qti.avc.decoder.secure") &&
+        !NativeDeviceQuirkRegistry::isHardwareCodecAllowed("c2.qti.avc.decoder.secure") &&
+        NativeDeviceQuirkRegistry::isHardwareCodecAllowed("c2.qti.avc.decoder");
+
+    // 2. NDK AMediaCodec non-secure H.264 & HEVC probe
+    std::string avcName;
+    std::string hevcName;
+    bool avcSec = false;
+    bool hevcSec = false;
+    const bool avcOk = probeNdkNonSecureDecoder("video/avc", avcName, avcSec);
+    const bool hevcOk = probeNdkNonSecureDecoder("video/hevc", hevcName, hevcSec);
+
+    // 3. FFmpeg SW fallback decoders (h264 & hevc)
+    const bool swH264Ok = probeFfmpegSwDecoder(AV_CODEC_ID_H264);
+    const bool swHevcOk = probeFfmpegSwDecoder(AV_CODEC_ID_HEVC);
+
+    // 4. Runtime HW->SW downgrade learner verification (isolated key, cleaned immediately)
+    constexpr const char* kTestMime = "video/x-flowcut-diag-test";
+    constexpr int32_t kTestLayerId = -991122;
+    quirksReg.clearRuntimeFailureForTest(kTestMime, 1920, 1080, kTestLayerId);
+
+    NativeStreamColorInfo testStream;
+    testStream.mimeType = kTestMime;
+    testStream.width = 1920;
+    testStream.height = 1080;
+    testStream.bitsPerComponent = 8;
+
+    const bool beforeFailIsHw =
+        !quirksReg.isRuntimeForcedSoftware(kTestMime, 1920, 1080, kTestLayerId);
+    quirksReg.recordHwCodecFailure(kTestMime, 1920, 1080, kTestLayerId, /*immediateForceSoftware=*/true);
+    const NativeDecodeRouteDecision afterDecision =
+        quirksReg.decideDecodeRoute(testStream, /*isMainLayer=*/true, kTestLayerId);
+    const bool downgradedOk =
+        quirksReg.isRuntimeForcedSoftware(kTestMime, 1920, 1080, kTestLayerId) &&
+        (afterDecision == NativeDecodeRouteDecision::ForceSoftwareRuntimeLearned);
+    quirksReg.clearRuntimeFailureForTest(kTestMime, 1920, 1080, kTestLayerId);
+    const bool cleanedOk =
+        !quirksReg.isRuntimeForcedSoftware(kTestMime, 1920, 1080, kTestLayerId);
+    const bool runtimeDowngradeOk = beforeFailIsHw && downgradedOk && cleanedOk;
+
+    res.passed = secureFilterOk && avcOk && hevcOk && swH264Ok && swHevcOk && runtimeDowngradeOk;
+    oss << "maxHwDec=" << q.maxConcurrentHwDecoders
+        << " singleVpu=" << (q.isSingleVpuChipset ? 1 : 0)
+        << " swPip=" << (q.preferSoftwarePipDecode ? 1 : 0)
+        << " | avc=" << (avcOk ? avcName : "FAIL")
+        << " hevc=" << (hevcOk ? hevcName : "FAIL")
+        << " | swFF(h264/hevc)=" << (swH264Ok && swHevcOk ? "OK" : "FAIL")
+        << " hw->swDowngrade=" << (runtimeDowngradeOk ? "OK" : "FAIL")
+        << " (api=" << id.sdkInt << ")";
+    res.summary = oss.str();
+    return res;
+}
+
+bool hasGlExtension(const char* targetExt) {
+    if (targetExt == nullptr) return false;
+    GLint numExt = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
+    if (numExt > 0) {
+        for (GLint i = 0; i < numExt; ++i) {
+            const auto* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            if (ext != nullptr && std::strcmp(ext, targetExt) == 0) {
+                return true;
+            }
+        }
+    }
+    const auto* allExt = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (allExt != nullptr && std::strstr(allExt, targetExt) != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+LayerCheckResult checkLayer5EglAndGles3() {
+    LayerCheckResult res;
+
+    // Run EGL/GLES3 check on a dedicated worker thread so caller thread EGL state is never touched.
+    std::thread worker([&res]() {
+        std::ostringstream oss;
+        NativeEglContext egl;
+        if (!egl.initialize() || !egl.makeCurrentPbuffer()) {
+            res.passed = false;
+            res.summary = "EGL 1.5 / GLES 3.0 offscreen pbuffer initialization FAILED";
+            egl.release();
+            return;
+        }
+
+        const auto* vendorRaw = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+        const auto* rendererRaw = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const auto* versionRaw = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        const std::string vendor = vendorRaw ? vendorRaw : "unknown";
+        const std::string renderer = rendererRaw ? rendererRaw : "unknown";
+        const std::string version = versionRaw ? versionRaw : "unknown";
+
+        if (!renderer.empty() && renderer != "unknown") {
+            NativeDeviceQuirkRegistry::instance().setGlRenderer(renderer);
+        }
+
+        GLint majorVer = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &majorVer);
+        const bool gles3Ok = (majorVer >= 3);
+        const bool oesEssl3 = hasGlExtension("GL_OES_EGL_image_external_essl3");
+
+        // Drain any stale error before shader compile + draw check
+        while (glGetError() != GL_NO_ERROR) {}
+
+        NativeGlCompositor compositor;
+        const bool shadersOk = compositor.onSurfaceCreated(540);
+        compositor.onSurfaceChanged(640, 360, 540);
+
+        std::array<GLuint, NativeGlCompositor::kMaxSlots> oesTex{};
+        std::array<GLuint, NativeGlCompositor::kMaxSlots> swTex{};
+        glGenTextures(NativeGlCompositor::kMaxSlots, oesTex.data());
+        glGenTextures(NativeGlCompositor::kMaxSlots, swTex.data());
+
+        std::array<std::array<float, 16>, NativeGlCompositor::kMaxSlots> identityMats{};
+        for (auto& m : identityMats) {
+            m.fill(0.0f);
+            m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
+        }
+
+        std::string phase3aSummary;
+        bool phase3aOk = false;
+        if (shadersOk) {
+            compositor.onDrawFrame(oesTex, swTex, identityMats, /*readyMask=*/0u, /*sw2dMask=*/0u);
+            glFinish();
+            phase3aOk = compositor.runPhase3ADiagnostics(phase3aSummary);
+        }
+        const GLenum drawErr = glGetError();
+
+        glDeleteTextures(NativeGlCompositor::kMaxSlots, oesTex.data());
+        glDeleteTextures(NativeGlCompositor::kMaxSlots, swTex.data());
+        compositor.release();
+        egl.release();
+
+        res.passed = gles3Ok && oesEssl3 && shadersOk && phase3aOk && (drawErr == GL_NO_ERROR);
+        oss << "EGL=" << egl.eglMajor() << "." << egl.eglMinor()
+            << " GL='" << vendor << " / " << renderer << " / " << version << "'"
+            << " | OES_essl3=" << (oesEssl3 ? "OK" : "MISSING")
+            << " shaders=" << (shadersOk ? "OK" : "FAIL")
+            << " phase3A=[" << (phase3aOk ? "OK: " : "FAIL: ") << phase3aSummary << "]"
+            << " drawGlErr=0x" << std::hex << static_cast<unsigned>(drawErr) << std::dec;
+        res.summary = oss.str();
+    });
+    worker.join();
+    return res;
+}
+
+} // namespace
+
+std::string NativeFoundationDiagnostics::runAllChecks() {
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const NativeDeviceIdentity id = NativeDeviceQuirkRegistry::instance().currentIdentity();
+    const MemInfoMb mem = readProcMemInfoMb();
+
+    const LayerCheckResult l12 = checkLayers1And2();
+    const LayerCheckResult l3a = checkLayer3AFfmpeg();
+    const LayerCheckResult l3b = checkLayer3BOboe();
+    const LayerCheckResult l4 = checkLayer4CodecsAndQuirks();
+    const LayerCheckResult l5 = checkLayer5EglAndGles3();
+
+    const bool allPass = l12.passed && l3a.passed && l3b.passed && l4.passed && l5.passed;
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+
+    std::ostringstream report;
+    report << "=== FlowCut 5-Layer Native Foundation Diagnostics ===\n";
+    report << "Device: " << (id.manufacturer.empty() ? "unknown" : id.manufacturer)
+           << " " << (id.model.empty() ? "unknown" : id.model)
+           << " | API " << id.sdkInt
+           << " | ABI " << FLOWCUT_ABI_NAME << "\n";
+    report << "SoC: platform=" << (id.boardPlatform.empty() ? "n/a" : id.boardPlatform)
+           << " hw=" << (id.hardware.empty() ? "n/a" : id.hardware)
+           << " soc=" << (id.socModel.empty() ? "n/a" : id.socModel)
+           << " | RAM=" << mem.availMb << "/" << mem.totalMb << " MB\n\n";
+
+    report << "[LAYER 1&2] " << (l12.passed ? "PASS" : "FAIL") << " - " << l12.summary << "\n";
+    report << "[LAYER 3A]  " << (l3a.passed ? "PASS" : "FAIL") << " - " << l3a.summary << "\n";
+    report << "[LAYER 3B]  " << (l3b.passed ? "PASS" : "FAIL") << " - " << l3b.summary << "\n";
+    report << "[LAYER 4]   " << (l4.passed ? "PASS" : "FAIL") << " - " << l4.summary << "\n";
+    report << "[LAYER 5]   " << (l5.passed ? "PASS" : "FAIL") << " - " << l5.summary << "\n\n";
+    report << "OVERALL: " << (allPass ? "PASS" : "FAIL") << " (" << elapsedMs << " ms)";
+
+    const std::string output = report.str();
+    __android_log_print(
+        allPass ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+        kLogTag,
+        "%s",
+        output.c_str()
+    );
+    return output;
+}
+
+} // namespace flowcut

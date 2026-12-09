@@ -82,6 +82,17 @@ public:
         bool muted
     ) noexcept;
 
+    /**
+     * Computes equal-power audio crossfade gain (`cos(p * PI/2)` outgoing, `sin(p * PI/2)` incoming)
+     * matching `TransitionSyncPolicy.equalPowerGainA/B` 1-to-1 across `[transStartUs, transEndUs]`.
+     */
+    static float computeEqualPowerCrossfadeGain(
+        int64_t timelineUs,
+        int64_t transStartUs,
+        int64_t transEndUs,
+        bool isOutgoing
+    ) noexcept;
+
 private:
     bool decodeMoreSourceFrames(int32_t minFramesNeeded);
     bool appendResampledFrame(const AVFrame* frame);

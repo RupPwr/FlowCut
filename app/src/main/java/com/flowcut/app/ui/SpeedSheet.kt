@@ -16,7 +16,7 @@ import com.flowcut.app.model.Project
 fun SpeedSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipSpeed: (clipId: String) -> Float,
     getMaxSpeedForClip: (clipIndex: Int) -> Float,

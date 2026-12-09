@@ -15,8 +15,10 @@
 #include <thread>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativeTimelineGraph.h"
 #include "gl/NativeEglContext.h"
 #include "gl/NativeGlCompositor.h"
+#include "gl/NativeImageTextureCache.h"
 #include "gl/NativeSurfaceSlotManager.h"
 #include "video/NativeDecoderPool.h"
 
@@ -24,7 +26,8 @@ namespace flowcut {
 
 /**
  * Dedicated C++ EGL 1.5 / OpenGL ES 3.0 render thread exclusively owning [NativeEglContext],
- * [NativeGlCompositor], and GL calls into [NativeSurfaceSlotManager].
+ * [NativeGlCompositor], [NativeImageTextureCache] GL uploads, and GL calls into
+ * [NativeSurfaceSlotManager].
  *
  * Key guarantees:
  *  - Zero GL calls ever run on Java/UI/Binder threads.
@@ -40,6 +43,8 @@ public:
 
     NativeRenderThread(
         const NativeMasterClock& masterClock,
+        const NativeTimelineGraph& timelineGraph,
+        NativeImageTextureCache& imageCache,
         NativeDecoderPool& decoderPool,
         NativeGlCompositor& compositor,
         NativeSurfaceSlotManager& surfaceSlots
@@ -81,6 +86,9 @@ public:
     /** Requests an immediate on-demand frame render (for scrubbing, seeks, snapshot edits, OES/SW updates). */
     void requestRender();
 
+    /** Schedules an asynchronous GL task to execute strictly on `NativeRenderThread` with GL context current. */
+    void postGlTask(std::function<void()> fn);
+
     /** Synchronously tears down GL resources, EGL context, and joins the render thread. */
     void stopSync();
 
@@ -108,6 +116,8 @@ private:
     static void onChoreographerFrame(int64_t frameTimeNanos, void* data);
 
     const NativeMasterClock& masterClock_;
+    const NativeTimelineGraph& timelineGraph_;
+    NativeImageTextureCache& imageCache_;
     NativeDecoderPool& decoderPool_;
     NativeGlCompositor& compositor_;
     NativeSurfaceSlotManager& surfaceSlots_;

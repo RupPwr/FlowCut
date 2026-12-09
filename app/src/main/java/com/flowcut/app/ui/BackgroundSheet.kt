@@ -97,7 +97,7 @@ enum class BackgroundTab(val title: String) {
 fun BackgroundSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipBackground: (clipId: String) -> ClipBackground,
     onCommitSingleBackground: (clipIndex: Int, background: ClipBackground) -> Unit,
@@ -149,7 +149,7 @@ fun BackgroundSheet(
                 }
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -158,7 +158,7 @@ fun BackgroundSheet(
             for ((id, origBg) in originalAllBackgrounds) {
                 PreviewRenderer.setClipBackground(id, origBg)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -171,7 +171,7 @@ fun BackgroundSheet(
         } else {
             onCommitSingleBackground(clipIndex, currentBackground)
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
         onDismiss()
     }
@@ -186,7 +186,7 @@ fun BackgroundSheet(
                 for ((id, origBg) in originalAllBackgrounds) {
                     PreviewRenderer.setClipBackground(id, origBg)
                 }
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }

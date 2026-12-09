@@ -51,7 +51,8 @@ class WaveformData(
 class WaveformService(
     val diskDir: File,
     private val scope: CoroutineScope,
-    val samplesPerSec: Int = DEFAULT_SAMPLES_PER_SEC
+    val samplesPerSec: Int = DEFAULT_SAMPLES_PER_SEC,
+    private val appContext: Context? = null
 ) {
     constructor(
         context: Context,
@@ -60,7 +61,8 @@ class WaveformService(
     ) : this(
         context.noBackupFilesDir.resolve("waveforms"),
         scope,
-        samplesPerSec
+        samplesPerSec,
+        context.applicationContext
     )
 
     // Copy-on-write memory cache: reads are strictly lock-free and zero-allocation (Rule R10)
@@ -226,10 +228,69 @@ class WaveformService(
         ready = next
     }
 
+    private fun decodeAudioWaveformNative(path: String): WaveformData? {
+        if (!com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE ||
+            !com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+        ) {
+            return null
+        }
+        return try {
+            if (path.startsWith("content://")) {
+                val ctx = appContext ?: return null
+                val uri = android.net.Uri.parse(path)
+                val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: return null
+                try {
+                    val length = pfd.statSize
+                    val meta = com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadata(pfd.fd, length)
+                    if (meta != null && !meta.hasAudio) {
+                        return null
+                    }
+                    val targetSamples = computeNativeTargetSamples(meta?.durationUs ?: 0L)
+                    val peaks = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractWaveformPeaks(
+                        fd = pfd.fd,
+                        length = length,
+                        targetSamples = targetSamples
+                    )
+                    if (peaks != null && peaks.isNotEmpty()) WaveformData(samplesPerSec, peaks) else null
+                } finally {
+                    try { pfd.close() } catch (_: Throwable) {}
+                }
+            } else {
+                val cleanPath = if (path.startsWith("file://")) {
+                    android.net.Uri.parse(path).path ?: path.removePrefix("file://")
+                } else {
+                    path
+                }
+                val meta = com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(cleanPath)
+                if (meta != null && !meta.hasAudio) {
+                    return null
+                }
+                val targetSamples = computeNativeTargetSamples(meta?.durationUs ?: 0L)
+                val peaks = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractWaveformPeaksFromPath(
+                    filePath = cleanPath,
+                    targetSamples = targetSamples
+                )
+                if (peaks != null && peaks.isNotEmpty()) WaveformData(samplesPerSec, peaks) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun computeNativeTargetSamples(durationUs: Long): Int {
+        val rawSamples = if (durationUs > 0L) {
+            ceil((durationUs / 1_000_000.0) * samplesPerSec).toInt()
+        } else {
+            samplesPerSec * 10
+        }
+        return rawSamples.coerceIn(16, 120_000)
+    }
+
     private suspend fun decodeAudioWaveform(path: String): WaveformData? {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         } catch (_: Throwable) {}
+        decodeAudioWaveformNative(path)?.let { return it }
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {

@@ -180,6 +180,13 @@ void NativeDecoderPool::setScrubbing(bool scrubbing) {
     }
 }
 
+int32_t NativeDecoderPool::slotIndexForLayer(int32_t layerId) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    auto it = registeredLayers_.find(layerId);
+    if (it == registeredLayers_.end()) return -1;
+    return it->second.spec.slotIndex;
+}
+
 bool NativeDecoderPool::consumeSwFrameForSlot(
     int32_t slotIndex,
     uint64_t lastGeneration,
@@ -319,11 +326,17 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
     }
 
     // 2) Dual-slot Gapless Next Main selection (kMaxActiveMainDecoders = 2):
-    //    Pre-warm the immediate next sequential main clip when within kMainPrewarmAheadUs (1.5s)
-    //    of the cut boundary, provided it targets a distinct surface slot (e.g. Slot 0 <-> Slot 5).
+    //    - During a transition overlap window (currentTimelineUs >= next.startUs && < primary.endUs),
+    //      BOTH Main A and Main B decode live in parallel (prewarm = false).
+    //    - Otherwise, pre-warm the immediate next sequential main clip when within 1.5s of the cut.
+    bool nextMainActivelyOverlapping = false;
     if (primaryMain != nullptr && primaryIndex + 1 < allMainLayers.size()) {
         const RegisteredLayer* candidateNext = allMainLayers[primaryIndex + 1];
+        const bool isTransitionOverlap =
+            (currentTimelineUs >= candidateNext->spec.timelineStartUs) &&
+            (currentTimelineUs < primaryMain->spec.timelineEndUs);
         const bool withinPrewarmHorizon =
+            isTransitionOverlap ||
             (candidateNext->spec.timelineStartUs <= prewarmEndUs) ||
             (primaryMain->spec.timelineEndUs <= prewarmEndUs);
         const bool distinctSurface =
@@ -331,6 +344,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             (candidateNext->spec.slotIndex != primaryMain->spec.slotIndex);
         if (withinPrewarmHorizon && distinctSurface) {
             nextMain = candidateNext;
+            nextMainActivelyOverlapping = isTransitionOverlap;
         }
     }
 
@@ -356,7 +370,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         pipCandidates.resize(static_cast<size_t>(video_policy::kMaxActivePipDecoders));
     }
 
-    // Priority list: Primary Main -> Next Pre-warm Main -> Visible PiPs (max 6 total).
+    // Priority list: Primary Main -> Next/Transition Main -> Visible PiPs (max 6 total).
     struct DesiredEntry {
         const RegisteredLayer* layer = nullptr;
         bool prewarm = false;
@@ -370,7 +384,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         desiredIds.insert(primaryMain->spec.layerId);
     }
     if (nextMain != nullptr && desiredIds.find(nextMain->spec.layerId) == desiredIds.end()) {
-        desired.push_back(DesiredEntry{nextMain, true});
+        desired.push_back(DesiredEntry{nextMain, !nextMainActivelyOverlapping});
         desiredIds.insert(nextMain->spec.layerId);
     }
     for (const RegisteredLayer* pip : pipCandidates) {

@@ -9,7 +9,9 @@
 #include <mutex>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativeTimelineGraph.h"
 #include "gl/NativeGlCompositor.h"
+#include "gl/NativeImageTextureCache.h"
 #include "video/NativeDecoderPool.h"
 #include "video/NativeVideoTypes.h"
 
@@ -20,11 +22,12 @@ namespace flowcut {
  * their bound NDK ASurfaceTexture* handles:
  *   - Slot 0: Main A
  *   - Slots 1..4: Visible PiP overlays 0..3
- *   - Slot 5: Main B (pre-warmed next sequential clip for zero-black-frame gapless cuts)
+ *   - Slot 5: Main B (pre-warmed next sequential clip for zero-black-frame gapless cuts & transitions)
  *
  * Strictly executes all GL calls on `NativeRenderThread`:
  *   - Latches OES frames via `ASurfaceTexture_updateTexImage`
  *   - Uploads SW FFmpeg RGBA8888 frames to `GL_TEXTURE_2D` via `glTexImage2D`/`glTexSubImage2D`
+ *   - Routes latched slot textures + `NativeImageTextureCache` into `NativeGlCompositor::renderFrame`
  *   - Retains the last valid main frame across cuts & scrubbing so ZERO black frames flash.
  */
 class NativeSurfaceSlotManager {
@@ -48,11 +51,12 @@ public:
     bool attachSurfaceTexture(int32_t slotIndex, ASurfaceTexture* surfaceTexture);
 
     void detachSurfaceTexture(int32_t slotIndex);
+    void detachAllSurfaceTextures();
 
     /** Lock-free notification from Java SurfaceTexture.OnFrameAvailableListener. */
     void markSlotFrameAvailable(int32_t slotIndex) noexcept;
 
-    /** True once either Main slot (0 or 5) has latched at least one decoded video frame. */
+    /** True once either Main slot (0 or 5) or a static/freeze main clip has rendered a frame. */
     bool hasFirstMainFrame() const noexcept {
         return firstMainFrameLatched_.load(std::memory_order_acquire);
     }
@@ -60,6 +64,8 @@ public:
     /** Runs strictly on NativeRenderThread: updates pool, latches OES & uploads SW 2D frames, draws. */
     void renderFrame(
         const NativeMasterClock& masterClock,
+        const NativeTimelineGraph& timelineGraph,
+        NativeImageTextureCache& imageCache,
         NativeDecoderPool& decoderPool,
         NativeGlCompositor& compositor
     );

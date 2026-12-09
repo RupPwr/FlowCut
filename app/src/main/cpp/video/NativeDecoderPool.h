@@ -82,6 +82,9 @@ public:
         return activeMainSlotIndex_.load(std::memory_order_acquire);
     }
 
+    /** Returns the surface slot `(0..5)` bound to [layerId], or `-1` if not registered. */
+    [[nodiscard]] int32_t slotIndexForLayer(int32_t layerId) const;
+
     /**
      * Copies the latest SW FFmpeg RGBA frame for [slotIndex] if newer than [lastGeneration].
      * Also reports via [outIsSwMode] whether the slot's active decoder is currently in SW_FFMPEG mode.

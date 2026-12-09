@@ -60,6 +60,26 @@ void NativeOboeMixer::release() {
     closeStreamLocked();
 }
 
+std::string NativeOboeMixer::audioApiName() const {
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    if (!stream_) return "Closed";
+    switch (stream_->getAudioApi()) {
+        case oboe::AudioApi::AAudio: return "AAudio";
+        case oboe::AudioApi::OpenSLES: return "OpenSLES";
+        default: return "Unspecified";
+    }
+}
+
+int32_t NativeOboeMixer::activeSampleRate() const {
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    return stream_ ? stream_->getSampleRate() : 0;
+}
+
+int32_t NativeOboeMixer::activeFramesPerBurst() const {
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    return stream_ ? stream_->getFramesPerBurst() : 0;
+}
+
 bool NativeOboeMixer::openStreamLocked() {
     closeStreamLocked();
 
@@ -110,6 +130,7 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
     int32_t numFrames
 ) {
     // STRICT REAL-TIME PATH: ZERO heap allocations, ZERO mutex locks, ZERO JNI, ZERO logging.
+    callbackCount_.fetch_add(1, std::memory_order_relaxed);
     if (audioData == nullptr || numFrames <= 0) {
         return oboe::DataCallbackResult::Continue;
     }

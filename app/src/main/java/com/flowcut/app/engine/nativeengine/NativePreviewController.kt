@@ -12,11 +12,15 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.Transition
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Drives the C++20 Native Preview Pipeline via a plain Android [SurfaceView] -> `ANativeWindow`
@@ -40,6 +44,7 @@ class NativePreviewController(
     private val syncLock = Any()
 
     private val sessionHandle: Long = NativeEngineBridge.createSession()
+    private val exportSuspendGuard = NativeExportSuspendGuard()
     private val oesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
     private val boundOesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
     private val surfaceTextures = arrayOfNulls<SurfaceTexture>(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
@@ -54,6 +59,8 @@ class NativePreviewController(
     private val attachedItemIds = HashSet<Int>()
     private val mainSlotByItemId = HashMap<Int, Int>()
     private val pipSlotByItemId = HashMap<Int, Int>()
+    private val registeredStaticKeys = HashSet<String>()
+    private val renderStateSyncPending = AtomicBoolean(false)
 
     @Volatile private var glReady: Boolean = false
     @Volatile private var playing: Boolean = false
@@ -65,6 +72,21 @@ class NativePreviewController(
     @Volatile private var cachedOverlays: List<OverlayItem> = emptyList()
     @Volatile private var cachedTimeMaps: Map<String, TimeMap> = emptyMap()
     @Volatile private var cachedTransitions: List<Transition> = emptyList()
+
+    private val renderStateSyncRunnable = Runnable {
+        renderStateSyncPending.set(false)
+        if (!released && sessionHandle != 0L && cachedClips.isNotEmpty()) {
+            commitSnapshotAndIncrementalMedia(forceAttachAll = false)
+        }
+    }
+
+    private val renderStateChangeListener: () -> Unit = {
+        if (!released && sessionHandle != 0L && cachedClips.isNotEmpty() &&
+            renderStateSyncPending.compareAndSet(false, true)
+        ) {
+            mainHandler.post(renderStateSyncRunnable)
+        }
+    }
 
     private val firstFrameCheckRunnable = object : Runnable {
         private var remainingChecks: Int = 0
@@ -119,6 +141,13 @@ class NativePreviewController(
         holder.addCallback(surfaceCallback)
     }
 
+    init {
+        if (sessionHandle != 0L) {
+            activeControllers.add(this)
+            RenderStateStore.addStateChangeListener(renderStateChangeListener)
+        }
+    }
+
     /** Backwards-compatible alias for call sites expecting `glSurfaceView` (`View` / `SurfaceView`). */
     val glSurfaceView: SurfaceView
         get() = surfaceView
@@ -141,6 +170,10 @@ class NativePreviewController(
 
     fun setPlaying(isPlayingNow: Boolean) {
         if (released || sessionHandle == 0L || playing == isPlayingNow) return
+        if (isPlayingNow && !exportSuspendGuard.canStartPlayback()) {
+            Log.d(DIAG_TAG, "Ignoring play() while NativePreviewController is suspended for export")
+            return
+        }
         playing = isPlayingNow
         if (isPlayingNow) {
             scrubbing = false
@@ -165,15 +198,84 @@ class NativePreviewController(
 
     fun seekToMs(positionMs: Long) {
         if (released || sessionHandle == 0L) return
-        val targetUs = positionMs.coerceAtLeast(0L) * 1000L
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        if (exportSuspendGuard.isSuspended) {
+            exportSuspendGuard.updatePreservedPlayheadIfSuspended(clampedMs)
+            return
+        }
+        val targetUs = clampedMs * 1000L
         NativeEngineBridge.seekTo(sessionHandle, targetUs)
         NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
         NativeEngineBridge.requestRender(sessionHandle)
         firstFrameCheckRunnable.schedule(checks = 8)
     }
 
-    fun currentMasterClockMs(): Long =
-        if (sessionHandle == 0L) 0L else NativeEngineBridge.getMasterClockUs(sessionHandle) / 1000L
+    fun currentMasterClockMs(): Long {
+        if (exportSuspendGuard.isSuspended) return exportSuspendGuard.preservedPlayheadMs
+        return if (sessionHandle == 0L) 0L else NativeEngineBridge.getMasterClockUs(sessionHandle) / 1000L
+    }
+
+    /**
+     * Suspends playback, Oboe audio, vsync ticks, and all hardware video decoders/surface textures
+     * before an export starts so chipset MediaCodec slots and RAM never collide.
+     * Preserves the active timeline snapshot, cached media graph, and current playhead timestamp.
+     */
+    fun suspendForExport() {
+        if (released || sessionHandle == 0L) return
+        val currentPlayheadMs = currentMasterClockMs()
+        if (!exportSuspendGuard.onSuspend(currentPlayheadMs, playing)) return
+
+        playing = false
+        scrubbing = false
+        mainHandler.removeCallbacks(firstFrameCheckRunnable)
+        NativeEngineBridge.suspendForExport(sessionHandle)
+
+        synchronized(slotLock) {
+            releaseSlotsLocked()
+            slotsInitialized = false
+        }
+        synchronized(syncLock) {
+            attachedItemIds.clear()
+            mainSlotByItemId.clear()
+            pipSlotByItemId.clear()
+            registeredStaticKeys.clear()
+            lastAttachedSnapshot = null
+            lastAudioItems = emptyList()
+            poolConfigured = false
+        }
+        firstFrameReported = false
+        Log.d(
+            DIAG_TAG,
+            "NativePreviewController suspended for export (handle=$sessionHandle preservedPlayheadMs=$currentPlayheadMs)"
+        )
+    }
+
+    /**
+     * Lazily restores preview decoders and surface slots at the preserved playhead after export
+     * completes, cancels, or fails, and renders the current frame without black screen or state loss.
+     */
+    fun resumeAfterExport() {
+        if (released || sessionHandle == 0L) return
+        val restoredPlayheadMs = exportSuspendGuard.onResume() ?: return
+
+        NativeEngineBridge.resumeAfterExport(sessionHandle)
+        if (glReady && oesTexIds[0] != 0) {
+            val slotsRebuilt = ensureSurfaceSlotsLocked()
+            commitSnapshotAndIncrementalMedia(forceAttachAll = true || slotsRebuilt)
+            val targetUs = restoredPlayheadMs.coerceAtLeast(0L) * 1000L
+            NativeEngineBridge.seekTo(sessionHandle, targetUs)
+            NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
+            NativeEngineBridge.requestRender(sessionHandle)
+            firstFrameCheckRunnable.schedule(checks = 12)
+        }
+        Log.d(
+            DIAG_TAG,
+            "NativePreviewController resumed after export (handle=$sessionHandle restoredPlayheadMs=$restoredPlayheadMs glReady=$glReady)"
+        )
+    }
+
+    val isSuspendedForExport: Boolean
+        get() = exportSuspendGuard.isSuspended
 
     fun onHostPause() {
         if (released) return
@@ -181,15 +283,19 @@ class NativePreviewController(
     }
 
     fun onHostResume() {
-        if (released || sessionHandle == 0L) return
+        if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended) return
         NativeEngineBridge.requestRender(sessionHandle)
     }
 
     fun release() {
         if (released) return
         released = true
+        activeControllers.remove(this)
+        RenderStateStore.removeStateChangeListener(renderStateChangeListener)
         playing = false
         scrubbing = false
+        renderStateSyncPending.set(false)
+        mainHandler.removeCallbacks(renderStateSyncRunnable)
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
         try { surfaceView.holder.removeCallback(surfaceCallback) } catch (_: Throwable) {}
         if (sessionHandle != 0L) {
@@ -203,6 +309,7 @@ class NativePreviewController(
             attachedItemIds.clear()
             mainSlotByItemId.clear()
             pipSlotByItemId.clear()
+            registeredStaticKeys.clear()
             lastAttachedSnapshot = null
             lastAudioItems = emptyList()
             reusableSnapshotBuffer = null
@@ -230,8 +337,12 @@ class NativePreviewController(
         )
         if (!ok || oesTexIds[0] == 0) return
 
-        val slotsRebuilt = ensureSurfaceSlotsLocked()
         glReady = true
+        if (exportSuspendGuard.isSuspended) {
+            Log.d(DIAG_TAG, "Display surface re-attached while export suspended; deferring slot/decoder allocation")
+            return
+        }
+        val slotsRebuilt = ensureSurfaceSlotsLocked()
         commitSnapshotAndIncrementalMedia(forceAttachAll = slotsRebuilt)
         NativeEngineBridge.requestRender(sessionHandle)
         firstFrameCheckRunnable.schedule(checks = 12)
@@ -290,7 +401,7 @@ class NativePreviewController(
             reusableSnapshotBuffer = buf
             val diffSummary = NativeEngineBridge.applyTimelineSnapshot(sessionHandle, buf, writtenBytes)
 
-            if (!glReady) {
+            if (!glReady || exportSuspendGuard.isSuspended) {
                 return
             }
 
@@ -315,20 +426,44 @@ class NativePreviewController(
             }
 
             // Compute chronological Main A (slot 0) <-> Main B (slot 5) ping-pong assignments
-            // so adjacent main clips always decode onto distinct surfaces for gapless cuts.
+            // strictly across hardware-decoded video clips (still & freeze clips use 0 HW decoder slots).
             val desiredMainSlotById = HashMap<Int, Int>(nextSnapshot.mainClips.size)
-            for ((idx, mainClip) in nextSnapshot.mainClips.withIndex()) {
-                desiredMainSlotById[mainClip.itemId] = if (idx % 2 == 0) {
+            var videoParity = 0
+            for (mainClip in nextSnapshot.mainClips) {
+                if (mainClip.usesStaticTextureCache) continue
+                desiredMainSlotById[mainClip.itemId] = if (videoParity % 2 == 0) {
                     NativeVideoLayerSpec.MAIN_SLOT_A
                 } else {
                     NativeVideoLayerSpec.MAIN_SLOT_B
                 }
+                videoParity++
             }
 
             val videoDiff = NativeTimelineSnapshotMapper.computeIncrementalVideoDiff(prevSnapshot, nextSnapshot)
             val audioChanged = forceAttachAll || lastAudioItems != nextSnapshot.audioItems
             val tempPfds = ArrayList<ParcelFileDescriptor>()
             try {
+                // 0. Register FDs for any new still-image / .fcolor / freeze-frame clips (0 HW decoder slots).
+                val currentStaticKeys = HashSet<String>()
+                for (mainClip in nextSnapshot.mainClips) {
+                    if (!mainClip.usesStaticTextureCache || mainClip.mediaUri.isBlank()) continue
+                    val cacheKey = staticCacheKey(mainClip)
+                    currentStaticKeys.add(cacheKey)
+                    if (registeredStaticKeys.add(cacheKey)) {
+                        val pfd = openReadOnlyPfd(mainClip.mediaUri)
+                        if (pfd != null) {
+                            tempPfds.add(pfd)
+                            NativeEngineBridge.registerStaticMediaFd(
+                                handle = sessionHandle,
+                                cacheKey = cacheKey,
+                                fd = pfd.fd,
+                                length = pfd.statSize
+                            )
+                        }
+                    }
+                }
+                registeredStaticKeys.retainAll(currentStaticKeys)
+
                 // 1. Incremental video detach/attach ONLY for Removed, MediaChanged, Added, or Main-slot swap.
                 synchronized(slotLock) {
                     for (entry in videoDiff) {
@@ -358,6 +493,7 @@ class NativePreviewController(
                         }
                     }
                     for (mainClip in nextSnapshot.mainClips) {
+                        if (mainClip.usesStaticTextureCache) continue
                         val desiredSlot = desiredMainSlotById[mainClip.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
                         val currentSlot = mainSlotByItemId[mainClip.itemId]
                         if (currentSlot != null && currentSlot != desiredSlot &&
@@ -373,7 +509,7 @@ class NativePreviewController(
                     }
 
                     for ((item, reason) in itemsToAttach) {
-                        if (item.isStill || item.mediaUri.isBlank()) continue
+                        if (item.usesStaticTextureCache || item.mediaUri.isBlank()) continue
                         val resolvedSlot = if (item.isMain) {
                             desiredMainSlotById[item.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
                         } else {
@@ -481,6 +617,12 @@ class NativePreviewController(
         return -1
     }
 
+    private fun staticCacheKey(item: NativeSnapshotVideoItem): String = when {
+        item.isStill -> "still:${item.mediaUri}"
+        item.isFreeze -> "freeze:${item.mediaUri}@${item.sourceStartUs.coerceAtLeast(0L)}"
+        else -> "img:${item.mediaUri}"
+    }
+
     private fun openReadOnlyPfd(path: String): ParcelFileDescriptor? = try {
         when {
             path.startsWith("content://") -> appContext.contentResolver.openFileDescriptor(Uri.parse(path), "r")
@@ -502,5 +644,31 @@ class NativePreviewController(
         }
     }
 
-    companion object { private const val DIAG_TAG = "FlowCutNativeDiag" }
+    companion object {
+        private const val DIAG_TAG = "FlowCutNativeDiag"
+        private val activeControllers: MutableSet<NativePreviewController> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+
+        /** Suspends all live native preview sessions before an export begins. Idempotent & thread-safe. */
+        fun suspendActiveForExport() {
+            for (controller in activeControllers) {
+                try {
+                    controller.suspendForExport()
+                } catch (t: Throwable) {
+                    Log.w(DIAG_TAG, "suspendActiveForExport failed: ${t.message}")
+                }
+            }
+        }
+
+        /** Resumes all live native preview sessions after an export finishes/cancels/fails. Idempotent. */
+        fun resumeActiveAfterExport() {
+            for (controller in activeControllers) {
+                try {
+                    controller.resumeAfterExport()
+                } catch (t: Throwable) {
+                    Log.w(DIAG_TAG, "resumeActiveAfterExport failed: ${t.message}")
+                }
+            }
+        }
+    }
 }

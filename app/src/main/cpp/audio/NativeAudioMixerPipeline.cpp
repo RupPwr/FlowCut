@@ -89,6 +89,20 @@ bool NativeAudioMixerPipeline::configureTracks(const std::vector<NativeAudioTrac
     return true;
 }
 
+void NativeAudioMixerPipeline::setTransitions(const std::vector<NativeTransitionItem>& transitions) {
+    {
+        std::lock_guard<std::mutex> lock(controlMutex_);
+        pendingTransitions_.clear();
+        for (const auto& tr : transitions) {
+            if (tr.typeGlId > 0 && tr.durationUs > 0 && tr.timelineEndUs > tr.timelineStartUs) {
+                pendingTransitions_.push_back(tr);
+            }
+        }
+        hasPendingTransitions_ = true;
+    }
+    controlCv_.notify_all();
+}
+
 void NativeAudioMixerPipeline::notifySeekOrWake() {
     masterMixBuffer_.requestFlush();
     controlCv_.notify_all();
@@ -102,7 +116,9 @@ void NativeAudioMixerPipeline::releaseAll() {
             if (oldSpec.fd >= 0) ::close(oldSpec.fd);
         }
         pendingSpecs_.clear();
+        pendingTransitions_.clear();
         hasPendingConfig_ = false;
+        hasPendingTransitions_ = false;
     }
     masterMixBuffer_.requestFlush();
     controlCv_.notify_all();
@@ -248,12 +264,12 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
 
         const int64_t clipDurUs = s.timelineEndUs - s.timelineStartUs;
         const double usPerFrame = 1000000.0 / static_cast<double>(kOutputSampleRate);
+        const bool isMainTrack = (s.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip));
 
         for (int32_t f = 0; f < readFrames; ++f) {
-            const int64_t frameLocalUs = localStartUs + static_cast<int64_t>(
-                std::llround(static_cast<double>(f) * usPerFrame)
-            );
-            const float gain = NativeAudioTrackDecoder::computeEnvelopeGain(
+            const int64_t frameOffsetUs = static_cast<int64_t>(std::llround(static_cast<double>(f) * usPerFrame));
+            const int64_t frameLocalUs = localStartUs + frameOffsetUs;
+            float gain = NativeAudioTrackDecoder::computeEnvelopeGain(
                 frameLocalUs,
                 clipDurUs,
                 s.fadeInUs,
@@ -261,6 +277,25 @@ void NativeAudioMixerPipeline::renderNextMixChunk() {
                 s.volume,
                 s.muted
             );
+            if (gain <= 0.0001f) continue;
+
+            if (isMainTrack && !activeTransitions_.empty()) {
+                const int64_t frameTimelineUs = overlapStartUs + frameOffsetUs;
+                constexpr int64_t kBoundaryTolUs = 2000; // 2ms alignment tolerance
+                for (const auto& tr : activeTransitions_) {
+                    if (frameTimelineUs >= tr.timelineStartUs && frameTimelineUs <= tr.timelineEndUs) {
+                        if (std::abs(s.timelineEndUs - tr.timelineEndUs) <= kBoundaryTolUs) {
+                            gain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
+                                frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/true
+                            );
+                        } else if (std::abs(s.timelineStartUs - tr.timelineStartUs) <= kBoundaryTolUs) {
+                            gain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
+                                frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/false
+                            );
+                        }
+                    }
+                }
+            }
             if (gain <= 0.0001f) continue;
 
             const size_t dstIdx = static_cast<size_t>(startFrame + f) * kOutputChannels;
@@ -290,9 +325,15 @@ void NativeAudioMixerPipeline::workerLoop() {
             std::unique_lock<std::mutex> lock(controlMutex_);
             if (stopRequested_) {
                 shouldStop = true;
-            } else if (hasPendingConfig_) {
-                applyPendingTracksLocked();
-                configChanged = true;
+            } else {
+                if (hasPendingConfig_) {
+                    applyPendingTracksLocked();
+                    configChanged = true;
+                }
+                if (hasPendingTransitions_) {
+                    activeTransitions_ = pendingTransitions_;
+                    hasPendingTransitions_ = false;
+                }
             }
         }
         if (shouldStop) break;
@@ -315,15 +356,15 @@ void NativeAudioMixerPipeline::workerLoop() {
 
         // Park cleanly when buffer is full (playing) or primed (paused).
         std::unique_lock<std::mutex> lock(controlMutex_);
-        if (stopRequested_ || hasPendingConfig_) continue;
+        if (stopRequested_ || hasPendingConfig_ || hasPendingTransitions_) continue;
         if (playing) {
             controlCv_.wait_for(lock, std::chrono::milliseconds(8), [&]() {
-                return stopRequested_ || hasPendingConfig_ ||
+                return stopRequested_ || hasPendingConfig_ || hasPendingTransitions_ ||
                        clock_.getSeekGeneration() != observedSeekGen_;
             });
         } else {
             controlCv_.wait(lock, [&]() {
-                return stopRequested_ || hasPendingConfig_ ||
+                return stopRequested_ || hasPendingConfig_ || hasPendingTransitions_ ||
                        clock_.isPlaying() ||
                        clock_.getSeekGeneration() != observedSeekGen_;
             });

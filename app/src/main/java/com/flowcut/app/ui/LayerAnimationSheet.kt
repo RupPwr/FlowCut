@@ -622,7 +622,7 @@ fun LayerAnimationSheetHost(
     isPlaying: Boolean,
     playbackController: PlaybackController,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit,
     onPlaybackStateChange: (Boolean) -> Unit,
     onPlayheadUpdate: (Long) -> Unit
@@ -650,7 +650,7 @@ fun LayerAnimationSheetHost(
                     playbackController.seekTo(layerStart)
                     onPlayheadUpdate(usToMs(layerStart))
                     playbackController.play()
-                    previewRenderer.requestRender()
+                    previewRenderer?.requestRender()
                     onWakeFrameDriver()
                 } else {
                     playbackController.pause()
@@ -709,7 +709,7 @@ fun LayerAnimationSheetHost(
                 )
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -727,7 +727,7 @@ fun LayerAnimationSheetHost(
         onPlayheadUpdate(usToMs(seekUs))
         playbackController.play()
         onPlaybackStateChange(true)
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
@@ -767,7 +767,7 @@ fun LayerAnimationSheetHost(
                 }
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
         state.dismiss()
     }
@@ -827,7 +827,7 @@ fun LayerAnimationSheetHost(
                 val midUs = state.layerStartUs + (state.layerDurationUs / 2L)
                 playbackController.seekTo(midUs)
                 onPlayheadUpdate(usToMs(midUs))
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         },

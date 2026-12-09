@@ -1624,7 +1624,7 @@ val EFFECT_PRESETS = listOf(
 fun FilterSheet(
     targetClipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipFilterState: (clipId: String) -> ClipFilterState,
     onCommitSingleFilter: (clipIndex: Int, presetId: Int, intensity: Float) -> Unit,
@@ -1660,14 +1660,14 @@ fun FilterSheet(
                 PreviewRenderer.setClipFilter(id, orig.filterPresetId, orig.filterIntensity)
             }
         }
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
     val handleClose = {
         if (!isCommitted) {
             PreviewRenderer.clearLiveFilterOverride()
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1686,7 +1686,7 @@ fun FilterSheet(
         onDispose {
             if (!isCommitted) {
                 PreviewRenderer.clearLiveFilterOverride()
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }
@@ -1713,7 +1713,7 @@ fun FilterSheet(
 fun EffectSheet(
     targetClipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipFilterState: (clipId: String) -> ClipFilterState,
     onCommitSingleEffect: (clipIndex: Int, presetId: Int, intensity: Float) -> Unit,
@@ -1738,14 +1738,14 @@ fun EffectSheet(
 
     fun applyLive(presetId: Int, intensity: Float) {
         PreviewRenderer.setClipEffect(clip.id, presetId, intensity)
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
     val handleClose = {
         if (!isCommitted) {
             PreviewRenderer.clearLiveFilterOverride(clip.id)
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -1764,7 +1764,7 @@ fun EffectSheet(
         onDispose {
             if (!isCommitted) {
                 PreviewRenderer.clearLiveFilterOverride(clip.id)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }

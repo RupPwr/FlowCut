@@ -79,7 +79,7 @@ import kotlin.math.roundToInt
 fun SpeedSheetUi(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer,
+    previewRenderer: PreviewRenderer?,
     onWakeFrameDriver: () -> Unit = {},
     getClipSpeed: (clipId: String) -> Float,
     getMaxSpeedForClip: (clipIndex: Int) -> Float,
@@ -137,14 +137,14 @@ fun SpeedSheetUi(
         if (abs(clamped - currentSpeed) < 0.004f) return
         currentSpeed = clamped
         onSetLiveSpeed(clipIndex, clamped)
-        previewRenderer.requestRender()
+        previewRenderer?.requestRender()
         onWakeFrameDriver()
     }
 
     val handleClose = {
         if (!isCommitted) {
             onRevertSpeed(initialProject, initialTimeMaps)
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -158,7 +158,7 @@ fun SpeedSheetUi(
             } else {
                 onCommitSingleSpeed(clipIndex, currentSpeed, initialProject, initialTimeMaps)
             }
-            previewRenderer.requestRender()
+            previewRenderer?.requestRender()
             onWakeFrameDriver()
         }
         onDismiss()
@@ -170,7 +170,7 @@ fun SpeedSheetUi(
         onDispose {
             if (!isCommitted) {
                 onRevertSpeed(initialProject, initialTimeMaps)
-                previewRenderer.requestRender()
+                previewRenderer?.requestRender()
                 onWakeFrameDriver()
             }
         }

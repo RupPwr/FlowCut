@@ -1925,20 +1925,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         var retrH = 0
         var retrRot = 0
 
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(mediaPath)
-            val widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-            val heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-            val rotationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-            val durMsStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            naturalDurUs = (durMsStr?.toLongOrNull() ?: 0L) * 1000L
-            retrW = widthStr?.toIntOrNull() ?: 0
-            retrH = heightStr?.toIntOrNull() ?: 0
-            retrRot = rotationStr?.toIntOrNull() ?: 0
-        } catch (_: Throwable) {
-        } finally {
-            try { retriever.release() } catch (_: Throwable) {}
+        val nativeMeta = if (
+            com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
+            com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+        ) {
+            com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
+        } else {
+            null
+        }
+        if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+            naturalDurUs = nativeMeta.durationUs
+            retrW = nativeMeta.width
+            retrH = nativeMeta.height
+            retrRot = nativeMeta.rotation
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(mediaPath)
+                val widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                val heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                val rotationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                val durMsStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                naturalDurUs = (durMsStr?.toLongOrNull() ?: 0L) * 1000L
+                retrW = widthStr?.toIntOrNull() ?: 0
+                retrH = heightStr?.toIntOrNull() ?: 0
+                retrRot = rotationStr?.toIntOrNull() ?: 0
+            } catch (_: Throwable) {
+            } finally {
+                try { retriever.release() } catch (_: Throwable) {}
+            }
         }
 
         val canonicalRot = when {
@@ -2070,16 +2085,31 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             var retrH = 0
             var retrRot = 0
 
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(mediaPath)
-                naturalDurUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
-                retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            } catch (_: Throwable) {
-            } finally {
-                try { retriever.release() } catch (_: Throwable) {}
+            val nativeMeta = if (
+                com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            ) {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
+            } else {
+                null
+            }
+            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                naturalDurUs = nativeMeta.durationUs
+                retrW = nativeMeta.width
+                retrH = nativeMeta.height
+                retrRot = nativeMeta.rotation
+            } else {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(mediaPath)
+                    naturalDurUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
+                    retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                } catch (_: Throwable) {
+                } finally {
+                    try { retriever.release() } catch (_: Throwable) {}
+                }
             }
 
             val canonicalRot = when {
@@ -4522,6 +4552,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val file = java.io.File(clip.path)
             if (file.exists()) {
+                if (
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                ) {
+                    val nativeDurUs = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                        .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
+                    if (nativeDurUs > 0L) {
+                        pathNaturalDurationsCache[clip.path] = nativeDurUs
+                        return nativeDurUs
+                    }
+                }
                 var containerDurUs = 0L
                 val retriever = android.media.MediaMetadataRetriever()
                 try {
@@ -8032,6 +8073,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive.let { it == true }) {
                 return@launch
             }
+            com.flowcut.app.engine.nativeengine.NativePreviewController.suspendActiveForExport()
             ExportCoordinator.start(appContext, request)
         }
     }
@@ -8061,6 +8103,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pendingExportLaunchJob?.cancel()
         pendingExportLaunchJob = null
         ExportCoordinator.cancel(reason)
+        if (!ExportCoordinator.isRunning()) {
+            com.flowcut.app.engine.nativeengine.NativePreviewController.resumeActiveAfterExport()
+        }
         _uiState.update {
             it.copy(
                 exportState = ExportState.Failed,
@@ -8082,6 +8127,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         // otherwise ExportCoordinator.run()'s finally block resumes them once codecs finish releasing.
         if (!ExportCoordinator.isRunning()) {
             PreviewRenderer.resumeActiveDecoders()
+            com.flowcut.app.engine.nativeengine.NativePreviewController.resumeActiveAfterExport()
         }
         _uiState.update {
             it.copy(

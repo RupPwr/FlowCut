@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 
 #include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
@@ -43,6 +44,16 @@ public:
     void onSeek();
     void release();
 
+    [[nodiscard]] int64_t callbackCount() const noexcept {
+        return callbackCount_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool isStreamOpen() const noexcept {
+        return streamOpened_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::string audioApiName() const;
+    [[nodiscard]] int32_t activeSampleRate() const;
+    [[nodiscard]] int32_t activeFramesPerBurst() const;
+
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,
         void* audioData,
@@ -59,11 +70,12 @@ private:
     NativeMasterClock& clock_;
     NativeAudioMixerPipeline& mixerPipeline_;
 
-    std::mutex streamMutex_;
+    mutable std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
     std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> streamOpened_{false};
     std::atomic<uint64_t> fadeTriggerGeneration_{0};
+    std::atomic<int64_t> callbackCount_{0};
 
     // Audio-thread-private de-click envelope state (accessed ONLY in onAudioReady)
     float currentRampGain_{0.0f};
