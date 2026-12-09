@@ -1,0 +1,246 @@
+#include "audio/NativeWaveformExtractor.h"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+#include "media/NativeFfmpegDemuxer.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
+}
+
+namespace flowcut {
+namespace {
+
+constexpr const char* kLogTag = "FlowCutWaveform";
+constexpr int32_t kAnalysisSampleRate = 16000; // Fast & accurate for UI envelope peaks
+
+std::vector<float> extractFromOpenedDemuxer(
+    NativeFfmpegDemuxer& demuxer,
+    int32_t targetSampleCount
+) {
+    const int32_t count = std::clamp<int32_t>(
+        targetSampleCount,
+        NativeWaveformExtractor::kMinSampleCount,
+        NativeWaveformExtractor::kMaxSampleCount
+    );
+
+    if (!demuxer.selectStream(NativeMediaKind::Audio, /*enableBitstreamFilter=*/false)) {
+        return {};
+    }
+    const AVCodecParameters* par = demuxer.activeCodecParameters();
+    if (par == nullptr) return {};
+
+    const AVCodec* decoder = avcodec_find_decoder(par->codec_id);
+    if (decoder == nullptr) return {};
+
+    AVCodecContext* codecCtx = avcodec_alloc_context3(decoder);
+    if (!codecCtx) return {};
+
+    if (avcodec_parameters_to_context(codecCtx, par) < 0 ||
+        avcodec_open2(codecCtx, decoder, nullptr) < 0) {
+        avcodec_free_context(&codecCtx);
+        return {};
+    }
+
+    AVChannelLayout outLayout;
+    av_channel_layout_default(&outLayout, 1); // Mono envelope
+
+    AVChannelLayout inLayout;
+    if (codecCtx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&inLayout, &codecCtx->ch_layout);
+    } else {
+        av_channel_layout_default(&inLayout, std::max(1, par->ch_layout.nb_channels));
+    }
+
+    const int inSr = (codecCtx->sample_rate > 0) ? codecCtx->sample_rate : 48000;
+    const AVSampleFormat inFmt = (codecCtx->sample_fmt != AV_SAMPLE_FMT_NONE)
+        ? codecCtx->sample_fmt
+        : AV_SAMPLE_FMT_FLTP;
+
+    SwrContext* swr = nullptr;
+    const int swrRes = swr_alloc_set_opts2(
+        &swr,
+        &outLayout,
+        AV_SAMPLE_FMT_FLT,
+        kAnalysisSampleRate,
+        &inLayout,
+        inFmt,
+        inSr,
+        0,
+        nullptr
+    );
+    av_channel_layout_uninit(&outLayout);
+    av_channel_layout_uninit(&inLayout);
+
+    if (swrRes < 0 || swr == nullptr || swr_init(swr) < 0) {
+        if (swr) swr_free(&swr);
+        avcodec_free_context(&codecCtx);
+        return {};
+    }
+
+    AVPacket* packet = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    if (!packet || !frame) {
+        if (packet) av_packet_free(&packet);
+        if (frame) av_frame_free(&frame);
+        swr_free(&swr);
+        avcodec_free_context(&codecCtx);
+        return {};
+    }
+
+    const int64_t durationUs = demuxer.streamInfo().durationUs;
+    const int64_t estimatedTotalSamples = (durationUs > 0)
+        ? std::max<int64_t>(count, (durationUs * kAnalysisSampleRate) / 1000000LL)
+        : 0;
+
+    std::vector<float> peaks(static_cast<size_t>(count), 0.0f);
+    std::vector<float> fallbackAllPeaks;
+    std::vector<float> monoBuf;
+    int64_t totalProcessedSamples = 0;
+
+    auto accumulateMono = [&](const float* data, int32_t numSamples) {
+        if (numSamples <= 0) return;
+        if (estimatedTotalSamples > 0) {
+            for (int32_t i = 0; i < numSamples; ++i) {
+                const int64_t sampleIdx = totalProcessedSamples + i;
+                const int32_t bin = std::clamp<int32_t>(
+                    static_cast<int32_t>((sampleIdx * count) / estimatedTotalSamples),
+                    0,
+                    count - 1
+                );
+                const float mag = std::abs(data[i]);
+                if (mag > peaks[static_cast<size_t>(bin)]) {
+                    peaks[static_cast<size_t>(bin)] = mag;
+                }
+            }
+        } else {
+            // Unknown duration fallback: store coarse 64-sample block peaks then downsample.
+            for (int32_t i = 0; i < numSamples; i += 64) {
+                float blockMax = 0.0f;
+                const int32_t end = std::min(numSamples, i + 64);
+                for (int32_t j = i; j < end; ++j) {
+                    blockMax = std::max(blockMax, std::abs(data[j]));
+                }
+                fallbackAllPeaks.push_back(blockMax);
+            }
+        }
+        totalProcessedSamples += numSamples;
+    };
+
+    auto drainDecodedFrames = [&]() {
+        while (true) {
+            const int recRes = avcodec_receive_frame(codecCtx, frame);
+            if (recRes == AVERROR(EAGAIN) || recRes == AVERROR_EOF) break;
+            if (recRes < 0) break;
+
+            const int64_t delay = swr_get_delay(swr, inSr);
+            const int64_t maxOut = av_rescale_rnd(
+                delay + frame->nb_samples, kAnalysisSampleRate, inSr, AV_ROUND_UP
+            );
+            if (maxOut <= 0) continue;
+
+            if (monoBuf.size() < static_cast<size_t>(maxOut)) {
+                monoBuf.resize(static_cast<size_t>(maxOut));
+            }
+            uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(monoBuf.data())};
+            const int converted = swr_convert(
+                swr,
+                outPtrs,
+                static_cast<int>(maxOut),
+                const_cast<const uint8_t**>(frame->extended_data),
+                frame->nb_samples
+            );
+            if (converted > 0) {
+                accumulateMono(monoBuf.data(), converted);
+            }
+        }
+    };
+
+    int64_t pktPtsUs = 0;
+    bool isKey = false;
+    while (demuxer.readNextPacket(packet, pktPtsUs, isKey) > 0) {
+        if (avcodec_send_packet(codecCtx, packet) >= 0) {
+            drainDecodedFrames();
+        }
+        av_packet_unref(packet);
+    }
+    avcodec_send_packet(codecCtx, nullptr);
+    drainDecodedFrames();
+
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    swr_free(&swr);
+    avcodec_free_context(&codecCtx);
+
+    if (estimatedTotalSamples <= 0 && !fallbackAllPeaks.empty()) {
+        const size_t totalBlocks = fallbackAllPeaks.size();
+        for (int32_t b = 0; b < count; ++b) {
+            const size_t lo = (static_cast<size_t>(b) * totalBlocks) / static_cast<size_t>(count);
+            const size_t hi = std::max(
+                lo + 1,
+                (static_cast<size_t>(b + 1) * totalBlocks) / static_cast<size_t>(count)
+            );
+            float m = 0.0f;
+            for (size_t k = lo; k < std::min(hi, totalBlocks); ++k) {
+                m = std::max(m, fallbackAllPeaks[k]);
+            }
+            peaks[static_cast<size_t>(b)] = m;
+        }
+    }
+
+    // Normalize cleanly to [0.0f, 1.0f]
+    float maxPeak = 0.0f;
+    for (float v : peaks) {
+        if (std::isfinite(v) && v > maxPeak) maxPeak = v;
+    }
+    if (maxPeak > 0.0001f) {
+        const float inv = 1.0f / maxPeak;
+        for (float& v : peaks) {
+            v = std::clamp(v * inv, 0.0f, 1.0f);
+        }
+    } else {
+        std::fill(peaks.begin(), peaks.end(), 0.0f);
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO, kLogTag,
+        "Extracted %d waveform peaks via FFmpeg (processedSamples=%lld)",
+        count, static_cast<long long>(totalProcessedSamples)
+    );
+    return peaks;
+}
+
+} // namespace
+
+std::vector<float> NativeWaveformExtractor::extractFromFd(
+    int fd,
+    int64_t length,
+    int32_t targetSampleCount
+) {
+    if (fd < 0) return {};
+    NativeFfmpegDemuxer demuxer;
+    if (!demuxer.openFromFd(fd, length, false)) {
+        return {};
+    }
+    return extractFromOpenedDemuxer(demuxer, targetSampleCount);
+}
+
+std::vector<float> NativeWaveformExtractor::extractFromPath(
+    const std::string& path,
+    int32_t targetSampleCount
+) {
+    if (path.empty()) return {};
+    NativeFfmpegDemuxer demuxer;
+    if (!demuxer.openFromPath(path, false)) {
+        return {};
+    }
+    return extractFromOpenedDemuxer(demuxer, targetSampleCount);
+}
+
+} // namespace flowcut

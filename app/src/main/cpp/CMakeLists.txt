@@ -51,15 +51,19 @@ add_library(flowcut_native SHARED
     core/NativeTimeMap.cpp
     core/NativeTimelineSnapshot.cpp
     core/NativeTimelineGraph.cpp
+    codec/NativeDeviceQuirkRegistry.cpp
     audio/NativeMasterClock.cpp
     audio/NativeAudioTrackDecoder.cpp
+    audio/NativeAudioMixerPipeline.cpp
     audio/NativeOboeMixer.cpp
+    audio/NativeWaveformExtractor.cpp
     video/NativeVideoTrackDecoder.cpp
     video/NativeDecoderPool.cpp
     gl/NativeEglContext.cpp
     gl/NativeRenderThread.cpp
     gl/NativeGlCompositor.cpp
     gl/NativeSurfaceSlotManager.cpp
+    media/NativeFfmpegDemuxer.cpp
     media/NativeMetadataProbe.cpp
     jni/FlowCutJniBridge.cpp
 )

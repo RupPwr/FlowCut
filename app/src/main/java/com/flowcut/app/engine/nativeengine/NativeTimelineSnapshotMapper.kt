@@ -87,8 +87,12 @@ data class NativeSnapshotAudioItem(
     val volume: Float,
     val muted: Boolean,
     val fadeInUs: Long,
-    val fadeOutUs: Long
-)
+    val fadeOutUs: Long,
+    val trackKind: Int = NativeAudioTrackSpec.TRACK_KIND_MAIN
+) {
+    val speed: Float
+        get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 1.0f else speedNum.toFloat() / speedDen.toFloat()
+}
 
 data class NativeSnapshotTransitionItem(
     val junctionIndex: Int,
@@ -128,13 +132,14 @@ data class IncrementalVideoDiffEntry(
 /**
  * Compact Kotlin -> C++ snapshot mapper & little-endian direct `ByteBuffer` serializer.
  *
- * Matches `app/src/main/cpp/core/NativeTimelineSnapshot.cpp` (magic `'FCSN'`, format v1) byte-for-byte
- * and mirrors `com.flowcut.app.core.timeline.MainIndex` & `TimeMap` microsecond-for-microsecond.
+ * Matches `app/src/main/cpp/core/NativeTimelineSnapshot.cpp` (magic `'FCSN'`, format v2) byte-for-byte,
+ * mirrors `com.flowcut.app.core.timeline.MainIndex` & `TimeMap` microsecond-for-microsecond, and
+ * includes Main clip audio, PiP video audio, and unlimited `LayerType.AUDIO` overlay tracks.
  */
 object NativeTimelineSnapshotMapper {
 
     const val WIRE_MAGIC: Int = 0x4E534346 // 'FCSN' little-endian
-    const val WIRE_FORMAT_VERSION: Int = 1
+    const val WIRE_FORMAT_VERSION: Int = 2
 
     /** Deterministic positive 31-bit layer ID from stable clip/overlay string key. */
     fun stableItemId(isMain: Boolean, stableKey: String): Int {
@@ -148,7 +153,8 @@ object NativeTimelineSnapshotMapper {
 
     /**
      * Maps current Kotlin editor state into an immutable versioned [NativeTimelineSnapshotData].
-     * Respects `MainIndex` transition overlap rules and exact rational `TimeMap` bounds.
+     * Respects `MainIndex` transition overlap rules, exact rational `TimeMap` bounds, and includes
+     * all valid `LayerType.AUDIO` overlay tracks with fades, volume, mute, and speed.
      */
     fun buildSnapshot(
         version: Long,
@@ -255,7 +261,8 @@ object NativeTimelineSnapshotMapper {
                         volume = 1.0f,
                         muted = false,
                         fadeInUs = 0L,
-                        fadeOutUs = 0L
+                        fadeOutUs = 0L,
+                        trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN
                     )
                 )
             }
@@ -283,6 +290,7 @@ object NativeTimelineSnapshotMapper {
 
         val totalDurationUs = if (n == 0) 0L else msToUs(cursorMs)
 
+        // PiP video overlays (up to 4 simultaneous visible PiPs)
         val videoOverlays = overlays.asSequence()
             .filter { it.type == LayerType.VIDEO && it.mediaPath.isNotBlank() && it.isValid() }
             .sortedBy { it.zIndex }
@@ -356,8 +364,49 @@ object NativeTimelineSnapshotMapper {
                     isFreeze = false,
                     volume = ov.volume,
                     muted = ov.volume <= 0.001f,
-                    fadeInUs = ov.fadeInUs,
-                    fadeOutUs = ov.fadeOutUs
+                    fadeInUs = ov.fadeInUs.coerceAtLeast(0L),
+                    fadeOutUs = ov.fadeOutUs.coerceAtLeast(0L),
+                    trackKind = NativeAudioTrackSpec.TRACK_KIND_PIP
+                )
+            )
+        }
+
+        // Dedicated LayerType.AUDIO tracks (unlimited — voiceovers, BGM, SFX)
+        val audioOverlays = overlays.asSequence()
+            .filter { it.type == LayerType.AUDIO && it.mediaPath.isNotBlank() && it.isValid() }
+            .sortedWith(compareBy<OverlayItem> { it.laneIndex }.thenBy { it.startUs }.thenBy { it.id })
+            .toList()
+
+        for (aud in audioOverlays) {
+            val itemId = stableItemId(isMain = false, stableKey = "audio:${aud.id}")
+            val safeSpeed = if (aud.speed.isFinite() && aud.speed > 0.01f) {
+                aud.speed.coerceIn(NativeAudioTrackSpec.MIN_SPEED, NativeAudioTrackSpec.MAX_SPEED)
+            } else {
+                1.0f
+            }
+            val speedNum = (safeSpeed * 1000f).roundToInt().coerceAtLeast(1)
+            val speedDen = 1000
+            val durUs = (aud.endUs - aud.startUs).coerceAtLeast(1L)
+            val srcStartUs = aud.sourceInUs.coerceAtLeast(0L)
+            val srcEndUs = srcStartUs + (durUs * speedNum / speedDen)
+
+            audioItems.add(
+                NativeSnapshotAudioItem(
+                    itemId = itemId,
+                    stableKey = aud.id,
+                    mediaUri = aud.mediaPath,
+                    timelineStartUs = aud.startUs.coerceAtLeast(0L),
+                    timelineEndUs = aud.endUs.coerceAtLeast(aud.startUs + 1L),
+                    sourceStartUs = srcStartUs,
+                    sourceEndUs = srcEndUs,
+                    speedNum = speedNum,
+                    speedDen = speedDen,
+                    isFreeze = false,
+                    volume = aud.volume.coerceIn(NativeAudioTrackSpec.MIN_VOLUME, NativeAudioTrackSpec.MAX_VOLUME),
+                    muted = aud.volume <= 0.001f,
+                    fadeInUs = aud.fadeInUs.coerceAtLeast(0L),
+                    fadeOutUs = aud.fadeOutUs.coerceAtLeast(0L),
+                    trackKind = NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY
                 )
             )
         }
@@ -452,7 +501,7 @@ object NativeTimelineSnapshotMapper {
 
     /**
      * Serializes [snapshot] into a little-endian direct [ByteBuffer] matching
-     * `NativeTimelineSnapshot::deserialize`. Reuses [reuseBuffer] whenever capacity suffices.
+     * `NativeTimelineSnapshot::deserialize` (wire format v2).
      */
     fun serializeToDirectBuffer(
         snapshot: NativeTimelineSnapshotData,
@@ -507,7 +556,7 @@ object NativeTimelineSnapshotMapper {
         fun videoSize(v: NativeSnapshotVideoItem): Int =
             220 + v.stableKey.length * 3 + v.mediaUri.length * 3
         fun audioSize(a: NativeSnapshotAudioItem): Int =
-            140 + a.stableKey.length * 3 + a.mediaUri.length * 3
+            148 + a.stableKey.length * 3 + a.mediaUri.length * 3
         s.mainClips.forEach { total += videoSize(it) }
         s.overlayClips.forEach { total += videoSize(it) }
         s.audioItems.forEach { total += audioSize(it) }
@@ -530,7 +579,7 @@ object NativeTimelineSnapshotMapper {
         speedDen: Int,
         isFreeze: Boolean
     ) {
-        buf.putInt(1) // segment count
+        buf.putInt(1)
         buf.putLong(0L)
         buf.putLong(timelineDurUs.coerceAtLeast(0L))
         buf.putLong(srcStartUs.coerceAtLeast(0L))
@@ -601,5 +650,6 @@ object NativeTimelineSnapshotMapper {
         buf.put(if (item.muted) 1.toByte() else 0.toByte())
         buf.putLong(item.fadeInUs)
         buf.putLong(item.fadeOutUs)
+        buf.putInt(item.trackKind)
     }
 }

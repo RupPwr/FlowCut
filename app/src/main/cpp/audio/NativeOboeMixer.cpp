@@ -10,8 +10,8 @@ namespace {
 constexpr const char* kLogTag = "FlowCutOboeMixer";
 } // namespace
 
-NativeOboeMixer::NativeOboeMixer(NativeMasterClock& clock, NativeAudioTrackDecoder& trackDecoder)
-    : clock_(clock), trackDecoder_(trackDecoder) {}
+NativeOboeMixer::NativeOboeMixer(NativeMasterClock& clock, NativeAudioMixerPipeline& mixerPipeline)
+    : clock_(clock), mixerPipeline_(mixerPipeline) {}
 
 NativeOboeMixer::~NativeOboeMixer() {
     release();
@@ -40,7 +40,6 @@ bool NativeOboeMixer::startPlayback() {
 }
 
 void NativeOboeMixer::pausePlayback() {
-    // Keep stream warm briefly or pause cleanly; clock is already paused by caller.
     fadeTriggerGeneration_.fetch_add(1, std::memory_order_release);
     std::lock_guard<std::mutex> lock(streamMutex_);
     if (!stream_) return;
@@ -100,7 +99,6 @@ void NativeOboeMixer::closeStreamLocked() {
 }
 
 inline float NativeOboeMixer::softLimit(float x) noexcept {
-    // Fast cubic soft limiter strictly bounded to [-1.0f, 1.0f] with unity gain near 0.
     if (x >= 1.5f) return 1.0f;
     if (x <= -1.5f) return -1.0f;
     return x - (x * x * x) * (4.0f / 27.0f);
@@ -125,19 +123,17 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
     if (fadeGen != rtObservedFadeGen_) {
         rtObservedFadeGen_ = fadeGen;
         if (playing) {
-            // Trigger smooth ~5 ms de-click fade-in after play or seek transition.
             currentRampGain_ = 0.0f;
         }
     }
 
     if (playing || currentRampGain_ > 0.0001f) {
-        for (int i = 0; i < NativeAudioTrackDecoder::kMaxTracks; ++i) {
-            NativeAudioTrackSlot& slot = trackDecoder_.trackSlot(i);
-            if (!slot.active.load(std::memory_order_acquire)) continue;
-            const bool isMuted = slot.muted.load(std::memory_order_relaxed);
-            const float gain = isMuted ? 0.0f : slot.volume.load(std::memory_order_relaxed);
-            slot.ringBuffer.readAndMixAdd(out, static_cast<uint32_t>(numFrames), gain);
-        }
+        // Single lock-free SPSC read of pre-mixed unlimited tracks at 48kHz stereo float32.
+        mixerPipeline_.masterMixBuffer().readAndMixAdd(
+            out,
+            static_cast<uint32_t>(numFrames),
+            1.0f
+        );
 
         const float targetGain = playing ? 1.0f : 0.0f;
         const float rampStep = 1.0f / kDeclickRampFrames;
@@ -171,13 +167,14 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
 }
 
 void NativeOboeMixer::onErrorAfterClose(oboe::AudioStream* /* audioStream */, oboe::Result error) {
-    // Runs on Oboe's error recovery thread (NOT the real-time audio callback thread).
     clock_.setAudioStreamHealthy(false);
     if (shuttingDown_.load(std::memory_order_acquire)) return;
 
-    __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Oboe stream closed with %s; attempting seamless reopen",
-                        oboe::convertToText(error));
+    __android_log_print(
+        ANDROID_LOG_WARN, kLogTag,
+        "Oboe stream closed with %s; attempting seamless reopen",
+        oboe::convertToText(error)
+    );
 
     std::lock_guard<std::mutex> lock(streamMutex_);
     if (shuttingDown_.load(std::memory_order_acquire)) return;

@@ -49,5 +49,8 @@
 -keep class com.flowcut.app.engine.nativeengine.NativeSnapshotVideoItem { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeSnapshotAudioItem { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeSnapshotTransitionItem { *; }
+-keep class com.flowcut.app.engine.nativeengine.PlannedLayerAdmission { *; }
+-keep class com.flowcut.app.engine.nativeengine.IncrementalVideoDiffEntry { *; }
+-keep class com.flowcut.app.engine.nativeengine.IncrementalVideoDiffKind { *; }
 
 

@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "audio/NativeAudioTrackDecoder.h"
+#include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
 #include "audio/NativeOboeMixer.h"
 #include "core/NativeTimelineGraph.h"
@@ -30,7 +30,7 @@ struct NativeEngineCapabilities {
 
 /**
  * Core native media engine session holder for FlowCut's C++20 pipeline.
- * Owns [NativeMasterClock], [NativeTimelineGraph], [NativeAudioTrackDecoder],
+ * Owns [NativeMasterClock], [NativeTimelineGraph], [NativeAudioMixerPipeline],
  * [NativeOboeMixer], [NativeDecoderPool], [NativeGlCompositor],
  * [NativeSurfaceSlotManager], and dedicated [NativeRenderThread].
  */
@@ -60,22 +60,24 @@ public:
         int32_t width,
         int32_t height,
         int32_t shortSideCapPx,
-        int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]
+        int32_t* outOesTexIds,
+        int32_t outTexCount
     );
     void resizeDisplaySurface(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
     void detachDisplaySurface();
     void requestRender();
 
-    // Audio & Master Clock controls
+    // Audio & Master Clock controls (unlimited FFmpeg libswresample tracks)
     bool configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs);
     bool play();
     void pause();
     void seekTo(int64_t timelineUs);
+    void setScrubbing(bool scrubbing);
     void setPlaybackRate(float rate);
     int64_t getMasterClockUs() const noexcept;
     void releaseAudio();
 
-    // Multi-Track Video Decoder Pool (1 Main + 4 Visible PiP)
+    // Multi-Track Video Decoder Pool (Dual-Slot Main + 4 Visible PiP)
     void configureVideoPool(int32_t maxHardwareDecoders);
     bool attachVideoLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window);
     void detachVideoLayer(int32_t layerId);
@@ -83,8 +85,8 @@ public:
     NativeLayerStats getLayerStats(int32_t layerId) const;
     void releaseVideoPool();
 
-    // Multi-OES Compositor & ASurfaceTexture Slot controls (strictly routed via NativeRenderThread)
-    bool initGl(int32_t shortSideCapPx, int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]);
+    // Multi-OES + SW-2D Compositor & ASurfaceTexture Slot controls (strictly routed via NativeRenderThread)
+    bool initGl(int32_t shortSideCapPx, int32_t* outOesTexIds, int32_t outTexCount);
     void resizeGl(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
     bool attachSlotSurfaceTexture(int32_t slotIndex, ASurfaceTexture* surfaceTexture);
     void markSlotFrameAvailable(int32_t slotIndex) noexcept;
@@ -108,7 +110,7 @@ private:
 
     NativeMasterClock masterClock_;
     NativeTimelineGraph timelineGraph_;
-    std::unique_ptr<NativeAudioTrackDecoder> trackDecoder_;
+    std::unique_ptr<NativeAudioMixerPipeline> audioMixerPipeline_;
     std::unique_ptr<NativeOboeMixer> oboeMixer_;
     std::unique_ptr<NativeDecoderPool> videoPool_;
     std::unique_ptr<NativeGlCompositor> glCompositor_;

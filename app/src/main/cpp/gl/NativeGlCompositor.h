@@ -10,7 +10,7 @@ namespace flowcut {
 
 /**
  * Per-slot normalized transform, crop, opacity, and visibility parameters.
- * Packed across JNI as 11 floats per slot (55 floats total for 5 slots).
+ * Packed across JNI as 11 floats per slot (55 floats total for 5 composited slots).
  */
 struct NativeLayerTransform {
     float centerX = 0.5f;
@@ -27,14 +27,15 @@ struct NativeLayerTransform {
 };
 
 /**
- * Zero-GC single-pass OpenGL ES 3.0 multi-OES compositor.
+ * Zero-GC single-pass OpenGL ES 3.0 multi-layer compositor supporting BOTH:
+ *  - Zero-copy HW `GL_TEXTURE_EXTERNAL_OES` surfaces (texture units 0..4)
+ *  - FFmpeg SW fallback `GL_TEXTURE_2D` RGBA8888 textures (texture units 5..9)
+ * seamlessly selected per slot via `uSlotIs2D[5]`.
  *
- * Pass 1: Binds up to 5 GL_TEXTURE_EXTERNAL_OES textures simultaneously (slot 0 = Main,
- *         slots 1..4 = PiPs), samples each with its own ASurfaceTexture 4x4 ST matrix, and
- *         composites into an internal RGBA8 preview FBO capped at 540p or 720p.
+ * Pass 1: Composites up to 5 active layers (slot 0 = Active Main [A or B], slots 1..4 = PiPs)
+ *         into an internal RGBA8 preview FBO capped at 540p or 720p.
  * Pass 2: Draws the capped FBO color texture onto the default display framebuffer using a
- *         dedicated fullscreen 2D textured quad shader (avoiding glBlitFramebuffer format
- *         mismatches on Mali/PowerVR/Adreno GPUs).
+ *         fullscreen 2D textured quad shader.
  */
 class NativeGlCompositor {
 public:
@@ -55,12 +56,17 @@ public:
 
     /**
      * GL-thread zero-GC single-pass composite into the capped preview FBO followed by a
-     * rock-solid fullscreen 2D textured quad draw to the default display framebuffer.
+     * fullscreen 2D textured quad draw to the default display framebuffer.
+     *
+     * Each bit `i` in [sw2dMask] selects `swTexIds[i]` (`sampler2D`) instead of `oesTexIds[i]`
+     * (`samplerExternalOES`) for layer `i`.
      */
     void onDrawFrame(
         const std::array<GLuint, kMaxSlots>& oesTexIds,
+        const std::array<GLuint, kMaxSlots>& swTexIds,
         const std::array<std::array<float, 16>, kMaxSlots>& stMatrices,
-        uint32_t readyMask
+        uint32_t readyMask,
+        uint32_t sw2dMask
     );
 
     void release();
@@ -98,7 +104,9 @@ private:
     int32_t fboHeight_ = 0;
 
     // Cached uniform locations (resolved once at link time; zero lookups during onDrawFrame)
-    std::array<GLint, kMaxSlots> uTexLoc_{{-1, -1, -1, -1, -1}};
+    std::array<GLint, kMaxSlots> uOesTexLoc_{{-1, -1, -1, -1, -1}};
+    std::array<GLint, kMaxSlots> uSwTexLoc_{{-1, -1, -1, -1, -1}};
+    GLint uSlotIs2DLoc_ = -1;
     GLint uStMatrixLoc_ = -1;
     GLint uLayerRectLoc_ = -1;
     GLint uLayerCropLoc_ = -1;
@@ -111,6 +119,7 @@ private:
 
     // Pre-allocated GL-thread uniform upload buffers (zero heap allocations per frame)
     std::array<NativeLayerTransform, kMaxSlots> activeTransforms_{};
+    std::array<float, kMaxSlots> flatSlotIs2D_{};
     std::array<float, kMaxSlots * 16> flatStMatrices_{};
     std::array<float, kMaxSlots * 4> flatRects_{};
     std::array<float, kMaxSlots * 4> flatCrops_{};

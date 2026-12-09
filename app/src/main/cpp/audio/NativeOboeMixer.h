@@ -7,24 +7,23 @@
 #include <memory>
 #include <mutex>
 
-#include "audio/NativeAudioTrackDecoder.h"
+#include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
 
 namespace flowcut {
 
 /**
- * Low-latency Oboe stereo float32 real-time multi-track mixer.
+ * Low-latency Oboe stereo float32 real-time audio output driven by [NativeAudioMixerPipeline].
  *
  * Real-time guarantees inside [onAudioReady]:
  * - ZERO heap allocations
  * - ZERO mutex locks
  * - ZERO JNI calls
  * - ZERO logging
+ * - O(numFrames) regardless of total active audio track count (unlimited tracks pre-mixed off-RT).
  *
- * Mixes up to [NativeAudioTrackDecoder::kMaxTracks] lock-free ring buffers with per-track
- * gain/mute, ~5 ms de-click fade-in/out ramps on play/pause/seek transitions, smooth soft-limiting
+ * Applies ~5 ms de-click fade-in/out ramps on play/pause/seek transitions, smooth cubic soft-limiting
  * in [-1.0f, 1.0f], and advances [NativeMasterClock] using Oboe's CLOCK_MONOTONIC timestamps.
- * Automatically reopens the Oboe stream in [onErrorAfterClose] on audio routing disconnects.
  */
 class NativeOboeMixer : public oboe::AudioStreamDataCallback,
                         public oboe::AudioStreamErrorCallback {
@@ -33,7 +32,7 @@ public:
     static constexpr int32_t kChannels = 2;
     static constexpr float kDeclickRampFrames = 240.0f; // 5 ms @ 48 kHz
 
-    NativeOboeMixer(NativeMasterClock& clock, NativeAudioTrackDecoder& trackDecoder);
+    NativeOboeMixer(NativeMasterClock& clock, NativeAudioMixerPipeline& mixerPipeline);
     ~NativeOboeMixer() override;
 
     NativeOboeMixer(const NativeOboeMixer&) = delete;
@@ -58,7 +57,7 @@ private:
     static inline float softLimit(float x) noexcept;
 
     NativeMasterClock& clock_;
-    NativeAudioTrackDecoder& trackDecoder_;
+    NativeAudioMixerPipeline& mixerPipeline_;
 
     std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;

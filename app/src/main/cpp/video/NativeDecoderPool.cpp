@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "codec/NativeDeviceQuirkRegistry.h"
 
 namespace flowcut {
 namespace {
@@ -34,10 +37,22 @@ NativeDecoderPool::~NativeDecoderPool() {
     releaseAll();
 }
 
+int32_t NativeDecoderPool::resolveSlotForLayer(const NativeVideoLayerSpec& spec) noexcept {
+    if (spec.slotIndex >= 0 && spec.slotIndex < video_policy::kTotalSurfaceSlots) {
+        return spec.slotIndex;
+    }
+    return spec.isMain ? video_policy::kMainSlotA : -1;
+}
+
 void NativeDecoderPool::configure(int32_t maxHardwareDecoders) {
     std::lock_guard<std::mutex> lock(poolMutex_);
     maxHardwareDecoders_ = std::max<int32_t>(0, maxHardwareDecoders);
     reconcileWindowLocked(lastWindowTimelineUs_);
+}
+
+void NativeDecoderPool::setSwFrameReadyCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    swFrameReadyCallback_ = std::move(callback);
 }
 
 bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window) {
@@ -47,8 +62,10 @@ bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWin
 
     const int dupFd = ::dup(spec.fd);
     if (dupFd < 0) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "dup(fd) failed while attaching layerId=%d", spec.layerId);
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag,
+            "dup(fd) failed while attaching layerId=%d", spec.layerId
+        );
         return false;
     }
 
@@ -56,7 +73,6 @@ bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWin
 
     std::lock_guard<std::mutex> lock(poolMutex_);
 
-    // Detach any pre-existing decoder & resources for this layerId first.
     auto activeIt = activeDecoders_.find(spec.layerId);
     if (activeIt != activeDecoders_.end()) {
         activeIt->second->stopAndRelease();
@@ -71,6 +87,7 @@ bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWin
     RegisteredLayer entry;
     entry.spec = spec;
     entry.spec.fd = dupFd;
+    entry.spec.slotIndex = resolveSlotForLayer(spec);
     entry.ownedFd = dupFd;
     entry.window = window;
     registeredLayers_.emplace(spec.layerId, entry);
@@ -155,6 +172,38 @@ void NativeDecoderPool::notifySeek() {
     }
 }
 
+void NativeDecoderPool::setScrubbing(bool scrubbing) {
+    scrubbing_.store(scrubbing, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    for (auto& kv : activeDecoders_) {
+        if (kv.second) kv.second->setScrubbing(scrubbing);
+    }
+}
+
+bool NativeDecoderPool::consumeSwFrameForSlot(
+    int32_t slotIndex,
+    uint64_t lastGeneration,
+    NativeSwRgbaFrame& outFrame,
+    bool& outIsSwMode
+) const {
+    outIsSwMode = false;
+    if (slotIndex < 0 || slotIndex >= video_policy::kTotalSurfaceSlots) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    const int32_t layerId = slotToLayerId_[slotIndex];
+    if (layerId < 0) return false;
+
+    auto it = activeDecoders_.find(layerId);
+    if (it == activeDecoders_.end() || !it->second) return false;
+
+    outIsSwMode = (it->second->activeMode() == NativeDecodeMode::SW_FFMPEG);
+    if (!outIsSwMode) return false;
+
+    return it->second->copyLatestSwFrameIfNewer(lastGeneration, outFrame);
+}
+
 NativeLayerStats NativeDecoderPool::getLayerStats(int32_t layerId) const {
     std::lock_guard<std::mutex> lock(poolMutex_);
     auto it = activeDecoders_.find(layerId);
@@ -169,21 +218,23 @@ std::string NativeDecoderPool::formatHeartbeatSummary() const {
     int64_t mainPtsUs = -1;
     int64_t totalDropped = 0;
     std::string modes;
+    const int32_t activeMainSlot = activeMainSlotIndex_.load(std::memory_order_acquire);
     for (const auto& kv : activeDecoders_) {
         if (!kv.second) continue;
         const NativeLayerStats s = kv.second->getStats();
         totalDropped += s.droppedFrames;
         const auto regIt = registeredLayers_.find(kv.first);
         const bool isMain = (regIt != registeredLayers_.end() && regIt->second.spec.isMain);
-        if (isMain) {
+        if (isMain && kv.second->slotIndex() == activeMainSlot) {
             mainPtsUs = s.lastPtsUs;
         }
         if (!modes.empty()) modes += ",";
-        modes += (isMain ? "M:" : "P:");
+        modes += (isMain ? "M" + std::to_string(kv.second->slotIndex()) + ":" : "P:");
         modes += modeShortName(s.activeMode);
     }
     if (modes.empty()) modes = "none";
-    return "slot0Pts=" + std::to_string(mainPtsUs) +
+    return "mainSlot=" + std::to_string(activeMainSlot) +
+           " mainPts=" + std::to_string(mainPtsUs) +
            " modes=[" + modes + "] dropped=" + std::to_string(totalDropped);
 }
 
@@ -193,11 +244,13 @@ void NativeDecoderPool::releaseAll() {
         if (kv.second) kv.second->stopAndRelease();
     }
     activeDecoders_.clear();
+    slotToLayerId_.fill(-1);
 
     for (auto& kv : registeredLayers_) {
         releaseRegisteredLayerResources(kv.second);
     }
     registeredLayers_.clear();
+    activeMainSlotIndex_.store(video_policy::kMainSlotA, std::memory_order_release);
 }
 
 void NativeDecoderPool::releaseRegisteredLayerResources(RegisteredLayer& layer) {
@@ -215,43 +268,80 @@ void NativeDecoderPool::releaseRegisteredLayerResources(RegisteredLayer& layer) 
 void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
     const int64_t windowStartUs = std::max<int64_t>(0, currentTimelineUs - video_policy::kWindowBehindUs);
     const int64_t windowEndUs = currentTimelineUs + video_policy::kWindowAheadUs;
+    const int64_t prewarmEndUs = currentTimelineUs + video_policy::kMainPrewarmAheadUs;
 
-    std::vector<const RegisteredLayer*> mainCandidates;
+    std::vector<const RegisteredLayer*> allMainLayers;
     std::vector<const RegisteredLayer*> pipCandidates;
-    mainCandidates.reserve(4);
+    allMainLayers.reserve(8);
     pipCandidates.reserve(registeredLayers_.size());
 
     for (const auto& kv : registeredLayers_) {
         const RegisteredLayer& layer = kv.second;
-        if (!overlapsVisibleWindow(layer.spec, windowStartUs, windowEndUs)) {
-            continue;
-        }
         if (layer.spec.isMain) {
-            mainCandidates.push_back(&layer);
-        } else {
+            allMainLayers.push_back(&layer);
+        } else if (overlapsVisibleWindow(layer.spec, windowStartUs, windowEndUs)) {
             pipCandidates.push_back(&layer);
         }
     }
 
-    // Select at most 1 Main layer: prefer active spanning playhead, else earliest upcoming.
-    const RegisteredLayer* selectedMain = nullptr;
-    if (!mainCandidates.empty()) {
-        std::sort(mainCandidates.begin(), mainCandidates.end(),
-                  [currentTimelineUs](const RegisteredLayer* a, const RegisteredLayer* b) {
-                      const bool aLive = (a->spec.timelineStartUs <= currentTimelineUs &&
-                                          a->spec.timelineEndUs >= currentTimelineUs);
-                      const bool bLive = (b->spec.timelineStartUs <= currentTimelineUs &&
-                                          b->spec.timelineEndUs >= currentTimelineUs);
-                      if (aLive != bLive) return aLive;
-                      if (a->spec.timelineStartUs != b->spec.timelineStartUs) {
-                          return a->spec.timelineStartUs < b->spec.timelineStartUs;
-                      }
-                      return a->spec.layerId < b->spec.layerId;
-                  });
-        selectedMain = mainCandidates.front();
+    // Sort all Main clips chronologically for deterministic primary + gapless next-clip selection.
+    std::sort(allMainLayers.begin(), allMainLayers.end(),
+              [](const RegisteredLayer* a, const RegisteredLayer* b) {
+                  if (a->spec.timelineStartUs != b->spec.timelineStartUs) {
+                      return a->spec.timelineStartUs < b->spec.timelineStartUs;
+                  }
+                  return a->spec.layerId < b->spec.layerId;
+              });
+
+    const RegisteredLayer* primaryMain = nullptr;
+    const RegisteredLayer* nextMain = nullptr;
+
+    // 1) Find Primary Main spanning currentTimelineUs (or nearest valid clip if on boundary/gap).
+    size_t primaryIndex = allMainLayers.size();
+    for (size_t i = 0; i < allMainLayers.size(); ++i) {
+        const auto& s = allMainLayers[i]->spec;
+        if (currentTimelineUs >= s.timelineStartUs && currentTimelineUs < s.timelineEndUs) {
+            primaryMain = allMainLayers[i];
+            primaryIndex = i;
+            break;
+        }
+    }
+    if (primaryMain == nullptr && !allMainLayers.empty()) {
+        // Check exact end-of-clip boundary or nearest clip in visible window.
+        for (size_t i = 0; i < allMainLayers.size(); ++i) {
+            const auto& s = allMainLayers[i]->spec;
+            if (overlapsVisibleWindow(s, windowStartUs, windowEndUs)) {
+                primaryMain = allMainLayers[i];
+                primaryIndex = i;
+                break;
+            }
+        }
     }
 
-    // Select up to 4 visible PiP layers ordered by z-order (deterministic tie-break).
+    // 2) Dual-slot Gapless Next Main selection (kMaxActiveMainDecoders = 2):
+    //    Pre-warm the immediate next sequential main clip when within kMainPrewarmAheadUs (1.5s)
+    //    of the cut boundary, provided it targets a distinct surface slot (e.g. Slot 0 <-> Slot 5).
+    if (primaryMain != nullptr && primaryIndex + 1 < allMainLayers.size()) {
+        const RegisteredLayer* candidateNext = allMainLayers[primaryIndex + 1];
+        const bool withinPrewarmHorizon =
+            (candidateNext->spec.timelineStartUs <= prewarmEndUs) ||
+            (primaryMain->spec.timelineEndUs <= prewarmEndUs);
+        const bool distinctSurface =
+            (candidateNext->window != primaryMain->window) &&
+            (candidateNext->spec.slotIndex != primaryMain->spec.slotIndex);
+        if (withinPrewarmHorizon && distinctSurface) {
+            nextMain = candidateNext;
+        }
+    }
+
+    if (primaryMain != nullptr) {
+        const int32_t slot = (primaryMain->spec.slotIndex == video_policy::kMainSlotB)
+            ? video_policy::kMainSlotB
+            : video_policy::kMainSlotA;
+        activeMainSlotIndex_.store(slot, std::memory_order_release);
+    }
+
+    // 3) Select up to 4 visible PiP layers ordered by z-order.
     std::sort(pipCandidates.begin(), pipCandidates.end(),
               [](const RegisteredLayer* a, const RegisteredLayer* b) {
                   if (a->spec.zOrder != b->spec.zOrder) {
@@ -266,20 +356,30 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         pipCandidates.resize(static_cast<size_t>(video_policy::kMaxActivePipDecoders));
     }
 
-    // Priority list: Main first, then visible PiPs in z-order (max 5 total).
-    std::vector<const RegisteredLayer*> desired;
+    // Priority list: Primary Main -> Next Pre-warm Main -> Visible PiPs (max 6 total).
+    struct DesiredEntry {
+        const RegisteredLayer* layer = nullptr;
+        bool prewarm = false;
+    };
+    std::vector<DesiredEntry> desired;
     desired.reserve(video_policy::kMaxActiveDecoders);
     std::unordered_set<int32_t> desiredIds;
-    if (selectedMain != nullptr) {
-        desired.push_back(selectedMain);
-        desiredIds.insert(selectedMain->spec.layerId);
+
+    if (primaryMain != nullptr) {
+        desired.push_back(DesiredEntry{primaryMain, false});
+        desiredIds.insert(primaryMain->spec.layerId);
+    }
+    if (nextMain != nullptr && desiredIds.find(nextMain->spec.layerId) == desiredIds.end()) {
+        desired.push_back(DesiredEntry{nextMain, true});
+        desiredIds.insert(nextMain->spec.layerId);
     }
     for (const RegisteredLayer* pip : pipCandidates) {
-        desired.push_back(pip);
-        desiredIds.insert(pip->spec.layerId);
+        if (desiredIds.insert(pip->spec.layerId).second) {
+            desired.push_back(DesiredEntry{pip, false});
+        }
     }
 
-    // 1) Immediately evict decoders outside the visible window or cap to free VPU slots first.
+    // 4) Evict decoders no longer in desired set BEFORE spawning new ones to release VPU slots & ANativeWindows.
     for (auto it = activeDecoders_.begin(); it != activeDecoders_.end();) {
         if (desiredIds.find(it->first) == desiredIds.end()) {
             if (it->second) it->second->stopAndRelease();
@@ -289,7 +389,26 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 2) Count currently occupied HW decoder slots among retained decoders.
+    // Also ensure no existing active decoder holds the same ANativeWindow* as a newly desired layer
+    // (defensive guard during rapid clip re-slot transitions).
+    for (const DesiredEntry& req : desired) {
+        if (activeDecoders_.find(req.layer->spec.layerId) != activeDecoders_.end()) continue;
+        for (auto it = activeDecoders_.begin(); it != activeDecoders_.end();) {
+            auto regIt = registeredLayers_.find(it->first);
+            if (regIt != registeredLayers_.end() && regIt->second.window == req.layer->window) {
+                if (it->second) it->second->stopAndRelease();
+                it = activeDecoders_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // 5) Compute effective concurrent HW decoder budget from NativeDeviceQuirkRegistry.
+    const int32_t effectiveHwCap = NativeDeviceQuirkRegistry::instance().resolveEffectiveHwDecoderCap(
+        maxHardwareDecoders_
+    );
+
     int32_t hwSlotsUsed = 0;
     for (const auto& kv : activeDecoders_) {
         if (kv.second && kv.second->isUsingHardware()) {
@@ -297,13 +416,12 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 3) If Main is newly admitted and wants HW, ensure Main receives HW priority by reclaiming
-    //    a HW slot from the lowest-priority PiP if the HW budget is currently saturated.
-    if (selectedMain != nullptr &&
-        !selectedMain->spec.preferSoftwareDecode &&
-        maxHardwareDecoders_ > 0 &&
-        activeDecoders_.find(selectedMain->spec.layerId) == activeDecoders_.end() &&
-        hwSlotsUsed >= maxHardwareDecoders_) {
+    // 6) Guarantee Primary Main gets HW priority by reclaiming from lowest-priority PiP if needed.
+    if (primaryMain != nullptr &&
+        !primaryMain->spec.preferSoftwareDecode &&
+        effectiveHwCap > 0 &&
+        activeDecoders_.find(primaryMain->spec.layerId) == activeDecoders_.end() &&
+        hwSlotsUsed >= effectiveHwCap) {
         for (auto it = pipCandidates.rbegin(); it != pipCandidates.rend(); ++it) {
             const int32_t pipId = (*it)->spec.layerId;
             auto decIt = activeDecoders_.find(pipId);
@@ -316,26 +434,43 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 4) Spawn any newly admitted layers; overflow silently spills to SW fallback without hiding.
-    for (const RegisteredLayer* layer : desired) {
-        if (activeDecoders_.find(layer->spec.layerId) != activeDecoders_.end()) {
+    // 7) Update prewarm state for already-active decoders and spawn newly admitted layers.
+    const bool isScrub = scrubbing_.load(std::memory_order_acquire);
+    for (const DesiredEntry& req : desired) {
+        auto existingIt = activeDecoders_.find(req.layer->spec.layerId);
+        if (existingIt != activeDecoders_.end() && existingIt->second) {
+            existingIt->second->setPrewarmMode(req.prewarm);
+            existingIt->second->setScrubbing(isScrub);
             continue;
         }
 
-        const bool wantHw = !layer->spec.preferSoftwareDecode && (hwSlotsUsed < maxHardwareDecoders_);
+        const bool wantHw = !req.layer->spec.preferSoftwareDecode && (hwSlotsUsed < effectiveHwCap);
         const bool forceSoftware = !wantHw;
 
         auto decoder = std::make_unique<NativeVideoTrackDecoder>(
-            layer->spec,
-            layer->window,
+            req.layer->spec,
+            req.layer->window,
             masterClock_,
-            forceSoftware
+            forceSoftware,
+            swFrameReadyCallback_
         );
+        decoder->setPrewarmMode(req.prewarm);
+        decoder->setScrubbing(isScrub);
         if (decoder->start()) {
             if (wantHw) {
                 ++hwSlotsUsed;
             }
-            activeDecoders_.emplace(layer->spec.layerId, std::move(decoder));
+            activeDecoders_.emplace(req.layer->spec.layerId, std::move(decoder));
+        }
+    }
+
+    // 8) Rebuild slot -> active layerId map for SW RGBA frame lookup on NativeRenderThread.
+    slotToLayerId_.fill(-1);
+    for (const auto& kv : activeDecoders_) {
+        if (!kv.second) continue;
+        const int32_t slot = kv.second->slotIndex();
+        if (slot >= 0 && slot < video_policy::kTotalSurfaceSlots) {
+            slotToLayerId_[slot] = kv.first;
         }
     }
 }

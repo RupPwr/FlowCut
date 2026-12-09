@@ -23,9 +23,12 @@ import java.nio.ByteBuffer
  * owned by C++ `NativeRenderThread` (EGL 1.5 / OpenGL ES 3.0) with zero Java `GLSurfaceView` or
  * Java `Choreographer` loop.
  *
- * Uses a dedicated per-instance native session handle (`NativeHandleRegistry`), versioned binary
- * `TimelineSnapshot` commits, and incremental decoder attach/detach (ZERO `releaseVideoPool()`
- * teardown on trim, speed, freeze, filter, or transform edits).
+ * Phase 2C upgrades:
+ *  - Allocates 6 OES surface slots (`0` = Main A, `1..4` = PiP 0..3, `5` = Main B) and alternates
+ *    sequential main clips across Main A <-> Main B for 0-black-frame dual-slot gapless cuts.
+ *  - Configures unlimited FFmpeg `libswresample` audio tracks (Main + PiP + `LayerType.AUDIO`)
+ *    with per-track fade-in/fade-out envelopes and speed.
+ *  - Exposes zero-black-frame `setScrubbing(Boolean)` routed directly to C++ `NativeDecoderPool`.
  */
 class NativePreviewController(
     context: Context,
@@ -37,10 +40,10 @@ class NativePreviewController(
     private val syncLock = Any()
 
     private val sessionHandle: Long = NativeEngineBridge.createSession()
-    private val oesTexIds = IntArray(NativePreviewLayoutMath.MAX_SLOTS)
-    private val boundOesTexIds = IntArray(NativePreviewLayoutMath.MAX_SLOTS)
-    private val surfaceTextures = arrayOfNulls<SurfaceTexture>(NativePreviewLayoutMath.MAX_SLOTS)
-    private val surfaces = arrayOfNulls<Surface>(NativePreviewLayoutMath.MAX_SLOTS)
+    private val oesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
+    private val boundOesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
+    private val surfaceTextures = arrayOfNulls<SurfaceTexture>(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
+    private val surfaces = arrayOfNulls<Surface>(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
 
     private var slotsInitialized: Boolean = false
     private var poolConfigured: Boolean = false
@@ -49,10 +52,12 @@ class NativePreviewController(
     private var lastAttachedSnapshot: NativeTimelineSnapshotData? = null
     private var lastAudioItems: List<NativeSnapshotAudioItem> = emptyList()
     private val attachedItemIds = HashSet<Int>()
+    private val mainSlotByItemId = HashMap<Int, Int>()
     private val pipSlotByItemId = HashMap<Int, Int>()
 
     @Volatile private var glReady: Boolean = false
     @Volatile private var playing: Boolean = false
+    @Volatile private var scrubbing: Boolean = false
     @Volatile private var released: Boolean = false
     @Volatile private var firstFrameReported: Boolean = false
     @Volatile private var currentAspectRatio: Float = 16f / 9f
@@ -106,7 +111,6 @@ class NativePreviewController(
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             if (sessionHandle == 0L) return
-            // Synchronous barrier: C++ unbinds window surface & releases ANativeWindow before return.
             NativeEngineBridge.detachDisplaySurface(sessionHandle)
         }
     }
@@ -139,12 +143,24 @@ class NativePreviewController(
         if (released || sessionHandle == 0L || playing == isPlayingNow) return
         playing = isPlayingNow
         if (isPlayingNow) {
+            scrubbing = false
             NativeEngineBridge.play(sessionHandle)
             firstFrameCheckRunnable.schedule(checks = 12)
         } else {
             NativeEngineBridge.pause(sessionHandle)
             NativeEngineBridge.requestRender(sessionHandle)
         }
+    }
+
+    /** Enables/disables zero-black-frame scrub mode (keyframe-snap while dragging, exact frame on settle). */
+    fun setScrubbing(isScrubbingNow: Boolean) {
+        if (released || sessionHandle == 0L || scrubbing == isScrubbingNow) return
+        scrubbing = isScrubbingNow
+        if (isScrubbingNow) {
+            playing = false
+        }
+        NativeEngineBridge.setScrubbing(sessionHandle, isScrubbingNow)
+        NativeEngineBridge.requestRender(sessionHandle)
     }
 
     fun seekToMs(positionMs: Long) {
@@ -173,11 +189,10 @@ class NativePreviewController(
         if (released) return
         released = true
         playing = false
+        scrubbing = false
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
         try { surfaceView.holder.removeCallback(surfaceCallback) } catch (_: Throwable) {}
         if (sessionHandle != 0L) {
-            // Idempotent, race-free C++ teardown: detaches display surface, stops EGL render
-            // thread, releases video pool & Oboe audio, and removes handle from registry.
             NativeEngineBridge.destroySession(sessionHandle)
         }
         synchronized(slotLock) {
@@ -186,6 +201,7 @@ class NativePreviewController(
         }
         synchronized(syncLock) {
             attachedItemIds.clear()
+            mainSlotByItemId.clear()
             pipSlotByItemId.clear()
             lastAttachedSnapshot = null
             lastAudioItems = emptyList()
@@ -221,17 +237,13 @@ class NativePreviewController(
         firstFrameCheckRunnable.schedule(checks = 12)
     }
 
-    /**
-     * Reuses existing `SurfaceTexture` + `Surface` slots across `surfaceDestroyed` -> `surfaceCreated`
-     * whenever the C++ persistent EGL context kept the same OES texture IDs.
-     */
     private fun ensureSurfaceSlotsLocked(): Boolean {
         synchronized(slotLock) {
             if (slotsInitialized && oesTexIds.contentEquals(boundOesTexIds)) {
                 return false
             }
             releaseSlotsLocked()
-            for (slot in 0 until NativePreviewLayoutMath.MAX_SLOTS) {
+            for (slot in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
                 val texId = oesTexIds[slot]
                 boundOesTexIds[slot] = texId
                 if (texId == 0) continue
@@ -240,7 +252,9 @@ class NativePreviewController(
                         if (!released && sessionHandle != 0L) {
                             NativeEngineBridge.markSlotFrameAvailable(sessionHandle, slot)
                             NativeEngineBridge.requestRender(sessionHandle)
-                            if (slot == 0 && !firstFrameReported) {
+                            val isMainSlot = slot == NativeVideoLayerSpec.MAIN_SLOT_A ||
+                                slot == NativeVideoLayerSpec.MAIN_SLOT_B
+                            if (isMainSlot && !firstFrameReported) {
                                 firstFrameCheckRunnable.schedule(checks = 4)
                             }
                         }
@@ -296,21 +310,33 @@ class NativePreviewController(
                     NativeEngineBridge.detachVideoLayer(sessionHandle, id)
                 }
                 attachedItemIds.clear()
+                mainSlotByItemId.clear()
                 pipSlotByItemId.clear()
+            }
+
+            // Compute chronological Main A (slot 0) <-> Main B (slot 5) ping-pong assignments
+            // so adjacent main clips always decode onto distinct surfaces for gapless cuts.
+            val desiredMainSlotById = HashMap<Int, Int>(nextSnapshot.mainClips.size)
+            for ((idx, mainClip) in nextSnapshot.mainClips.withIndex()) {
+                desiredMainSlotById[mainClip.itemId] = if (idx % 2 == 0) {
+                    NativeVideoLayerSpec.MAIN_SLOT_A
+                } else {
+                    NativeVideoLayerSpec.MAIN_SLOT_B
+                }
             }
 
             val videoDiff = NativeTimelineSnapshotMapper.computeIncrementalVideoDiff(prevSnapshot, nextSnapshot)
             val audioChanged = forceAttachAll || lastAudioItems != nextSnapshot.audioItems
             val tempPfds = ArrayList<ParcelFileDescriptor>()
             try {
-                // 1. Incremental video detach/attach ONLY for Removed, MediaChanged, or Added clips.
-                // Transform, trim, speed, freeze, filter, and effect edits update in-place in C++!
+                // 1. Incremental video detach/attach ONLY for Removed, MediaChanged, Added, or Main-slot swap.
                 synchronized(slotLock) {
                     for (entry in videoDiff) {
                         when (entry.kind) {
                             IncrementalVideoDiffKind.REMOVED -> {
                                 NativeEngineBridge.detachVideoLayer(sessionHandle, entry.itemId)
                                 attachedItemIds.remove(entry.itemId)
+                                mainSlotByItemId.remove(entry.itemId)
                                 pipSlotByItemId.remove(entry.itemId)
                             }
                             IncrementalVideoDiffKind.MEDIA_CHANGED -> {
@@ -322,19 +348,41 @@ class NativePreviewController(
                         }
                     }
 
+                    // If a reorder/insertion flipped a main clip's alternating slot parity, re-attach it cleanly.
+                    val itemsToAttach = ArrayList<Pair<NativeSnapshotVideoItem, String>>()
                     for (entry in videoDiff) {
-                        if (entry.kind != IncrementalVideoDiffKind.ADDED &&
-                            entry.kind != IncrementalVideoDiffKind.MEDIA_CHANGED
+                        if (entry.kind == IncrementalVideoDiffKind.ADDED ||
+                            entry.kind == IncrementalVideoDiffKind.MEDIA_CHANGED
                         ) {
-                            continue
+                            entry.item?.let { itemsToAttach.add(it to entry.kind.name) }
                         }
-                        val item = entry.item ?: continue
+                    }
+                    for (mainClip in nextSnapshot.mainClips) {
+                        val desiredSlot = desiredMainSlotById[mainClip.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
+                        val currentSlot = mainSlotByItemId[mainClip.itemId]
+                        if (currentSlot != null && currentSlot != desiredSlot &&
+                            attachedItemIds.contains(mainClip.itemId)
+                        ) {
+                            NativeEngineBridge.detachVideoLayer(sessionHandle, mainClip.itemId)
+                            attachedItemIds.remove(mainClip.itemId)
+                            mainSlotByItemId.remove(mainClip.itemId)
+                            if (itemsToAttach.none { it.first.itemId == mainClip.itemId }) {
+                                itemsToAttach.add(mainClip to "SLOT_PARITY_REBIND")
+                            }
+                        }
+                    }
+
+                    for ((item, reason) in itemsToAttach) {
                         if (item.isStill || item.mediaUri.isBlank()) continue
-                        val targetSurface = if (item.isMain) {
-                            surfaces[0]
+                        val resolvedSlot = if (item.isMain) {
+                            desiredMainSlotById[item.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
                         } else {
-                            val slot = acquirePipSlotLocked(item.itemId)
-                            if (slot in 1 until NativePreviewLayoutMath.MAX_SLOTS) surfaces[slot] else null
+                            acquirePipSlotLocked(item.itemId)
+                        }
+                        val targetSurface = if (resolvedSlot in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
+                            surfaces[resolvedSlot]
+                        } else {
+                            null
                         } ?: continue
 
                         val pfd = openReadOnlyPfd(item.mediaUri) ?: continue
@@ -345,6 +393,7 @@ class NativePreviewController(
                                 layerId = item.itemId,
                                 isMain = item.isMain,
                                 zOrder = item.zOrder,
+                                slotIndex = resolvedSlot,
                                 fd = pfd.fd,
                                 length = pfd.statSize,
                                 timelineStartUs = item.timelineStartUs,
@@ -367,19 +416,21 @@ class NativePreviewController(
                         )
                         if (attached) {
                             attachedItemIds.add(item.itemId)
+                            if (item.isMain) {
+                                mainSlotByItemId[item.itemId] = resolvedSlot
+                            }
                         }
                         Log.d(
                             DIAG_TAG,
-                            "Incremental attach itemId=${item.itemId} isMain=${item.isMain} kind=${entry.kind} attached=$attached"
+                            "Incremental attach itemId=${item.itemId} isMain=${item.isMain} slot=$resolvedSlot reason=$reason attached=$attached"
                         )
                     }
                 }
 
-                // 2. Reconfigure Oboe audio tracks only when audio descriptors changed.
+                // 2. Reconfigure unlimited FFmpeg libswresample audio tracks (Main + PiP + LayerType.AUDIO).
                 if (audioChanged) {
-                    val audioSpecs = ArrayList<NativeAudioTrackSpec>(NativeAudioTrackSpec.MAX_CONCURRENT_TRACKS)
+                    val audioSpecs = ArrayList<NativeAudioTrackSpec>(nextSnapshot.audioItems.size)
                     for (audio in nextSnapshot.audioItems) {
-                        if (audioSpecs.size >= NativeAudioTrackSpec.MAX_CONCURRENT_TRACKS) break
                         if (audio.mediaUri.isBlank() || audio.isFreeze) continue
                         val pfd = openReadOnlyPfd(audio.mediaUri) ?: continue
                         tempPfds.add(pfd)
@@ -391,7 +442,11 @@ class NativePreviewController(
                                 timelineEndUs = audio.timelineEndUs,
                                 sourceInUs = audio.sourceStartUs,
                                 volume = audio.volume,
-                                muted = audio.muted
+                                muted = audio.muted,
+                                fadeInUs = audio.fadeInUs,
+                                fadeOutUs = audio.fadeOutUs,
+                                speed = audio.speed,
+                                trackKind = audio.trackKind
                             )
                         )
                     }
@@ -438,7 +493,7 @@ class NativePreviewController(
     } catch (_: Throwable) { null }
 
     private fun releaseSlotsLocked() {
-        for (i in 0 until NativePreviewLayoutMath.MAX_SLOTS) {
+        for (i in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
             surfaces[i]?.release()
             surfaces[i] = null
             surfaceTextures[i]?.release()

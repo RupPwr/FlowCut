@@ -3,6 +3,7 @@ package com.flowcut.app.engine.nativeengine
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import java.nio.ByteBuffer
+import kotlin.math.roundToLong
 
 /**
  * Capability snapshot reported by `libflowcut_native.so`.
@@ -51,7 +52,8 @@ data class NativeSnapshotDiffSummary(
 }
 
 /**
- * Immutable descriptor for a single audio track (Main or PiP) scheduled on the native Oboe mixer.
+ * Immutable descriptor for a single audio track (Main clip, PiP video, or dedicated `LayerType.AUDIO`)
+ * scheduled on the unlimited FFmpeg `libswresample` + Oboe native mixer.
  */
 data class NativeAudioTrackSpec(
     val fd: Int,
@@ -60,28 +62,76 @@ data class NativeAudioTrackSpec(
     val timelineEndUs: Long,
     val sourceInUs: Long = 0L,
     val volume: Float = 1.0f,
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    val fadeInUs: Long = 0L,
+    val fadeOutUs: Long = 0L,
+    val speed: Float = 1.0f,
+    val trackKind: Int = TRACK_KIND_MAIN
 ) {
     val isValid: Boolean get() = fd >= 0 && timelineStartUs >= 0L && timelineEndUs > timelineStartUs
 
     fun normalized(): NativeAudioTrackSpec = copy(
         timelineStartUs = timelineStartUs.coerceAtLeast(0L),
         sourceInUs = sourceInUs.coerceAtLeast(0L),
-        volume = if (volume.isFinite()) volume.coerceIn(MIN_VOLUME, MAX_VOLUME) else 1.0f
+        volume = if (volume.isFinite()) volume.coerceIn(MIN_VOLUME, MAX_VOLUME) else 1.0f,
+        fadeInUs = fadeInUs.coerceAtLeast(0L),
+        fadeOutUs = fadeOutUs.coerceAtLeast(0L),
+        speed = if (speed.isFinite() && speed > 0.01f) speed.coerceIn(MIN_SPEED, MAX_SPEED) else 1.0f
     )
 
     companion object {
-        const val MAX_CONCURRENT_TRACKS: Int = 5
+        const val TRACK_KIND_MAIN: Int = 0
+        const val TRACK_KIND_PIP: Int = 1
+        const val TRACK_KIND_AUDIO_OVERLAY: Int = 2
         const val MIN_VOLUME: Float = 0.0f
         const val MAX_VOLUME: Float = 2.0f
+        const val MIN_SPEED: Float = 0.25f
+        const val MAX_SPEED: Float = 4.0f
 
-        /** Filters invalid windows, clamps volumes/offsets, and enforces the 5-track mixer cap. */
+        /**
+         * Filters invalid windows and clamps volumes/offsets/fades/speed for unlimited simultaneous tracks.
+         * (Removes the legacy 5-track hard cap; C++ `NativeAudioMixerPipeline` mixes all active tracks.)
+         */
         fun sanitizeTrackList(tracks: List<NativeAudioTrackSpec>): List<NativeAudioTrackSpec> =
             tracks.asSequence()
                 .filter { it.isValid }
-                .take(MAX_CONCURRENT_TRACKS)
                 .map { it.normalized() }
                 .toList()
+
+        /**
+         * Pure mirror of `NativeAudioTrackDecoder::computeEnvelopeGain` for JVM verification.
+         */
+        fun computeEnvelopeGain(
+            localUs: Long,
+            clipDurationUs: Long,
+            fadeInUs: Long,
+            fadeOutUs: Long,
+            volume: Float,
+            muted: Boolean
+        ): Float {
+            if (muted || !volume.isFinite() || volume <= 0.0001f || clipDurationUs <= 0L) {
+                return 0.0f
+            }
+            val clampedVol = volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+            val safeLocal = localUs.coerceIn(0L, clipDurationUs)
+            var effFadeIn = fadeInUs.coerceAtLeast(0L)
+            var effFadeOut = fadeOutUs.coerceAtLeast(0L)
+            val totalFade = effFadeIn + effFadeOut
+            if (totalFade > clipDurationUs && totalFade > 0L) {
+                val scale = clipDurationUs.toDouble() / totalFade.toDouble()
+                effFadeIn = (effFadeIn.toDouble() * scale).roundToLong()
+                effFadeOut = clipDurationUs - effFadeIn
+            }
+            var env = 1.0f
+            if (effFadeIn > 0L && safeLocal < effFadeIn) {
+                env *= safeLocal.toFloat() / effFadeIn.toFloat()
+            }
+            val remainingUs = clipDurationUs - safeLocal
+            if (effFadeOut > 0L && remainingUs < effFadeOut) {
+                env *= remainingUs.toFloat() / effFadeOut.toFloat()
+            }
+            return clampedVol * env.coerceIn(0.0f, 1.0f)
+        }
     }
 }
 
@@ -176,7 +226,7 @@ object NativeEngineBridge {
     }
 
     // =========================================================================
-    // Capabilities & Header-Only Media Probing
+    // Capabilities, Header-Only Media Probing & Native FFmpeg Waveforms
     // =========================================================================
 
     fun getNativeCapabilities(handle: Long = 0L): NativeCapabilities {
@@ -192,6 +242,18 @@ object NativeEngineBridge {
     fun probeMediaMetadata(fd: Int, length: Long = -1L): NativeMediaMetadata? {
         if (fd < 0 || !ensureLoaded()) return null
         return try { nativeProbeMediaMetadata(fd, length) } catch (_: Throwable) { null }
+    }
+
+    /** Extracts normalized `[0f..1f]` audio waveform peaks via FFmpeg `libavformat`+`libswresample`. */
+    fun extractWaveformPeaks(fd: Int, length: Long = -1L, targetSamples: Int = 128): FloatArray? {
+        if (fd < 0 || targetSamples <= 0 || !ensureLoaded()) return null
+        return try { nativeExtractWaveformPeaks(fd, length, targetSamples) } catch (_: Throwable) { null }
+    }
+
+    /** Extracts normalized `[0f..1f]` audio waveform peaks from a filesystem path via FFmpeg. */
+    fun extractWaveformPeaksFromPath(filePath: String, targetSamples: Int = 128): FloatArray? {
+        if (filePath.isBlank() || targetSamples <= 0 || !ensureLoaded()) return null
+        return try { nativeExtractWaveformPeaksFromPath(filePath, targetSamples) } catch (_: Throwable) { null }
     }
 
     // =========================================================================
@@ -260,7 +322,7 @@ object NativeEngineBridge {
     }
 
     // =========================================================================
-    // Audio & Master Clock
+    // Unlimited Multi-Track FFmpeg Audio & Master Clock
     // =========================================================================
 
     fun configureAudioTracks(tracks: List<NativeAudioTrackSpec>): Boolean =
@@ -277,8 +339,14 @@ object NativeEngineBridge {
         val srcIns = LongArray(n) { valid[it].sourceInUs }
         val vols = FloatArray(n) { valid[it].volume }
         val muted = BooleanArray(n) { valid[it].muted }
+        val fadeIns = LongArray(n) { valid[it].fadeInUs }
+        val fadeOuts = LongArray(n) { valid[it].fadeOutUs }
+        val speeds = FloatArray(n) { valid[it].speed }
+        val kinds = IntArray(n) { valid[it].trackKind }
         return try {
-            nativeConfigureAudioTracks(handle, fds, lengths, starts, ends, srcIns, vols, muted)
+            nativeConfigureAudioTracks(
+                handle, fds, lengths, starts, ends, srcIns, vols, muted, fadeIns, fadeOuts, speeds, kinds
+            )
         } catch (_: Throwable) {
             false
         }
@@ -303,6 +371,13 @@ object NativeEngineBridge {
     fun seekTo(handle: Long, timelineUs: Long) {
         if (handle == 0L || !ensureLoaded()) return
         try { nativeSeekTo(handle, timelineUs.coerceAtLeast(0L)) } catch (_: Throwable) {}
+    }
+
+    fun setScrubbing(isScrubbing: Boolean) = setScrubbing(currentSessionHandle(), isScrubbing)
+
+    fun setScrubbing(handle: Long, isScrubbing: Boolean) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeSetScrubbing(handle, isScrubbing) } catch (_: Throwable) {}
     }
 
     fun setPlaybackRate(rate: Float) = setPlaybackRate(acquireSessionHandle(), rate)
@@ -345,6 +420,7 @@ object NativeEngineBridge {
                 layerId = s.layerId,
                 isMain = s.isMain,
                 zOrder = s.zOrder,
+                slotIndex = s.slotIndex,
                 fd = s.fd,
                 length = s.length,
                 timelineStartUs = s.timelineStartUs,
@@ -451,6 +527,8 @@ object NativeEngineBridge {
     private external fun nativeDestroySession(handle: Long)
     private external fun nativeGetCapabilities(handle: Long): NativeCapabilities?
     private external fun nativeProbeMediaMetadata(fd: Int, length: Long): NativeMediaMetadata?
+    private external fun nativeExtractWaveformPeaks(fd: Int, length: Long, targetSamples: Int): FloatArray?
+    private external fun nativeExtractWaveformPeaksFromPath(filePath: String, targetSamples: Int): FloatArray?
 
     private external fun nativeApplyTimelineSnapshot(
         handle: Long,
@@ -484,11 +562,16 @@ object NativeEngineBridge {
         timelineEndsUs: LongArray,
         sourceInsUs: LongArray,
         volumes: FloatArray,
-        mutedFlags: BooleanArray
+        mutedFlags: BooleanArray,
+        fadeInsUs: LongArray,
+        fadeOutsUs: LongArray,
+        speeds: FloatArray,
+        trackKinds: IntArray
     ): Boolean
     private external fun nativePlay(handle: Long): Boolean
     private external fun nativePause(handle: Long)
     private external fun nativeSeekTo(handle: Long, timelineUs: Long)
+    private external fun nativeSetScrubbing(handle: Long, isScrubbing: Boolean)
     private external fun nativeSetPlaybackRate(handle: Long, rate: Float)
     private external fun nativeGetMasterClockUs(handle: Long): Long
     private external fun nativeReleaseAudio(handle: Long)
@@ -499,6 +582,7 @@ object NativeEngineBridge {
         layerId: Int,
         isMain: Boolean,
         zOrder: Int,
+        slotIndex: Int,
         fd: Int,
         length: Long,
         timelineStartUs: Long,

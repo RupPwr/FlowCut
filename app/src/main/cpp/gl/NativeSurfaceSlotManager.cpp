@@ -13,7 +13,7 @@ constexpr int64_t kHeartbeatIntervalMs = 2000;
 } // namespace
 
 NativeSurfaceSlotManager::NativeSurfaceSlotManager() {
-    for (int i = 0; i < kMaxSlots; ++i) {
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
         setIdentityMatrix(stMatrices_[i]);
         slotDirty_[i].store(false, std::memory_order_relaxed);
     }
@@ -31,46 +31,91 @@ void NativeSurfaceSlotManager::setIdentityMatrix(std::array<float, 16>& m) noexc
     m[15] = 1.0f;
 }
 
-void NativeSurfaceSlotManager::onGlContextCreated(int32_t outTexIds[kMaxSlots]) {
+void NativeSurfaceSlotManager::setSwTransformMatrix(std::array<float, 16>& m, int32_t rotationDegrees) noexcept {
+    // Shader supplies p = (local.x, 1.0 - local.y, 0.0, 1.0) where local (0,0) is top-left.
+    // FFmpeg RGBA8888 uploaded to GL_TEXTURE_2D has row 0 at v=0 (top-left).
+    m.fill(0.0f);
+    m[10] = 1.0f;
+    m[15] = 1.0f;
+    const int32_t normRot = ((rotationDegrees % 360) + 360) % 360;
+    if (normRot == 90) {
+        // u = 1.0 - p.y (= local.y), v = 1.0 - p.x (= 1.0 - local.x)
+        m[4] = -1.0f; m[12] = 1.0f;
+        m[1] = -1.0f; m[13] = 1.0f;
+    } else if (normRot == 180) {
+        // u = 1.0 - p.x, v = p.y
+        m[0] = -1.0f; m[12] = 1.0f;
+        m[5] = 1.0f;  m[13] = 0.0f;
+    } else if (normRot == 270) {
+        // u = p.y, v = p.x
+        m[4] = 1.0f; m[12] = 0.0f;
+        m[1] = 1.0f; m[13] = 0.0f;
+    } else {
+        // 0 degrees: u = p.x (= local.x), v = 1.0 - p.y (= local.y)
+        m[0] = 1.0f;  m[12] = 0.0f;
+        m[5] = -1.0f; m[13] = 1.0f;
+    }
+}
+
+void NativeSurfaceSlotManager::onGlContextCreated(int32_t* outTexIds, int32_t outCount) {
     std::lock_guard<std::mutex> lock(slotMutex_);
 
-    // Release any stale ASurfaceTexture refs from a previous EGL context before creating new OES IDs.
-    for (int i = 0; i < kMaxSlots; ++i) {
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
         if (surfaceTextures_[i] != nullptr) {
             ASurfaceTexture_release(surfaceTextures_[i]);
             surfaceTextures_[i] = nullptr;
         }
         setIdentityMatrix(stMatrices_[i]);
         slotHasFrame_[i] = false;
+        slotUsesSw2d_[i] = false;
+        swTexWidths_[i] = 0;
+        swTexHeights_[i] = 0;
+        swFrameGens_[i] = 0;
         slotDirty_[i].store(false, std::memory_order_release);
     }
+    lastReadyMainSlot_ = video_policy::kMainSlotA;
     firstMainFrameLatched_.store(false, std::memory_order_release);
     framesDrawn_.store(0, std::memory_order_relaxed);
     lastHeartbeatMonoMs_ = 0;
 
-    glGenTextures(kMaxSlots, oesTexIds_.data());
-    for (int i = 0; i < kMaxSlots; ++i) {
+    glGenTextures(kTotalSurfaceSlots, oesTexIds_.data());
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexIds_[i]);
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (outTexIds != nullptr) {
+    }
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+    glGenTextures(kTotalSurfaceSlots, swTexIds_.data());
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
+        glBindTexture(GL_TEXTURE_2D, swTexIds_[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (outTexIds != nullptr && outCount > 0) {
+        const int32_t copyCount = std::min<int32_t>(outCount, kTotalSurfaceSlots);
+        for (int32_t i = 0; i < copyCount; ++i) {
             outTexIds[i] = static_cast<int32_t>(oesTexIds_[i]);
         }
     }
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
     __android_log_print(
         ANDROID_LOG_INFO,
         kDiagTag,
-        "GL init: shaderOk=1 oesTexIds=[%u,%u,%u,%u,%u]",
-        oesTexIds_[0], oesTexIds_[1], oesTexIds_[2], oesTexIds_[3], oesTexIds_[4]
+        "GL init: shaderOk=1 oesTexIds=[%u,%u,%u,%u,%u,%u] swTexIds=[%u,%u,%u,%u,%u,%u]",
+        oesTexIds_[0], oesTexIds_[1], oesTexIds_[2], oesTexIds_[3], oesTexIds_[4], oesTexIds_[5],
+        swTexIds_[0], swTexIds_[1], swTexIds_[2], swTexIds_[3], swTexIds_[4], swTexIds_[5]
     );
 }
 
 bool NativeSurfaceSlotManager::attachSurfaceTexture(int32_t slotIndex, ASurfaceTexture* surfaceTexture) {
-    if (slotIndex < 0 || slotIndex >= kMaxSlots) {
+    if (slotIndex < 0 || slotIndex >= kTotalSurfaceSlots) {
         if (surfaceTexture != nullptr) {
             ASurfaceTexture_release(surfaceTexture);
         }
@@ -84,15 +129,14 @@ bool NativeSurfaceSlotManager::attachSurfaceTexture(int32_t slotIndex, ASurfaceT
     surfaceTextures_[slotIndex] = surfaceTexture;
     setIdentityMatrix(stMatrices_[slotIndex]);
     slotHasFrame_[slotIndex] = false;
+    slotUsesSw2d_[slotIndex] = false;
+    swFrameGens_[slotIndex] = 0;
     slotDirty_[slotIndex].store(false, std::memory_order_release);
-    if (slotIndex == 0) {
-        firstMainFrameLatched_.store(false, std::memory_order_release);
-    }
     return surfaceTexture != nullptr;
 }
 
 void NativeSurfaceSlotManager::detachSurfaceTexture(int32_t slotIndex) {
-    if (slotIndex < 0 || slotIndex >= kMaxSlots) return;
+    if (slotIndex < 0 || slotIndex >= kTotalSurfaceSlots) return;
     std::lock_guard<std::mutex> lock(slotMutex_);
     if (surfaceTextures_[slotIndex] != nullptr) {
         ASurfaceTexture_release(surfaceTextures_[slotIndex]);
@@ -100,14 +144,13 @@ void NativeSurfaceSlotManager::detachSurfaceTexture(int32_t slotIndex) {
     }
     setIdentityMatrix(stMatrices_[slotIndex]);
     slotHasFrame_[slotIndex] = false;
+    slotUsesSw2d_[slotIndex] = false;
+    swFrameGens_[slotIndex] = 0;
     slotDirty_[slotIndex].store(false, std::memory_order_release);
-    if (slotIndex == 0) {
-        firstMainFrameLatched_.store(false, std::memory_order_release);
-    }
 }
 
 void NativeSurfaceSlotManager::markSlotFrameAvailable(int32_t slotIndex) noexcept {
-    if (slotIndex < 0 || slotIndex >= kMaxSlots) return;
+    if (slotIndex < 0 || slotIndex >= kTotalSurfaceSlots) return;
     slotDirty_[slotIndex].store(true, std::memory_order_release);
 }
 
@@ -116,17 +159,80 @@ void NativeSurfaceSlotManager::renderFrame(
     NativeDecoderPool& decoderPool,
     NativeGlCompositor& compositor
 ) {
-    // 1) Advance dynamic visible-window admission/eviction from authoritative lock-free MasterClock.
+    // 1) Advance dynamic visible-window & dual-slot pre-warm admission from lock-free MasterClock.
     const int64_t timelineUs = masterClock.getCurrentTimelineUs();
     decoderPool.updateTimelineWindow(timelineUs);
 
-    // 2) Latch latest decoded frames into OES textures & read their 4x4 ST matrices on GL thread.
-    std::array<GLuint, kMaxSlots> texSnapshot{};
+    const int32_t desiredMainSlot = decoderPool.activeMainSlotIndex();
     uint32_t readyMask = 0u;
+    uint32_t sw2dMask = 0u;
+
     {
         std::lock_guard<std::mutex> lock(slotMutex_);
-        texSnapshot = oesTexIds_;
-        for (int i = 0; i < kMaxSlots; ++i) {
+
+        // 2) Latch OES frames AND upload any newer SW FFmpeg RGBA8888 frames strictly on GL thread.
+        for (int i = 0; i < kTotalSurfaceSlots; ++i) {
+            bool isSwMode = false;
+            const bool hasNewSwFrame = decoderPool.consumeSwFrameForSlot(
+                i, swFrameGens_[i], stagingSwFrame_, isSwMode
+            );
+
+            if (hasNewSwFrame && swTexIds_[i] != 0u && stagingSwFrame_.valid()) {
+                glBindTexture(GL_TEXTURE_2D, swTexIds_[i]);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                if (swTexWidths_[i] != stagingSwFrame_.width ||
+                    swTexHeights_[i] != stagingSwFrame_.height) {
+                    glTexImage2D(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA8,
+                        stagingSwFrame_.width,
+                        stagingSwFrame_.height,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        stagingSwFrame_.rgba.data()
+                    );
+                    swTexWidths_[i] = stagingSwFrame_.width;
+                    swTexHeights_[i] = stagingSwFrame_.height;
+                } else {
+                    glTexSubImage2D(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        stagingSwFrame_.width,
+                        stagingSwFrame_.height,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        stagingSwFrame_.rgba.data()
+                    );
+                }
+                glBindTexture(GL_TEXTURE_2D, 0);
+
+                swFrameGens_[i] = stagingSwFrame_.generation;
+                slotUsesSw2d_[i] = true;
+                slotHasFrame_[i] = true;
+                setSwTransformMatrix(stMatrices_[i], stagingSwFrame_.rotationDegrees);
+
+                if ((i == video_policy::kMainSlotA || i == video_policy::kMainSlotB) &&
+                    !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
+                    __android_log_print(
+                        ANDROID_LOG_INFO,
+                        kDiagTag,
+                        "First Main SW GL_TEXTURE_2D frame uploaded (slot=%d timelineUs=%lld %dx%d)",
+                        i, static_cast<long long>(timelineUs),
+                        stagingSwFrame_.width, stagingSwFrame_.height
+                    );
+                }
+                continue;
+            }
+
+            if (isSwMode && slotUsesSw2d_[i]) {
+                // Keep retaining the last uploaded SW 2D frame (zero black frame while paused/scrubbing).
+                continue;
+            }
+
             ASurfaceTexture* st = surfaceTextures_[i];
             if (st == nullptr || oesTexIds_[i] == 0u) continue;
 
@@ -137,30 +243,58 @@ void NativeSurfaceSlotManager::renderFrame(
                     const int64_t tsNs = ASurfaceTexture_getTimestamp(st);
                     if (wasDirty || tsNs != 0) {
                         slotHasFrame_[i] = true;
-                        if (i == 0 && !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
+                        slotUsesSw2d_[i] = false;
+                        if ((i == video_policy::kMainSlotA || i == video_policy::kMainSlotB) &&
+                            !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
                             __android_log_print(
                                 ANDROID_LOG_INFO,
                                 kDiagTag,
-                                "First Main OES frame latched on GL thread (timelineUs=%lld tsNs=%lld)",
-                                static_cast<long long>(timelineUs),
-                                static_cast<long long>(tsNs)
+                                "First Main OES frame latched on GL thread (slot=%d timelineUs=%lld tsNs=%lld)",
+                                i, static_cast<long long>(timelineUs), static_cast<long long>(tsNs)
                             );
                         }
                     }
                 }
             }
-            if (slotHasFrame_[i]) {
-                readyMask |= (1u << i);
+        }
+
+        // 3) Zero-black-frame Main slot selection (ping-pong Slot 0 <-> Slot 5):
+        //    If the desired Main slot already has a latched frame, switch immediately;
+        //    otherwise keep showing the last ready Main slot until the first frame arrives!
+        int32_t displayMainSlot = (desiredMainSlot == video_policy::kMainSlotB)
+            ? video_policy::kMainSlotB
+            : video_policy::kMainSlotA;
+        if (slotHasFrame_[displayMainSlot]) {
+            lastReadyMainSlot_ = displayMainSlot;
+        } else if (slotHasFrame_[lastReadyMainSlot_]) {
+            displayMainSlot = lastReadyMainSlot_;
+        }
+
+        // 4) Map [displayMainSlot, 1, 2, 3, 4] into the 5-slot compositor inputs.
+        const std::array<int32_t, kMaxSlots> slotMap{{displayMainSlot, 1, 2, 3, 4}};
+        std::array<GLuint, kMaxSlots> compOesTex{};
+        std::array<GLuint, kMaxSlots> compSwTex{};
+        std::array<std::array<float, 16>, kMaxSlots> compStMatrices{};
+
+        for (int compIdx = 0; compIdx < kMaxSlots; ++compIdx) {
+            const int32_t srcSlot = slotMap[compIdx];
+            compOesTex[compIdx] = oesTexIds_[srcSlot];
+            compSwTex[compIdx] = swTexIds_[srcSlot];
+            compStMatrices[compIdx] = stMatrices_[srcSlot];
+            if (slotHasFrame_[srcSlot]) {
+                readyMask |= (1u << compIdx);
+            }
+            if (slotUsesSw2d_[srcSlot]) {
+                sw2dMask |= (1u << compIdx);
             }
         }
 
-        // 3) Single-pass 5-OES composite into capped FBO + fullscreen 2D quad display pass.
-        compositor.onDrawFrame(texSnapshot, stMatrices_, readyMask);
+        // 5) Single-pass composite into capped FBO + fullscreen 2D quad display pass.
+        compositor.onDrawFrame(compOesTex, compSwTex, compStMatrices, readyMask, sw2dMask);
     }
 
     const int64_t drawn = framesDrawn_.fetch_add(1, std::memory_order_relaxed) + 1;
 
-    // Throttled 2-second playback heartbeat for field diagnostics
     if (masterClock.isPlaying()) {
         const int64_t nowMs = NativeMasterClock::monotonicNowNs() / 1000000LL;
         if (lastHeartbeatMonoMs_ == 0 || (nowMs - lastHeartbeatMonoMs_) >= kHeartbeatIntervalMs) {
@@ -169,10 +303,11 @@ void NativeSurfaceSlotManager::renderFrame(
             __android_log_print(
                 ANDROID_LOG_INFO,
                 kDiagTag,
-                "Heartbeat: clockUs=%lld framesDrawn=%lld readyMask=0x%x %s",
+                "Heartbeat: clockUs=%lld framesDrawn=%lld readyMask=0x%x sw2dMask=0x%x %s",
                 static_cast<long long>(timelineUs),
                 static_cast<long long>(drawn),
                 readyMask,
+                sw2dMask,
                 poolDiag.c_str()
             );
         }
@@ -181,39 +316,54 @@ void NativeSurfaceSlotManager::renderFrame(
 
 void NativeSurfaceSlotManager::releaseGl() {
     std::lock_guard<std::mutex> lock(slotMutex_);
-    for (int i = 0; i < kMaxSlots; ++i) {
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
         if (surfaceTextures_[i] != nullptr) {
             ASurfaceTexture_release(surfaceTextures_[i]);
             surfaceTextures_[i] = nullptr;
         }
         setIdentityMatrix(stMatrices_[i]);
         slotHasFrame_[i] = false;
+        slotUsesSw2d_[i] = false;
+        swTexWidths_[i] = 0;
+        swTexHeights_[i] = 0;
+        swFrameGens_[i] = 0;
         slotDirty_[i].store(false, std::memory_order_release);
     }
     firstMainFrameLatched_.store(false, std::memory_order_release);
-    bool anyTex = false;
-    for (GLuint id : oesTexIds_) {
-        if (id != 0u) anyTex = true;
+    bool anyOes = false;
+    bool anySw = false;
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
+        if (oesTexIds_[i] != 0u) anyOes = true;
+        if (swTexIds_[i] != 0u) anySw = true;
     }
-    if (anyTex) {
-        glDeleteTextures(kMaxSlots, oesTexIds_.data());
+    if (anyOes) {
+        glDeleteTextures(kTotalSurfaceSlots, oesTexIds_.data());
         oesTexIds_.fill(0u);
+    }
+    if (anySw) {
+        glDeleteTextures(kTotalSurfaceSlots, swTexIds_.data());
+        swTexIds_.fill(0u);
     }
 }
 
 void NativeSurfaceSlotManager::releaseAll() {
     std::lock_guard<std::mutex> lock(slotMutex_);
-    for (int i = 0; i < kMaxSlots; ++i) {
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
         if (surfaceTextures_[i] != nullptr) {
             ASurfaceTexture_release(surfaceTextures_[i]);
             surfaceTextures_[i] = nullptr;
         }
         setIdentityMatrix(stMatrices_[i]);
         slotHasFrame_[i] = false;
+        slotUsesSw2d_[i] = false;
+        swTexWidths_[i] = 0;
+        swTexHeights_[i] = 0;
+        swFrameGens_[i] = 0;
         slotDirty_[i].store(false, std::memory_order_release);
     }
     firstMainFrameLatched_.store(false, std::memory_order_release);
     oesTexIds_.fill(0u);
+    swTexIds_.fill(0u);
 }
 
 } // namespace flowcut

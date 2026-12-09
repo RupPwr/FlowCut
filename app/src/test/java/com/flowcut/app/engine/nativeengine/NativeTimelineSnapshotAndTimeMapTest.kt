@@ -314,6 +314,134 @@ class NativeTimelineSnapshotAndTimeMapTest {
         assertEquals(4_000_000L, snapshot.transitions[0].timelineEndUs)
     }
 
+    @Test
+    fun buildSnapshot_includesLayerTypeAudioOverlaysInWireV2() {
+        assertEquals(2, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
+
+        val mainClip = Clip("main_1", "/movies/main.mp4", 6000L, 1920, 1080, 0)
+        val pipOverlay = OverlayItem(
+            id = "pip_1",
+            type = LayerType.VIDEO,
+            laneIndex = 1,
+            zIndex = 5,
+            startUs = 500_000L,
+            endUs = 4_500_000L,
+            mediaPath = "/movies/pip.mp4",
+            volume = 0.7f,
+            fadeInUs = 200_000L,
+            fadeOutUs = 300_000L,
+            speed = 1.25f
+        )
+        val audioOverlays = (1..6).map { idx ->
+            OverlayItem(
+                id = "bgm_$idx",
+                type = LayerType.AUDIO,
+                laneIndex = idx,
+                zIndex = idx,
+                startUs = idx * 100_000L,
+                endUs = 5_000_000L,
+                mediaPath = "/music/track_$idx.aac",
+                volume = if (idx == 6) 0.0f else 0.85f,
+                fadeInUs = 400_000L,
+                fadeOutUs = 600_000L,
+                speed = if (idx == 2) 1.5f else 1.0f
+            )
+        }
+
+        val snapshot = NativeTimelineSnapshotMapper.buildSnapshot(
+            version = 42L,
+            clips = listOf(mainClip),
+            overlays = listOf(pipOverlay) + audioOverlays,
+            aspectRatio = 16f / 9f
+        )
+
+        // 1 Main + 1 PiP + 6 LayerType.AUDIO = 8 unlimited simultaneous audio items
+        assertEquals(8, snapshot.audioItems.size)
+        assertEquals(NativeAudioTrackSpec.TRACK_KIND_MAIN, snapshot.audioItems[0].trackKind)
+        assertEquals(NativeAudioTrackSpec.TRACK_KIND_PIP, snapshot.audioItems[1].trackKind)
+        for (i in 2 until 8) {
+            assertEquals(NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY, snapshot.audioItems[i].trackKind)
+            assertEquals(400_000L, snapshot.audioItems[i].fadeInUs)
+            assertEquals(600_000L, snapshot.audioItems[i].fadeOutUs)
+        }
+        assertEquals(1.5f, snapshot.audioItems[3].speed, 1e-3f)
+        assertTrue(snapshot.audioItems[7].muted)
+
+        // Verify binary v2 serialization matches NativeTimelineSnapshot::deserialize byte-for-byte
+        val (buf, written) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(snapshot)
+        buf.order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(NativeTimelineSnapshotMapper.WIRE_MAGIC, buf.int)
+        assertEquals(2, buf.int) // wire version 2
+        assertEquals(42L, buf.long)
+        buf.long // totalDurationUs
+        buf.int // canvasW
+        buf.int // canvasH
+        buf.float // canvasFps
+        val mainCount = buf.int
+        val overlayCount = buf.int
+        val audioCount = buf.int
+        val transitionCount = buf.int
+        assertEquals(1, mainCount)
+        assertEquals(1, overlayCount)
+        assertEquals(8, audioCount)
+        assertEquals(0, transitionCount)
+
+        // Skip video items (1 main + 1 overlay)
+        repeat(mainCount + overlayCount) { skipWireVideoItem(buf) }
+
+        // Read all 8 audio items and verify v2 `trackKind` trailing int32
+        val parsedTrackKinds = ArrayList<Int>(audioCount)
+        repeat(audioCount) {
+            buf.int // itemId
+            readWireString(buf) // stableKey
+            readWireString(buf) // mediaUri
+            buf.long // timelineStartUs
+            buf.long // timelineEndUs
+            val segCount = buf.int
+            repeat(segCount) {
+                buf.long; buf.long; buf.long; buf.long; buf.int; buf.int; buf.get()
+            }
+            buf.float // volume
+            buf.get() // muted
+            buf.long // fadeInUs
+            buf.long // fadeOutUs
+            parsedTrackKinds.add(buf.int) // v2 trackKind
+        }
+
+        assertEquals(
+            listOf(
+                NativeAudioTrackSpec.TRACK_KIND_MAIN,
+                NativeAudioTrackSpec.TRACK_KIND_PIP,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY
+            ),
+            parsedTrackKinds
+        )
+        assertEquals("Buffer position must exactly match written byte length", written, buf.position())
+    }
+
+    private fun skipWireVideoItem(buf: ByteBuffer) {
+        buf.int // itemId
+        readWireString(buf) // stableKey
+        readWireString(buf) // mediaUri
+        buf.get() // isMain
+        buf.int // zOrder
+        buf.long // timelineStartUs
+        buf.long // timelineEndUs
+        val segCount = buf.int
+        repeat(segCount) {
+            buf.long; buf.long; buf.long; buf.long; buf.int; buf.int; buf.get()
+        }
+        buf.int; buf.int; buf.int; buf.int; buf.get() // displayW, displayH, rot, fps, isStill
+        repeat(10) { buf.float } // transform floats
+        buf.get() // visible
+        buf.int; buf.float; buf.int; buf.float; buf.float; buf.float; buf.float // filters & color
+    }
+
     private fun readWireString(buf: ByteBuffer): String {
         val len = buf.int
         val bytes = ByteArray(len)

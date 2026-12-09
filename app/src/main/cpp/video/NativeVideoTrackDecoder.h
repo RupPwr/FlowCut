@@ -5,27 +5,28 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
 #include "audio/NativeMasterClock.h"
 #include "core/NativeTimeMap.h"
+#include "media/NativeFfmpegDemuxer.h"
 #include "video/NativeVideoTypes.h"
 
 struct AMediaCodec;
-struct AMediaExtractor;
 
 namespace flowcut {
 
 /**
- * Single-layer native video decoder supporting:
- *  - Zero-copy hardware AMediaCodec decoding directly to an ANativeWindow (SurfaceTexture OES).
- *  - Smart frame dropping & hard-seek recovery driven by lock-free [NativeMasterClock].
- *  - Zero-spin condition-variable parking on pause/scrub.
- *  - Dual-mode silent Software Fallback:
- *      * FLOWCUT_HAS_FFMPEG == 1: FFmpeg (libavformat/libavcodec/libswscale) -> ANativeWindow RGBA_8888.
- *      * FLOWCUT_HAS_FFMPEG == 0: Android native SW AMediaCodec (c2.android.*) -> ANativeWindow.
+ * Single-layer native video decoder powered exclusively by `NativeFfmpegDemuxer`:
+ *  - Primary HW path: FFmpeg `libavformat` + Annex-B BSF -> NDK `AMediaCodec` -> `ANativeWindow` (OES).
+ *  - Automatic SW fallback: FFmpeg `libavformat` + `libavcodec` + `libswscale` RGBA8888 ->
+ *    thread-safe `NativeSwRgbaFrame` mailbox uploaded to `GL_TEXTURE_2D` strictly on `NativeRenderThread`.
+ *  - Consults & trains `NativeDeviceQuirkRegistry` (SoC quirks, HDR/10-bit detection, runtime HW failure).
+ *  - Supports gapless pre-warming (`setPrewarmMode`) and zero-black-frame scrubbing (`setScrubbing`).
  */
 class NativeVideoTrackDecoder {
 public:
@@ -33,7 +34,8 @@ public:
         const NativeVideoLayerSpec& spec,
         ANativeWindow* window,
         const NativeMasterClock& masterClock,
-        bool forceSoftware
+        bool forceSoftware,
+        std::function<void()> onSwFrameReady = nullptr
     );
     ~NativeVideoTrackDecoder();
 
@@ -45,38 +47,57 @@ public:
 
     void notifyWake();
     void notifySeek();
+    void setPrewarmMode(bool prewarm);
+    void setScrubbing(bool scrubbing);
     void updateTimingSpec(
         int64_t timelineStartUs,
         int64_t timelineEndUs,
         const NativeTimeMap& timeMap
     );
 
+    /**
+     * Copies the latest SW RGBA frame if its generation is strictly greater than [lastGeneration].
+     * Called strictly from `NativeRenderThread` inside `NativeSurfaceSlotManager::renderFrame`.
+     */
+    bool copyLatestSwFrameIfNewer(uint64_t lastGeneration, NativeSwRgbaFrame& outFrame) const;
+
     NativeLayerStats getStats() const noexcept;
     NativeDecodeMode activeMode() const noexcept;
     bool isUsingHardware() const noexcept;
+    bool isPrewarmReady() const noexcept {
+        return prewarmFrameRendered_.load(std::memory_order_acquire);
+    }
     int32_t layerId() const noexcept { return spec_.layerId; }
+    int32_t slotIndex() const noexcept { return spec_.slotIndex; }
 
 private:
-    struct FfmpegContext;
+    struct FfmpegSwContext;
 
     void decodeLoop();
 
-    // Backend lifecycle
+    // Backend lifecycle (all backed by NativeFfmpegDemuxer)
     bool openHardwareCodec();
     bool openSoftwareFallback();
-    bool openSoftwareMediaCodec();
+    bool openFfmpegSwBackend();
     void closeMediaCodecBackend();
-    bool openFfmpegBackend();
-    void closeFfmpegBackend();
+    void closeFfmpegSwBackend();
     void closeAllBackends();
 
     // Decode & sync helpers
     int64_t mapTimelineToSourceUs(int64_t timelineUs) const noexcept;
     bool isCodecFatalError(int64_t status) const noexcept;
     void seekActiveBackend(int64_t targetSourceUs);
-    bool stepMediaCodec(int64_t targetSourceUs, bool playing, bool forceExactFrame);
-    bool stepFfmpeg(int64_t targetSourceUs, bool playing, bool forceExactFrame);
+    bool stepMediaCodec(int64_t targetSourceUs, bool playing, bool forceExactFrame, bool fastKeyframeSnap);
+    bool stepFfmpegSw(int64_t targetSourceUs, bool playing, bool forceExactFrame, bool fastKeyframeSnap);
     bool shouldPaceFrame(int64_t nowMs) const noexcept;
+    void publishSwRgbaFrame(
+        const uint8_t* rgbaData,
+        int32_t linesize,
+        int32_t width,
+        int32_t height,
+        int64_t ptsUs,
+        int32_t rotationDegrees
+    );
 
     NativeVideoLayerSpec spec_;
     mutable std::mutex timingMutex_;
@@ -85,12 +106,16 @@ private:
     NativeTimeMap liveTimeMap_;
     const NativeMasterClock& masterClock_;
     bool forceSoftware_ = false;
+    std::function<void()> onSwFrameReady_;
 
     int dupFd_ = -1;
     int64_t resolvedLength_ = -1;
     ANativeWindow* window_ = nullptr;
 
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> prewarmMode_{false};
+    std::atomic<bool> prewarmFrameRendered_{false};
+    std::atomic<bool> scrubbing_{false};
     std::atomic<uint64_t> localWakeToken_{0};
     std::atomic<int32_t> activeMode_{static_cast<int32_t>(NativeDecodeMode::NONE)};
     std::atomic<int64_t> droppedFrames_{0};
@@ -102,10 +127,19 @@ private:
     std::condition_variable wakeCv_;
     std::thread workerThread_;
 
-    // MediaCodec backend (worker-thread only)
-    AMediaExtractor* extractor_ = nullptr;
+    // Thread-safe SW RGBA frame mailbox (written by worker thread, read by NativeRenderThread)
+    mutable std::mutex swFrameMutex_;
+    NativeSwRgbaFrame swFrameMailbox_;
+    uint64_t swFrameCounter_ = 0;
+
+    // Worker-thread only state
+    NativeFfmpegDemuxer demuxer_;
     AMediaCodec* codec_ = nullptr;
+    AVPacket* hwPacket_ = nullptr;
     std::string videoMime_;
+    int32_t videoWidth_ = 0;
+    int32_t videoHeight_ = 0;
+    int32_t videoRotationDegrees_ = 0;
     bool inputEos_ = false;
     bool outputEos_ = false;
     bool swFallbackAttempted_ = false;
@@ -114,9 +148,10 @@ private:
     int64_t lastRenderedSourceUs_ = -1;
     uint64_t observedSeekGen_ = 0;
     int64_t lastPausedTargetUs_ = -1;
+    bool lastPausedWasKeyframeSnap_ = false;
+    bool wasPrewarming_ = false;
 
-    // Optional FFmpeg backend (worker-thread only)
-    FfmpegContext* ffmpeg_ = nullptr;
+    std::unique_ptr<FfmpegSwContext> ffmpegSw_;
 };
 
 } // namespace flowcut

@@ -23,7 +23,7 @@ struct NativeMediaMetadataResult {
  * Header-only instant metadata probe (10-30ms, zero frame decoding, zero file copying).
  *
  * Duplicates [fd] via `dup(fd)` so the caller's file descriptor ownership/offset is untouched.
- * Uses libavformat when FLOWCUT_HAS_FFMPEG=1 and falls back to NDK AMediaExtractor (mediandk).
+ * Powered exclusively by `NativeFfmpegDemuxer` (`libavformat` header-only probe).
  */
 class NativeMetadataProbe {
 public:

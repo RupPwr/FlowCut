@@ -1,0 +1,98 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "audio/NativeAudioRingBuffer.h"
+#include "audio/NativeAudioTrackDecoder.h"
+#include "audio/NativeMasterClock.h"
+
+namespace flowcut {
+
+/**
+ * Unlimited multi-track native FFmpeg (`libswresample`) audio mixing pipeline.
+ *
+ * Architecture:
+ *  - Removes the legacy 5-track cap: accepts any number of simultaneous tracks (Main clip audio,
+ *    PiP video audio, and dedicated `LayerType.AUDIO` overlay tracks).
+ *  - Lazily activates FFmpeg decoders only for tracks overlapping `[mixCursorUs, mixCursorUs + 1.5s]`
+ *    and evicts decoders once behind the playhead to bound FDs and memory on large timelines.
+ *  - Applies per-track volume, mute, smooth microsecond-accurate fade-in / fade-out envelopes, and
+ *    speed/WSOLA time-scale modification on the background mixer thread.
+ *  - Pre-mixes all overlapping tracks into ONE lock-free SPSC `NativeAudioRingBuffer` (`masterMixBuffer_`)
+ *    at 48,000 Hz stereo float32 PCM so `NativeOboeMixer::onAudioReady` remains strictly lock-free,
+ *    zero-allocation, and O(numFrames) regardless of total track count.
+ */
+class NativeAudioMixerPipeline {
+public:
+    static constexpr int32_t kOutputSampleRate = NativeAudioTrackDecoder::kOutputSampleRate; // 48000
+    static constexpr int32_t kOutputChannels = NativeAudioTrackDecoder::kOutputChannels;     // 2
+    static constexpr int32_t kMixChunkFrames = 240;                                          // 5 ms @ 48 kHz
+
+    explicit NativeAudioMixerPipeline(NativeMasterClock& clock);
+    ~NativeAudioMixerPipeline();
+
+    NativeAudioMixerPipeline(const NativeAudioMixerPipeline&) = delete;
+    NativeAudioMixerPipeline& operator=(const NativeAudioMixerPipeline&) = delete;
+
+    /**
+     * Replaces the full timeline audio track list (unlimited count). Duplicates each caller FD
+     * via `::dup(fd)` so caller FD lifecycle is never disturbed. Starts background worker if needed.
+     */
+    bool configureTracks(const std::vector<NativeAudioTrackSpec>& specs);
+
+    /** Wakes the mixer worker immediately after a seek, play, or pause transition. */
+    void notifySeekOrWake();
+
+    /** Stops worker thread and releases all FFmpeg decoders and duplicated FDs. */
+    void releaseAll();
+
+    /** Lock-free single SPSC ring buffer consumed directly by `NativeOboeMixer::onAudioReady`. */
+    NativeAudioRingBuffer& masterMixBuffer() noexcept { return masterMixBuffer_; }
+
+    /** Diagnostic count of currently configured tracks. */
+    size_t trackCount() const noexcept {
+        return configuredTrackCount_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct TrackEntry {
+        NativeAudioTrackSpec spec;
+        int ownedFd = -1;
+        std::unique_ptr<NativeAudioTrackDecoder> decoder;
+        bool openFailed = false;
+        int64_t expectedSourceUs = -1;
+    };
+
+    void workerLoop();
+    void applyPendingTracksLocked();
+    void closeAllTrackEntries();
+    void resetForSeek(int64_t targetTimelineUs);
+    void renderNextMixChunk();
+
+    NativeMasterClock& clock_;
+    NativeAudioRingBuffer masterMixBuffer_;
+
+    std::vector<TrackEntry> tracks_;
+    std::vector<float> mixScratch_;
+    std::vector<float> trackScratch_;
+
+    int64_t mixCursorUs_ = 0;
+    uint64_t observedSeekGen_ = 0;
+    std::atomic<size_t> configuredTrackCount_{0};
+
+    std::mutex controlMutex_;
+    std::condition_variable controlCv_;
+    std::vector<NativeAudioTrackSpec> pendingSpecs_;
+    bool hasPendingConfig_ = false;
+    bool stopRequested_ = false;
+    bool workerStarted_ = false;
+    std::thread workerThread_;
+};
+
+} // namespace flowcut

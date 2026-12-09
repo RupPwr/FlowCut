@@ -146,7 +146,7 @@ public:
         return true;
     }
 
-    bool readAudioItem(NativeAudioItem& item) {
+    bool readAudioItem(NativeAudioItem& item, uint32_t formatVersion) {
         uint8_t mutedByte = 0;
         if (!readI32(item.itemId) ||
             !readString(item.stableKey) ||
@@ -161,6 +161,11 @@ public:
             return false;
         }
         item.muted = (mutedByte != 0);
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readI32(item.trackKind)) return false;
+        } else {
+            item.trackKind = NativeAudioItem::kTrackKindMain;
+        }
         return true;
     }
 
@@ -187,7 +192,10 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     uint32_t magic = 0;
     uint32_t formatVer = 0;
     if (!reader.readU32(magic) || magic != kWireMagic) return false;
-    if (!reader.readU32(formatVer) || formatVer != kWireFormatVersion) return false;
+    if (!reader.readU32(formatVer) ||
+        (formatVer != kWireFormatVersionV1 && formatVer != kWireFormatVersion)) {
+        return false;
+    }
 
     NativeTimelineSnapshot parsed;
     uint32_t mainCount = 0;
@@ -231,7 +239,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     parsed.audioItems.reserve(audioCount);
     for (uint32_t i = 0; i < audioCount; ++i) {
         NativeAudioItem item;
-        if (!reader.readAudioItem(item)) return false;
+        if (!reader.readAudioItem(item, formatVer)) return false;
         parsed.audioItems.push_back(std::move(item));
     }
 

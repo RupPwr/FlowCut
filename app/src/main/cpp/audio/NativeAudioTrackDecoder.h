@@ -1,16 +1,23 @@
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
-#include <thread>
+#include <deque>
 #include <vector>
 
-#include "audio/NativeAudioRingBuffer.h"
-#include "audio/NativeMasterClock.h"
+#include "media/NativeFfmpegDemuxer.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libswresample/swresample.h>
+}
 
 namespace flowcut {
+
+enum class NativeAudioTrackKind : int32_t {
+    MainClip = 0,
+    PipVideo = 1,
+    AudioOverlay = 2,
+};
 
 struct NativeAudioTrackSpec {
     int fd = -1;
@@ -20,75 +27,91 @@ struct NativeAudioTrackSpec {
     int64_t sourceInUs = 0;
     float volume = 1.0f;
     bool muted = false;
+    int64_t fadeInUs = 0;
+    int64_t fadeOutUs = 0;
+    float speed = 1.0f;
+    int32_t trackKind = static_cast<int32_t>(NativeAudioTrackKind::MainClip);
 };
 
 /**
- * Lock-free view of one audio track slot consumed by [NativeOboeMixer] on the real-time thread.
- */
-struct NativeAudioTrackSlot {
-    NativeAudioRingBuffer ringBuffer;
-    std::atomic<bool> active{false};
-    std::atomic<float> volume{1.0f};
-    std::atomic<bool> muted{false};
-    std::atomic<int64_t> timelineStartUs{0};
-    std::atomic<int64_t> timelineEndUs{0};
-};
-
-/**
- * Background multi-track audio producer decoding up to 5 concurrent tracks (1 Main + 4 PiP)
- * into per-track lock-free [NativeAudioRingBuffer]s at 48,000 Hz stereo float32 PCM.
+ * Single-track RAII FFmpeg audio decoder (`NativeFfmpegDemuxer` + `libavcodec` + `libswresample`)
+ * producing 48,000 Hz stereo interleaved float32 PCM (pure FFmpeg, zero linear resampler).
  *
- * Uses Android NDK `AMediaExtractor` + `AMediaCodec` by default and supports optional
- * `libavformat`/`libavcodec`/`libswresample` decoding when `FLOWCUT_HAS_FFMPEG=1`.
+ * Includes:
+ *  - High-precision `SwrContext` conversion from any sample format/channel layout/sample rate.
+ *  - Zero-latency pass-through at 1.0x speed and pitch-preserving Hann WSOLA time-scale modification
+ *    for non-1.0x playback speeds (0.25x..4.0x).
+ *  - Microsecond-accurate fade-in / fade-out envelope helper.
  */
 class NativeAudioTrackDecoder {
 public:
-    static constexpr int kMaxTracks = 5;
     static constexpr int32_t kOutputSampleRate = 48000;
     static constexpr int32_t kOutputChannels = 2;
 
-    explicit NativeAudioTrackDecoder(NativeMasterClock& clock);
+    NativeAudioTrackDecoder() = default;
     ~NativeAudioTrackDecoder();
 
     NativeAudioTrackDecoder(const NativeAudioTrackDecoder&) = delete;
     NativeAudioTrackDecoder& operator=(const NativeAudioTrackDecoder&) = delete;
 
+    bool open(int fd, int64_t length);
+    void close();
+
+    bool seekToSourceUs(int64_t sourceUs);
+
     /**
-     * Replaces active track set (up to [kMaxTracks]). Duplicates each caller FD via `dup(fd)`
-     * so caller FD lifecycle is never disturbed. Starts background producer thread if needed.
+     * Produces up to [requestedFrames] stereo float32 frames into [outStereo] at [speed].
+     * Returns number of frames written (`< requestedFrames` only on EOF).
      */
-    bool configureTracks(const std::vector<NativeAudioTrackSpec>& specs);
+    int32_t readStereoFrames(float* outStereo, int32_t requestedFrames, float speed);
 
-    /** Wakes the producer thread immediately after a seek or play transition. */
-    void notifySeekOrWake();
+    [[nodiscard]] bool isOpen() const noexcept { return codecCtx_ != nullptr && swrCtx_ != nullptr; }
+    [[nodiscard]] bool isEof() const noexcept { return eof_; }
+    [[nodiscard]] int64_t currentSourceUs() const noexcept { return currentSourceUs_; }
 
-    /** Stops producer thread and releases all extractors, codecs, and duplicated FDs. */
-    void releaseAll();
-
-    NativeAudioTrackSlot& trackSlot(int index) noexcept { return slots_[index]; }
+    /**
+     * Computes microsecond-accurate fade-in / fade-out gain multiplied by track volume (0 if muted).
+     * Proportionally clamps overlapping fades so `fadeIn + fadeOut <= clipDurationUs`.
+     */
+    static float computeEnvelopeGain(
+        int64_t localUs,
+        int64_t clipDurationUs,
+        int64_t fadeInUs,
+        int64_t fadeOutUs,
+        float volume,
+        bool muted
+    ) noexcept;
 
 private:
-    struct TrackDecoderState;
+    bool decodeMoreSourceFrames(int32_t minFramesNeeded);
+    bool appendResampledFrame(const AVFrame* frame);
+    int32_t produceWsolaFrames(float* outStereo, int32_t requestedFrames, float speed);
+    void resetWsolaState();
 
-    void workerLoop();
-    void applyPendingTracksLocked();
-    void handleSeekForAllTracks(int64_t targetTimelineUs);
-    bool openTrackDecoder(TrackDecoderState& st);
-    void closeTrackDecoder(TrackDecoderState& st);
-    bool seekTrackToTimeline(TrackDecoderState& st, int64_t timelineUs);
-    bool pumpTrack(TrackDecoderState& st);
+    NativeFfmpegDemuxer demuxer_;
+    AVCodecContext* codecCtx_ = nullptr;
+    SwrContext* swrCtx_ = nullptr;
+    AVPacket* packet_ = nullptr;
+    AVFrame* frame_ = nullptr;
 
-    NativeMasterClock& clock_;
-    NativeAudioTrackSlot slots_[kMaxTracks];
-    std::vector<TrackDecoderState> states_;
+    // Resampled 48kHz stereo float32 FIFO (interleaved L, R)
+    std::vector<float> pcmFifo_;
+    size_t pcmReadFrameOffset_ = 0;
 
-    std::mutex controlMutex_;
-    std::condition_variable controlCv_;
-    std::vector<NativeAudioTrackSpec> pendingSpecs_;
-    bool hasPendingConfig_{false};
-    bool stopRequested_{false};
-    bool workerStarted_{false};
-    std::thread workerThread_;
+    // WSOLA state for non-1.0x pitch-preserving time scaling
+    static constexpr int32_t kWsolaWindowFrames = 960;  // 20 ms @ 48 kHz
+    static constexpr int32_t kWsolaHopFrames = 480;     // 10 ms synthesis hop (50% overlap)
+    static constexpr int32_t kWsolaSearchFrames = 120;  // +-2.5 ms correlation search
+    std::vector<float> hannWindow_;
+    std::vector<float> wsolaOverlap_;
+    std::vector<float> wsolaOutFifo_;
+    size_t wsolaOutReadOffset_ = 0;
+    double wsolaInputPosFrames_ = 0.0;
+    bool wsolaPrimed_ = false;
+
+    int64_t currentSourceUs_ = 0;
+    bool inputEos_ = false;
+    bool eof_ = false;
 };
 
 } // namespace flowcut

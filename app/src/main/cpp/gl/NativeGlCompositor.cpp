@@ -35,6 +35,13 @@ uniform samplerExternalOES uPipTex1;
 uniform samplerExternalOES uPipTex2;
 uniform samplerExternalOES uPipTex3;
 
+uniform sampler2D uSwTex0;
+uniform sampler2D uSwTex1;
+uniform sampler2D uSwTex2;
+uniform sampler2D uSwTex3;
+uniform sampler2D uSwTex4;
+
+uniform float uSlotIs2D[5];
 uniform mat4 uStMatrix[5];
 uniform vec4 uLayerRect[5]; // centerX, centerY, scaleX, scaleY
 uniform vec4 uLayerCrop[5]; // cropL, cropT, cropR, cropB
@@ -61,23 +68,23 @@ void main() {
     vec2 uv;
 
     if (computeLayerUv(0, uv)) {
-        vec4 s = texture(uMainTex, uv);
+        vec4 s = (uSlotIs2D[0] > 0.5) ? texture(uSwTex0, uv) : texture(uMainTex, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[0].z, 0.0, 1.0));
     }
     if (computeLayerUv(1, uv)) {
-        vec4 s = texture(uPipTex0, uv);
+        vec4 s = (uSlotIs2D[1] > 0.5) ? texture(uSwTex1, uv) : texture(uPipTex0, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[1].z, 0.0, 1.0));
     }
     if (computeLayerUv(2, uv)) {
-        vec4 s = texture(uPipTex1, uv);
+        vec4 s = (uSlotIs2D[2] > 0.5) ? texture(uSwTex2, uv) : texture(uPipTex1, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[2].z, 0.0, 1.0));
     }
     if (computeLayerUv(3, uv)) {
-        vec4 s = texture(uPipTex2, uv);
+        vec4 s = (uSlotIs2D[3] > 0.5) ? texture(uSwTex3, uv) : texture(uPipTex2, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[3].z, 0.0, 1.0));
     }
     if (computeLayerUv(4, uv)) {
-        vec4 s = texture(uPipTex3, uv);
+        vec4 s = (uSlotIs2D[4] > 0.5) ? texture(uSwTex4, uv) : texture(uPipTex3, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[4].z, 0.0, 1.0));
     }
 
@@ -91,7 +98,6 @@ in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uFboTex;
 void main() {
-    // Flip V back to match FBO top-to-bottom orientation written by pass 1.
     fragColor = texture(uFboTex, vec2(vUv.x, 1.0 - vUv.y));
 }
 )";
@@ -119,6 +125,13 @@ uniform samplerExternalOES uPipTex1;
 uniform samplerExternalOES uPipTex2;
 uniform samplerExternalOES uPipTex3;
 
+uniform sampler2D uSwTex0;
+uniform sampler2D uSwTex1;
+uniform sampler2D uSwTex2;
+uniform sampler2D uSwTex3;
+uniform sampler2D uSwTex4;
+
+uniform float uSlotIs2D[5];
 uniform mat4 uStMatrix[5];
 uniform vec4 uLayerRect[5];
 uniform vec4 uLayerCrop[5];
@@ -145,23 +158,23 @@ void main() {
     vec2 uv;
 
     if (computeLayerUv(0, uv)) {
-        vec4 s = texture2D(uMainTex, uv);
+        vec4 s = (uSlotIs2D[0] > 0.5) ? texture2D(uSwTex0, uv) : texture2D(uMainTex, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[0].z, 0.0, 1.0));
     }
     if (computeLayerUv(1, uv)) {
-        vec4 s = texture2D(uPipTex0, uv);
+        vec4 s = (uSlotIs2D[1] > 0.5) ? texture2D(uSwTex1, uv) : texture2D(uPipTex0, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[1].z, 0.0, 1.0));
     }
     if (computeLayerUv(2, uv)) {
-        vec4 s = texture2D(uPipTex1, uv);
+        vec4 s = (uSlotIs2D[2] > 0.5) ? texture2D(uSwTex2, uv) : texture2D(uPipTex1, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[2].z, 0.0, 1.0));
     }
     if (computeLayerUv(3, uv)) {
-        vec4 s = texture2D(uPipTex2, uv);
+        vec4 s = (uSlotIs2D[3] > 0.5) ? texture2D(uSwTex3, uv) : texture2D(uPipTex2, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[3].z, 0.0, 1.0));
     }
     if (computeLayerUv(4, uv)) {
-        vec4 s = texture2D(uPipTex3, uv);
+        vec4 s = (uSlotIs2D[4] > 0.5) ? texture2D(uSwTex4, uv) : texture2D(uPipTex3, uv);
         acc = mix(acc, s.rgb, clamp(s.a * uLayerMeta[4].z, 0.0, 1.0));
     }
 
@@ -179,7 +192,6 @@ void main() {
 )";
 
 constexpr float kFullscreenQuad[16] = {
-    // pos.x, pos.y, uv.x, uv.y (top-left uv = 0,0; bottom-right = 1,1)
     -1.0f, -1.0f, 0.0f, 1.0f,
      1.0f, -1.0f, 1.0f, 1.0f,
     -1.0f,  1.0f, 0.0f, 0.0f,
@@ -198,8 +210,10 @@ GLuint compileShader(GLenum type, const char* src, const char* label) {
     char logBuf[512];
     GLsizei len = 0;
     glGetShaderInfoLog(shader, sizeof(logBuf), &len, logBuf);
-    __android_log_print(ANDROID_LOG_WARN, kDiagTag,
-                        "GL shader compile failed (%s type=%u): %s", label, type, logBuf);
+    __android_log_print(
+        ANDROID_LOG_WARN, kDiagTag,
+        "GL shader compile failed (%s type=%u): %s", label, type, logBuf
+    );
     glDeleteShader(shader);
     return 0;
 }
@@ -235,8 +249,10 @@ GLuint linkProgram(const char* vsSrc, const char* fsSrc, bool bindAttribLocation
     char logBuf[512];
     GLsizei len = 0;
     glGetProgramInfoLog(prog, sizeof(logBuf), &len, logBuf);
-    __android_log_print(ANDROID_LOG_WARN, kDiagTag,
-                        "GL program link failed (%s): %s", label, logBuf);
+    __android_log_print(
+        ANDROID_LOG_WARN, kDiagTag,
+        "GL program link failed (%s): %s", label, logBuf
+    );
     glDeleteProgram(prog);
     return 0;
 }
@@ -287,7 +303,6 @@ void NativeGlCompositor::computeCappedFboSize(
 }
 
 bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
-    // Handle EGL context loss/re-init cleanly without deleting stale foreign handles.
     compositeProgram_ = 0;
     displayProgram_ = 0;
     vao_ = 0;
@@ -300,9 +315,11 @@ bool NativeGlCompositor::onSurfaceCreated(int32_t shortSideCapPx) {
 
     const bool ok = buildPrograms();
     if (!ok) {
-        __android_log_print(ANDROID_LOG_ERROR, kDiagTag,
-                            "GL init failed: compositeProg=%u displayProg=%u",
-                            compositeProgram_, displayProgram_);
+        __android_log_print(
+            ANDROID_LOG_ERROR, kDiagTag,
+            "GL init failed: compositeProg=%u displayProg=%u",
+            compositeProgram_, displayProgram_
+        );
         return false;
     }
 
@@ -336,12 +353,20 @@ bool NativeGlCompositor::buildPrograms() {
         return false;
     }
 
-    // Cache all uniform locations once at link time (zero lookups in draw hot-path).
-    uTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uMainTex");
-    uTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uPipTex0");
-    uTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uPipTex1");
-    uTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uPipTex2");
-    uTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uPipTex3");
+    // Cache all uniform locations once at link time (zero lookups during draw hot-path).
+    uOesTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uMainTex");
+    uOesTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uPipTex0");
+    uOesTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uPipTex1");
+    uOesTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uPipTex2");
+    uOesTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uPipTex3");
+
+    uSwTexLoc_[0] = glGetUniformLocation(compositeProgram_, "uSwTex0");
+    uSwTexLoc_[1] = glGetUniformLocation(compositeProgram_, "uSwTex1");
+    uSwTexLoc_[2] = glGetUniformLocation(compositeProgram_, "uSwTex2");
+    uSwTexLoc_[3] = glGetUniformLocation(compositeProgram_, "uSwTex3");
+    uSwTexLoc_[4] = glGetUniformLocation(compositeProgram_, "uSwTex4");
+
+    uSlotIs2DLoc_ = glGetUniformLocation(compositeProgram_, "uSlotIs2D");
     uStMatrixLoc_ = glGetUniformLocation(compositeProgram_, "uStMatrix");
     uLayerRectLoc_ = glGetUniformLocation(compositeProgram_, "uLayerRect");
     uLayerCropLoc_ = glGetUniformLocation(compositeProgram_, "uLayerCrop");
@@ -349,8 +374,11 @@ bool NativeGlCompositor::buildPrograms() {
 
     glUseProgram(compositeProgram_);
     for (int i = 0; i < kMaxSlots; ++i) {
-        if (uTexLoc_[i] >= 0) {
-            glUniform1i(uTexLoc_[i], i);
+        if (uOesTexLoc_[i] >= 0) {
+            glUniform1i(uOesTexLoc_[i], i);
+        }
+        if (uSwTexLoc_[i] >= 0) {
+            glUniform1i(uSwTexLoc_[i], kMaxSlots + i);
         }
     }
 
@@ -407,8 +435,10 @@ void NativeGlCompositor::ensurePreviewFbo() {
     glBindTexture(GL_TEXTURE_2D, 0);
 
     if (status != GL_FRAMEBUFFER_COMPLETE) {
-        __android_log_print(ANDROID_LOG_WARN, kDiagTag,
-                            "Preview FBO incomplete (status=0x%x); falling back to direct viewport draw", status);
+        __android_log_print(
+            ANDROID_LOG_WARN, kDiagTag,
+            "Preview FBO incomplete (status=0x%x); falling back to direct viewport draw", status
+        );
         destroyPreviewFbo();
         return;
     }
@@ -478,8 +508,10 @@ void NativeGlCompositor::updateLayerTransforms(const float* packedTransforms, in
 
 void NativeGlCompositor::onDrawFrame(
     const std::array<GLuint, kMaxSlots>& oesTexIds,
+    const std::array<GLuint, kMaxSlots>& swTexIds,
     const std::array<std::array<float, 16>, kMaxSlots>& stMatrices,
-    uint32_t readyMask
+    uint32_t readyMask,
+    uint32_t sw2dMask
 ) {
     if (compositeProgram_ == 0 || displayProgram_ == 0 || vao_ == 0 ||
         viewWidth_ <= 0 || viewHeight_ <= 0) {
@@ -491,7 +523,6 @@ void NativeGlCompositor::onDrawFrame(
         activeTransforms_ = stagedTransforms_;
     }
 
-    // Pack pre-allocated uniform arrays (zero heap allocations)
     for (int i = 0; i < kMaxSlots; ++i) {
         std::memcpy(flatStMatrices_.data() + (i * 16), stMatrices[i].data(), 16 * sizeof(float));
         const NativeLayerTransform& t = activeTransforms_[i];
@@ -506,14 +537,17 @@ void NativeGlCompositor::onDrawFrame(
         flatCrops_[base + 2] = t.cropR;
         flatCrops_[base + 3] = t.cropB;
 
-        const bool slotReady = ((readyMask & (1u << i)) != 0u) && (oesTexIds[i] != 0u);
+        const bool use2d = ((sw2dMask & (1u << i)) != 0u) && (swTexIds[i] != 0u);
+        const GLuint boundTex = use2d ? swTexIds[i] : oesTexIds[i];
+        const bool slotReady = ((readyMask & (1u << i)) != 0u) && (boundTex != 0u);
+
+        flatSlotIs2D_[i] = use2d ? 1.0f : 0.0f;
         flatMeta_[base + 0] = std::cos(t.rotationRad);
         flatMeta_[base + 1] = std::sin(t.rotationRad);
         flatMeta_[base + 2] = std::clamp(t.opacity, 0.0f, 1.0f);
         flatMeta_[base + 3] = (slotReady && t.visible > 0.5f) ? 1.0f : 0.0f;
     }
 
-    // Pass 1: Single-pass 5-OES composite into capped 540p/720p FBO (or direct if FBO unavailable)
     const bool useCappedFbo = (fbo_ != 0 && fboColorTex_ != 0 && fboWidth_ > 0 && fboHeight_ > 0);
     if (useCappedFbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
@@ -533,8 +567,13 @@ void NativeGlCompositor::onDrawFrame(
     for (int i = 0; i < kMaxSlots; ++i) {
         glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexIds[i]);
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(kMaxSlots + i));
+        glBindTexture(GL_TEXTURE_2D, swTexIds[i]);
     }
 
+    if (uSlotIs2DLoc_ >= 0) {
+        glUniform1fv(uSlotIs2DLoc_, kMaxSlots, flatSlotIs2D_.data());
+    }
     if (uStMatrixLoc_ >= 0) {
         glUniformMatrix4fv(uStMatrixLoc_, kMaxSlots, GL_FALSE, flatStMatrices_.data());
     }
@@ -551,7 +590,6 @@ void NativeGlCompositor::onDrawFrame(
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    // Pass 2: Fullscreen 2D textured quad to display framebuffer (replaces glBlitFramebuffer)
     if (useCappedFbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, viewWidth_, viewHeight_);

@@ -46,29 +46,77 @@ class NativeAudioTrackSpecTest {
     }
 
     @Test
-    fun sanitizeTrackList_enforcesMaxFiveConcurrentTracks() {
-        val sevenTracks = (1..7).map { idx ->
+    fun sanitizeTrackList_supportsUnlimitedSimultaneousTracksAndClampsFadesAndSpeed() {
+        val twelveTracks = (1..12).map { idx ->
             NativeAudioTrackSpec(
                 fd = idx + 20,
                 timelineStartUs = 0L,
                 timelineEndUs = 10_000_000L,
-                volume = 0.8f
+                volume = 0.8f,
+                fadeInUs = if (idx == 1) -500L else 250_000L,
+                fadeOutUs = if (idx == 2) -100L else 500_000L,
+                speed = when (idx) {
+                    1 -> Float.NaN
+                    2 -> 0.05f
+                    3 -> 9.0f
+                    else -> 1.25f
+                },
+                trackKind = if (idx <= 2) NativeAudioTrackSpec.TRACK_KIND_MAIN
+                else if (idx <= 5) NativeAudioTrackSpec.TRACK_KIND_PIP
+                else NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY
             )
         }
-        val sanitized = NativeAudioTrackSpec.sanitizeTrackList(sevenTracks)
-        assertEquals(NativeAudioTrackSpec.MAX_CONCURRENT_TRACKS, sanitized.size)
+        val sanitized = NativeAudioTrackSpec.sanitizeTrackList(twelveTracks)
+        assertEquals(12, sanitized.size)
         assertEquals(21, sanitized.first().fd)
-        assertEquals(25, sanitized.last().fd)
+        assertEquals(32, sanitized.last().fd)
+        assertEquals(0L, sanitized[0].fadeInUs)
+        assertEquals(1.0f, sanitized[0].speed, 1e-4f)
+        assertEquals(0L, sanitized[1].fadeOutUs)
+        assertEquals(NativeAudioTrackSpec.MIN_SPEED, sanitized[1].speed, 1e-4f)
+        assertEquals(NativeAudioTrackSpec.MAX_SPEED, sanitized[2].speed, 1e-4f)
+        assertEquals(NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY, sanitized.last().trackKind)
+    }
+
+    @Test
+    fun computeEnvelopeGain_handlesFadeInFadeOutOverlapMuteAndVolumeClamp() {
+        // Linear fade-in ramp over 1.0s
+        assertEquals(0.0f, NativeAudioTrackSpec.computeEnvelopeGain(0L, 4_000_000L, 1_000_000L, 1_000_000L, 1.0f, false), 1e-4f)
+        assertEquals(0.5f, NativeAudioTrackSpec.computeEnvelopeGain(500_000L, 4_000_000L, 1_000_000L, 1_000_000L, 1.0f, false), 1e-4f)
+        // Unity plateau with 1.5x gain
+        assertEquals(1.5f, NativeAudioTrackSpec.computeEnvelopeGain(2_000_000L, 4_000_000L, 1_000_000L, 1_000_000L, 1.5f, false), 1e-4f)
+        // Linear fade-out ramp
+        assertEquals(0.5f, NativeAudioTrackSpec.computeEnvelopeGain(3_500_000L, 4_000_000L, 1_000_000L, 1_000_000L, 1.0f, false), 1e-4f)
+        assertEquals(0.0f, NativeAudioTrackSpec.computeEnvelopeGain(4_000_000L, 4_000_000L, 1_000_000L, 1_000_000L, 1.0f, false), 1e-4f)
+        // Overlapping fades (fadeIn + fadeOut > duration) scale proportionally to meet at midpoint
+        assertEquals(1.0f, NativeAudioTrackSpec.computeEnvelopeGain(500_000L, 1_000_000L, 800_000L, 800_000L, 1.0f, false), 1e-3f)
+        assertEquals(0.5f, NativeAudioTrackSpec.computeEnvelopeGain(250_000L, 1_000_000L, 800_000L, 800_000L, 1.0f, false), 1e-3f)
+        // Muted track always returns 0
+        assertEquals(0.0f, NativeAudioTrackSpec.computeEnvelopeGain(2_000_000L, 4_000_000L, 0L, 0L, 1.0f, true), 1e-4f)
+        // Excess volume clamps to MAX_VOLUME
+        assertEquals(NativeAudioTrackSpec.MAX_VOLUME, NativeAudioTrackSpec.computeEnvelopeGain(2_000_000L, 4_000_000L, 0L, 0L, 9.0f, false), 1e-4f)
     }
 
     @Test
     fun nativeEngineBridgeAudioControls_areSafeJvmNoOpsWhenNativeLibAbsent() {
-        val track = NativeAudioTrackSpec(fd = 5, timelineStartUs = 0L, timelineEndUs = 2_000_000L)
+        val track = NativeAudioTrackSpec(
+            fd = 5,
+            timelineStartUs = 0L,
+            timelineEndUs = 2_000_000L,
+            fadeInUs = 200_000L,
+            fadeOutUs = 200_000L,
+            speed = 1.5f,
+            trackKind = NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY
+        )
         assertFalse(NativeEngineBridge.configureAudioTracks(listOf(track)))
         assertFalse(NativeEngineBridge.play())
         NativeEngineBridge.seekTo(1_500_000L)
+        NativeEngineBridge.setScrubbing(true)
+        NativeEngineBridge.setScrubbing(false)
         NativeEngineBridge.setPlaybackRate(1.5f)
         assertEquals(0L, NativeEngineBridge.getMasterClockUs())
+        assertEquals(null, NativeEngineBridge.extractWaveformPeaks(fd = 5, length = 4096L, targetSamples = 64))
+        assertEquals(null, NativeEngineBridge.extractWaveformPeaksFromPath("/tmp/audio.aac", targetSamples = 64))
         NativeEngineBridge.pause()
         NativeEngineBridge.releaseAudio()
     }

@@ -1,9 +1,13 @@
 #include "gl/NativeRenderThread.h"
 
+#include <GLES3/gl3.h>
 #include <android/log.h>
 
 #include <algorithm>
+#include <string>
 #include <utility>
+
+#include "codec/NativeDeviceQuirkRegistry.h"
 
 namespace flowcut {
 namespace {
@@ -63,11 +67,17 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
     choreographer_ = AChoreographer_getInstance();
 
     bool initOk = egl_.initialize();
-    std::array<int32_t, NativeGlCompositor::kMaxSlots> texIds{{0, 0, 0, 0, 0}};
+    std::array<int32_t, kTotalSurfaceSlots> texIds{{0, 0, 0, 0, 0, 0}};
     if (initOk) {
+        // Report GPU renderer string to NativeDeviceQuirkRegistry strictly on the GL thread.
+        const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        if (rendererStr != nullptr && rendererStr[0] != '\0') {
+            NativeDeviceQuirkRegistry::instance().setGlRenderer(std::string(rendererStr));
+        }
+
         initOk = compositor_.onSurfaceCreated(initialShortSideCapPx);
         if (initOk) {
-            surfaceSlots_.onGlContextCreated(texIds.data());
+            surfaceSlots_.onGlContextCreated(texIds.data(), kTotalSurfaceSlots);
             glInitialized_ = true;
         } else {
             egl_.release();
@@ -97,9 +107,9 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
     __android_log_print(
         ANDROID_LOG_INFO,
         kRenderTag,
-        "NativeRenderThread started (choreographer=%d, oes=[%d,%d,%d,%d,%d])",
+        "NativeRenderThread started (choreographer=%d, oes=[%d,%d,%d,%d,%d,%d])",
         choreographer_ != nullptr ? 1 : 0,
-        texIds[0], texIds[1], texIds[2], texIds[3], texIds[4]
+        texIds[0], texIds[1], texIds[2], texIds[3], texIds[4], texIds[5]
     );
 
     while (!stopRequested_.load(std::memory_order_acquire)) {
@@ -120,10 +130,6 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
             scheduleVsyncIfNeeded();
         }
 
-        // Park cleanly on ALooper:
-        // - If playing with AChoreographer, choreographer FD wakes ALooper_pollOnce at vsync.
-        // - If playing without AChoreographer, poll with 16ms fallback timeout.
-        // - If paused, poll indefinitely (-1) at 0% CPU until woken by wakeLooper().
         int timeoutMs = -1;
         if (stopRequested_.load(std::memory_order_acquire) ||
             renderRequested_.load(std::memory_order_acquire)) {
@@ -142,7 +148,6 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
         }
     }
 
-    // Drain any final queued commands before destroying GL & EGL resources
     drainCommands();
 
     if (glInitialized_) {
@@ -265,7 +270,8 @@ bool NativeRenderThread::attachWindowSync(
     int32_t width,
     int32_t height,
     int32_t shortSideCapPx,
-    int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]
+    int32_t* outOesTexIds,
+    int32_t outTexCount
 ) {
     if (window == nullptr) return false;
     if (!running_.load(std::memory_order_acquire)) {
@@ -298,8 +304,8 @@ bool NativeRenderThread::attachWindowSync(
     ANativeWindow_release(window);
     if (!executed || !attached) return false;
 
-    if (outOesTexIds != nullptr) {
-        getOesTexIds(outOesTexIds);
+    if (outOesTexIds != nullptr && outTexCount > 0) {
+        getOesTexIds(outOesTexIds, outTexCount);
     }
     return true;
 }
@@ -326,11 +332,12 @@ void NativeRenderThread::detachWindowSync() {
     });
 }
 
-bool NativeRenderThread::getOesTexIds(int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]) const {
-    if (outOesTexIds == nullptr) return false;
+bool NativeRenderThread::getOesTexIds(int32_t* outOesTexIds, int32_t outTexCount) const {
+    if (outOesTexIds == nullptr || outTexCount <= 0) return false;
     std::lock_guard<std::mutex> lock(stateMutex_);
     if (!startSucceeded_) return false;
-    for (int i = 0; i < NativeGlCompositor::kMaxSlots; ++i) {
+    const int32_t count = std::min<int32_t>(outTexCount, kTotalSurfaceSlots);
+    for (int32_t i = 0; i < count; ++i) {
         outOesTexIds[i] = oesTexIds_[i];
     }
     return true;
@@ -361,7 +368,6 @@ void NativeRenderThread::stopSync() {
         }
     }
     if (!wasStopped) {
-        // Complete any commands that might have been queued concurrently during shutdown
         std::deque<Command> leftover;
         {
             std::lock_guard<std::mutex> lock(cmdMutex_);

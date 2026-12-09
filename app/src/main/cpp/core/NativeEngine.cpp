@@ -29,14 +29,22 @@ constexpr const char* kLogTag = "FlowCutNative";
 } // namespace
 
 NativeEngine::NativeEngine()
-    : trackDecoder_(std::make_unique<NativeAudioTrackDecoder>(masterClock_)),
-      oboeMixer_(std::make_unique<NativeOboeMixer>(masterClock_, *trackDecoder_)),
+    : audioMixerPipeline_(std::make_unique<NativeAudioMixerPipeline>(masterClock_)),
+      oboeMixer_(std::make_unique<NativeOboeMixer>(masterClock_, *audioMixerPipeline_)),
       videoPool_(std::make_unique<NativeDecoderPool>(masterClock_)),
       glCompositor_(std::make_unique<NativeGlCompositor>()),
       surfaceSlots_(std::make_unique<NativeSurfaceSlotManager>()),
       renderThread_(std::make_unique<NativeRenderThread>(
           masterClock_, *videoPool_, *glCompositor_, *surfaceSlots_
-      )) {}
+      )) {
+    if (videoPool_) {
+        videoPool_->setSwFrameReadyCallback([this]() {
+            if (!shutdownDone_.load(std::memory_order_acquire) && renderThread_) {
+                renderThread_->requestRender();
+            }
+        });
+    }
+}
 
 NativeEngine::~NativeEngine() {
     shutdown();
@@ -48,6 +56,9 @@ void NativeEngine::shutdown() {
     }
 
     masterClock_.pause();
+    if (videoPool_) {
+        videoPool_->setSwFrameReadyCallback(nullptr);
+    }
     if (renderThread_) {
         renderThread_->setPlaying(false);
         renderThread_->detachWindowSync();
@@ -148,7 +159,10 @@ NativeSnapshotDiff NativeEngine::applyTimelineSnapshot(const uint8_t* data, size
 
     auto parsed = std::make_shared<NativeTimelineSnapshot>();
     if (!NativeTimelineSnapshot::deserialize(data, sizeBytes, *parsed)) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag, "Failed to deserialize NativeTimelineSnapshot (%zu bytes)", sizeBytes);
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag,
+            "Failed to deserialize NativeTimelineSnapshot (%zu bytes)", sizeBytes
+        );
         return emptyDiff;
     }
 
@@ -173,7 +187,6 @@ void NativeEngine::applySnapshotTransformsAndTimings(
     const NativeTimelineSnapshot& snapshot,
     const NativeSnapshotDiff& diff
 ) {
-    // 1) Detach only Removed or MediaChanged decoders; update TransformOrParamsOnly in-place (ZERO teardown!)
     if (videoPool_) {
         std::unordered_map<int32_t, const NativeVideoItem*> byId;
         byId.reserve(snapshot.mainClips.size() + snapshot.overlayClips.size());
@@ -200,7 +213,6 @@ void NativeEngine::applySnapshotTransformsAndTimings(
         }
     }
 
-    // 2) Update compositor slot transforms directly from snapshot (slot 0 = Main, slots 1..4 = PiPs)
     if (glCompositor_) {
         std::array<float, NativeGlCompositor::kMaxSlots * NativeGlCompositor::kFloatsPerTransform> packed{};
         auto packSlot = [&packed](int slot, const NativeClipTransform& tr, bool visible) {
@@ -223,8 +235,15 @@ void NativeEngine::applySnapshotTransformsAndTimings(
         defaultHidden.opacity = 0.0f;
 
         if (!snapshot.mainClips.empty()) {
-            const auto& mainClip = snapshot.mainClips.front();
-            packSlot(0, mainClip.transform, mainClip.transform.visible);
+            const int64_t nowUs = masterClock_.getCurrentTimelineUs();
+            const NativeVideoItem* activeMain = &snapshot.mainClips.front();
+            for (const auto& mc : snapshot.mainClips) {
+                if (nowUs >= mc.timelineStartUs && nowUs < mc.timelineEndUs) {
+                    activeMain = &mc;
+                    break;
+                }
+            }
+            packSlot(0, activeMain->transform, activeMain->transform.visible);
         } else {
             packSlot(0, defaultHidden, false);
         }
@@ -248,12 +267,15 @@ bool NativeEngine::attachDisplaySurface(
     int32_t width,
     int32_t height,
     int32_t shortSideCapPx,
-    int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]
+    int32_t* outOesTexIds,
+    int32_t outTexCount
 ) {
     if (shutdownDone_.load(std::memory_order_acquire) || !renderThread_ || window == nullptr) {
         return false;
     }
-    return renderThread_->attachWindowSync(window, width, height, shortSideCapPx, outOesTexIds);
+    return renderThread_->attachWindowSync(
+        window, width, height, shortSideCapPx, outOesTexIds, outTexCount
+    );
 }
 
 void NativeEngine::resizeDisplaySurface(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx) {
@@ -272,14 +294,15 @@ void NativeEngine::requestRender() {
 }
 
 bool NativeEngine::configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs) {
-    if (shutdownDone_.load(std::memory_order_acquire) || !trackDecoder_) return false;
-    return trackDecoder_->configureTracks(specs);
+    if (shutdownDone_.load(std::memory_order_acquire) || !audioMixerPipeline_) return false;
+    return audioMixerPipeline_->configureTracks(specs);
 }
 
 bool NativeEngine::play() {
     if (shutdownDone_.load(std::memory_order_acquire)) return false;
+    if (videoPool_) videoPool_->setScrubbing(false);
     masterClock_.play();
-    if (trackDecoder_) trackDecoder_->notifySeekOrWake();
+    if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
     if (videoPool_) videoPool_->notifyPlaybackStateChanged();
     if (renderThread_) renderThread_->setPlaying(true);
     if (oboeMixer_) return oboeMixer_->startPlayback();
@@ -300,9 +323,24 @@ void NativeEngine::seekTo(int64_t timelineUs) {
     if (shutdownDone_.load(std::memory_order_acquire)) return;
     masterClock_.seekTo(timelineUs);
     if (oboeMixer_) oboeMixer_->onSeek();
-    if (trackDecoder_) trackDecoder_->notifySeekOrWake();
+    if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
     if (videoPool_) videoPool_->notifySeek();
     if (renderThread_) renderThread_->requestRender();
+}
+
+void NativeEngine::setScrubbing(bool scrubbing) {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (scrubbing) {
+        masterClock_.pause();
+        if (oboeMixer_) oboeMixer_->pausePlayback();
+        if (renderThread_) renderThread_->setPlaying(false);
+    }
+    if (videoPool_) {
+        videoPool_->setScrubbing(scrubbing);
+    }
+    if (renderThread_) {
+        renderThread_->requestRender();
+    }
 }
 
 void NativeEngine::setPlaybackRate(float rate) {
@@ -316,7 +354,7 @@ int64_t NativeEngine::getMasterClockUs() const noexcept {
 void NativeEngine::releaseAudio() {
     masterClock_.pause();
     if (oboeMixer_) oboeMixer_->release();
-    if (trackDecoder_) trackDecoder_->releaseAll();
+    if (audioMixerPipeline_) audioMixerPipeline_->releaseAll();
 }
 
 void NativeEngine::configureVideoPool(int32_t maxHardwareDecoders) {
@@ -355,12 +393,12 @@ void NativeEngine::releaseVideoPool() {
     if (videoPool_) videoPool_->releaseAll();
 }
 
-bool NativeEngine::initGl(int32_t shortSideCapPx, int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]) {
+bool NativeEngine::initGl(int32_t shortSideCapPx, int32_t* outOesTexIds, int32_t outTexCount) {
     if (shutdownDone_.load(std::memory_order_acquire) || !renderThread_) return false;
     if (!renderThread_->start(shortSideCapPx)) {
         return false;
     }
-    return renderThread_->getOesTexIds(outOesTexIds);
+    return renderThread_->getOesTexIds(outOesTexIds, outTexCount);
 }
 
 void NativeEngine::resizeGl(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx) {

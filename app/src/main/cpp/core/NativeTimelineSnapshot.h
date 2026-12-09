@@ -85,6 +85,10 @@ struct NativeVideoItem {
 };
 
 struct NativeAudioItem {
+    static constexpr int32_t kTrackKindMain = 0;
+    static constexpr int32_t kTrackKindPip = 1;
+    static constexpr int32_t kTrackKindAudioOverlay = 2;
+
     int32_t itemId = 0;
     std::string stableKey;
     std::string mediaUri;
@@ -95,17 +99,20 @@ struct NativeAudioItem {
     bool muted = false;
     int64_t fadeInUs = 0;
     int64_t fadeOutUs = 0;
+    int32_t trackKind = kTrackKindMain;
 
     bool operator==(const NativeAudioItem& other) const noexcept = default;
 };
 
 /**
  * Immutable versioned timeline snapshot pushed from Kotlin across the single JNI gateway.
- * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format version 1).
+ * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v2; backward
+ * compatible with v1).
  */
 struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireMagic = 0x4E534346u; // 'FCSN' little-endian
-    static constexpr uint32_t kWireFormatVersion = 1u;
+    static constexpr uint32_t kWireFormatVersionV1 = 1u;
+    static constexpr uint32_t kWireFormatVersion = 2u;
 
     uint64_t version = 0;
     int64_t totalDurationUs = 0;

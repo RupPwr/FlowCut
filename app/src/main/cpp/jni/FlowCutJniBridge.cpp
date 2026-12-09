@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "audio/NativeWaveformExtractor.h"
 #include "core/NativeEngine.h"
 #include "core/NativeHandleRegistry.h"
 #include "media/NativeMetadataProbe.h"
@@ -30,6 +31,18 @@ jstring makeSafeJString(JNIEnv* env, const std::string& value) {
 
 std::shared_ptr<flowcut::NativeEngine> lookupEngine(jlong handle) {
     return flowcut::NativeHandleRegistry::instance().find(static_cast<flowcut::NativeEngineHandle>(handle));
+}
+
+jfloatArray vectorToJFloatArray(JNIEnv* env, const std::vector<float>& values) {
+    if (values.empty()) return nullptr;
+    const jsize count = static_cast<jsize>(values.size());
+    jfloatArray out = env->NewFloatArray(count);
+    if (out == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    env->SetFloatArrayRegion(out, 0, count, values.data());
+    return out;
 }
 
 } // namespace
@@ -167,6 +180,47 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeProbeMediaMeta
 }
 
 // =========================================================================
+// Native FFmpeg Audio Waveform Extraction
+// =========================================================================
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractWaveformPeaks(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint fd,
+    jlong length,
+    jint targetSamples
+) {
+    if (fd < 0 || targetSamples <= 0) return nullptr;
+    const std::vector<float> peaks = flowcut::NativeWaveformExtractor::extractFromFd(
+        static_cast<int>(fd),
+        static_cast<int64_t>(length),
+        static_cast<int32_t>(targetSamples)
+    );
+    return vectorToJFloatArray(env, peaks);
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractWaveformPeaksFromPath(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring filePath,
+    jint targetSamples
+) {
+    if (filePath == nullptr || targetSamples <= 0) return nullptr;
+    const char* utfPath = env->GetStringUTFChars(filePath, nullptr);
+    if (utfPath == nullptr) return nullptr;
+    std::string path(utfPath);
+    env->ReleaseStringUTFChars(filePath, utfPath);
+
+    const std::vector<float> peaks = flowcut::NativeWaveformExtractor::extractFromPath(
+        path,
+        static_cast<int32_t>(targetSamples)
+    );
+    return vectorToJFloatArray(env, peaks);
+}
+
+// =========================================================================
 // Versioned TimelineSnapshot & Incremental Diff
 // =========================================================================
 
@@ -230,23 +284,28 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachDisplayS
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     if (window == nullptr) return JNI_FALSE;
 
-    int32_t texIds[flowcut::NativeGlCompositor::kMaxSlots] = {0, 0, 0, 0, 0};
+    constexpr int32_t kMaxSurfaceSlots = flowcut::NativeSurfaceSlotManager::kTotalSurfaceSlots;
+    int32_t texIds[kMaxSurfaceSlots] = {0, 0, 0, 0, 0, 0};
     const bool ok = engine->attachDisplaySurface(
         window,
         static_cast<int32_t>(width),
         static_cast<int32_t>(height),
         static_cast<int32_t>(shortSideCapPx),
-        texIds
+        texIds,
+        kMaxSurfaceSlots
     );
     ANativeWindow_release(window);
 
-    if (ok && outOesTexIds != nullptr &&
-        env->GetArrayLength(outOesTexIds) >= flowcut::NativeGlCompositor::kMaxSlots) {
-        jint jIds[flowcut::NativeGlCompositor::kMaxSlots];
-        for (int i = 0; i < flowcut::NativeGlCompositor::kMaxSlots; ++i) {
-            jIds[i] = static_cast<jint>(texIds[i]);
+    if (ok && outOesTexIds != nullptr) {
+        const jsize outLen = env->GetArrayLength(outOesTexIds);
+        const jsize copyCount = std::min<jsize>(outLen, static_cast<jsize>(kMaxSurfaceSlots));
+        if (copyCount > 0) {
+            jint jIds[kMaxSurfaceSlots];
+            for (jsize i = 0; i < copyCount; ++i) {
+                jIds[i] = static_cast<jint>(texIds[i]);
+            }
+            env->SetIntArrayRegion(outOesTexIds, 0, copyCount, jIds);
         }
-        env->SetIntArrayRegion(outOesTexIds, 0, flowcut::NativeGlCompositor::kMaxSlots, jIds);
     }
 
     return ok ? JNI_TRUE : JNI_FALSE;
@@ -293,7 +352,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRequestRender(
 }
 
 // =========================================================================
-// Audio & Master Clock
+// Unlimited Multi-Track FFmpeg Audio & Master Clock
 // =========================================================================
 
 JNIEXPORT jboolean JNICALL
@@ -307,7 +366,11 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     jlongArray timelineEndsUs,
     jlongArray sourceInsUs,
     jfloatArray volumes,
-    jbooleanArray mutedFlags
+    jbooleanArray mutedFlags,
+    jlongArray fadeInsUs,
+    jlongArray fadeOutsUs,
+    jfloatArray speeds,
+    jintArray trackKinds
 ) {
     auto engine = lookupEngine(handle);
     if (!engine || fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
@@ -326,6 +389,11 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
         return JNI_FALSE;
     }
 
+    const bool hasFadeIn = (fadeInsUs != nullptr && env->GetArrayLength(fadeInsUs) == n);
+    const bool hasFadeOut = (fadeOutsUs != nullptr && env->GetArrayLength(fadeOutsUs) == n);
+    const bool hasSpeeds = (speeds != nullptr && env->GetArrayLength(speeds) == n);
+    const bool hasKinds = (trackKinds != nullptr && env->GetArrayLength(trackKinds) == n);
+
     jint* fdElems = env->GetIntArrayElements(fds, nullptr);
     jlong* lenElems = env->GetLongArrayElements(lengths, nullptr);
     jlong* startElems = env->GetLongArrayElements(timelineStartsUs, nullptr);
@@ -333,12 +401,16 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     jlong* srcInElems = env->GetLongArrayElements(sourceInsUs, nullptr);
     jfloat* volElems = env->GetFloatArrayElements(volumes, nullptr);
     jboolean* muteElems = env->GetBooleanArrayElements(mutedFlags, nullptr);
+    jlong* fadeInElems = hasFadeIn ? env->GetLongArrayElements(fadeInsUs, nullptr) : nullptr;
+    jlong* fadeOutElems = hasFadeOut ? env->GetLongArrayElements(fadeOutsUs, nullptr) : nullptr;
+    jfloat* speedElems = hasSpeeds ? env->GetFloatArrayElements(speeds, nullptr) : nullptr;
+    jint* kindElems = hasKinds ? env->GetIntArrayElements(trackKinds, nullptr) : nullptr;
 
     std::vector<flowcut::NativeAudioTrackSpec> specs;
-    const jsize count = std::min<jsize>(n, flowcut::NativeAudioTrackDecoder::kMaxTracks);
     if (fdElems && lenElems && startElems && endElems && srcInElems && volElems && muteElems) {
-        specs.reserve(static_cast<size_t>(count));
-        for (jsize i = 0; i < count; ++i) {
+        // Unlimited audio tracks (no legacy 5-track hard cap).
+        specs.reserve(static_cast<size_t>(n));
+        for (jsize i = 0; i < n; ++i) {
             flowcut::NativeAudioTrackSpec s;
             s.fd = static_cast<int>(fdElems[i]);
             s.length = static_cast<int64_t>(lenElems[i]);
@@ -347,6 +419,10 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
             s.sourceInUs = static_cast<int64_t>(srcInElems[i]);
             s.volume = static_cast<float>(volElems[i]);
             s.muted = (muteElems[i] == JNI_TRUE);
+            s.fadeInUs = fadeInElems ? static_cast<int64_t>(fadeInElems[i]) : 0;
+            s.fadeOutUs = fadeOutElems ? static_cast<int64_t>(fadeOutElems[i]) : 0;
+            s.speed = speedElems ? static_cast<float>(speedElems[i]) : 1.0f;
+            s.trackKind = kindElems ? static_cast<int32_t>(kindElems[i]) : 0;
             specs.push_back(s);
         }
     }
@@ -358,6 +434,10 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     if (srcInElems) env->ReleaseLongArrayElements(sourceInsUs, srcInElems, JNI_ABORT);
     if (volElems) env->ReleaseFloatArrayElements(volumes, volElems, JNI_ABORT);
     if (muteElems) env->ReleaseBooleanArrayElements(mutedFlags, muteElems, JNI_ABORT);
+    if (fadeInElems) env->ReleaseLongArrayElements(fadeInsUs, fadeInElems, JNI_ABORT);
+    if (fadeOutElems) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutElems, JNI_ABORT);
+    if (speedElems) env->ReleaseFloatArrayElements(speeds, speedElems, JNI_ABORT);
+    if (kindElems) env->ReleaseIntArrayElements(trackKinds, kindElems, JNI_ABORT);
 
     return engine->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
 }
@@ -397,6 +477,18 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSeekTo(
 }
 
 JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetScrubbing(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jboolean isScrubbing
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->setScrubbing(isScrubbing == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetPlaybackRate(
     JNIEnv* /* env */,
     jobject /* thiz */,
@@ -431,7 +523,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReleaseAudio(
 }
 
 // =========================================================================
-// Multi-Track Video Decoder Pool
+// Multi-Track Video Decoder Pool (Dual-Slot Main + 4 Visible PiP)
 // =========================================================================
 
 JNIEXPORT void JNICALL
@@ -454,6 +546,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachVideoLay
     jint layerId,
     jboolean isMain,
     jint zOrder,
+    jint slotIndex,
     jint fd,
     jlong length,
     jlong timelineStartUs,
@@ -475,6 +568,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachVideoLay
     spec.layerId = static_cast<int32_t>(layerId);
     spec.isMain = (isMain == JNI_TRUE);
     spec.zOrder = static_cast<int32_t>(zOrder);
+    spec.slotIndex = static_cast<int32_t>(slotIndex);
     spec.fd = static_cast<int>(fd);
     spec.length = static_cast<int64_t>(length);
     spec.timelineStartUs = static_cast<int64_t>(timelineStartUs);
@@ -550,7 +644,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReleaseVideoPo
 }
 
 // =========================================================================
-// GLES 3.0 Multi-OES Compositor & Slot SurfaceTextures (Routed via RenderThread)
+// GLES 3.0 Multi-OES + SW-2D Compositor & Slot SurfaceTextures
 // =========================================================================
 
 JNIEXPORT jboolean JNICALL
@@ -562,19 +656,22 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeInitGl(
     jintArray outOesTexIds
 ) {
     auto engine = lookupEngine(handle);
-    if (!engine || outOesTexIds == nullptr ||
-        env->GetArrayLength(outOesTexIds) < flowcut::NativeGlCompositor::kMaxSlots) {
+    if (!engine || outOesTexIds == nullptr) return JNI_FALSE;
+    const jsize outLen = env->GetArrayLength(outOesTexIds);
+    if (outLen < flowcut::NativeGlCompositor::kMaxSlots) {
         return JNI_FALSE;
     }
-    int32_t texIds[flowcut::NativeGlCompositor::kMaxSlots] = {0, 0, 0, 0, 0};
-    if (!engine->initGl(static_cast<int32_t>(shortSideCapPx), texIds)) {
+    constexpr int32_t kMaxSurfaceSlots = flowcut::NativeSurfaceSlotManager::kTotalSurfaceSlots;
+    int32_t texIds[kMaxSurfaceSlots] = {0, 0, 0, 0, 0, 0};
+    if (!engine->initGl(static_cast<int32_t>(shortSideCapPx), texIds, kMaxSurfaceSlots)) {
         return JNI_FALSE;
     }
-    jint jIds[flowcut::NativeGlCompositor::kMaxSlots];
-    for (int i = 0; i < flowcut::NativeGlCompositor::kMaxSlots; ++i) {
+    const jsize copyCount = std::min<jsize>(outLen, static_cast<jsize>(kMaxSurfaceSlots));
+    jint jIds[kMaxSurfaceSlots];
+    for (jsize i = 0; i < copyCount; ++i) {
         jIds[i] = static_cast<jint>(texIds[i]);
     }
-    env->SetIntArrayRegion(outOesTexIds, 0, flowcut::NativeGlCompositor::kMaxSlots, jIds);
+    env->SetIntArrayRegion(outOesTexIds, 0, copyCount, jIds);
     return JNI_TRUE;
 }
 

@@ -28,14 +28,16 @@ namespace flowcut {
  *
  * Key guarantees:
  *  - Zero GL calls ever run on Java/UI/Binder threads.
+ *  - Feeds `GL_RENDERER` string to `NativeDeviceQuirkRegistry` immediately upon EGL initialization.
  *  - Driven by NDK `AChoreographer_postFrameCallback64` on an `ALooper` while playing for
  *    vsync-locked frame pacing, and parks at 0% CPU when paused until woken on-demand.
  *  - `detachWindowSync()` blocks the caller strictly until the render thread calls
- *    `eglMakeCurrent(NO_SURFACE)` and releases `ANativeWindow*`, preventing SurfaceView
- *    teardown races.
+ *    `eglMakeCurrent(NO_SURFACE)` and releases `ANativeWindow*`.
  */
 class NativeRenderThread {
 public:
+    static constexpr int kTotalSurfaceSlots = NativeSurfaceSlotManager::kTotalSurfaceSlots; // 6
+
     NativeRenderThread(
         const NativeMasterClock& masterClock,
         NativeDecoderPool& decoderPool,
@@ -47,38 +49,36 @@ public:
     NativeRenderThread(const NativeRenderThread&) = delete;
     NativeRenderThread& operator=(const NativeRenderThread&) = delete;
 
-    /** Starts the render thread and synchronously initializes EGL + GL compositor + 5 OES slots. */
+    /** Starts the render thread and synchronously initializes EGL + GL compositor + 6 surface slots. */
     bool start(int32_t shortSideCapPx);
 
     /**
      * Synchronously attaches an Android Surface (`ANativeWindow*`) on the render thread,
-     * sizes the preview FBO, writes the 5 OES texture IDs to [outOesTexIds], and draws one frame.
-     * Caller keeps its own reference; this method acquires/releases internally.
+     * sizes the preview FBO, writes up to [outTexCount] OES texture IDs to [outOesTexIds],
+     * and draws one frame.
      */
     bool attachWindowSync(
         ANativeWindow* window,
         int32_t width,
         int32_t height,
         int32_t shortSideCapPx,
-        int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]
+        int32_t* outOesTexIds,
+        int32_t outTexCount = kTotalSurfaceSlots
     );
 
     /** Asynchronously resizes the compositor viewport & capped FBO on the render thread. */
     void resizeWindow(int32_t width, int32_t height, int32_t shortSideCapPx);
 
-    /**
-     * Synchronous barrier for `SurfaceHolder.Callback.surfaceDestroyed`:
-     * blocks until the render thread unbinds & destroys the EGLWindowSurface and releases `ANativeWindow*`.
-     */
+    /** Synchronous barrier for `SurfaceHolder.Callback.surfaceDestroyed`. */
     void detachWindowSync();
 
-    /** Copies the currently allocated 5 OES texture IDs (valid once `start()` succeeded). */
-    bool getOesTexIds(int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]) const;
+    /** Copies up to [outTexCount] currently allocated OES texture IDs (valid once `start()` succeeded). */
+    bool getOesTexIds(int32_t* outOesTexIds, int32_t outTexCount = kTotalSurfaceSlots) const;
 
     /** Enables or disables continuous `AChoreographer` vsync rendering while playing. */
     void setPlaying(bool playing);
 
-    /** Requests an immediate on-demand frame render (for scrubbing, seeks, snapshot edits, OES updates). */
+    /** Requests an immediate on-demand frame render (for scrubbing, seeks, snapshot edits, OES/SW updates). */
     void requestRender();
 
     /** Synchronously tears down GL resources, EGL context, and joins the render thread. */
@@ -119,7 +119,7 @@ private:
     std::condition_variable startCv_;
     bool startCompleted_ = false;
     bool startSucceeded_ = false;
-    std::array<int32_t, NativeGlCompositor::kMaxSlots> oesTexIds_{{0, 0, 0, 0, 0}};
+    std::array<int32_t, kTotalSurfaceSlots> oesTexIds_{{0, 0, 0, 0, 0, 0}};
 
     std::mutex cmdMutex_;
     std::deque<Command> cmdQueue_;
