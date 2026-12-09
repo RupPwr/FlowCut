@@ -1,6 +1,7 @@
 package com.flowcut.app.engine.nativeengine
 
 import android.media.MediaMetadataRetriever
+import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertNotNull
@@ -63,6 +64,11 @@ class NativeExportPipelineInstrumentedTest {
 
                 val dispW = if (rot == 90 || rot == 270) h else w
                 val dispH = if (rot == 90 || rot == 270) w else h
+                Log.i(
+                    "FlowCutPhase5Test",
+                    "MMR disp=${dispW}x${dispH} rot=$rot durMs=$durMs hasVideo=$hasVideo hasAudio=$hasAudio " +
+                        "mime=${retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)}"
+                )
                 assertTrue("Expected Android display 720x1280, got ${dispW}x${dispH}", dispW == 720 && dispH == 1280)
                 assertTrue("Expected Android duration ~1000ms, got ${durMs}ms", durMs in 750L..1400L)
                 assertTrue("Expected HAS_VIDEO=yes, got $hasVideo", hasVideo == "yes")
@@ -73,8 +79,18 @@ class NativeExportPipelineInstrumentedTest {
 
             // 3. Verify ISO BMFF +faststart layout (moov atom offset < mdat atom offset)
             val (moovOffset, mdatOffset) = scanTopLevelMp4Atoms(outFile)
+            val hudMetrics = NativeEngineBridge.getPerfMetrics(0L)
+            Log.i(
+                "FlowCutPhase5Test",
+                "ExportSmokeSummary=$summary | fileBytes=${outFile.length()} | " +
+                    "ffCodec=${ffMeta.videoCodec} ffDisp=${ffMeta.displayWidth}x${ffMeta.displayHeight} " +
+                    "ffDurUs=${ffMeta.durationUs} ffFps=${ffMeta.fps} ffHasAudio=${ffMeta.hasAudio} " +
+                    "ffSr=${ffMeta.audioSampleRate} ffCh=${ffMeta.audioChannels} | " +
+                    "moov=$moovOffset mdat=$mdatOffset | perfHud=${hudMetrics.governorResolutionLabel()} | ${hudMetrics.lastExportLabel()}"
+            )
             assertTrue("Expected valid moov ($moovOffset) and mdat ($mdatOffset) atoms", moovOffset >= 0L && mdatOffset >= 0L)
             assertTrue("Expected +faststart (moov=$moovOffset < mdat=$mdatOffset)", moovOffset < mdatOffset)
+            assertTrue("Expected lastExport telemetry recorded in C++", hudMetrics.hasLastExport)
         } finally {
             try { outFile.delete() } catch (_: Throwable) {}
         }

@@ -20,6 +20,15 @@ namespace flowcut {
 
 using NativeExportHandle = int64_t;
 
+struct NativeLastExportMetrics {
+    bool valid = false;
+    int32_t width = 0;
+    int32_t height = 0;
+    bool encoderIsHardware = true;
+    int32_t retryPass = 0;
+    float speedXRealtime = 0.0f;
+};
+
 /**
  * Isolated, RAII Phase 4 Native C++ Offline Export Session.
  *
@@ -65,6 +74,9 @@ public:
     void stopAndJoin();
 
     [[nodiscard]] NativeExportProgress getProgress() const;
+
+    /** Returns metrics from the most recently completed native C++ export session (thread-safe). */
+    static NativeLastExportMetrics lastCompletedExportMetrics();
 
     /**
      * Self-contained 1.0s synthetic 720p@30fps export smoke test exercising the full Phase 4

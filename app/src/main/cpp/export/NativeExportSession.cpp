@@ -41,6 +41,9 @@ int64_t resolveFdSize(int fd, int64_t requested) {
     return -1;
 }
 
+std::mutex gLastExportMetricsMutex;
+NativeLastExportMetrics gLastExportMetrics{};
+
 } // namespace
 
 NativeExportSession::NativeExportSession() {
@@ -222,6 +225,11 @@ void NativeExportSession::stopAndJoin() {
 NativeExportProgress NativeExportSession::getProgress() const {
     std::lock_guard<std::mutex> lock(progressMutex_);
     return progress_;
+}
+
+NativeLastExportMetrics NativeExportSession::lastCompletedExportMetrics() {
+    std::lock_guard<std::mutex> lock(gLastExportMetricsMutex);
+    return gLastExportMetrics;
 }
 
 bool NativeExportSession::waitIfPausedOrCancelled() {
@@ -619,8 +627,16 @@ void NativeExportSession::runWorker() {
         }
         compositor.renderFrame(*snap, timelineUs, 0u, cfg.width, cfg.height, inputs);
 
-        // Present with exact microsecond -> nanosecond presentation timestamp
-        const int64_t ptsNs = timelineUs * 1000LL;
+        // Drain queued encoder outputs before queuing next surface buffer to prevent BufferQueue stalls.
+        if (!videoEncoder.drainOutput(muxer, /*waitForEos=*/false, errMsg)) {
+            cleanupAll(true);
+            setStateFailed(18, errMsg);
+            return;
+        }
+
+        // Non-zero monotonic EGL timestamp (+1ms offset) avoids driver 0L / CLOCK_MONOTONIC fallback
+        // on frame 0 that causes MediaCodec GraphicBufferSource to drop subsequent frames.
+        const int64_t ptsNs = ((frameIdx * 1000000000LL) / static_cast<int64_t>(fps)) + 1000000LL;
         if (!egl.swapBuffers(ptsNs)) {
             cleanupAll(true);
             setStateFailed(17, "eglSwapBuffers(encoder surface) failed");
@@ -700,6 +716,7 @@ void NativeExportSession::runWorker() {
 
     const int64_t finalVidPkts = muxer.videoPacketsWritten();
     const int64_t finalAudPkts = muxer.audioPacketsWritten();
+    const bool finalEncoderIsHw = videoEncoder.activeCodecIsHardware();
 
     // 8. Finalize MP4 container (+faststart moov relocation)
     if (!muxer.finalize(errMsg)) {
@@ -710,6 +727,26 @@ void NativeExportSession::runWorker() {
 
     // 9. Clean RAII teardown of all GPU/codec/FD resources
     cleanupAll(false);
+
+    const int64_t totalElapsedMs = std::max<int64_t>(
+        1,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - exportStartMono
+        ).count()
+    );
+    const double exportedDurationMs = static_cast<double>(totalDurationUs) / 1000.0;
+    const float speedXRealtime = static_cast<float>(
+        std::max(0.0, exportedDurationMs / static_cast<double>(totalElapsedMs))
+    );
+    {
+        std::lock_guard<std::mutex> lock(gLastExportMetricsMutex);
+        gLastExportMetrics.valid = true;
+        gLastExportMetrics.width = (cfg.displayWidth > 0) ? cfg.displayWidth : cfg.width;
+        gLastExportMetrics.height = (cfg.displayHeight > 0) ? cfg.displayHeight : cfg.height;
+        gLastExportMetrics.encoderIsHardware = finalEncoderIsHw;
+        gLastExportMetrics.retryPass = cfg.retryPass;
+        gLastExportMetrics.speedXRealtime = speedXRealtime;
+    }
 
     {
         std::lock_guard<std::mutex> lock(progressMutex_);

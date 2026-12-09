@@ -361,6 +361,8 @@ void NativeGlCompositor::onSurfaceChanged(int32_t viewWidth, int32_t viewHeight,
         shortSideCapPx_ = std::clamp<int32_t>(shortSideCapPx, 240, 1080);
     }
     computeCappedFboSize(viewWidth_, viewHeight_, shortSideCapPx_, fboWidth_, fboHeight_);
+    atomicFboWidth_.store(fboWidth_, std::memory_order_release);
+    atomicFboHeight_.store(fboHeight_, std::memory_order_release);
     __android_log_print(
         ANDROID_LOG_INFO, kDiagTag,
         "GL resize: displaySize=%dx%d fboSize=%dx%d cap=%d",
@@ -1125,6 +1127,8 @@ bool NativeGlCompositor::renderFrame(
         computeCappedFboSize(targetWidth, targetHeight, effCap, workW, workH);
         fboWidth_ = workW;
         fboHeight_ = workH;
+        atomicFboWidth_.store(workW, std::memory_order_release);
+        atomicFboHeight_.store(workH, std::memory_order_release);
     }
 
     const float canvasAspect = (snapshot.canvasWidth > 0 && snapshot.canvasHeight > 0)
@@ -1468,6 +1472,8 @@ void NativeGlCompositor::release() {
     viewHeight_ = 0;
     fboWidth_ = 0;
     fboHeight_ = 0;
+    atomicFboWidth_.store(0, std::memory_order_release);
+    atomicFboHeight_.store(0, std::memory_order_release);
 }
 
 } // namespace flowcut

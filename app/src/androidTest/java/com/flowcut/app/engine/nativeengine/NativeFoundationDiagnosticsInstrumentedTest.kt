@@ -1,5 +1,6 @@
 package com.flowcut.app.engine.nativeengine
 
+import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -24,6 +25,7 @@ class NativeFoundationDiagnosticsInstrumentedTest {
         )
 
         val report = NativeEngineBridge.runFoundationDiagnostics()
+        Log.i("FlowCutPhase5Test", "NativeFoundationDiagnostics report:\n$report")
         assertTrue("Expected OVERALL: PASS but got:\n$report", report.contains("OVERALL: PASS"))
         assertTrue("Expected [LAYER 1&2] PASS in:\n$report", report.contains("[LAYER 1&2] PASS"))
         assertTrue("Expected [LAYER 3A]  PASS in:\n$report", report.contains("[LAYER 3A]  PASS"))

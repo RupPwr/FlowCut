@@ -951,6 +951,19 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetPerformance
     return makeSafeJString(env, std::string(buf));
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetPerfMetricsJson(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle
+) {
+    if (auto engine = lookupEngine(handle)) {
+        const flowcut::NativePerfMetricsSnapshot snap = engine->getPerfMetricsSnapshot();
+        return makeSafeJString(env, flowcut::NativeEngine::formatPerfMetricsJson(snap));
+    }
+    return makeSafeJString(env, flowcut::NativeEngine::buildDefaultPerfMetricsJson());
+}
+
 // =========================================================================
 // Phase 4 Native C++ Offline Export Engine (Isolated Export Sessions)
 // =========================================================================

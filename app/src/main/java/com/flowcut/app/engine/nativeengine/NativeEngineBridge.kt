@@ -6,8 +6,11 @@ import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.view.Surface
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -68,6 +71,68 @@ data class NativePerformanceGovernorInfo(
     val reducedBlurTaps: Boolean = false,
     val stepDownCount: Int = 0
 )
+
+/**
+ * Lightweight live native performance & telemetry snapshot polled at ~2Hz by the opt-in
+ * Native Perf HUD when Native C++ mode is active.
+ */
+@Serializable
+data class NativePerfMetrics(
+    val previewFps: Float = 0f,
+    val droppedFrames: Long = 0L,
+    val governorTier: String = "MID",
+    val governorCapPx: Int = 720,
+    val renderWidth: Int = 0,
+    val renderHeight: Int = 0,
+    val mainHwDecoders: Int = 0,
+    val mainSwDecoders: Int = 0,
+    val pipHwDecoders: Int = 0,
+    val pipSwDecoders: Int = 0,
+    val hasLastExport: Boolean = false,
+    val lastExportWidth: Int = 0,
+    val lastExportHeight: Int = 0,
+    val lastExportEncoderIsHw: Boolean = true,
+    val lastExportRetryPass: Int = 0,
+    val lastExportSpeedX: Float = 0f
+) {
+    fun previewFpsLabel(): String =
+        "FPS ${String.format(Locale.US, "%.1f", previewFps.coerceAtLeast(0f))} · Drop ${droppedFrames.coerceAtLeast(0L)}"
+
+    fun governorResolutionLabel(): String {
+        val safeTier = governorTier.ifBlank { "MID" }
+        val safeCap = governorCapPx.coerceIn(480, 1080)
+        return if (renderWidth > 0 && renderHeight > 0) {
+            "$safeTier / ${safeCap}p (${renderWidth}x${renderHeight})"
+        } else {
+            "$safeTier / ${safeCap}p"
+        }
+    }
+
+    fun decoderModesLabel(): String =
+        "Dec M ${mainHwDecoders}HW/${mainSwDecoders}SW · PiP ${pipHwDecoders}HW/${pipSwDecoders}SW"
+
+    fun lastExportLabel(): String {
+        if (!hasLastExport || lastExportWidth <= 0 || lastExportHeight <= 0) {
+            return "Exp --"
+        }
+        val enc = if (lastExportEncoderIsHw) "HW" else "SW"
+        val speed = String.format(Locale.US, "%.2fx", lastExportSpeedX.coerceAtLeast(0f))
+        return "Exp ${lastExportWidth}x${lastExportHeight} $enc P$lastExportRetryPass $speed"
+    }
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
+        fun fromJson(raw: String?): NativePerfMetrics {
+            if (raw.isNullOrBlank()) return NativePerfMetrics()
+            return try {
+                json.decodeFromString<NativePerfMetrics>(raw)
+            } catch (_: Throwable) {
+                NativePerfMetrics()
+            }
+        }
+    }
+}
 
 /**
  * Snapshot of Phase 4 C++ offline export session progress & terminal state polled from
@@ -720,6 +785,19 @@ object NativeEngineBridge {
     }
 
     /**
+     * Polls lightweight live preview/decoder/governor/export telemetry from C++ in a single JNI call (~2Hz).
+     */
+    fun getPerfMetrics(handle: Long = currentSessionHandle()): NativePerfMetrics {
+        if (!ensureLoaded()) return NativePerfMetrics()
+        val raw = try {
+            nativeGetPerfMetricsJson(handle)
+        } catch (_: Throwable) {
+            null
+        }
+        return NativePerfMetrics.fromJson(raw)
+    }
+
+    /**
      * Queries the current `NativePerformanceGovernor` tier, dynamic preview cap, overlay bitmap
      * dimension cap, and cache budget from C++.
      */
@@ -1045,6 +1123,7 @@ object NativeEngineBridge {
         activeOverlayIds: Array<String>
     )
     private external fun nativeGetPerformanceGovernorInfo(handle: Long): String?
+    private external fun nativeGetPerfMetricsJson(handle: Long): String?
 
     private external fun nativeCreateExportSession(): Long
     private external fun nativeDestroyExportSession(exportHandle: Long)

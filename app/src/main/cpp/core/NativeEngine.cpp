@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
+
+#include "export/NativeExportSession.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -27,6 +30,23 @@ extern "C" {
 namespace flowcut {
 namespace {
 constexpr const char* kLogTag = "FlowCutNative";
+
+void populateGovernorAndExportMetrics(
+    const NativeGovernorSnapshot& govSnap,
+    NativePerfMetricsSnapshot& out
+) {
+    out.governorTier = NativePerformanceGovernor::tierName(govSnap.tier);
+    out.governorCapPx = govSnap.activePreviewCapPx;
+    const NativeLastExportMetrics exp = NativeExportSession::lastCompletedExportMetrics();
+    if (exp.valid) {
+        out.hasLastExport = true;
+        out.lastExportWidth = exp.width;
+        out.lastExportHeight = exp.height;
+        out.lastExportEncoderIsHw = exp.encoderIsHardware;
+        out.lastExportRetryPass = exp.retryPass;
+        out.lastExportSpeedX = exp.speedXRealtime;
+    }
+}
 } // namespace
 
 NativeEngine::NativeEngine()
@@ -603,6 +623,103 @@ NativeGovernorSnapshot NativeEngine::getPerformanceGovernorSnapshot() const {
 int32_t NativeEngine::maxOverlayBitmapDimPx() const noexcept {
     if (!perfGovernor_) return 1536;
     return perfGovernor_->maxOverlayBitmapDimPx();
+}
+
+NativePerfMetricsSnapshot NativeEngine::getPerfMetricsSnapshot() const {
+    NativePerfMetricsSnapshot out;
+    populateGovernorAndExportMetrics(getPerformanceGovernorSnapshot(), out);
+
+    if (glCompositor_) {
+        out.renderWidth = glCompositor_->renderWidthAtomic();
+        out.renderHeight = glCompositor_->renderHeightAtomic();
+    }
+
+    if (videoPool_) {
+        const NativeDecoderPoolPerfStats poolStats = videoPool_->getPerfStats();
+        out.droppedFrames = poolStats.droppedFrames;
+        out.mainHwDecoders = poolStats.mainHwCount;
+        out.mainSwDecoders = poolStats.mainSwCount;
+        out.pipHwDecoders = poolStats.pipHwCount;
+        out.pipSwDecoders = poolStats.pipSwCount;
+    }
+
+    const int64_t nowNs = NativeMasterClock::monotonicNowNs();
+    const int64_t totalFrames = surfaceSlots_ ? surfaceSlots_->framesDrawn() : 0;
+    {
+        std::lock_guard<std::mutex> lock(perfSampleMutex_);
+        if (lastPerfSampleNs_ > 0 && nowNs > lastPerfSampleNs_) {
+            const int64_t dtNs = nowNs - lastPerfSampleNs_;
+            const int64_t dFrames = std::max<int64_t>(0, totalFrames - lastPerfSampleFrames_);
+            if (dtNs >= 150000000LL) {
+                const float fps = static_cast<float>(
+                    (static_cast<double>(dFrames) * 1000000000.0) / static_cast<double>(dtNs)
+                );
+                lastMeasuredFps_ = fps;
+                lastPerfSampleNs_ = nowNs;
+                lastPerfSampleFrames_ = totalFrames;
+                out.previewFps = fps;
+            } else {
+                out.previewFps = lastMeasuredFps_;
+            }
+        } else {
+            lastPerfSampleNs_ = nowNs;
+            lastPerfSampleFrames_ = totalFrames;
+            out.previewFps = 0.0f;
+        }
+    }
+
+    return out;
+}
+
+std::string NativeEngine::buildDefaultPerfMetricsJson() {
+    NativePerfMetricsSnapshot out;
+    NativePerformanceGovernor fallbackGov;
+    populateGovernorAndExportMetrics(fallbackGov.snapshot(), out);
+    return formatPerfMetricsJson(out);
+}
+
+std::string NativeEngine::formatPerfMetricsJson(const NativePerfMetricsSnapshot& m) {
+    const int64_t fpsTenths = std::max<int64_t>(
+        0,
+        static_cast<int64_t>(std::llround(static_cast<double>(std::max(0.0f, m.previewFps)) * 10.0))
+    );
+    const int64_t speedHundredths = std::max<int64_t>(
+        0,
+        static_cast<int64_t>(std::llround(static_cast<double>(std::max(0.0f, m.lastExportSpeedX)) * 100.0))
+    );
+    const std::string safeTier = m.governorTier.empty() ? "MID" : m.governorTier;
+
+    char buf[512];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"previewFps\":%lld.%lld,\"droppedFrames\":%lld,\"governorTier\":\"%s\","
+        "\"governorCapPx\":%d,\"renderWidth\":%d,\"renderHeight\":%d,"
+        "\"mainHwDecoders\":%d,\"mainSwDecoders\":%d,"
+        "\"pipHwDecoders\":%d,\"pipSwDecoders\":%d,"
+        "\"hasLastExport\":%s,\"lastExportWidth\":%d,\"lastExportHeight\":%d,"
+        "\"lastExportEncoderIsHw\":%s,\"lastExportRetryPass\":%d,"
+        "\"lastExportSpeedX\":%lld.%02lld}",
+        static_cast<long long>(fpsTenths / 10),
+        static_cast<long long>(fpsTenths % 10),
+        static_cast<long long>(std::max<int64_t>(0, m.droppedFrames)),
+        safeTier.c_str(),
+        m.governorCapPx,
+        m.renderWidth,
+        m.renderHeight,
+        m.mainHwDecoders,
+        m.mainSwDecoders,
+        m.pipHwDecoders,
+        m.pipSwDecoders,
+        m.hasLastExport ? "true" : "false",
+        m.lastExportWidth,
+        m.lastExportHeight,
+        m.lastExportEncoderIsHw ? "true" : "false",
+        m.lastExportRetryPass,
+        static_cast<long long>(speedHundredths / 100),
+        static_cast<long long>(speedHundredths % 100)
+    );
+    return std::string(buf);
 }
 
 } // namespace flowcut

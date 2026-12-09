@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 object NativeEngineConfig {
     private const val PREFS_NAME = "flowcut_native_engine_prefs"
     private const val KEY_USE_NATIVE_ENGINE = "use_native_preview_engine"
+    private const val KEY_SHOW_NATIVE_PERF_HUD = "show_native_perf_hud"
 
     @Volatile
     private var initialized: Boolean = false
@@ -22,24 +23,44 @@ object NativeEngineConfig {
     @Volatile
     private var cachedEnabled: Boolean = false
 
+    @Volatile
+    private var cachedPerfHudEnabled: Boolean = false
+
     private val _nativeEngineEnabledFlow = MutableStateFlow(false)
     val nativeEngineEnabledFlow: StateFlow<Boolean> = _nativeEngineEnabledFlow.asStateFlow()
+
+    private val _nativePerfHudEnabledFlow = MutableStateFlow(false)
+    val nativePerfHudEnabledFlow: StateFlow<Boolean> = _nativePerfHudEnabledFlow.asStateFlow()
 
     /** Current runtime value of the native C++ preview engine flag (defaults to `false`). */
     val USE_NATIVE_ENGINE: Boolean
         get() = cachedEnabled
 
+    /** Current runtime value of the opt-in Live Native Perf HUD toggle (defaults to `false`). */
+    val SHOW_NATIVE_PERF_HUD: Boolean
+        get() = cachedPerfHudEnabled
+
     fun initialize(context: Context) {
         if (initialized) return
+        val prefs = try {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        } catch (_: Throwable) {
+            null
+        }
         val enabled = try {
-            context.applicationContext
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_USE_NATIVE_ENGINE, false)
+            prefs?.getBoolean(KEY_USE_NATIVE_ENGINE, false) ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        val perfHudEnabled = try {
+            prefs?.getBoolean(KEY_SHOW_NATIVE_PERF_HUD, false) ?: false
         } catch (_: Throwable) {
             false
         }
         cachedEnabled = enabled
+        cachedPerfHudEnabled = perfHudEnabled
         _nativeEngineEnabledFlow.value = enabled
+        _nativePerfHudEnabledFlow.value = perfHudEnabled
         initialized = true
     }
 
@@ -62,10 +83,31 @@ object NativeEngineConfig {
         }
     }
 
-    /** Test helper to reset in-memory flag back to safe default `false`. */
+    fun isNativePerfHudEnabled(context: Context): Boolean {
+        initialize(context)
+        return cachedPerfHudEnabled
+    }
+
+    fun setNativePerfHudEnabled(context: Context, enabled: Boolean) {
+        cachedPerfHudEnabled = enabled
+        _nativePerfHudEnabledFlow.value = enabled
+        initialized = true
+        try {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SHOW_NATIVE_PERF_HUD, enabled)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Test helper to reset in-memory flags back to safe default `false`. */
     internal fun resetForTesting() {
         cachedEnabled = false
+        cachedPerfHudEnabled = false
         _nativeEngineEnabledFlow.value = false
+        _nativePerfHudEnabledFlow.value = false
         initialized = false
     }
 }

@@ -278,6 +278,9 @@ fun EditorScreen(
     val useNativePreviewEngine by com.flowcut.app.engine.nativeengine.NativeEngineConfig
         .nativeEngineEnabledFlow
         .collectAsState()
+    val showNativePerfHud by com.flowcut.app.engine.nativeengine.NativeEngineConfig
+        .nativePerfHudEnabledFlow
+        .collectAsState()
     val allocateLegacyEngine = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
         .shouldAllocateLegacyEngine(useNativePreviewEngine)
     val allocateNativeEngine = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
@@ -1917,7 +1920,9 @@ fun EditorScreen(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 200.dp)
-                        .fillMaxWidth()
+                        .fillMaxWidth(),
+                    showNativePerfHud = useNativePreviewEngine && showNativePerfHud,
+                    nativeSessionHandle = nativePreviewController?.sessionHandleForMetrics ?: 0L
                 )
 
                 Spacer(modifier = Modifier.height(3.dp))
@@ -3658,7 +3663,9 @@ private fun EditorPreviewSection(
     onEditTextOverlayFromPreview: (String) -> Unit,
     onDuplicateOverlayFromPreview: () -> Unit,
     modifier: Modifier = Modifier,
-    isFirstFrameLatchedOverride: Boolean? = null
+    isFirstFrameLatchedOverride: Boolean? = null,
+    showNativePerfHud: Boolean = false,
+    nativeSessionHandle: Long = 0L
 ) {
     Box(
         modifier = modifier.background(Color(0xFF0E0F13))
@@ -3780,8 +3787,75 @@ private fun EditorPreviewSection(
             )
         }
 
+        // Opt-in Live Native Perf HUD (zero overhead when disabled or in Legacy mode)
+        if (showNativePerfHud) {
+            NativePerfHudOverlay(
+                enabled = true,
+                sessionHandle = nativeSessionHandle,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+            )
+        }
+
         // Touch blocker over preview area while loader is active
         TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+    }
+}
+
+@Composable
+private fun NativePerfHudOverlay(
+    enabled: Boolean,
+    sessionHandle: Long,
+    modifier: Modifier = Modifier
+) {
+    if (!enabled) return
+    var metrics by remember(sessionHandle) {
+        mutableStateOf(com.flowcut.app.engine.nativeengine.NativePerfMetrics())
+    }
+    LaunchedEffect(enabled, sessionHandle) {
+        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+            metrics = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.getPerfMetrics(sessionHandle)
+            }
+            delay(500L)
+        }
+    }
+    Column(
+        modifier = modifier
+            .background(Color(0xB80B0D12), RoundedCornerShape(8.dp))
+            .border(0.75.dp, Color(0x40FFFFFF), RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        Text(
+            text = metrics.previewFpsLabel(),
+            color = Color(0xFF7CF7B4),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            lineHeight = 13.sp
+        )
+        Text(
+            text = "Gov ${metrics.governorResolutionLabel()}",
+            color = Color(0xFFE6ECF5),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            lineHeight = 13.sp
+        )
+        Text(
+            text = metrics.decoderModesLabel(),
+            color = Color(0xFFBFD4F2),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            lineHeight = 13.sp
+        )
+        Text(
+            text = metrics.lastExportLabel(),
+            color = Color(0xFFF6C87A),
+            fontSize = 10.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            lineHeight = 13.sp
+        )
     }
 }
 

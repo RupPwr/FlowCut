@@ -153,6 +153,10 @@ class NativePreviewController(
     val glSurfaceView: SurfaceView
         get() = surfaceView
 
+    /** Opaque native engine handle for ~2Hz Perf HUD polling when Native C++ mode is active. */
+    internal val sessionHandleForMetrics: Long
+        get() = if (released) 0L else sessionHandle
+
     fun syncTimeline(
         clips: List<Clip>,
         overlays: List<OverlayItem>,

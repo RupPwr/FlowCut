@@ -3,6 +3,7 @@
 #include <GLES3/gl3.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -130,6 +131,12 @@ public:
 
     [[nodiscard]] int32_t fboWidth() const noexcept { return fboWidth_; }
     [[nodiscard]] int32_t fboHeight() const noexcept { return fboHeight_; }
+    [[nodiscard]] int32_t renderWidthAtomic() const noexcept {
+        return atomicFboWidth_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] int32_t renderHeightAtomic() const noexcept {
+        return atomicFboHeight_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] int32_t viewWidth() const noexcept { return viewWidth_; }
     [[nodiscard]] int32_t viewHeight() const noexcept { return viewHeight_; }
 
@@ -221,6 +228,8 @@ private:
     int32_t shortSideCapPx_ = 720;
     int32_t fboWidth_ = 0;
     int32_t fboHeight_ = 0;
+    std::atomic<int32_t> atomicFboWidth_{0};
+    std::atomic<int32_t> atomicFboHeight_{0};
 
     // Thread-safe staging for legacy transform path
     std::mutex transformMutex_;

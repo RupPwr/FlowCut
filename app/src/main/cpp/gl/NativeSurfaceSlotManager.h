@@ -63,6 +63,11 @@ public:
         return firstMainFrameLatched_.load(std::memory_order_acquire);
     }
 
+    /** Total compositor frames drawn on NativeRenderThread (lock-free). */
+    [[nodiscard]] int64_t framesDrawn() const noexcept {
+        return framesDrawn_.load(std::memory_order_relaxed);
+    }
+
     /** Runs strictly on NativeRenderThread: updates pool, drains overlay cache, latches OES & SW frames, draws. */
     void renderFrame(
         const NativeMasterClock& masterClock,

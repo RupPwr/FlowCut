@@ -732,6 +732,11 @@ private fun VideoSettingsSubScreen(
                     com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineEnabled(settingsContext)
                 )
             }
+            var nativePerfHudEnabled by remember {
+                mutableStateOf(
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativePerfHudEnabled(settingsContext)
+                )
+            }
             var isRunningDiagnostics by remember { mutableStateOf(false) }
             var diagnosticsReport by remember { mutableStateOf<String?>(null) }
 
@@ -742,6 +747,19 @@ private fun VideoSettingsSubScreen(
                 onCheckedChange = { enabled ->
                     nativeEngineEnabled = enabled
                     com.flowcut.app.engine.nativeengine.NativeEngineConfig.setNativeEngineEnabled(
+                        settingsContext,
+                        enabled
+                    )
+                }
+            )
+
+            SettingsSwitchRow(
+                title = "Show Native Perf HUD",
+                subtitle = "Overlay live preview FPS, governor tier, HW/SW decoders & export stats in Native C++ mode",
+                checked = nativePerfHudEnabled,
+                onCheckedChange = { enabled ->
+                    nativePerfHudEnabled = enabled
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.setNativePerfHudEnabled(
                         settingsContext,
                         enabled
                     )

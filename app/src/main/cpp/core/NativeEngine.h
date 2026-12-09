@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,25 @@ struct NativeEngineCapabilities {
     bool oboeAvailable = false;
     std::string activeAbi;
     std::string oboeVersion;
+};
+
+struct NativePerfMetricsSnapshot {
+    float previewFps = 0.0f;
+    int64_t droppedFrames = 0;
+    std::string governorTier = "MID";
+    int32_t governorCapPx = 720;
+    int32_t renderWidth = 0;
+    int32_t renderHeight = 0;
+    int32_t mainHwDecoders = 0;
+    int32_t mainSwDecoders = 0;
+    int32_t pipHwDecoders = 0;
+    int32_t pipSwDecoders = 0;
+    bool hasLastExport = false;
+    int32_t lastExportWidth = 0;
+    int32_t lastExportHeight = 0;
+    bool lastExportEncoderIsHw = true;
+    int32_t lastExportRetryPass = 0;
+    float lastExportSpeedX = 0.0f;
 };
 
 /**
@@ -136,6 +156,11 @@ public:
     NativeGovernorSnapshot getPerformanceGovernorSnapshot() const;
     int32_t maxOverlayBitmapDimPx() const noexcept;
 
+    // Phase 5A Opt-In Live Native Perf HUD Snapshot (polled at ~2Hz off hot paths)
+    NativePerfMetricsSnapshot getPerfMetricsSnapshot() const;
+    static std::string buildDefaultPerfMetricsJson();
+    static std::string formatPerfMetricsJson(const NativePerfMetricsSnapshot& metrics);
+
 private:
     NativeEngine();
 
@@ -150,6 +175,11 @@ private:
     std::atomic<bool> shutdownDone_{false};
     std::atomic<bool> suspendedForExport_{false};
     std::atomic<int64_t> preservedPlayheadUs_{0};
+
+    mutable std::mutex perfSampleMutex_;
+    mutable int64_t lastPerfSampleNs_ = 0;
+    mutable int64_t lastPerfSampleFrames_ = 0;
+    mutable float lastMeasuredFps_ = 0.0f;
 
     NativeMasterClock masterClock_;
     NativeTimelineGraph timelineGraph_;

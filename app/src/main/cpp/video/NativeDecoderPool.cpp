@@ -75,7 +75,7 @@ bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWin
 
     auto activeIt = activeDecoders_.find(spec.layerId);
     if (activeIt != activeDecoders_.end()) {
-        activeIt->second->stopAndRelease();
+        retireActiveDecoderLocked(activeIt->second);
         activeDecoders_.erase(activeIt);
     }
     auto regIt = registeredLayers_.find(spec.layerId);
@@ -103,7 +103,7 @@ void NativeDecoderPool::detachLayer(int32_t layerId) {
 
     auto activeIt = activeDecoders_.find(layerId);
     if (activeIt != activeDecoders_.end()) {
-        activeIt->second->stopAndRelease();
+        retireActiveDecoderLocked(activeIt->second);
         activeDecoders_.erase(activeIt);
     }
 
@@ -220,6 +220,26 @@ NativeLayerStats NativeDecoderPool::getLayerStats(int32_t layerId) const {
     return it->second->getStats();
 }
 
+NativeDecoderPoolPerfStats NativeDecoderPool::getPerfStats() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    NativeDecoderPoolPerfStats out;
+    out.droppedFrames = retiredDroppedFrames_;
+    for (const auto& kv : activeDecoders_) {
+        if (!kv.second) continue;
+        const NativeLayerStats s = kv.second->getStats();
+        out.droppedFrames += std::max<int64_t>(0, s.droppedFrames);
+        const auto regIt = registeredLayers_.find(kv.first);
+        const bool isMain = (regIt != registeredLayers_.end() && regIt->second.spec.isMain);
+        if (s.activeMode == NativeDecodeMode::HW_MEDIACODEC) {
+            if (isMain) ++out.mainHwCount; else ++out.pipHwCount;
+        } else if (s.activeMode == NativeDecodeMode::SW_FFMPEG ||
+                   s.activeMode == NativeDecodeMode::SW_MEDIACODEC) {
+            if (isMain) ++out.mainSwCount; else ++out.pipSwCount;
+        }
+    }
+    return out;
+}
+
 std::string NativeDecoderPool::formatHeartbeatSummary() const {
     std::lock_guard<std::mutex> lock(poolMutex_);
     int64_t mainPtsUs = -1;
@@ -245,10 +265,16 @@ std::string NativeDecoderPool::formatHeartbeatSummary() const {
            " modes=[" + modes + "] dropped=" + std::to_string(totalDropped);
 }
 
+void NativeDecoderPool::retireActiveDecoderLocked(std::unique_ptr<NativeVideoTrackDecoder>& decoder) {
+    if (!decoder) return;
+    retiredDroppedFrames_ += std::max<int64_t>(0, decoder->getStats().droppedFrames);
+    decoder->stopAndRelease();
+}
+
 void NativeDecoderPool::releaseAll() {
     std::lock_guard<std::mutex> lock(poolMutex_);
     for (auto& kv : activeDecoders_) {
-        if (kv.second) kv.second->stopAndRelease();
+        retireActiveDecoderLocked(kv.second);
     }
     activeDecoders_.clear();
     slotToLayerId_.fill(-1);
@@ -257,6 +283,7 @@ void NativeDecoderPool::releaseAll() {
         releaseRegisteredLayerResources(kv.second);
     }
     registeredLayers_.clear();
+    retiredDroppedFrames_ = 0;
     activeMainSlotIndex_.store(video_policy::kMainSlotA, std::memory_order_release);
 }
 
@@ -396,7 +423,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
     // 4) Evict decoders no longer in desired set BEFORE spawning new ones to release VPU slots & ANativeWindows.
     for (auto it = activeDecoders_.begin(); it != activeDecoders_.end();) {
         if (desiredIds.find(it->first) == desiredIds.end()) {
-            if (it->second) it->second->stopAndRelease();
+            retireActiveDecoderLocked(it->second);
             it = activeDecoders_.erase(it);
         } else {
             ++it;
@@ -410,7 +437,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         for (auto it = activeDecoders_.begin(); it != activeDecoders_.end();) {
             auto regIt = registeredLayers_.find(it->first);
             if (regIt != registeredLayers_.end() && regIt->second.window == req.layer->window) {
-                if (it->second) it->second->stopAndRelease();
+                retireActiveDecoderLocked(it->second);
                 it = activeDecoders_.erase(it);
             } else {
                 ++it;
@@ -458,7 +485,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             const int32_t pipId = (*it)->spec.layerId;
             auto decIt = activeDecoders_.find(pipId);
             if (decIt != activeDecoders_.end() && decIt->second && decIt->second->isUsingHardware()) {
-                decIt->second->stopAndRelease();
+                retireActiveDecoderLocked(decIt->second);
                 activeDecoders_.erase(decIt);
                 --hwSlotsUsed;
                 --toReclaim;

@@ -18,6 +18,14 @@
 
 namespace flowcut {
 
+struct NativeDecoderPoolPerfStats {
+    int32_t mainHwCount = 0;
+    int32_t mainSwCount = 0;
+    int32_t pipHwCount = 0;
+    int32_t pipSwCount = 0;
+    int64_t droppedFrames = 0;
+};
+
 /**
  * Dynamic multi-track native video decoder pool managing up to 6 simultaneous active decoders
  * (2 Main for dual-slot gapless pre-warming + 4 visible PiP) across any number of registered clips.
@@ -98,6 +106,7 @@ public:
     ) const;
 
     NativeLayerStats getLayerStats(int32_t layerId) const;
+    NativeDecoderPoolPerfStats getPerfStats() const;
     std::string formatHeartbeatSummary() const;
     void releaseAll();
 
@@ -108,6 +117,7 @@ private:
         ANativeWindow* window = nullptr;
     };
 
+    void retireActiveDecoderLocked(std::unique_ptr<NativeVideoTrackDecoder>& decoder);
     void releaseRegisteredLayerResources(RegisteredLayer& layer);
     void reconcileWindowLocked(int64_t currentTimelineUs);
     static int32_t resolveSlotForLayer(const NativeVideoLayerSpec& spec) noexcept;
@@ -117,6 +127,7 @@ private:
 
     int32_t maxHardwareDecoders_ = 4;
     int64_t lastWindowTimelineUs_ = 0;
+    int64_t retiredDroppedFrames_ = 0;
     std::atomic<bool> scrubbing_{false};
     std::atomic<int32_t> activeMainSlotIndex_{video_policy::kMainSlotA};
     std::function<void()> swFrameReadyCallback_;
