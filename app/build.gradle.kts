@@ -25,7 +25,7 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O2", "-fvisibility=hidden")
+                cppFlags += listOf("-std=c++20", "-O2", "-fvisibility=hidden")
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
@@ -86,6 +86,12 @@ android {
         compose = true
         buildConfig = true
         prefab = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 
     externalNativeBuild {

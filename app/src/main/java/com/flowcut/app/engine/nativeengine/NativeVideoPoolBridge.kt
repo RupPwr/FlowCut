@@ -77,8 +77,8 @@ data class PlannedLayerAdmission(
 )
 
 /**
- * Modular Kotlin JNI controller for C++ `NativeDecoderPool` (1 Main + 4 visible PiP).
- * Degrades cleanly to safe no-ops on JVM unit-test hosts without Android NDK libraries.
+ * Compatibility facade over C++ `NativeDecoderPool` (1 Main + 4 visible PiP).
+ * All JNI calls delegate cleanly through the single gateway [NativeEngineBridge].
  */
 object NativeVideoPoolBridge {
 
@@ -119,97 +119,28 @@ object NativeVideoPoolBridge {
         return result
     }
 
-    fun configureVideoPool(maxHwDecoders: Int) {
-        val handle = NativeEngineBridge.acquireSessionHandle()
-        if (handle == 0L) return
-        try {
-            nativeConfigureVideoPool(handle, maxHwDecoders.coerceAtLeast(0))
-        } catch (_: Throwable) {
-        }
+    fun configureVideoPool(maxHwDecoders: Int, handle: Long = NativeEngineBridge.acquireSessionHandle()) {
+        NativeEngineBridge.configureVideoPool(handle, maxHwDecoders)
     }
 
-    fun attachVideoLayer(spec: NativeVideoLayerSpec, surface: Surface): Boolean {
-        if (!spec.isValid) return false
-        val handle = NativeEngineBridge.acquireSessionHandle()
-        if (handle == 0L) return false
-        val s = spec.normalized()
-        return try {
-            nativeAttachVideoLayer(
-                handle = handle,
-                layerId = s.layerId,
-                isMain = s.isMain,
-                zOrder = s.zOrder,
-                fd = s.fd,
-                length = s.length,
-                timelineStartUs = s.timelineStartUs,
-                timelineEndUs = s.timelineEndUs,
-                sourceInUs = s.sourceInUs,
-                playbackRate = s.playbackRate,
-                targetMaxFps = s.targetMaxFps,
-                disableOperatingRateKey = s.disableOperatingRateKey,
-                preferSoftwareDecode = s.preferSoftwareDecode,
-                surface = surface
-            )
-        } catch (_: Throwable) {
-            false
-        }
+    fun attachVideoLayer(
+        spec: NativeVideoLayerSpec,
+        surface: Surface,
+        handle: Long = NativeEngineBridge.acquireSessionHandle()
+    ): Boolean = NativeEngineBridge.attachVideoLayer(handle, spec, surface)
+
+    fun detachVideoLayer(layerId: Int, handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.detachVideoLayer(handle, layerId)
     }
 
-    fun detachVideoLayer(layerId: Int) {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeDetachVideoLayer(handle, layerId) } catch (_: Throwable) {}
+    fun updateVisibleWindow(timelineUs: Long, handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.updateVisibleWindow(handle, timelineUs)
     }
 
-    fun updateVisibleWindow(timelineUs: Long) {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeUpdateVisibleWindow(handle, timelineUs.coerceAtLeast(0L)) } catch (_: Throwable) {}
-    }
+    fun getLayerStats(layerId: Int, handle: Long = NativeEngineBridge.currentSessionHandle()): NativeLayerStats =
+        NativeEngineBridge.getLayerStats(handle, layerId)
 
-    fun getLayerStats(layerId: Int): NativeLayerStats {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return NativeLayerStats()
-        val out = LongArray(5)
-        return try {
-            if (!nativeGetLayerStats(handle, layerId, out)) return NativeLayerStats()
-            NativeLayerStats(
-                activeMode = NativeDecodeMode.fromCode(out[0].toInt()),
-                droppedFrames = out[1],
-                renderedFrames = out[2],
-                lastPtsUs = out[3],
-                isStalled = out[4] != 0L
-            )
-        } catch (_: Throwable) {
-            NativeLayerStats()
-        }
+    fun releaseVideoPool(handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.releaseVideoPool(handle)
     }
-
-    fun releaseVideoPool() {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeReleaseVideoPool(handle) } catch (_: Throwable) {}
-    }
-
-    private external fun nativeConfigureVideoPool(handle: Long, maxHwDecoders: Int)
-    private external fun nativeAttachVideoLayer(
-        handle: Long,
-        layerId: Int,
-        isMain: Boolean,
-        zOrder: Int,
-        fd: Int,
-        length: Long,
-        timelineStartUs: Long,
-        timelineEndUs: Long,
-        sourceInUs: Long,
-        playbackRate: Float,
-        targetMaxFps: Float,
-        disableOperatingRateKey: Boolean,
-        preferSoftwareDecode: Boolean,
-        surface: Surface
-    ): Boolean
-    private external fun nativeDetachVideoLayer(handle: Long, layerId: Int)
-    private external fun nativeUpdateVisibleWindow(handle: Long, timelineUs: Long)
-    private external fun nativeGetLayerStats(handle: Long, layerId: Int, outStats: LongArray): Boolean
-    private external fun nativeReleaseVideoPool(handle: Long)
 }

@@ -77,6 +77,8 @@ std::vector<const char*> softwareCodecCandidatesForMime(const std::string& mime)
 
 struct NativeVideoTrackDecoder::FfmpegContext {
 #if FLOWCUT_HAS_FFMPEG
+    static constexpr int kAvioBufferSize = 32 * 1024;
+
     AVFormatContext* fmtCtx = nullptr;
     AVIOContext* avioCtx = nullptr;
     AVCodecContext* codecCtx = nullptr;
@@ -92,42 +94,36 @@ struct NativeVideoTrackDecoder::FfmpegContext {
     int fd = -1;
     int64_t fileSize = 0;
     int64_t readOffset = 0;
+
+    static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
+        auto* ctx = static_cast<FfmpegContext*>(opaque);
+        if (!ctx || ctx->fd < 0 || bufSize <= 0) return AVERROR_EOF;
+        const int64_t remaining = (ctx->fileSize > 0) ? (ctx->fileSize - ctx->readOffset) : bufSize;
+        if (remaining <= 0) return AVERROR_EOF;
+        const size_t toRead = static_cast<size_t>(std::min<int64_t>(bufSize, remaining));
+        const ssize_t n = ::pread(ctx->fd, buf, toRead, static_cast<off_t>(ctx->readOffset));
+        if (n <= 0) return AVERROR_EOF;
+        ctx->readOffset += n;
+        return static_cast<int>(n);
+    }
+
+    static int64_t seek(void* opaque, int64_t offset, int whence) {
+        auto* ctx = static_cast<FfmpegContext*>(opaque);
+        if (!ctx || ctx->fd < 0) return -1;
+        if (whence == AVSEEK_SIZE) return ctx->fileSize;
+        int64_t nextPos = ctx->readOffset;
+        if (whence == SEEK_SET) nextPos = offset;
+        else if (whence == SEEK_CUR) nextPos = ctx->readOffset + offset;
+        else if (whence == SEEK_END) nextPos = ctx->fileSize + offset;
+        else return -1;
+        if (nextPos < 0) return -1;
+        ctx->readOffset = nextPos;
+        return nextPos;
+    }
 #else
     int unusedPlaceholder = 0;
 #endif
 };
-
-#if FLOWCUT_HAS_FFMPEG
-namespace {
-constexpr int kAvioBufferSize = 32 * 1024;
-
-int ffReadPacket(void* opaque, uint8_t* buf, int bufSize) {
-    auto* ctx = static_cast<NativeVideoTrackDecoder::FfmpegContext*>(opaque);
-    if (!ctx || ctx->fd < 0 || bufSize <= 0) return AVERROR_EOF;
-    const int64_t remaining = (ctx->fileSize > 0) ? (ctx->fileSize - ctx->readOffset) : bufSize;
-    if (remaining <= 0) return AVERROR_EOF;
-    const size_t toRead = static_cast<size_t>(std::min<int64_t>(bufSize, remaining));
-    const ssize_t n = ::pread(ctx->fd, buf, toRead, static_cast<off_t>(ctx->readOffset));
-    if (n <= 0) return AVERROR_EOF;
-    ctx->readOffset += n;
-    return static_cast<int>(n);
-}
-
-int64_t ffSeek(void* opaque, int64_t offset, int whence) {
-    auto* ctx = static_cast<NativeVideoTrackDecoder::FfmpegContext*>(opaque);
-    if (!ctx || ctx->fd < 0) return -1;
-    if (whence == AVSEEK_SIZE) return ctx->fileSize;
-    int64_t nextPos = ctx->readOffset;
-    if (whence == SEEK_SET) nextPos = offset;
-    else if (whence == SEEK_CUR) nextPos = ctx->readOffset + offset;
-    else if (whence == SEEK_END) nextPos = ctx->fileSize + offset;
-    else return -1;
-    if (nextPos < 0) return -1;
-    ctx->readOffset = nextPos;
-    return nextPos;
-}
-} // namespace
-#endif
 
 NativeVideoTrackDecoder::NativeVideoTrackDecoder(
     const NativeVideoLayerSpec& spec,
@@ -135,8 +131,24 @@ NativeVideoTrackDecoder::NativeVideoTrackDecoder(
     const NativeMasterClock& masterClock,
     bool forceSoftware
 ) : spec_(spec),
+    liveTimelineStartUs_(spec.timelineStartUs),
+    liveTimelineEndUs_(spec.timelineEndUs),
     masterClock_(masterClock),
     forceSoftware_(forceSoftware || spec.preferSoftwareDecode) {
+    const int64_t timelineDurUs = std::max<int64_t>(0, spec.timelineEndUs - spec.timelineStartUs);
+    const int32_t rateScaled = (spec.playbackRate > 0.001f)
+        ? std::max<int32_t>(1, static_cast<int32_t>(std::llround(static_cast<double>(spec.playbackRate) * 1000.0)))
+        : 1000;
+    const int64_t estimatedSrcSpan =
+        (timelineDurUs / 1000) * static_cast<int64_t>(rateScaled) +
+        ((timelineDurUs % 1000) * static_cast<int64_t>(rateScaled)) / 1000;
+    liveTimeMap_ = NativeTimeMap::fromLinear(
+        std::max<int64_t>(0, spec.sourceInUs),
+        std::max<int64_t>(0, spec.sourceInUs) + std::max<int64_t>(0, estimatedSrcSpan),
+        rateScaled,
+        1000,
+        false
+    );
     if (spec.fd >= 0) {
         dupFd_ = ::dup(spec.fd);
         if (dupFd_ >= 0) {
@@ -226,11 +238,31 @@ bool NativeVideoTrackDecoder::isUsingHardware() const noexcept {
     return activeMode() == NativeDecodeMode::HW_MEDIACODEC;
 }
 
+void NativeVideoTrackDecoder::updateTimingSpec(
+    int64_t timelineStartUs,
+    int64_t timelineEndUs,
+    const NativeTimeMap& timeMap
+) {
+    {
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        liveTimelineStartUs_ = std::max<int64_t>(0, timelineStartUs);
+        liveTimelineEndUs_ = std::max<int64_t>(liveTimelineStartUs_, timelineEndUs);
+        liveTimeMap_ = timeMap;
+    }
+    // Wake the decode loop to refresh the current frame without tearing down the codec.
+    notifySeek();
+}
+
 int64_t NativeVideoTrackDecoder::mapTimelineToSourceUs(int64_t timelineUs) const noexcept {
-    const int64_t clamped = std::clamp(timelineUs, spec_.timelineStartUs, spec_.timelineEndUs);
+    std::lock_guard<std::mutex> lock(timingMutex_);
+    const int64_t clamped = std::clamp(timelineUs, liveTimelineStartUs_, liveTimelineEndUs_);
+    const int64_t localUs = std::max<int64_t>(0, clamped - liveTimelineStartUs_);
+    if (!liveTimeMap_.empty()) {
+        return std::max<int64_t>(0, liveTimeMap_.timelineToSourceUs(localUs));
+    }
     const double rate = (spec_.playbackRate > 0.01f) ? static_cast<double>(spec_.playbackRate) : 1.0;
     const int64_t offsetUs = static_cast<int64_t>(
-        std::llround(static_cast<double>(clamped - spec_.timelineStartUs) * rate)
+        std::llround(static_cast<double>(localUs) * rate)
     );
     return std::max<int64_t>(0, spec_.sourceInUs + offsetUs);
 }
@@ -476,12 +508,20 @@ bool NativeVideoTrackDecoder::openFfmpegBackend() {
     ctx->fileSize = resolvedLength_;
     ctx->readOffset = 0;
 
-    auto* avioBuf = static_cast<uint8_t*>(av_malloc(kAvioBufferSize));
+    auto* avioBuf = static_cast<uint8_t*>(av_malloc(FfmpegContext::kAvioBufferSize));
     if (!avioBuf) {
         delete ctx;
         return false;
     }
-    ctx->avioCtx = avio_alloc_context(avioBuf, kAvioBufferSize, 0, ctx, &ffReadPacket, nullptr, &ffSeek);
+    ctx->avioCtx = avio_alloc_context(
+        avioBuf,
+        FfmpegContext::kAvioBufferSize,
+        0,
+        ctx,
+        &FfmpegContext::readPacket,
+        nullptr,
+        &FfmpegContext::seek
+    );
     if (!ctx->avioCtx) {
         av_free(avioBuf);
         delete ctx;

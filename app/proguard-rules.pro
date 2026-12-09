@@ -27,17 +27,27 @@
     *;
 }
 
-# Keep C++ JNI bridge and models constructed via FlowCutJniBridge.cpp
--keep class com.flowcut.app.engine.nativeengine.NativeCapabilities { *; }
--keep class com.flowcut.app.engine.nativeengine.NativeMediaMetadata { *; }
+# Keep unified C++ JNI gateway, delegating bridges, and DTOs used by FlowCutJniBridge.cpp
+-keep class com.flowcut.app.engine.nativeengine.NativeEngineBridge {
+    *;
+}
 -keepclassmembers class com.flowcut.app.engine.nativeengine.NativeEngineBridge {
     native <methods>;
 }
--keepclassmembers class com.flowcut.app.engine.nativeengine.NativeVideoPoolBridge {
-    native <methods>;
-}
--keepclassmembers class com.flowcut.app.engine.nativeengine.NativePreviewLayoutMath {
-    native <methods>;
-}
+-keep class com.flowcut.app.engine.nativeengine.NativeCapabilities { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeMediaMetadata { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotDiffSummary { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeAudioTrackSpec { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeVideoLayerSpec { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeLayerStats { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeDecodeMode { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSlotTransform { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeVideoPoolBridge { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativePreviewLayoutMath { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeTimelineSnapshotMapper { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeTimelineSnapshotData { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotVideoItem { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotAudioItem { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeSnapshotTransitionItem { *; }
 
 

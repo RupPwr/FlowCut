@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "core/NativeEngine.h"
+#include "core/NativeHandleRegistry.h"
 #include "media/NativeMetadataProbe.h"
 
 namespace {
@@ -25,17 +28,28 @@ jstring makeSafeJString(JNIEnv* env, const std::string& value) {
     return str;
 }
 
+std::shared_ptr<flowcut::NativeEngine> lookupEngine(jlong handle) {
+    return flowcut::NativeHandleRegistry::instance().find(static_cast<flowcut::NativeEngineHandle>(handle));
+}
+
 } // namespace
 
+/**
+ * Unified single JNI bridge for `com.flowcut.app.engine.nativeengine.NativeEngineBridge`.
+ * All session handles are resolved via thread-safe `NativeHandleRegistry` (zero raw pointer casts).
+ */
 extern "C" {
+
+// =========================================================================
+// Session Lifecycle & Capabilities
+// =========================================================================
 
 JNIEXPORT jlong JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeCreateSession(
     JNIEnv* /* env */,
     jobject /* thiz */
 ) {
-    auto* engine = flowcut::NativeEngine::create();
-    return reinterpret_cast<jlong>(engine);
+    return static_cast<jlong>(flowcut::NativeHandleRegistry::instance().createEngine());
 }
 
 JNIEXPORT void JNICALL
@@ -44,9 +58,9 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeDestroySession
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
-    flowcut::NativeEngine::destroy(engine);
+    flowcut::NativeHandleRegistry::instance().destroyEngine(
+        static_cast<flowcut::NativeEngineHandle>(handle)
+    );
 }
 
 JNIEXPORT jobject JNICALL
@@ -69,13 +83,12 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetCapabilitie
     }
 
     flowcut::NativeEngineCapabilities caps;
-    if (handle != 0L) {
-        auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    if (auto engine = lookupEngine(handle)) {
         caps = engine->queryCapabilities();
     } else {
-        auto* temp = flowcut::NativeEngine::create();
+        auto temp = flowcut::NativeEngine::createShared();
         caps = temp->queryCapabilities();
-        flowcut::NativeEngine::destroy(temp);
+        temp->shutdown();
     }
 
     jstring jAbi = makeSafeJString(env, caps.activeAbi);
@@ -153,6 +166,136 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeProbeMediaMeta
     return obj;
 }
 
+// =========================================================================
+// Versioned TimelineSnapshot & Incremental Diff
+// =========================================================================
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeApplyTimelineSnapshot(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jobject directByteBuffer,
+    jint byteLength,
+    jintArray outDiffSummary
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine || directByteBuffer == nullptr || byteLength <= 0) {
+        return JNI_FALSE;
+    }
+
+    void* addr = env->GetDirectBufferAddress(directByteBuffer);
+    const jlong capacity = env->GetDirectBufferCapacity(directByteBuffer);
+    if (addr == nullptr || capacity < static_cast<jlong>(byteLength)) {
+        return JNI_FALSE;
+    }
+
+    const flowcut::NativeSnapshotDiff diff = engine->applyTimelineSnapshot(
+        static_cast<const uint8_t*>(addr),
+        static_cast<size_t>(byteLength)
+    );
+
+    if (outDiffSummary != nullptr && env->GetArrayLength(outDiffSummary) >= 5) {
+        jint summary[5] = {
+            diff.applied ? 1 : 0,
+            static_cast<jint>(diff.addedCount),
+            static_cast<jint>(diff.removedCount),
+            static_cast<jint>(diff.mediaChangedCount),
+            static_cast<jint>(diff.transformOrParamsOnlyCount)
+        };
+        env->SetIntArrayRegion(outDiffSummary, 0, 5, summary);
+    }
+
+    return diff.applied ? JNI_TRUE : JNI_FALSE;
+}
+
+// =========================================================================
+// Dedicated C++ EGL 1.5 / GLES 3.0 Render Thread Display Surface Lifecycle
+// =========================================================================
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachDisplaySurface(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jobject surface,
+    jint width,
+    jint height,
+    jint shortSideCapPx,
+    jintArray outOesTexIds
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine || surface == nullptr) return JNI_FALSE;
+
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (window == nullptr) return JNI_FALSE;
+
+    int32_t texIds[flowcut::NativeGlCompositor::kMaxSlots] = {0, 0, 0, 0, 0};
+    const bool ok = engine->attachDisplaySurface(
+        window,
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(height),
+        static_cast<int32_t>(shortSideCapPx),
+        texIds
+    );
+    ANativeWindow_release(window);
+
+    if (ok && outOesTexIds != nullptr &&
+        env->GetArrayLength(outOesTexIds) >= flowcut::NativeGlCompositor::kMaxSlots) {
+        jint jIds[flowcut::NativeGlCompositor::kMaxSlots];
+        for (int i = 0; i < flowcut::NativeGlCompositor::kMaxSlots; ++i) {
+            jIds[i] = static_cast<jint>(texIds[i]);
+        }
+        env->SetIntArrayRegion(outOesTexIds, 0, flowcut::NativeGlCompositor::kMaxSlots, jIds);
+    }
+
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeResizeDisplaySurface(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jint width,
+    jint height,
+    jint shortSideCapPx
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->resizeDisplaySurface(
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(height),
+        static_cast<int32_t>(shortSideCapPx)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeDetachDisplaySurface(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->detachDisplaySurface();
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRequestRender(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->requestRender();
+}
+
+// =========================================================================
+// Audio & Master Clock
+// =========================================================================
+
 JNIEXPORT jboolean JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudioTracks(
     JNIEnv* env,
@@ -166,7 +309,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     jfloatArray volumes,
     jbooleanArray mutedFlags
 ) {
-    if (handle == 0L || fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
+    auto engine = lookupEngine(handle);
+    if (!engine || fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
         timelineEndsUs == nullptr || sourceInsUs == nullptr || volumes == nullptr || mutedFlags == nullptr) {
         return JNI_FALSE;
     }
@@ -215,7 +359,6 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     if (volElems) env->ReleaseFloatArrayElements(volumes, volElems, JNI_ABORT);
     if (muteElems) env->ReleaseBooleanArrayElements(mutedFlags, muteElems, JNI_ABORT);
 
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     return engine->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -225,8 +368,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativePlay(
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return JNI_FALSE;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return JNI_FALSE;
     return engine->play() ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -236,8 +379,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativePause(
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->pause();
 }
 
@@ -248,8 +391,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSeekTo(
     jlong handle,
     jlong timelineUs
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->seekTo(static_cast<int64_t>(timelineUs));
 }
 
@@ -260,8 +403,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetPlaybackRat
     jlong handle,
     jfloat rate
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->setPlaybackRate(static_cast<float>(rate));
 }
 
@@ -271,8 +414,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetMasterClock
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return 0L;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return 0L;
     return static_cast<jlong>(engine->getMasterClockUs());
 }
 
@@ -282,27 +425,29 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReleaseAudio(
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->releaseAudio();
 }
 
-// Phase C: Multi-Track Video Decoder Pool JNI exports (NativeVideoPoolBridge)
+// =========================================================================
+// Multi-Track Video Decoder Pool
+// =========================================================================
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeConfigureVideoPool(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureVideoPool(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle,
     jint maxHwDecoders
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->configureVideoPool(static_cast<int32_t>(maxHwDecoders));
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeAttachVideoLayer(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachVideoLayer(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
@@ -320,7 +465,9 @@ Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeAttachVideo
     jboolean preferSoftwareDecode,
     jobject surface
 ) {
-    if (handle == 0L || surface == nullptr || fd < 0) return JNI_FALSE;
+    auto engine = lookupEngine(handle);
+    if (!engine || surface == nullptr || fd < 0) return JNI_FALSE;
+
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     if (window == nullptr) return JNI_FALSE;
 
@@ -338,48 +485,47 @@ Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeAttachVideo
     spec.disableOperatingRateKey = (disableOperatingRateKey == JNI_TRUE);
     spec.preferSoftwareDecode = (preferSoftwareDecode == JNI_TRUE);
 
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     const bool attached = engine->attachVideoLayer(spec, window);
     ANativeWindow_release(window);
     return attached ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeDetachVideoLayer(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeDetachVideoLayer(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle,
     jint layerId
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->detachVideoLayer(static_cast<int32_t>(layerId));
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeUpdateVisibleWindow(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeUpdateVisibleWindow(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle,
     jlong timelineUs
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->updateVisibleWindow(static_cast<int64_t>(timelineUs));
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeGetLayerStats(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetLayerStats(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
     jint layerId,
     jlongArray outStats
 ) {
-    if (handle == 0L || outStats == nullptr || env->GetArrayLength(outStats) < 5) {
+    auto engine = lookupEngine(handle);
+    if (!engine || outStats == nullptr || env->GetArrayLength(outStats) < 5) {
         return JNI_FALSE;
     }
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     const flowcut::NativeLayerStats stats = engine->getLayerStats(static_cast<int32_t>(layerId));
     jlong values[5] = {
         static_cast<jlong>(static_cast<int32_t>(stats.activeMode)),
@@ -393,32 +539,34 @@ Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeGetLayerSta
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativeVideoPoolBridge_nativeReleaseVideoPool(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReleaseVideoPool(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->releaseVideoPool();
 }
 
-// Phase D: Single-Pass GLES 3.0 Multi-OES Compositor JNI exports (NativePreviewLayoutMath)
+// =========================================================================
+// GLES 3.0 Multi-OES Compositor & Slot SurfaceTextures (Routed via RenderThread)
+// =========================================================================
 
 JNIEXPORT jboolean JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeInitGl(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeInitGl(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
     jint shortSideCapPx,
     jintArray outOesTexIds
 ) {
-    if (handle == 0L || outOesTexIds == nullptr ||
+    auto engine = lookupEngine(handle);
+    if (!engine || outOesTexIds == nullptr ||
         env->GetArrayLength(outOesTexIds) < flowcut::NativeGlCompositor::kMaxSlots) {
         return JNI_FALSE;
     }
     int32_t texIds[flowcut::NativeGlCompositor::kMaxSlots] = {0, 0, 0, 0, 0};
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     if (!engine->initGl(static_cast<int32_t>(shortSideCapPx), texIds)) {
         return JNI_FALSE;
     }
@@ -431,7 +579,7 @@ Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeInitGl(
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeResizeGl(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeResizeGl(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle,
@@ -439,8 +587,8 @@ Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeResizeGl(
     jint viewHeight,
     jint shortSideCapPx
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->resizeGl(
         static_cast<int32_t>(viewWidth),
         static_cast<int32_t>(viewHeight),
@@ -449,84 +597,84 @@ Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeResizeGl(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeAttachSlotSurfaceTexture(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAttachSlotSurfaceTexture(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
     jint slotIndex,
     jobject surfaceTexture
 ) {
-    if (handle == 0L) return JNI_FALSE;
+    auto engine = lookupEngine(handle);
+    if (!engine) return JNI_FALSE;
     ASurfaceTexture* nativeSt = (surfaceTexture != nullptr)
         ? ASurfaceTexture_fromSurfaceTexture(env, surfaceTexture)
         : nullptr;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     return engine->attachSlotSurfaceTexture(static_cast<int32_t>(slotIndex), nativeSt)
         ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeUpdateLayerTransforms(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeUpdateLayerTransforms(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handle,
     jfloatArray packedTransforms,
     jint slotCount
 ) {
-    if (handle == 0L || packedTransforms == nullptr || slotCount <= 0) return;
+    auto engine = lookupEngine(handle);
+    if (!engine || packedTransforms == nullptr || slotCount <= 0) return;
     const jsize len = env->GetArrayLength(packedTransforms);
     const jint clampedSlots = std::min<jint>(slotCount, flowcut::NativeGlCompositor::kMaxSlots);
     if (len < clampedSlots * flowcut::NativeGlCompositor::kFloatsPerTransform) return;
 
     jfloat* elems = env->GetFloatArrayElements(packedTransforms, nullptr);
     if (elems == nullptr) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
     engine->updateLayerTransforms(elems, static_cast<int32_t>(clampedSlots));
     env->ReleaseFloatArrayElements(packedTransforms, elems, JNI_ABORT);
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeRenderFrame(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRenderFrame(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->renderFrame();
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeReleaseGl(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReleaseGl(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->releaseGl();
 }
 
 JNIEXPORT void JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeMarkSlotFrameAvailable(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeMarkSlotFrameAvailable(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle,
     jint slotIndex
 ) {
-    if (handle == 0L) return;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
     engine->markSlotFrameAvailable(static_cast<int32_t>(slotIndex));
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_flowcut_app_engine_nativeengine_NativePreviewLayoutMath_nativeHasFirstMainFrame(
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeHasFirstMainFrame(
     JNIEnv* /* env */,
     jobject /* thiz */,
     jlong handle
 ) {
-    if (handle == 0L) return JNI_FALSE;
-    auto* engine = reinterpret_cast<flowcut::NativeEngine*>(handle);
+    auto engine = lookupEngine(handle);
+    if (!engine) return JNI_FALSE;
     return engine->hasFirstMainFrame() ? JNI_TRUE : JNI_FALSE;
 }
 

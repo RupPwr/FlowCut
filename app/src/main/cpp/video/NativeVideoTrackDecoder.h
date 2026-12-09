@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativeTimeMap.h"
 #include "video/NativeVideoTypes.h"
 
 struct AMediaCodec;
@@ -44,6 +45,11 @@ public:
 
     void notifyWake();
     void notifySeek();
+    void updateTimingSpec(
+        int64_t timelineStartUs,
+        int64_t timelineEndUs,
+        const NativeTimeMap& timeMap
+    );
 
     NativeLayerStats getStats() const noexcept;
     NativeDecodeMode activeMode() const noexcept;
@@ -73,6 +79,10 @@ private:
     bool shouldPaceFrame(int64_t nowMs) const noexcept;
 
     NativeVideoLayerSpec spec_;
+    mutable std::mutex timingMutex_;
+    int64_t liveTimelineStartUs_ = 0;
+    int64_t liveTimelineEndUs_ = 0;
+    NativeTimeMap liveTimeMap_;
     const NativeMasterClock& masterClock_;
     bool forceSoftware_ = false;
 

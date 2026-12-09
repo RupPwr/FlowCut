@@ -24,8 +24,8 @@ data class NativeSlotTransform(
 )
 
 /**
- * Pure Kotlin layout/transform math + low-level JNI bridge for C++ `NativeGlCompositor`
- * and `NativeSurfaceSlotManager`.
+ * Pure Kotlin layout/transform math + compatibility wrappers delegating all JNI calls
+ * through the single gateway [NativeEngineBridge].
  */
 object NativePreviewLayoutMath {
 
@@ -142,71 +142,49 @@ object NativePreviewLayoutMath {
     private fun sanitizeUnit(v: Float, fallback: Float): Float =
         if (v.isFinite()) v.coerceIn(0.0f, 1.0f) else fallback
 
-    // Safe Kotlin wrappers over Phase D JNI exports
+    // Safe Kotlin compatibility wrappers delegating through NativeEngineBridge
 
-    fun initGl(shortSideCapPx: Int, outOesTexIds: IntArray): Boolean {
-        if (outOesTexIds.size < MAX_SLOTS) return false
-        val handle = NativeEngineBridge.acquireSessionHandle()
-        if (handle == 0L) return false
-        return try { nativeInitGl(handle, shortSideCapPx, outOesTexIds) } catch (_: Throwable) { false }
+    fun initGl(
+        shortSideCapPx: Int,
+        outOesTexIds: IntArray,
+        handle: Long = NativeEngineBridge.acquireSessionHandle()
+    ): Boolean = NativeEngineBridge.initGl(handle, shortSideCapPx, outOesTexIds)
+
+    fun resizeGl(
+        viewWidth: Int,
+        viewHeight: Int,
+        shortSideCapPx: Int,
+        handle: Long = NativeEngineBridge.currentSessionHandle()
+    ) {
+        NativeEngineBridge.resizeGl(handle, viewWidth, viewHeight, shortSideCapPx)
     }
 
-    fun resizeGl(viewWidth: Int, viewHeight: Int, shortSideCapPx: Int) {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeResizeGl(handle, viewWidth, viewHeight, shortSideCapPx) } catch (_: Throwable) {}
-    }
-
-    fun attachSlotSurfaceTexture(slotIndex: Int, surfaceTexture: SurfaceTexture?): Boolean {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return false
-        return try {
-            nativeAttachSlotSurfaceTexture(handle, slotIndex, surfaceTexture)
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    fun updateLayerTransforms(packedTransforms: FloatArray, slotCount: Int = MAX_SLOTS) {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeUpdateLayerTransforms(handle, packedTransforms, slotCount) } catch (_: Throwable) {}
-    }
-
-    fun renderFrame() {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeRenderFrame(handle) } catch (_: Throwable) {}
-    }
-
-    fun releaseGl() {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeReleaseGl(handle) } catch (_: Throwable) {}
-    }
-
-    fun markSlotFrameAvailable(slotIndex: Int) {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return
-        try { nativeMarkSlotFrameAvailable(handle, slotIndex) } catch (_: Throwable) {}
-    }
-
-    fun hasFirstMainFrame(): Boolean {
-        val handle = NativeEngineBridge.currentSessionHandle()
-        if (handle == 0L) return false
-        return try { nativeHasFirstMainFrame(handle) } catch (_: Throwable) { false }
-    }
-
-    private external fun nativeInitGl(handle: Long, shortSideCapPx: Int, outOesTexIds: IntArray): Boolean
-    private external fun nativeResizeGl(handle: Long, viewWidth: Int, viewHeight: Int, shortSideCapPx: Int)
-    private external fun nativeAttachSlotSurfaceTexture(
-        handle: Long,
+    fun attachSlotSurfaceTexture(
         slotIndex: Int,
-        surfaceTexture: SurfaceTexture?
-    ): Boolean
-    private external fun nativeUpdateLayerTransforms(handle: Long, packedTransforms: FloatArray, slotCount: Int)
-    private external fun nativeRenderFrame(handle: Long)
-    private external fun nativeReleaseGl(handle: Long)
-    private external fun nativeMarkSlotFrameAvailable(handle: Long, slotIndex: Int)
-    private external fun nativeHasFirstMainFrame(handle: Long): Boolean
+        surfaceTexture: SurfaceTexture?,
+        handle: Long = NativeEngineBridge.currentSessionHandle()
+    ): Boolean = NativeEngineBridge.attachSlotSurfaceTexture(handle, slotIndex, surfaceTexture)
+
+    fun updateLayerTransforms(
+        packedTransforms: FloatArray,
+        slotCount: Int = MAX_SLOTS,
+        handle: Long = NativeEngineBridge.currentSessionHandle()
+    ) {
+        NativeEngineBridge.updateLayerTransforms(handle, packedTransforms, slotCount)
+    }
+
+    fun renderFrame(handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.renderFrame(handle)
+    }
+
+    fun releaseGl(handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.releaseGl(handle)
+    }
+
+    fun markSlotFrameAvailable(slotIndex: Int, handle: Long = NativeEngineBridge.currentSessionHandle()) {
+        NativeEngineBridge.markSlotFrameAvailable(handle, slotIndex)
+    }
+
+    fun hasFirstMainFrame(handle: Long = NativeEngineBridge.currentSessionHandle()): Boolean =
+        NativeEngineBridge.hasFirstMainFrame(handle)
 }

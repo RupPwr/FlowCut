@@ -1,5 +1,10 @@
 #pragma once
 
+#include <android/native_window.h>
+#include <android/surface_texture.h>
+
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,7 +13,9 @@
 #include "audio/NativeAudioTrackDecoder.h"
 #include "audio/NativeMasterClock.h"
 #include "audio/NativeOboeMixer.h"
+#include "core/NativeTimelineGraph.h"
 #include "gl/NativeGlCompositor.h"
+#include "gl/NativeRenderThread.h"
 #include "gl/NativeSurfaceSlotManager.h"
 #include "video/NativeDecoderPool.h"
 
@@ -22,22 +29,44 @@ struct NativeEngineCapabilities {
 };
 
 /**
- * Core native media engine session holder for FlowCut's C++ pipeline.
- * Owns [NativeMasterClock], [NativeAudioTrackDecoder], [NativeOboeMixer],
- * [NativeDecoderPool], [NativeGlCompositor], and [NativeSurfaceSlotManager].
+ * Core native media engine session holder for FlowCut's C++20 pipeline.
+ * Owns [NativeMasterClock], [NativeTimelineGraph], [NativeAudioTrackDecoder],
+ * [NativeOboeMixer], [NativeDecoderPool], [NativeGlCompositor],
+ * [NativeSurfaceSlotManager], and dedicated [NativeRenderThread].
  */
 class NativeEngine {
 public:
+    static std::shared_ptr<NativeEngine> createShared();
     static NativeEngine* create();
     static void destroy(NativeEngine* engine);
 
     ~NativeEngine();
 
+    /** Idempotent, synchronous teardown: detaches surface, stops render thread, releases decoders & audio. */
+    void shutdown();
+
     bool hasFfmpeg() const noexcept;
     bool oboeAvailable() const noexcept;
+    static std::string getFfmpegVersionInfo();
     NativeEngineCapabilities queryCapabilities() const;
 
-    // Phase B: Lock-free Master Clock + Oboe Multi-Track Audio controls
+    // Versioned C++20 TimelineSnapshot & Incremental Diff Graph
+    NativeSnapshotDiff applyTimelineSnapshot(const uint8_t* data, size_t sizeBytes);
+    std::shared_ptr<const NativeTimelineSnapshot> currentTimelineSnapshot() const;
+
+    // Dedicated C++ EGL 1.5 / GLES 3.0 Render Thread Surface Lifecycle
+    bool attachDisplaySurface(
+        ANativeWindow* window,
+        int32_t width,
+        int32_t height,
+        int32_t shortSideCapPx,
+        int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]
+    );
+    void resizeDisplaySurface(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
+    void detachDisplaySurface();
+    void requestRender();
+
+    // Audio & Master Clock controls
     bool configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs);
     bool play();
     void pause();
@@ -46,7 +75,7 @@ public:
     int64_t getMasterClockUs() const noexcept;
     void releaseAudio();
 
-    // Phase C: Multi-Track Video Decoder Pool (1 Main + 4 Visible PiP)
+    // Multi-Track Video Decoder Pool (1 Main + 4 Visible PiP)
     void configureVideoPool(int32_t maxHardwareDecoders);
     bool attachVideoLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window);
     void detachVideoLayer(int32_t layerId);
@@ -54,7 +83,7 @@ public:
     NativeLayerStats getLayerStats(int32_t layerId) const;
     void releaseVideoPool();
 
-    // Phase D: Single-Pass GLES 3.0 Multi-OES Compositor & ASurfaceTexture Slot Manager
+    // Multi-OES Compositor & ASurfaceTexture Slot controls (strictly routed via NativeRenderThread)
     bool initGl(int32_t shortSideCapPx, int32_t outOesTexIds[NativeGlCompositor::kMaxSlots]);
     void resizeGl(int32_t viewWidth, int32_t viewHeight, int32_t shortSideCapPx);
     bool attachSlotSurfaceTexture(int32_t slotIndex, ASurfaceTexture* surfaceTexture);
@@ -70,12 +99,21 @@ private:
     NativeEngine(const NativeEngine&) = delete;
     NativeEngine& operator=(const NativeEngine&) = delete;
 
+    void applySnapshotTransformsAndTimings(
+        const NativeTimelineSnapshot& snapshot,
+        const NativeSnapshotDiff& diff
+    );
+
+    std::atomic<bool> shutdownDone_{false};
+
     NativeMasterClock masterClock_;
+    NativeTimelineGraph timelineGraph_;
     std::unique_ptr<NativeAudioTrackDecoder> trackDecoder_;
     std::unique_ptr<NativeOboeMixer> oboeMixer_;
     std::unique_ptr<NativeDecoderPool> videoPool_;
     std::unique_ptr<NativeGlCompositor> glCompositor_;
     std::unique_ptr<NativeSurfaceSlotManager> surfaceSlots_;
+    std::unique_ptr<NativeRenderThread> renderThread_;
 };
 
 } // namespace flowcut

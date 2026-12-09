@@ -1,6 +1,5 @@
 *.iml
 .gradle
-.kotlin/
 /local.properties
 /.idea
 .DS_Store
@@ -12,6 +11,6 @@ local.properties
 app/build
 Dump/
 *.mp4
-
+.ffmpeg-build/
 
 

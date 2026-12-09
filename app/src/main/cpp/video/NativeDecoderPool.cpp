@@ -99,6 +99,39 @@ void NativeDecoderPool::detachLayer(int32_t layerId) {
     reconcileWindowLocked(lastWindowTimelineUs_);
 }
 
+bool NativeDecoderPool::updateLayerTiming(
+    int32_t layerId,
+    int64_t timelineStartUs,
+    int64_t timelineEndUs,
+    const NativeTimeMap& timeMap,
+    int32_t zOrder
+) {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    auto regIt = registeredLayers_.find(layerId);
+    if (regIt == registeredLayers_.end()) {
+        return false;
+    }
+
+    regIt->second.spec.timelineStartUs = std::max<int64_t>(0, timelineStartUs);
+    regIt->second.spec.timelineEndUs = std::max<int64_t>(regIt->second.spec.timelineStartUs + 1, timelineEndUs);
+    regIt->second.spec.sourceInUs = std::max<int64_t>(0, timeMap.sourceStartUs());
+    regIt->second.spec.zOrder = zOrder;
+    const float speed = timeMap.effectiveSpeedAt(0);
+    regIt->second.spec.playbackRate = (speed > 0.001f) ? speed : 1.0f;
+
+    auto activeIt = activeDecoders_.find(layerId);
+    if (activeIt != activeDecoders_.end() && activeIt->second) {
+        activeIt->second->updateTimingSpec(
+            regIt->second.spec.timelineStartUs,
+            regIt->second.spec.timelineEndUs,
+            timeMap
+        );
+    }
+
+    reconcileWindowLocked(lastWindowTimelineUs_);
+    return true;
+}
+
 void NativeDecoderPool::updateTimelineWindow(int64_t currentTimelineUs) {
     std::lock_guard<std::mutex> lock(poolMutex_);
     lastWindowTimelineUs_ = std::max<int64_t>(0, currentTimelineUs);

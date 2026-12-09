@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativeTimeMap.h"
 #include "video/NativeVideoTrackDecoder.h"
 #include "video/NativeVideoTypes.h"
 
@@ -40,6 +41,18 @@ public:
     bool attachLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window);
 
     void detachLayer(int32_t layerId);
+
+    /**
+     * Updates a registered layer's timeline bounds, TimeMap, and z-order in-place with ZERO
+     * decoder teardown (keeps existing hardware/software MediaCodec/FFmpeg instance alive).
+     */
+    bool updateLayerTiming(
+        int32_t layerId,
+        int64_t timelineStartUs,
+        int64_t timelineEndUs,
+        const NativeTimeMap& timeMap,
+        int32_t zOrder
+    );
 
     /**
      * Re-evaluates active layers overlapping [currentTimelineUs - 200ms, currentTimelineUs + 500ms],

@@ -1469,7 +1469,7 @@ fun EditorScreen(
                 // while leaving Android 11-14 60Hz/90Hz devices (e.g. Xiaomi Note 11T 5G) untouched.
                 LaunchedEffect(isPlaying, useNativePreviewEngine) {
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                        val activeSurface = (nativePreviewController?.glSurfaceView
+                        val activeSurface = (nativePreviewController?.surfaceView
                             ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
                                 previewRenderer.glSurfaceView
                             } else {
@@ -1553,11 +1553,20 @@ fun EditorScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 // 2. Preview box: weight 1f, minimum 200 dp (claims maximum usable vertical area)
-                LaunchedEffect(nativePreviewController, timeline.project.clips, currentLayerItems, targetCanvasAspect) {
+                LaunchedEffect(
+                    nativePreviewController,
+                    timeline.project.clips,
+                    timeline.project.transitions,
+                    currentLayerItems,
+                    targetCanvasAspect,
+                    projectRevision
+                ) {
                     nativePreviewController?.syncTimeline(
                         clips = timeline.project.clips,
                         overlays = currentLayerItems.filterIsInstance<com.flowcut.app.engine.OverlayItem>(),
-                        aspectRatio = targetCanvasAspect
+                        aspectRatio = targetCanvasAspect,
+                        clipTimeMaps = resolvedViewModel?.clipTimeMaps ?: emptyMap(),
+                        transitions = timeline.project.transitions
                     )
                 }
                 LaunchedEffect(useNativePreviewEngine, nativePreviewController, isPlaying, timeline.total) {
@@ -1586,7 +1595,7 @@ fun EditorScreen(
                         nativePreviewController?.seekToMs(currentMs)
                     }
                 }
-                val activePreviewSurfaceView = nativePreviewController?.glSurfaceView
+                val activePreviewSurfaceView = nativePreviewController?.surfaceView
                     ?: if (USE_NEW_CORE && previewRenderer.glSurfaceView != null) {
                         previewRenderer.glSurfaceView
                     } else {
