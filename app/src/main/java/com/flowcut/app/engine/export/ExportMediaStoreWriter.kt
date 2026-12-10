@@ -69,7 +69,7 @@ internal object ExportMediaStoreWriter {
             )
 
         val totalBytes = sourceFile.length().coerceAtLeast(1L)
-        val buffer = ByteArray(copyBufferSizeBytes.coerceIn(8 * 1024, 256 * 1024))
+        val buffer = ByteArray(copyBufferSizeBytes.coerceIn(16 * 1024, 512 * 1024))
 
         try {
             val pfd = try {
@@ -81,11 +81,15 @@ internal object ExportMediaStoreWriter {
             if (pfd != null) {
                 pfd.use { descriptor ->
                     FileOutputStream(descriptor.fileDescriptor).use { out ->
-                        copyStreamWithProgress(sourceFile, out, buffer, totalBytes, isCancelled, onBytesCopied)
+                        copyChannelOrStreamWithProgress(
+                            sourceFile = sourceFile,
+                            out = out,
+                            buffer = buffer,
+                            totalBytes = totalBytes,
+                            isCancelled = isCancelled,
+                            onBytesCopied = onBytesCopied
+                        )
                         out.flush()
-                        try {
-                            descriptor.fileDescriptor.sync()
-                        } catch (_: Throwable) {}
                     }
                 }
             } else {
@@ -123,6 +127,68 @@ internal object ExportMediaStoreWriter {
         }
     }
 
+    private fun copyChannelOrStreamWithProgress(
+        sourceFile: File,
+        out: FileOutputStream,
+        buffer: ByteArray,
+        totalBytes: Long,
+        isCancelled: () -> Boolean,
+        onBytesCopied: (copiedBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        val outChannel = out.channel
+        val reportStep = (totalBytes / 12L).coerceIn(256L * 1024L, 4L * 1024L * 1024L)
+        val chunkBytes = 2L * 1024L * 1024L
+        var copied = 0L
+        var lastReported = 0L
+
+        try {
+            sourceFile.inputStream().use { input ->
+                val inChannel = input.channel
+                val fileSize = inChannel.size()
+                while (copied < fileSize) {
+                    if (isCancelled()) {
+                        throw CancellationException("Export cancelled by user")
+                    }
+                    val toCopy = minOf(chunkBytes, fileSize - copied)
+                    val transferred = inChannel.transferTo(copied, toCopy, outChannel)
+                    if (transferred <= 0L) {
+                        // Fallback to buffered stream copy for remaining bytes on filesystems where sendfile returns 0
+                        inChannel.position(copied)
+                        while (true) {
+                            if (isCancelled()) {
+                                throw CancellationException("Export cancelled by user")
+                            }
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read > 0) {
+                                out.write(buffer, 0, read)
+                                copied += read.toLong()
+                                if (copied - lastReported >= reportStep || copied >= totalBytes) {
+                                    lastReported = copied
+                                    onBytesCopied(copied, totalBytes)
+                                }
+                            }
+                        }
+                        break
+                    }
+                    copied += transferred
+                    if (copied - lastReported >= reportStep || copied >= totalBytes) {
+                        lastReported = copied
+                        onBytesCopied(copied, totalBytes)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            if (copied == 0L) {
+                copyStreamWithProgress(sourceFile, out, buffer, totalBytes, isCancelled, onBytesCopied)
+            } else {
+                throw IllegalStateException("MediaStore channel copy failed after $copied bytes")
+            }
+        }
+    }
+
     private fun copyStreamWithProgress(
         sourceFile: File,
         out: java.io.OutputStream,
@@ -133,7 +199,7 @@ internal object ExportMediaStoreWriter {
     ) {
         var copied = 0L
         var lastReported = 0L
-        val reportStep = (totalBytes / 12L).coerceIn(64L * 1024L, 2L * 1024L * 1024L)
+        val reportStep = (totalBytes / 12L).coerceIn(256L * 1024L, 4L * 1024L * 1024L)
         sourceFile.inputStream().use { input ->
             while (true) {
                 if (isCancelled()) {

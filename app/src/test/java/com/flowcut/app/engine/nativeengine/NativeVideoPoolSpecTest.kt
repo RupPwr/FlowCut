@@ -155,7 +155,8 @@ class NativeVideoPoolSpecTest {
 
     @Test
     fun `video pool bridge degrades cleanly to no-ops on JVM host without native library`() {
-        assertFalse(NativeEngineConfig.USE_NATIVE_ENGINE)
+        NativeEngineConfig.resetForTesting()
+        assertTrue(NativeEngineConfig.USE_NATIVE_ENGINE)
         NativeVideoPoolBridge.configureVideoPool(3)
         NativeVideoPoolBridge.updateVisibleWindow(1_000_000L)
         NativeVideoPoolBridge.detachVideoLayer(42)

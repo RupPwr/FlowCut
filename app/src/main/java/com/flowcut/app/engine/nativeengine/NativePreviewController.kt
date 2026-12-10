@@ -446,6 +446,11 @@ class NativePreviewController(
                 videoParity++
             }
 
+            val desiredPipSlotById = NativePreviewLayoutMath.assignPipSlots(
+                items = nextSnapshot.overlayClips,
+                existingAssignments = pipSlotByItemId
+            )
+
             val videoDiff = NativeTimelineSnapshotMapper.computeIncrementalVideoDiff(prevSnapshot, nextSnapshot)
             val audioChanged = forceAttachAll || lastAudioItems != nextSnapshot.audioItems
             val tempPfds = ArrayList<ParcelFileDescriptor>()
@@ -515,12 +520,32 @@ class NativePreviewController(
                         }
                     }
 
+                    for (pipClip in nextSnapshot.overlayClips) {
+                        if (pipClip.usesStaticTextureCache) continue
+                        val desiredSlot = desiredPipSlotById[pipClip.itemId] ?: continue
+                        val currentSlot = pipSlotByItemId[pipClip.itemId]
+                        if (currentSlot != null && currentSlot != desiredSlot &&
+                            attachedItemIds.contains(pipClip.itemId)
+                        ) {
+                            NativeEngineBridge.detachVideoLayer(sessionHandle, pipClip.itemId)
+                            attachedItemIds.remove(pipClip.itemId)
+                            pipSlotByItemId.remove(pipClip.itemId)
+                            if (itemsToAttach.none { it.first.itemId == pipClip.itemId }) {
+                                itemsToAttach.add(pipClip to "PIP_SLOT_REBIND")
+                            }
+                        } else if (!attachedItemIds.contains(pipClip.itemId) &&
+                            itemsToAttach.none { it.first.itemId == pipClip.itemId }
+                        ) {
+                            itemsToAttach.add(pipClip to "PIP_DYNAMIC_ATTACH")
+                        }
+                    }
+
                     for ((item, reason) in itemsToAttach) {
                         if (item.usesStaticTextureCache || item.mediaUri.isBlank()) continue
                         val resolvedSlot = if (item.isMain) {
                             desiredMainSlotById[item.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
                         } else {
-                            acquirePipSlotLocked(item.itemId)
+                            desiredPipSlotById[item.itemId] ?: -1
                         }
                         val targetSurface = if (resolvedSlot in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
                             surfaces[resolvedSlot]
@@ -561,6 +586,8 @@ class NativePreviewController(
                             attachedItemIds.add(item.itemId)
                             if (item.isMain) {
                                 mainSlotByItemId[item.itemId] = resolvedSlot
+                            } else {
+                                pipSlotByItemId[item.itemId] = resolvedSlot
                             }
                         }
                         Log.d(
@@ -618,18 +645,6 @@ class NativePreviewController(
                 }
             }
         }
-    }
-
-    private fun acquirePipSlotLocked(itemId: Int): Int {
-        pipSlotByItemId[itemId]?.let { return it }
-        val used = pipSlotByItemId.values
-        for (slot in 1 until NativePreviewLayoutMath.MAX_SLOTS) {
-            if (slot !in used) {
-                pipSlotByItemId[itemId] = slot
-                return slot
-            }
-        }
-        return -1
     }
 
     private fun staticCacheKey(item: NativeSnapshotVideoItem): String = when {

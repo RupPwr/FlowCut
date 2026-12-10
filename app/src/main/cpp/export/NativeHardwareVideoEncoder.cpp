@@ -125,8 +125,10 @@ bool NativeHardwareVideoEncoder::tryCreateAndConfigure(
     }
 
     const bool isHw = !isSoftwareEncoderName(resolvedName);
-    if (!configureFormatLadder(codec, mime, config, isHw)) {
-        AMediaCodec_delete(codec);
+    if (!configureFormatLadder(codec, explicitName, mime, config, isHw)) {
+        if (codec != nullptr) {
+            AMediaCodec_delete(codec);
+        }
         outError = "AMediaCodec_configure failed for " + resolvedName;
         return false;
     }
@@ -171,7 +173,8 @@ bool NativeHardwareVideoEncoder::tryCreateAndConfigure(
 }
 
 bool NativeHardwareVideoEncoder::configureFormatLadder(
-    AMediaCodec* codec,
+    AMediaCodec*& codec,
+    const std::string& explicitName,
     const char* mime,
     const NativeExportConfig& config,
     bool isHardware
@@ -181,6 +184,15 @@ bool NativeHardwareVideoEncoder::configureFormatLadder(
 
     // 3 progressive tiers: 0=full (profile/level/color/bitrateMode), 1=compatible (no profile/level), 2=minimal
     for (int tier = 0; tier < 3; ++tier) {
+        if (codec == nullptr) {
+            codec = explicitName.empty()
+                ? AMediaCodec_createEncoderByType(mime)
+                : AMediaCodec_createCodecByName(explicitName.c_str());
+            if (codec == nullptr) {
+                return false;
+            }
+        }
+
         AMediaFormat* fmt = AMediaFormat_new();
         if (fmt == nullptr) return false;
 
@@ -214,8 +226,10 @@ bool NativeHardwareVideoEncoder::configureFormatLadder(
         if (st == AMEDIA_OK) {
             return true;
         }
-        // Reset codec state cleanly before trying next tier
-        AMediaCodec_stop(codec);
+        // Never call AMediaCodec_stop() on an unstarted/failed-configure codec;
+        // delete and allocate a fresh instance for the next tier.
+        AMediaCodec_delete(codec);
+        codec = nullptr;
     }
 
     return false;

@@ -85,6 +85,7 @@ private:
 
     // Decode & sync helpers
     int64_t mapTimelineToSourceUs(int64_t timelineUs) const noexcept;
+    int64_t computeWallSleepUs(int64_t earlySourceUs, int64_t timelineUs) const noexcept;
     bool isCodecFatalError(int64_t status) const noexcept;
     void seekActiveBackend(int64_t targetSourceUs);
     bool stepMediaCodec(int64_t targetSourceUs, bool playing, bool forceExactFrame, bool fastKeyframeSnap);

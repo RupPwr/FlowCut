@@ -3,6 +3,7 @@ package com.flowcut.app.engine.nativeengine
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.flowcut.app.core.model.map
@@ -133,7 +134,8 @@ object NativeExportPolicy {
         softwareOnly: Boolean,
         lowMemoryMode: Boolean,
         deviceProfile: DeviceProfile?,
-        hasPipLayers: Boolean = false
+        hasPipLayers: Boolean = false,
+        isThermallyThrottled: Boolean = false
     ): NativeExportPassConfig {
         val tier = if (deviceProfile != null) {
             ExportDevicePolicy.resolveEffectiveTier(deviceProfile)
@@ -167,10 +169,12 @@ object NativeExportPolicy {
 
         val audioBitrateBps = if (lowMemoryMode || isConstrainedDevice) 128_000 else 192_000
 
+        // Pass 0 runs at full unthrottled hardware speed by default; only apply gentle thermal pacing
+        // on Pass 0 when Android reports THERMAL_STATUS_SEVERE+, or on retry Pass 1/2.
         val thermalPaceDelayMs = when {
             retryPass >= 2 -> if (isConstrainedDevice) 18 else 12
             retryPass == 1 -> if (isConstrainedDevice) 10 else 6
-            isConstrainedDevice -> 4
+            isThermallyThrottled -> 4
             else -> 0
         }
 
@@ -213,6 +217,38 @@ object NativeExportPolicy {
             lowMemoryMode = lowMemoryMode || retryPass >= 2,
             overlayMaxBitmapDimPx = overlayMaxDim
         )
+    }
+
+    /**
+     * Pure JVM mirror of C++ `NativeGlCompositor::canUseDirectSinglePass` determining whether a
+     * frame rendered to `targetFbo == 0` can bypass intermediate Normalize/ClipComposite/DisplayBlit
+     * FBO passes in a single direct GPU pass (~3x lower memory bandwidth).
+     */
+    fun canUseDirectSinglePass(
+        targetFbo: Int,
+        hasActiveTransition: Boolean,
+        colorAdjustNeutral: Boolean,
+        chromaKeyEnabled: Boolean,
+        backgroundMode: Int,
+        clipFilterPresetId: Int,
+        clipFilterIntensity: Float,
+        clipEffectPresetId: Int,
+        clipEffectIntensity: Float,
+        hasActiveOverlayEffect: Boolean,
+        hasActiveVideoOverlay: Boolean,
+        hasActiveGraphicOverlay: Boolean
+    ): Boolean {
+        if (targetFbo != 0) return false
+        if (hasActiveTransition) return false
+        if (!colorAdjustNeutral) return false
+        if (chromaKeyEnabled) return false
+        if (backgroundMode == 2) return false
+        if (clipFilterPresetId > 0 && clipFilterIntensity > 0.001f) return false
+        if (clipEffectPresetId > 0 && clipEffectIntensity > 0.001f) return false
+        if (hasActiveOverlayEffect) return false
+        if (hasActiveVideoOverlay) return false
+        if (hasActiveGraphicOverlay) return false
+        return true
     }
 
     /** Validates native export parameters before crossing JNI. */
@@ -407,6 +443,13 @@ class NativeExportEngine(private val context: Context) {
         val mergedOverlays = collectExportOverlays(renderState)
         val hasPipLayers = mergedOverlays.any { it.type == LayerType.VIDEO && it.mediaPath.isNotBlank() && it.isValid() }
 
+        val isThermallyThrottled = try {
+            val pm = context.getSystemService(PowerManager::class.java)
+            pm != null && pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        } catch (_: Throwable) {
+            false
+        }
+
         val passConfig = NativeExportPolicy.resolvePassConfig(
             spec = spec,
             choice = choice,
@@ -415,7 +458,8 @@ class NativeExportEngine(private val context: Context) {
             softwareOnly = softwareOnly,
             lowMemoryMode = lowMemoryMode,
             deviceProfile = deviceProfile,
-            hasPipLayers = hasPipLayers
+            hasPipLayers = hasPipLayers,
+            isThermallyThrottled = isThermallyThrottled
         )
 
         val totalFrames = ((snapshot.totalMs.toDouble() * passConfig.fps.toDouble()) / 1000.0)
@@ -649,7 +693,7 @@ class NativeExportEngine(private val context: Context) {
             // 10. Publish finalized MP4 to Android Gallery via existing ExportMediaStoreWriter
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val displayName = "FlowCut_$stamp.mp4"
-            val copyBufSize = if (passConfig.lowMemoryMode) 16 * 1024 else 64 * 1024
+            val copyBufSize = if (passConfig.lowMemoryMode) 64 * 1024 else 256 * 1024
             val publishedUri = ExportMediaStoreWriter.publishMp4(
                 context = context,
                 sourceFile = tempFile,

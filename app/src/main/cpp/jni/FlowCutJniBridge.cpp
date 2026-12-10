@@ -14,6 +14,7 @@
 #include "core/NativeFoundationDiagnostics.h"
 #include "core/NativeHandleRegistry.h"
 #include "export/NativeExportSession.h"
+#include "jni/NativeJvmBridge.h"
 #include "media/NativeFfmpegRemuxer.h"
 #include "media/NativeMetadataProbe.h"
 #include "media/NativeThumbnailExtractor.h"
@@ -24,6 +25,45 @@ constexpr const char* kCapabilitiesClass =
     "com/flowcut/app/engine/nativeengine/NativeCapabilities";
 constexpr const char* kMetadataClass =
     "com/flowcut/app/engine/nativeengine/NativeMediaMetadata";
+constexpr const char* kExportSurfaceClass =
+    "com/flowcut/app/engine/nativeengine/NativeExportSurfaceTexture";
+
+JavaVM* gJavaVm = nullptr;
+jclass gExportSurfaceClassRef = nullptr;
+jmethodID gExportSurfaceCreateMethod = nullptr;
+jmethodID gExportSurfaceGetStMethod = nullptr;
+jmethodID gExportSurfaceResetLatchMethod = nullptr;
+jmethodID gExportSurfaceAwaitFrameMethod = nullptr;
+jmethodID gExportSurfaceReleaseMethod = nullptr;
+
+struct ThreadJniAttachGuard {
+    JavaVM* vm = nullptr;
+    bool attached = false;
+
+    ~ThreadJniAttachGuard() {
+        if (attached && vm != nullptr) {
+            vm->DetachCurrentThread();
+        }
+    }
+};
+
+JNIEnv* getOrAttachJniEnv() {
+    if (gJavaVm == nullptr) return nullptr;
+    JNIEnv* env = nullptr;
+    const jint status = gJavaVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (status == JNI_OK && env != nullptr) {
+        return env;
+    }
+    if (status == JNI_EDETACHED) {
+        if (gJavaVm->AttachCurrentThread(&env, nullptr) == JNI_OK && env != nullptr) {
+            thread_local ThreadJniAttachGuard tlsDetachGuard;
+            tlsDetachGuard.vm = gJavaVm;
+            tlsDetachGuard.attached = true;
+            return env;
+        }
+    }
+    return nullptr;
+}
 
 jstring makeSafeJString(JNIEnv* env, const std::string& value) {
     jstring str = env->NewStringUTF(value.c_str());
@@ -65,11 +105,169 @@ jfloatArray vectorToJFloatArray(JNIEnv* env, const std::vector<float>& values) {
 
 } // namespace
 
+namespace flowcut {
+
+bool createExportSurfaceTexture(GLuint oesTexId, NativeExportSurfaceHandle& outHandle) {
+    destroyExportSurfaceTexture(outHandle);
+    if (oesTexId == 0u || gExportSurfaceClassRef == nullptr ||
+        gExportSurfaceCreateMethod == nullptr || gExportSurfaceGetStMethod == nullptr) {
+        return false;
+    }
+
+    JNIEnv* env = getOrAttachJniEnv();
+    if (env == nullptr) return false;
+
+    jobject localHelper = env->CallStaticObjectMethod(
+        gExportSurfaceClassRef,
+        gExportSurfaceCreateMethod,
+        static_cast<jint>(oesTexId)
+    );
+    if (env->ExceptionCheck() || localHelper == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+
+    jobject localSt = env->CallObjectMethod(localHelper, gExportSurfaceGetStMethod);
+    if (env->ExceptionCheck() || localSt == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (gExportSurfaceReleaseMethod != nullptr) {
+            env->CallVoidMethod(localHelper, gExportSurfaceReleaseMethod);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->DeleteLocalRef(localHelper);
+        return false;
+    }
+
+    ASurfaceTexture* nativeSt = ASurfaceTexture_fromSurfaceTexture(env, localSt);
+    env->DeleteLocalRef(localSt);
+    if (nativeSt == nullptr) {
+        if (gExportSurfaceReleaseMethod != nullptr) {
+            env->CallVoidMethod(localHelper, gExportSurfaceReleaseMethod);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->DeleteLocalRef(localHelper);
+        return false;
+    }
+
+    ANativeWindow* window = ASurfaceTexture_acquireANativeWindow(nativeSt);
+    if (window == nullptr) {
+        ASurfaceTexture_release(nativeSt);
+        if (gExportSurfaceReleaseMethod != nullptr) {
+            env->CallVoidMethod(localHelper, gExportSurfaceReleaseMethod);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->DeleteLocalRef(localHelper);
+        return false;
+    }
+
+    jobject globalHelper = env->NewGlobalRef(localHelper);
+    env->DeleteLocalRef(localHelper);
+    if (globalHelper == nullptr) {
+        ANativeWindow_release(window);
+        ASurfaceTexture_release(nativeSt);
+        return false;
+    }
+
+    outHandle.helperGlobalRef = globalHelper;
+    outHandle.surfaceTexture = nativeSt;
+    outHandle.nativeWindow = window;
+    return true;
+}
+
+void resetExportSurfaceLatch(const NativeExportSurfaceHandle& handle) {
+    if (handle.helperGlobalRef == nullptr || gExportSurfaceResetLatchMethod == nullptr) return;
+    JNIEnv* env = getOrAttachJniEnv();
+    if (env == nullptr) return;
+    env->CallVoidMethod(handle.helperGlobalRef, gExportSurfaceResetLatchMethod);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+bool awaitExportSurfaceFrame(const NativeExportSurfaceHandle& handle, int64_t timeoutMs) {
+    if (handle.helperGlobalRef == nullptr || gExportSurfaceAwaitFrameMethod == nullptr) return false;
+    JNIEnv* env = getOrAttachJniEnv();
+    if (env == nullptr) return false;
+    const jboolean ok = env->CallBooleanMethod(
+        handle.helperGlobalRef,
+        gExportSurfaceAwaitFrameMethod,
+        static_cast<jlong>(timeoutMs)
+    );
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return ok == JNI_TRUE;
+}
+
+void destroyExportSurfaceTexture(NativeExportSurfaceHandle& handle) {
+    if (handle.nativeWindow != nullptr) {
+        ANativeWindow_release(handle.nativeWindow);
+        handle.nativeWindow = nullptr;
+    }
+    if (handle.surfaceTexture != nullptr) {
+        ASurfaceTexture_release(handle.surfaceTexture);
+        handle.surfaceTexture = nullptr;
+    }
+    if (handle.helperGlobalRef != nullptr) {
+        if (JNIEnv* env = getOrAttachJniEnv()) {
+            if (gExportSurfaceReleaseMethod != nullptr) {
+                env->CallVoidMethod(handle.helperGlobalRef, gExportSurfaceReleaseMethod);
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            env->DeleteGlobalRef(handle.helperGlobalRef);
+        }
+        handle.helperGlobalRef = nullptr;
+    }
+}
+
+} // namespace flowcut
+
 /**
  * Unified single JNI bridge for `com.flowcut.app.engine.nativeengine.NativeEngineBridge`.
  * All session handles are resolved via thread-safe `NativeHandleRegistry` (zero raw pointer casts).
  */
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /* reserved */) {
+    gJavaVm = vm;
+    JNIEnv* env = nullptr;
+    if (vm != nullptr && vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env != nullptr) {
+        jclass localCls = env->FindClass(kExportSurfaceClass);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            localCls = nullptr;
+        }
+        if (localCls != nullptr) {
+            gExportSurfaceClassRef = static_cast<jclass>(env->NewGlobalRef(localCls));
+            gExportSurfaceCreateMethod = env->GetStaticMethodID(
+                localCls,
+                "create",
+                "(I)Lcom/flowcut/app/engine/nativeengine/NativeExportSurfaceTexture;"
+            );
+            gExportSurfaceGetStMethod = env->GetMethodID(
+                localCls,
+                "getSurfaceTexture",
+                "()Landroid/graphics/SurfaceTexture;"
+            );
+            gExportSurfaceResetLatchMethod = env->GetMethodID(localCls, "resetLatch", "()V");
+            gExportSurfaceAwaitFrameMethod = env->GetMethodID(localCls, "awaitFrame", "(J)Z");
+            gExportSurfaceReleaseMethod = env->GetMethodID(localCls, "release", "()V");
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                if (gExportSurfaceClassRef != nullptr) {
+                    env->DeleteGlobalRef(gExportSurfaceClassRef);
+                    gExportSurfaceClassRef = nullptr;
+                }
+                gExportSurfaceCreateMethod = nullptr;
+                gExportSurfaceGetStMethod = nullptr;
+                gExportSurfaceResetLatchMethod = nullptr;
+                gExportSurfaceAwaitFrameMethod = nullptr;
+                gExportSurfaceReleaseMethod = nullptr;
+            }
+            env->DeleteLocalRef(localCls);
+        }
+    }
+    return JNI_VERSION_1_6;
+}
 
 // =========================================================================
 // Session Lifecycle & Capabilities

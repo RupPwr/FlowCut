@@ -137,6 +137,88 @@ object NativePreviewLayoutMath {
         }
     }
 
+    const val PIP_WINDOW_GUARD_US: Long = 700_000L
+
+    /**
+     * Dynamically assigns surface slots `1..maxSlots` across any number of timeline PiP video items
+     * using interval-graph coloring with a [guardMarginUs] window guard (default 700ms matching
+     * `kWindowBehindUs + kWindowAheadUs` in `NativeDecoderPool`).
+     *
+     * Sequential PiPs (5th, 6th, 10th, ...) automatically reuse slots once earlier PiPs exit the
+     * visible window, while preserving existing slot bindings whenever still conflict-free.
+     */
+    fun assignPipSlots(
+        items: List<NativeSnapshotVideoItem>,
+        maxSlots: Int = NativeVideoLayerSpec.MAX_ACTIVE_PIP,
+        guardMarginUs: Long = PIP_WINDOW_GUARD_US,
+        existingAssignments: Map<Int, Int> = emptyMap()
+    ): Map<Int, Int> {
+        if (items.isEmpty() || maxSlots <= 0) return emptyMap()
+        val safeGuard = guardMarginUs.coerceAtLeast(0L)
+        val sorted = items.asSequence()
+            .filter { !it.isMain && !it.usesStaticTextureCache }
+            .sortedWith(
+                compareBy<NativeSnapshotVideoItem> { it.timelineStartUs }
+                    .thenBy { it.zOrder }
+                    .thenBy { it.itemId }
+            )
+            .toList()
+        if (sorted.isEmpty()) return emptyMap()
+
+        val slotFreeAfterUs = LongArray(maxSlots) { Long.MIN_VALUE }
+        val assigned = LinkedHashMap<Int, Int>(sorted.size)
+        for (item in sorted) {
+            val prevSlot = existingAssignments[item.itemId]
+            var chosenSlot = -1
+            if (prevSlot != null && prevSlot in 1..maxSlots &&
+                slotFreeAfterUs[prevSlot - 1] <= item.timelineStartUs
+            ) {
+                chosenSlot = prevSlot
+            } else {
+                for (slot in 1..maxSlots) {
+                    if (slotFreeAfterUs[slot - 1] <= item.timelineStartUs) {
+                        chosenSlot = slot
+                        break
+                    }
+                }
+            }
+            if (chosenSlot < 0) {
+                // More than `maxSlots` PiPs overlap simultaneously: pick slot freeing soonest.
+                var bestIdx = 0
+                for (i in 1 until maxSlots) {
+                    if (slotFreeAfterUs[i] < slotFreeAfterUs[bestIdx]) {
+                        bestIdx = i
+                    }
+                }
+                chosenSlot = bestIdx + 1
+            }
+            val newFreeAfter = item.timelineEndUs + safeGuard
+            if (newFreeAfter > slotFreeAfterUs[chosenSlot - 1]) {
+                slotFreeAfterUs[chosenSlot - 1] = newFreeAfter
+            }
+            assigned[item.itemId] = chosenSlot
+        }
+        return assigned
+    }
+
+    /**
+     * Converts source-time early lead (`ptsUs - liveTargetUs`) into wall-clock sleep microseconds
+     * scaled by effective playback speed (`clipSpeed * masterClockRate`), matching C++
+     * `NativeVideoTrackDecoder::computeWallSleepUs`.
+     */
+    fun computeWallSleepUs(
+        earlySourceUs: Long,
+        effectiveSpeed: Double,
+        earlyMarginUs: Long = 8_000L,
+        minLeadUs: Long = 2_000L,
+        maxSleepUs: Long = 40_000L
+    ): Long {
+        if (earlySourceUs <= earlyMarginUs) return 0L
+        val safeSpeed = if (effectiveSpeed.isFinite()) effectiveSpeed.coerceAtLeast(0.1) else 1.0
+        val wallEarlyUs = kotlin.math.round(earlySourceUs.toDouble() / safeSpeed).toLong()
+        return (wallEarlyUs - minLeadUs).coerceIn(0L, maxSleepUs)
+    }
+
     private fun alignEven(value: Int): Int = ((value + 1) and 1.inv()).coerceAtLeast(2)
 
     private fun sanitizeUnit(v: Float, fallback: Float): Float =

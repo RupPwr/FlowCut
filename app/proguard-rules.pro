@@ -72,6 +72,7 @@
 -keep class com.flowcut.app.engine.nativeengine.NativePerfMetrics { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeRemuxResult { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeEngineCircuitBreaker { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeExportSurfaceTexture { *; }
 
 
 

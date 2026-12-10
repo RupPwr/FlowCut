@@ -22,7 +22,9 @@ enum class ShaderProgramKey : size_t {
     OverlayGraphic2D = 9,
     OverlayVideoOes = 10,
     MosaicRegion = 11,
-    Count = 12,
+    DirectClipOes = 12,
+    DirectClip2D = 13,
+    Count = 14,
 };
 
 struct CachedShaderProgram {

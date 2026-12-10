@@ -6,11 +6,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Central feature-flag configuration governing staged rollout of the C++ (NDK + AMediaCodec +
- * FFmpeg + Oboe + GLES 3.0) media engine alongside the existing Kotlin preview/export engine.
+ * Central feature-flag configuration governing the C++20 (NDK + AMediaCodec +
+ * FFmpeg + Oboe + GLES 3.0) media engine alongside the legacy Kotlin fallback.
  *
- * Defaults to `false` so existing PreviewRenderer / ExportEngine behavior stays 100% unchanged
- * unless explicitly toggled ON in Settings ("Native C++ Preview Engine (Beta)").
+ * Defaults to `true` so the native hardware-pipelined preview & export engine is the
+ * active path out-of-the-box on Android 11+ devices, while preserving the circuit breaker
+ * and Settings toggle for safe fallback.
  */
 object NativeEngineConfig {
     private const val PREFS_NAME = "flowcut_native_engine_prefs"
@@ -21,18 +22,18 @@ object NativeEngineConfig {
     private var initialized: Boolean = false
 
     @Volatile
-    private var cachedEnabled: Boolean = false
+    private var cachedEnabled: Boolean = true
 
     @Volatile
     private var cachedPerfHudEnabled: Boolean = false
 
-    private val _nativeEngineEnabledFlow = MutableStateFlow(false)
+    private val _nativeEngineEnabledFlow = MutableStateFlow(true)
     val nativeEngineEnabledFlow: StateFlow<Boolean> = _nativeEngineEnabledFlow.asStateFlow()
 
     private val _nativePerfHudEnabledFlow = MutableStateFlow(false)
     val nativePerfHudEnabledFlow: StateFlow<Boolean> = _nativePerfHudEnabledFlow.asStateFlow()
 
-    /** Current runtime value of the native C++ preview engine flag (defaults to `false`). */
+    /** Current runtime value of the native C++ engine flag (defaults to `true`). */
     val USE_NATIVE_ENGINE: Boolean
         get() = cachedEnabled
 
@@ -54,9 +55,9 @@ object NativeEngineConfig {
             null
         }
         val enabled = try {
-            prefs?.getBoolean(KEY_USE_NATIVE_ENGINE, false) ?: false
+            prefs?.getBoolean(KEY_USE_NATIVE_ENGINE, true) ?: true
         } catch (_: Throwable) {
-            false
+            true
         }
         val perfHudEnabled = try {
             prefs?.getBoolean(KEY_SHOW_NATIVE_PERF_HUD, false) ?: false
@@ -118,11 +119,11 @@ object NativeEngineConfig {
         initialized = true
     }
 
-    /** Test helper to reset in-memory flags and circuit breaker back to safe default `false`. */
+    /** Test helper to reset in-memory flags and circuit breaker back to default `true`. */
     internal fun resetForTesting() {
-        cachedEnabled = false
+        cachedEnabled = true
         cachedPerfHudEnabled = false
-        _nativeEngineEnabledFlow.value = false
+        _nativeEngineEnabledFlow.value = true
         _nativePerfHudEnabledFlow.value = false
         initialized = false
         NativeEngineCircuitBreaker.reset()

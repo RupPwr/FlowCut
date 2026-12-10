@@ -385,7 +385,8 @@ object ExportCoordinator {
         NativePreviewController.suspendActiveForExport()
         try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
 
-        val useNativeExport = NativeEngineConfig.USE_NATIVE_ENGINE
+        NativeEngineConfig.initialize(context)
+        val useNativeExport = NativeEngineConfig.isNativeEngineActive()
         val legacyEngine = if (!useNativeExport) ExportEngine(context) else null
         val nativeEngine = if (useNativeExport) NativeExportEngine(context) else null
         activeEngine.set(legacyEngine)

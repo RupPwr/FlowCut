@@ -310,7 +310,8 @@ void NativeEngine::applySnapshotTransformsAndTimings(
             if (change.kind == NativeClipDiffKind::Removed ||
                 change.kind == NativeClipDiffKind::MediaChanged) {
                 videoPool_->detachLayer(change.itemId);
-            } else if (change.kind == NativeClipDiffKind::TransformOrParamsOnly) {
+            } else if (change.kind == NativeClipDiffKind::TransformOrParamsOnly ||
+                       change.kind == NativeClipDiffKind::Added) {
                 auto it = byId.find(change.itemId);
                 if (it != byId.end() && !it->second->usesStaticTextureCache()) {
                     const NativeVideoItem* item = it->second;
@@ -456,7 +457,21 @@ bool NativeEngine::attachVideoLayer(const NativeVideoLayerSpec& spec, ANativeWin
         !videoPool_) {
         return false;
     }
-    const bool ok = videoPool_->attachLayer(spec, window);
+    NativeTimeMap initialTimeMap;
+    const NativeTimeMap* initialTimeMapPtr = nullptr;
+    if (auto snap = timelineGraph_.currentSnapshot()) {
+        const auto& items = spec.isMain ? snap->mainClips : snap->overlayClips;
+        for (const auto& item : items) {
+            if (item.itemId == spec.layerId) {
+                if (!item.timeMap.empty()) {
+                    initialTimeMap = item.timeMap;
+                    initialTimeMapPtr = &initialTimeMap;
+                }
+                break;
+            }
+        }
+    }
+    const bool ok = videoPool_->attachLayer(spec, window, initialTimeMapPtr);
     if (ok && renderThread_) {
         renderThread_->requestRender();
     }

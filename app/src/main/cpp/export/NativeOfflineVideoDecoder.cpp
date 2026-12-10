@@ -1,5 +1,6 @@
 #include "export/NativeOfflineVideoDecoder.h"
 
+#include <GLES2/gl2ext.h>
 #include <android/log.h>
 #include <media/NdkMediaFormat.h>
 #include <unistd.h>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 #include "codec/NativeDeviceQuirkRegistry.h"
 #include "video/NativeColorConversion.h"
@@ -15,21 +17,12 @@ namespace flowcut {
 namespace {
 
 constexpr const char* kLogTag = "FlowCutOfflineVidDec";
-constexpr int32_t kColorFormatYuv420Flexible = 0x7F420888;
-constexpr int32_t kColorFormatYuv420Planar = 19;
-constexpr int32_t kColorFormatYuv420SemiPlanar = 21;
-constexpr int32_t kColorFormatQcomYuv420SemiPlanar = 0x7FA30C04;
-
-bool isNv12Format(int32_t fmt) noexcept {
-    return fmt == kColorFormatYuv420SemiPlanar ||
-           fmt == kColorFormatQcomYuv420SemiPlanar ||
-           fmt == 0x7FA30C06 ||
-           fmt == 0x7F000100;
-}
-
-bool isI420Format(int32_t fmt) noexcept {
-    return fmt == kColorFormatYuv420Planar || fmt == 0x13;
-}
+constexpr std::array<float, 16> kIdentityMatrix = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+};
 
 } // namespace
 
@@ -101,7 +94,7 @@ bool NativeOfflineVideoDecoder::open(
         }
         __android_log_print(
             ANDROID_LOG_WARN, kLogTag,
-            "Offline HW ByteBuffer decoder failed for %s (%dx%d); falling back to FFmpeg SW",
+            "Offline Zero-Copy HW OES decoder failed for %s (%dx%d); falling back to FFmpeg SW",
             info.videoMimeType.c_str(), info.width, info.height
         );
     }
@@ -124,8 +117,29 @@ bool NativeOfflineVideoDecoder::openHardwareDecoder() {
     const auto& info = demuxer_.streamInfo();
     if (info.videoMimeType.empty()) return false;
 
+    // 1. Allocate GL_TEXTURE_EXTERNAL_OES + SurfaceTexture + ANativeWindow on the export EGL context
+    if (oesTexId_ == 0u) {
+        glGenTextures(1, &oesTexId_);
+        if (oesTexId_ == 0u) return false;
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId_);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    }
+
+    if (!createExportSurfaceTexture(oesTexId_, exportSurface_) || !exportSurface_.isValid()) {
+        releaseOesSurfaceGl();
+        return false;
+    }
+
+    // 2. Create and validate hardware AMediaCodec decoder
     AMediaCodec* codec = AMediaCodec_createDecoderByType(info.videoMimeType.c_str());
-    if (codec == nullptr) return false;
+    if (codec == nullptr) {
+        releaseOesSurfaceGl();
+        return false;
+    }
 
     char* rawName = nullptr;
     std::string codecName;
@@ -135,6 +149,7 @@ bool NativeOfflineVideoDecoder::openHardwareDecoder() {
     }
     if (!NativeDeviceQuirkRegistry::isHardwareCodecAllowed(codecName)) {
         AMediaCodec_delete(codec);
+        releaseOesSurfaceGl();
         return false;
     }
 
@@ -142,20 +157,31 @@ bool NativeOfflineVideoDecoder::openHardwareDecoder() {
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, info.videoMimeType.c_str());
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, info.width);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, info.height);
-    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatYuv420Flexible);
+    if (rotationDegrees_ != 0) {
+        // Matches NativeVideoTrackDecoder: SurfaceTexture folds container rotation into stMatrix
+        AMediaFormat_setInt32(fmt, "rotation-degrees", rotationDegrees_);
+    }
     if (!demuxer_.activeCsd().empty()) {
         AMediaFormat_setBuffer(fmt, "csd-0", demuxer_.activeCsd().data(), demuxer_.activeCsd().size());
     }
 
-    const media_status_t cfgStatus = AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0);
+    const media_status_t cfgStatus = AMediaCodec_configure(
+        codec,
+        fmt,
+        exportSurface_.nativeWindow,
+        nullptr,
+        0
+    );
     AMediaFormat_delete(fmt);
     if (cfgStatus != AMEDIA_OK) {
         AMediaCodec_delete(codec);
+        releaseOesSurfaceGl();
         return false;
     }
 
     if (AMediaCodec_start(codec) != AMEDIA_OK) {
         AMediaCodec_delete(codec);
+        releaseOesSurfaceGl();
         return false;
     }
 
@@ -163,25 +189,36 @@ bool NativeOfflineVideoDecoder::openHardwareDecoder() {
     if (hwPacket_ == nullptr) {
         AMediaCodec_stop(codec);
         AMediaCodec_delete(codec);
+        releaseOesSurfaceGl();
         return false;
     }
 
     hwCodec_ = codec;
     hwWidth_ = info.width;
     hwHeight_ = info.height;
-    hwStride_ = info.width;
-    hwSliceHeight_ = info.height;
-    hwColorFormat_ = kColorFormatYuv420SemiPlanar;
+    const bool swapped = (rotationDegrees_ == 90 || rotationDegrees_ == 270);
+    uploadedWidth_ = swapped ? info.height : info.width;
+    uploadedHeight_ = swapped ? info.width : info.height;
+    oesStMatrix_ = kIdentityMatrix;
     usingHardware_ = true;
+    hasUploadedFrame_ = false;
     inputEos_ = false;
     outputEos_ = false;
     lastDecodedPtsUs_ = -1;
     lastRequestedTargetUs_ = -1;
+
+    __android_log_print(
+        ANDROID_LOG_INFO, kLogTag,
+        "Opened Zero-Copy HW OES offline decoder '%s' (%s %dx%d rot=%d main=%d)",
+        codecName.c_str(), info.videoMimeType.c_str(),
+        info.width, info.height, rotationDegrees_, isMainTrack_ ? 1 : 0
+    );
     return true;
 }
 
 bool NativeOfflineVideoDecoder::openSoftwareDecoder() {
     closeHardwareDecoder();
+    releaseOesSurfaceGl();
     closeSoftwareDecoder();
     swFallbackAttempted_ = true;
 
@@ -202,7 +239,9 @@ bool NativeOfflineVideoDecoder::openSoftwareDecoder() {
         closeSoftwareDecoder();
         return false;
     }
-    swCodecCtx_->thread_count = isMainTrack_ ? 2 : 1;
+    const int32_t hwCores = static_cast<int32_t>(std::thread::hardware_concurrency());
+    const int32_t mainThreads = std::min<int32_t>(4, std::max<int32_t>(2, hwCores));
+    swCodecCtx_->thread_count = isMainTrack_ ? mainThreads : 2;
     swCodecCtx_->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
 
     if (avcodec_open2(swCodecCtx_, decoder, nullptr) < 0) {
@@ -218,6 +257,7 @@ bool NativeOfflineVideoDecoder::openSoftwareDecoder() {
     }
 
     usingHardware_ = false;
+    hasUploadedFrame_ = false;
     inputEos_ = false;
     outputEos_ = false;
     lastDecodedPtsUs_ = -1;
@@ -298,7 +338,7 @@ bool NativeOfflineVideoDecoder::decodeFrameAtSourceUs(int64_t targetSourceUs) {
         if (!ok && !swFallbackAttempted_) {
             __android_log_print(
                 ANDROID_LOG_WARN, kLogTag,
-                "Offline HW decode fault at %lldus; switching seamlessly to FFmpeg SW",
+                "Offline Zero-Copy HW OES decode fault at %lldus; switching seamlessly to FFmpeg SW",
                 static_cast<long long>(safeTargetUs)
             );
             if (openSoftwareDecoder()) {
@@ -315,16 +355,20 @@ bool NativeOfflineVideoDecoder::decodeFrameAtSourceUs(int64_t targetSourceUs) {
 }
 
 bool NativeOfflineVideoDecoder::stepHardwareToUs(int64_t targetSourceUs) {
-    if (hwCodec_ == nullptr || hwPacket_ == nullptr) return false;
+    if (hwCodec_ == nullptr || hwPacket_ == nullptr || !exportSurface_.isValid()) return false;
 
     const int64_t tol = prerollToleranceUs();
-    int maxIterations = 600;
+    int maxIterations = 800;
+    int consecutiveIdlePolls = 0;
 
     while (maxIterations-- > 0 && !outputEos_) {
-        // 1. Feed compressed packet
+        bool didWork = false;
+
+        // 1. Feed compressed packet(s) without blocking while input slots are ready
         if (!inputEos_) {
-            const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(hwCodec_, 2000);
+            const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(hwCodec_, 0);
             if (inIdx >= 0) {
+                didWork = true;
                 size_t inCap = 0;
                 uint8_t* inBuf = AMediaCodec_getInputBuffer(hwCodec_, static_cast<size_t>(inIdx), &inCap);
                 int64_t pktPtsUs = 0;
@@ -350,114 +394,91 @@ bool NativeOfflineVideoDecoder::stepHardwareToUs(int64_t targetSourceUs) {
             }
         }
 
-        // 2. Drain decoded ByteBuffer
+        // 2. Drain decoded surface buffer (non-blocking first; short wait only when pipeline is idle)
         AMediaCodecBufferInfo info{};
-        const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(hwCodec_, &info, 4000);
+        const int64_t outTimeoutUs = didWork ? 0LL : 2000LL;
+        const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(hwCodec_, &info, outTimeoutUs);
         if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* fmt = AMediaCodec_getOutputFormat(hwCodec_);
             if (fmt != nullptr) {
                 int32_t v = 0;
-                if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &v)) hwColorFormat_ = v;
                 if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, &v) && v > 0) hwWidth_ = v;
                 if (AMediaFormat_getInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, &v) && v > 0) hwHeight_ = v;
-                if (AMediaFormat_getInt32(fmt, "stride", &v) && v > 0) hwStride_ = v;
-                else hwStride_ = hwWidth_;
-                if (AMediaFormat_getInt32(fmt, "slice-height", &v) && v > 0) hwSliceHeight_ = v;
-                else hwSliceHeight_ = hwHeight_;
                 int32_t cl = 0, ct = 0, cr = 0, cb = 0;
                 if (AMediaFormat_getInt32(fmt, "crop-left", &cl) &&
                     AMediaFormat_getInt32(fmt, "crop-top", &ct) &&
                     AMediaFormat_getInt32(fmt, "crop-right", &cr) &&
                     AMediaFormat_getInt32(fmt, "crop-bottom", &cb) &&
                     cr >= cl && cb >= ct) {
-                    hwCropLeft_ = cl;
-                    hwCropTop_ = ct;
                     hwWidth_ = cr - cl + 1;
                     hwHeight_ = cb - ct + 1;
                 }
+                const bool swapped = (rotationDegrees_ == 90 || rotationDegrees_ == 270);
+                uploadedWidth_ = swapped ? hwHeight_ : hwWidth_;
+                uploadedHeight_ = swapped ? hwWidth_ : hwHeight_;
                 AMediaFormat_delete(fmt);
-
-                // If OEM outputs an exotic tiled/proprietary color format, trigger immediate SW fallback!
-                if (!isNv12Format(hwColorFormat_) && !isI420Format(hwColorFormat_)) {
-                    return false;
-                }
             }
+            consecutiveIdlePolls = 0;
             continue;
         }
         if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER || outIdx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+            if (!didWork) {
+                ++consecutiveIdlePolls;
+                if (consecutiveIdlePolls > 250) {
+                    return false;
+                }
+            } else {
+                consecutiveIdlePolls = 0;
+            }
             continue;
         }
         if (outIdx < 0) {
             return false;
         }
 
+        consecutiveIdlePolls = 0;
         const bool isEos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
         const int64_t ptsUs = info.presentationTimeUs;
         const bool reachedTarget = (ptsUs >= targetSourceUs - tol) || isEos;
+        const bool shouldRender = reachedTarget && (info.size > 0);
 
-        bool convertedOk = true;
-        if (reachedTarget && info.size > 0) {
-            size_t bufCap = 0;
-            uint8_t* raw = AMediaCodec_getOutputBuffer(hwCodec_, static_cast<size_t>(outIdx), &bufCap);
-            if (raw != nullptr && hwWidth_ > 0 && hwHeight_ > 0) {
-                const int32_t stride = std::max(hwStride_, hwWidth_);
-                const int32_t sliceH = std::max(hwSliceHeight_, hwHeight_);
-                const uint8_t* base = raw + info.offset;
-                const size_t avail = (bufCap > static_cast<size_t>(info.offset))
-                    ? (bufCap - static_cast<size_t>(info.offset)) : 0u;
-
-                const AVPixelFormat pixFmt = isI420Format(hwColorFormat_) ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
-                const size_t minRequired = (pixFmt == AV_PIX_FMT_NV12)
-                    ? static_cast<size_t>(stride) * static_cast<size_t>(sliceH) +
-                      static_cast<size_t>(stride) * static_cast<size_t>((hwHeight_ + 1) / 2)
-                    : static_cast<size_t>(stride) * static_cast<size_t>(sliceH) +
-                      2u * static_cast<size_t>(stride / 2) * static_cast<size_t>((sliceH + 1) / 2);
-
-                if (avail >= minRequired && ensureSwsContext(hwWidth_, hwHeight_, pixFmt)) {
-                    const uint8_t* srcData[4] = {nullptr, nullptr, nullptr, nullptr};
-                    int srcLinesize[4] = {0, 0, 0, 0};
-
-                    if (pixFmt == AV_PIX_FMT_NV12) {
-                        srcData[0] = base + static_cast<size_t>(hwCropTop_) * stride + hwCropLeft_;
-                        srcData[1] = base + static_cast<size_t>(sliceH) * stride +
-                                     static_cast<size_t>(hwCropTop_ / 2) * stride + (hwCropLeft_ & ~1);
-                        srcLinesize[0] = stride;
-                        srcLinesize[1] = stride;
-                    } else {
-                        const size_t yPlane = static_cast<size_t>(stride) * sliceH;
-                        const int32_t uvStride = stride / 2;
-                        const size_t uPlane = static_cast<size_t>(uvStride) * ((sliceH + 1) / 2);
-                        srcData[0] = base + static_cast<size_t>(hwCropTop_) * stride + hwCropLeft_;
-                        srcData[1] = base + yPlane + static_cast<size_t>(hwCropTop_ / 2) * uvStride + (hwCropLeft_ / 2);
-                        srcData[2] = base + yPlane + uPlane + static_cast<size_t>(hwCropTop_ / 2) * uvStride + (hwCropLeft_ / 2);
-                        srcLinesize[0] = stride;
-                        srcLinesize[1] = uvStride;
-                        srcLinesize[2] = uvStride;
-                    }
-
-                    const int32_t rgbaStride = hwWidth_ * 4;
-                    rgbaTopDown_.resize(static_cast<size_t>(rgbaStride) * hwHeight_);
-                    uint8_t* dstData[4] = {rgbaTopDown_.data(), nullptr, nullptr, nullptr};
-                    int dstLinesize[4] = {rgbaStride, 0, 0, 0};
-
-                    sws_scale(swsCtx_, srcData, srcLinesize, 0, hwHeight_, dstData, dstLinesize);
-                    convertedOk = uploadRgbaToGl(rgbaTopDown_.data(), rgbaStride, hwWidth_, hwHeight_, rotationDegrees_);
-                    if (convertedOk) {
-                        lastDecodedPtsUs_ = ptsUs;
-                    }
-                } else {
-                    convertedOk = false;
-                }
+        if (shouldRender) {
+            // Zero-Copy: release straight to ASurfaceTexture -> GPU OES sampler (no CPU copy!)
+            resetExportSurfaceLatch(exportSurface_);
+            const media_status_t relStatus = AMediaCodec_releaseOutputBuffer(
+                hwCodec_, static_cast<size_t>(outIdx), /*render=*/true
+            );
+            if (relStatus != AMEDIA_OK) {
+                return false;
             }
+
+            if (!awaitExportSurfaceFrame(exportSurface_, /*timeoutMs=*/1500)) {
+                __android_log_print(
+                    ANDROID_LOG_WARN, kLogTag,
+                    "Timed out awaiting OES frame latch at pts=%lldus",
+                    static_cast<long long>(ptsUs)
+                );
+                return false;
+            }
+
+            if (ASurfaceTexture_updateTexImage(exportSurface_.surfaceTexture) != 0) {
+                return false;
+            }
+            ASurfaceTexture_getTransformMatrix(exportSurface_.surfaceTexture, oesStMatrix_.data());
+            lastDecodedPtsUs_ = ptsUs;
+            hasUploadedFrame_ = true;
+
+            if (isEos) {
+                outputEos_ = true;
+            }
+            return true;
         }
 
-        AMediaCodec_releaseOutputBuffer(hwCodec_, static_cast<size_t>(outIdx), false);
+        // Discard preroll frames or empty EOS buffers without touching the surface
+        AMediaCodec_releaseOutputBuffer(hwCodec_, static_cast<size_t>(outIdx), /*render=*/false);
         if (isEos) {
             outputEos_ = true;
             return hasUploadedFrame_;
-        }
-        if (reachedTarget) {
-            return convertedOk;
         }
     }
 
@@ -662,7 +683,19 @@ bool NativeOfflineVideoDecoder::uploadRgbaToGl(
     return true;
 }
 
+void NativeOfflineVideoDecoder::releaseOesSurfaceGl() {
+    destroyExportSurfaceTexture(exportSurface_);
+    if (oesTexId_ != 0u) {
+        glDeleteTextures(1, &oesTexId_);
+        oesTexId_ = 0u;
+    }
+    oesStMatrix_ = kIdentityMatrix;
+}
+
 void NativeOfflineVideoDecoder::releaseGl() {
+    // Always stop/delete hwCodec_ before releasing the ANativeWindow/SurfaceTexture it writes to.
+    closeHardwareDecoder();
+    releaseOesSurfaceGl();
     if (glTexId_ != 0u) {
         glDeleteTextures(1, &glTexId_);
         glTexId_ = 0u;
@@ -698,6 +731,7 @@ void NativeOfflineVideoDecoder::closeSoftwareDecoder() {
 
 void NativeOfflineVideoDecoder::close() {
     closeHardwareDecoder();
+    destroyExportSurfaceTexture(exportSurface_);
     closeSoftwareDecoder();
     demuxer_.close();
     if (swsCtx_ != nullptr) {

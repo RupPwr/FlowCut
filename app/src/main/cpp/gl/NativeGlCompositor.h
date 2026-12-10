@@ -171,6 +171,26 @@ private:
         bool reducedBlurTaps = false
     );
 
+    static bool canUseDirectSinglePass(
+        const NativeTimelineSnapshot& snapshot,
+        const NativeVideoItem& activeClip,
+        int64_t timelineUs,
+        GLuint targetFbo
+    ) noexcept;
+
+    bool tryRenderDirectSinglePass(
+        const NativeVideoItem& clip,
+        int32_t clipIndexInMain,
+        int64_t timelineUs,
+        GLuint targetFbo,
+        int32_t targetWidth,
+        int32_t targetHeight,
+        float canvasAspect,
+        int32_t encodeRotationDeg,
+        const NativeFrameInputs& inputs,
+        bool& outHasRealFrame
+    );
+
     NativeFboTarget renderBlurPyramid(
         GLuint srcTex2D,
         int32_t srcW,

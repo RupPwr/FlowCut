@@ -101,7 +101,15 @@ private:
 
     bool tryWriteHeader(std::string& outError);
     bool flushBufferedPackets(std::string& outError);
-    bool writePacketImmediate(const BufferedPacket& pkt, std::string& outError);
+    bool writePacketImmediate(
+        bool isVideo,
+        const uint8_t* data,
+        size_t size,
+        int64_t ptsUs,
+        int64_t durationUs,
+        bool isKeyframe,
+        std::string& outError
+    );
     void closeHandlesOnly();
 
     static bool isAnnexB(const uint8_t* data, size_t size) noexcept;
@@ -117,10 +125,11 @@ private:
         const std::vector<std::vector<uint8_t>>& ppsList,
         std::vector<uint8_t>& outHvcc
     );
-    static std::vector<uint8_t> convertVideoPayloadToMp4Nals(
+    static void convertVideoPayloadToMp4NalsInto(
         const uint8_t* data,
         size_t size,
         NativeExportVideoCodec codec,
+        std::vector<uint8_t>& outBuf,
         bool& outHasVclNal
     );
 
@@ -128,6 +137,7 @@ private:
     AVFormatContext* fmtCtx_ = nullptr;
     AVStream* videoStream_ = nullptr;
     AVStream* audioStream_ = nullptr;
+    AVPacket* reusablePacket_ = nullptr;
 
     bool headerWritten_ = false;
     bool finalized_ = false;
@@ -139,6 +149,7 @@ private:
     std::vector<std::vector<uint8_t>> collectedPps_;
     std::vector<uint8_t> videoExtradata_;
     std::vector<uint8_t> audioExtradata_;
+    std::vector<uint8_t> mp4NalScratch_;
 
     std::vector<BufferedPacket> pendingPackets_;
     int64_t lastVideoPtsTicks_ = -1;

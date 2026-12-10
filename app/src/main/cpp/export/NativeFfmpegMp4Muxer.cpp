@@ -150,6 +150,15 @@ bool NativeFfmpegMp4Muxer::open(const NativeExportConfig& config, std::string& o
         }
     }
 
+    reusablePacket_ = av_packet_alloc();
+    if (reusablePacket_ == nullptr) {
+        outError = "av_packet_alloc failed during muxer open";
+        abortAndCleanup();
+        return false;
+    }
+    mp4NalScratch_.reserve(256u * 1024u);
+    fmtCtx_->max_interleave_delta = 1000000LL;
+
     finalized_ = false;
     headerWritten_ = false;
     videoConfigReady_ = false;
@@ -382,47 +391,96 @@ bool NativeFfmpegMp4Muxer::setAudioCodecConfig(const uint8_t* extradata, size_t 
     return audioConfigReady_;
 }
 
-std::vector<uint8_t> NativeFfmpegMp4Muxer::convertVideoPayloadToMp4Nals(
+void NativeFfmpegMp4Muxer::convertVideoPayloadToMp4NalsInto(
     const uint8_t* data,
     size_t size,
     NativeExportVideoCodec codec,
+    std::vector<uint8_t>& out,
     bool& outHasVclNal
 ) {
     outHasVclNal = false;
-    std::vector<uint8_t> out;
-    if (data == nullptr || size == 0) return out;
+    out.clear();
+    if (data == nullptr || size == 0) return;
 
     if (!isAnnexB(data, size)) {
         // Already 4-byte length-prefixed MP4 format
         out.assign(data, data + size);
         outHasVclNal = (size > 4);
-        return out;
+        return;
     }
 
-    const auto nalus = splitAnnexBNalus(data, size);
-    out.reserve(size + nalus.size() * 4);
-    for (const auto& nal : nalus) {
-        if (nal.empty()) continue;
-        if (codec == NativeExportVideoCodec::HEVC) {
-            if (nal.size() < 2) continue;
-            const uint8_t nalType = static_cast<uint8_t>((nal[0] >> 1) & 0x3Fu);
-            // Skip parameter sets already stored in hvcC extradata
-            if (nalType == 32u || nalType == 33u || nalType == 34u) continue;
-            if (nalType <= 31u) outHasVclNal = true;
-        } else {
-            const uint8_t nalType = static_cast<uint8_t>(nal[0] & 0x1Fu);
-            // Skip parameter sets already stored in avcC extradata
-            if (nalType == 7u || nalType == 8u) continue;
-            if (nalType >= 1u && nalType <= 5u) outHasVclNal = true;
+    auto findStartCode = [&](size_t from, size_t& outPos, size_t& outLen) -> bool {
+        for (size_t i = from; i + 2 < size; ++i) {
+            if (data[i] == 0x00 && data[i + 1] == 0x00) {
+                if (data[i + 2] == 0x01) {
+                    outPos = i;
+                    outLen = 3;
+                    return true;
+                }
+                if (i + 3 < size && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+                    outPos = i;
+                    outLen = 4;
+                    return true;
+                }
+            }
         }
-        const uint32_t len = static_cast<uint32_t>(nal.size());
-        out.push_back(static_cast<uint8_t>((len >> 24) & 0xFFu));
-        out.push_back(static_cast<uint8_t>((len >> 16) & 0xFFu));
-        out.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
-        out.push_back(static_cast<uint8_t>(len & 0xFFu));
-        out.insert(out.end(), nal.begin(), nal.end());
+        return false;
+    };
+
+    out.reserve(size + 32u);
+    size_t scPos = 0;
+    size_t scLen = 0;
+    if (!findStartCode(0, scPos, scLen)) {
+        return;
     }
-    return out;
+
+    while (scPos + scLen <= size) {
+        const size_t nalStart = scPos + scLen;
+        size_t nextPos = 0;
+        size_t nextLen = 0;
+        const bool hasNext = findStartCode(nalStart, nextPos, nextLen);
+        size_t nalEnd = hasNext ? nextPos : size;
+        while (nalEnd > nalStart && data[nalEnd - 1] == 0x00 && hasNext) {
+            --nalEnd;
+        }
+        const size_t nalSize = (nalEnd > nalStart) ? (nalEnd - nalStart) : 0u;
+        if (nalSize > 0u) {
+            const uint8_t* nalPtr = data + nalStart;
+            bool skipParamSet = false;
+            if (codec == NativeExportVideoCodec::HEVC) {
+                if (nalSize < 2u) {
+                    skipParamSet = true;
+                } else {
+                    const uint8_t nalType = static_cast<uint8_t>((nalPtr[0] >> 1) & 0x3Fu);
+                    if (nalType == 32u || nalType == 33u || nalType == 34u) {
+                        skipParamSet = true;
+                    } else if (nalType <= 31u) {
+                        outHasVclNal = true;
+                    }
+                }
+            } else {
+                const uint8_t nalType = static_cast<uint8_t>(nalPtr[0] & 0x1Fu);
+                if (nalType == 7u || nalType == 8u) {
+                    skipParamSet = true;
+                } else if (nalType >= 1u && nalType <= 5u) {
+                    outHasVclNal = true;
+                }
+            }
+            if (!skipParamSet) {
+                const uint32_t len = static_cast<uint32_t>(nalSize);
+                const size_t prevSize = out.size();
+                out.resize(prevSize + 4u + nalSize);
+                out[prevSize] = static_cast<uint8_t>((len >> 24) & 0xFFu);
+                out[prevSize + 1u] = static_cast<uint8_t>((len >> 16) & 0xFFu);
+                out[prevSize + 2u] = static_cast<uint8_t>((len >> 8) & 0xFFu);
+                out[prevSize + 3u] = static_cast<uint8_t>(len & 0xFFu);
+                std::memcpy(out.data() + prevSize + 4u, nalPtr, nalSize);
+            }
+        }
+        if (!hasNext) break;
+        scPos = nextPos;
+        scLen = nextLen;
+    }
 }
 
 bool NativeFfmpegMp4Muxer::tryWriteHeader(std::string& outError) {
@@ -481,7 +539,15 @@ bool NativeFfmpegMp4Muxer::tryWriteHeader(std::string& outError) {
 
 bool NativeFfmpegMp4Muxer::flushBufferedPackets(std::string& outError) {
     for (const auto& pkt : pendingPackets_) {
-        if (!writePacketImmediate(pkt, outError)) {
+        if (!writePacketImmediate(
+                pkt.isVideo,
+                pkt.data.data(),
+                pkt.data.size(),
+                pkt.ptsUs,
+                pkt.durationUs,
+                pkt.isKeyframe,
+                outError
+            )) {
             return false;
         }
     }
@@ -489,36 +555,46 @@ bool NativeFfmpegMp4Muxer::flushBufferedPackets(std::string& outError) {
     return true;
 }
 
-bool NativeFfmpegMp4Muxer::writePacketImmediate(const BufferedPacket& bp, std::string& outError) {
+bool NativeFfmpegMp4Muxer::writePacketImmediate(
+    bool isVideo,
+    const uint8_t* data,
+    size_t size,
+    int64_t ptsUs,
+    int64_t durationUs,
+    bool isKeyframe,
+    std::string& outError
+) {
     if (fmtCtx_ == nullptr || !headerWritten_) {
         outError = "Muxer header not initialized";
         return false;
     }
-    AVStream* st = bp.isVideo ? videoStream_ : audioStream_;
-    if (st == nullptr || bp.data.empty()) return true;
+    AVStream* st = isVideo ? videoStream_ : audioStream_;
+    if (st == nullptr || data == nullptr || size == 0u) return true;
 
-    AVPacket* pkt = av_packet_alloc();
-    if (pkt == nullptr) {
-        outError = "av_packet_alloc failed";
-        return false;
+    if (reusablePacket_ == nullptr) {
+        reusablePacket_ = av_packet_alloc();
+        if (reusablePacket_ == nullptr) {
+            outError = "av_packet_alloc failed";
+            return false;
+        }
     }
+    av_packet_unref(reusablePacket_);
 
-    int err = av_new_packet(pkt, static_cast<int>(bp.data.size()));
+    int err = av_new_packet(reusablePacket_, static_cast<int>(size));
     if (err < 0) {
-        av_packet_free(&pkt);
         outError = "av_new_packet failed: " + avErrToString(err);
         return false;
     }
-    std::memcpy(pkt->data, bp.data.data(), bp.data.size());
-    pkt->stream_index = st->index;
+    std::memcpy(reusablePacket_->data, data, size);
+    reusablePacket_->stream_index = st->index;
 
     int64_t ptsTicks = av_rescale_q(
-        std::max<int64_t>(0, bp.ptsUs),
+        std::max<int64_t>(0, ptsUs),
         AVRational{1, 1000000},
         st->time_base
     );
 
-    if (bp.isVideo) {
+    if (isVideo) {
         if (lastVideoPtsTicks_ >= 0 && ptsTicks <= lastVideoPtsTicks_) {
             ptsTicks = lastVideoPtsTicks_ + 1;
         }
@@ -527,34 +603,34 @@ bool NativeFfmpegMp4Muxer::writePacketImmediate(const BufferedPacket& bp, std::s
             1,
             av_rescale_q(1000000LL / std::max<int32_t>(1, config_.fps), AVRational{1, 1000000}, st->time_base)
         );
-        pkt->pts = ptsTicks;
-        pkt->dts = ptsTicks;
-        pkt->duration = frameDurTicks;
-        if (bp.isKeyframe) {
-            pkt->flags |= AV_PKT_FLAG_KEY;
+        reusablePacket_->pts = ptsTicks;
+        reusablePacket_->dts = ptsTicks;
+        reusablePacket_->duration = frameDurTicks;
+        if (isKeyframe) {
+            reusablePacket_->flags |= AV_PKT_FLAG_KEY;
         }
     } else {
         if (lastAudioPtsTicks_ >= 0 && ptsTicks <= lastAudioPtsTicks_) {
             ptsTicks = lastAudioPtsTicks_ + 1;
         }
         lastAudioPtsTicks_ = ptsTicks;
-        pkt->pts = ptsTicks;
-        pkt->dts = ptsTicks;
-        pkt->duration = (bp.durationUs > 0)
-            ? std::max<int64_t>(1, av_rescale_q(bp.durationUs, AVRational{1, 1000000}, st->time_base))
+        reusablePacket_->pts = ptsTicks;
+        reusablePacket_->dts = ptsTicks;
+        reusablePacket_->duration = (durationUs > 0)
+            ? std::max<int64_t>(1, av_rescale_q(durationUs, AVRational{1, 1000000}, st->time_base))
             : 1024;
-        pkt->flags |= AV_PKT_FLAG_KEY;
+        reusablePacket_->flags |= AV_PKT_FLAG_KEY;
     }
 
-    err = av_interleaved_write_frame(fmtCtx_, pkt);
-    av_packet_free(&pkt);
+    err = av_interleaved_write_frame(fmtCtx_, reusablePacket_);
+    av_packet_unref(reusablePacket_);
 
     if (err < 0) {
         outError = "av_interleaved_write_frame failed: " + avErrToString(err);
         return false;
     }
 
-    if (bp.isVideo) {
+    if (isVideo) {
         ++videoPacketCount_;
     } else {
         ++audioPacketCount_;
@@ -581,17 +657,11 @@ bool NativeFfmpegMp4Muxer::writeVideoPacket(
     }
 
     bool hasVclNal = false;
-    std::vector<uint8_t> mp4Payload = convertVideoPayloadToMp4Nals(data, size, config_.videoCodec, hasVclNal);
-    if (mp4Payload.empty() || !hasVclNal) {
+    convertVideoPayloadToMp4NalsInto(data, size, config_.videoCodec, mp4NalScratch_, hasVclNal);
+    if (mp4NalScratch_.empty() || !hasVclNal) {
         // Pure parameter-set packet; already captured into extradata
         return true;
     }
-
-    BufferedPacket bp;
-    bp.isVideo = true;
-    bp.data = std::move(mp4Payload);
-    bp.ptsUs = ptsUs;
-    bp.isKeyframe = isKeyframe;
 
     if (!headerWritten_) {
         if (!tryWriteHeader(outError)) {
@@ -600,11 +670,24 @@ bool NativeFfmpegMp4Muxer::writeVideoPacket(
     }
 
     if (!headerWritten_) {
+        BufferedPacket bp;
+        bp.isVideo = true;
+        bp.data.assign(mp4NalScratch_.begin(), mp4NalScratch_.end());
+        bp.ptsUs = ptsUs;
+        bp.isKeyframe = isKeyframe;
         pendingPackets_.push_back(std::move(bp));
         return true;
     }
 
-    return writePacketImmediate(bp, outError);
+    return writePacketImmediate(
+        true,
+        mp4NalScratch_.data(),
+        mp4NalScratch_.size(),
+        ptsUs,
+        0,
+        isKeyframe,
+        outError
+    );
 }
 
 bool NativeFfmpegMp4Muxer::writeAudioPacket(
@@ -621,13 +704,6 @@ bool NativeFfmpegMp4Muxer::writeAudioPacket(
     }
     if (data == nullptr || size == 0) return true;
 
-    BufferedPacket bp;
-    bp.isVideo = false;
-    bp.data.assign(data, data + size);
-    bp.ptsUs = ptsUs;
-    bp.durationUs = durationUs;
-    bp.isKeyframe = true;
-
     if (!headerWritten_) {
         if (!tryWriteHeader(outError)) {
             return false;
@@ -635,11 +711,25 @@ bool NativeFfmpegMp4Muxer::writeAudioPacket(
     }
 
     if (!headerWritten_) {
+        BufferedPacket bp;
+        bp.isVideo = false;
+        bp.data.assign(data, data + size);
+        bp.ptsUs = ptsUs;
+        bp.durationUs = durationUs;
+        bp.isKeyframe = true;
         pendingPackets_.push_back(std::move(bp));
         return true;
     }
 
-    return writePacketImmediate(bp, outError);
+    return writePacketImmediate(
+        false,
+        data,
+        size,
+        ptsUs,
+        durationUs,
+        true,
+        outError
+    );
 }
 
 bool NativeFfmpegMp4Muxer::finalize(std::string& outError) {
@@ -684,6 +774,9 @@ bool NativeFfmpegMp4Muxer::finalize(std::string& outError) {
 }
 
 void NativeFfmpegMp4Muxer::closeHandlesOnly() {
+    if (reusablePacket_ != nullptr) {
+        av_packet_free(&reusablePacket_);
+    }
     if (fmtCtx_ != nullptr) {
         if (fmtCtx_->pb != nullptr && (fmtCtx_->oformat->flags & AVFMT_NOFILE) == 0) {
             avio_closep(&fmtCtx_->pb);
@@ -699,6 +792,7 @@ void NativeFfmpegMp4Muxer::closeHandlesOnly() {
     collectedPps_.clear();
     videoExtradata_.clear();
     audioExtradata_.clear();
+    mp4NalScratch_.clear();
 }
 
 void NativeFfmpegMp4Muxer::abortAndCleanup() {

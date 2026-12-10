@@ -59,7 +59,8 @@ private:
         std::string& outError
     );
     bool configureFormatLadder(
-        AMediaCodec* codec,
+        AMediaCodec*& codec,
+        const std::string& explicitName,
         const char* mime,
         const NativeExportConfig& config,
         bool isHardware

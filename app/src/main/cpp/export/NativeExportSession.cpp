@@ -454,6 +454,8 @@ void NativeExportSession::runWorker() {
 
     // Helper: lazily open or retrieve a frame-exact offline decoder for a video clip/PiP item
     const bool forceSwDecode = cfg.forceSoftwareDecode || (cfg.retryPass >= 1) || cfg.lowMemoryMode;
+    const NativeDeviceQuirks deviceQuirks = NativeDeviceQuirkRegistry::instance().currentQuirks();
+    const int32_t effectiveHwCap = NativeDeviceQuirkRegistry::instance().resolveEffectiveHwDecoderCap(4);
     auto resolveOrOpenVideoDecoder = [&](const NativeVideoItem& item) -> NativeOfflineVideoDecoder* {
         if (item.isStill || item.timeMap.isFreezeAt(0) || item.mediaUri.rfind("synthetic://", 0) == 0) {
             return nullptr;
@@ -473,8 +475,26 @@ void NativeExportSession::runWorker() {
                 fdLen = fdIt->second.length;
             }
         }
+
+        // Count active HW decoders so PiP clips use zero-copy HW decode on Pass 0 whenever
+        // NativeDeviceQuirkRegistry confirms available HW slots (routing only overflow/constrained PiPs to SW).
+        int32_t activeHwDecoders = 0;
+        for (const auto& kv : videoDecoders) {
+            if (kv.second && kv.second->isUsingHardware()) {
+                ++activeHwDecoders;
+            }
+        }
+        // Reserve 1 HW slot for the HW video encoder + Main A (2 total reserved when checking PiP)
+        const int32_t reservedMainAndEncoderSlots = videoEncoder.activeCodecIsHardware() ? 2 : 1;
+        const bool routePipToSw = !item.isMain && (
+            NativeDeviceQuirkRegistry::shouldRoutePipToSoftware(
+                deviceQuirks, reservedMainAndEncoderSlots, effectiveHwCap
+            ) ||
+            (activeHwDecoders + 1 > effectiveHwCap)
+        );
+        const bool preferSwForItem = forceSwDecode || routePipToSw;
+
         auto dec = std::make_unique<NativeOfflineVideoDecoder>();
-        const bool preferSwForItem = forceSwDecode || !item.isMain;
         if (!dec->open(fd, fdLen, item.mediaUri, preferSwForItem, item.isMain, fps)) {
             __android_log_print(
                 ANDROID_LOG_WARN, kLogTag,
@@ -491,6 +511,8 @@ void NativeExportSession::runWorker() {
 
     const int64_t frameStepUs = std::max<int64_t>(1, 1000000LL / static_cast<int64_t>(fps));
     const int32_t thermalDelayMs = std::clamp(cfg.thermalPaceDelayMs, 0, 50);
+    constexpr int64_t kAudioBatchWindowUs = 200000LL; // ~200ms MP4 interleave batches (6x fewer audio calls)
+    int64_t lastAudioEncodedTargetUs = 0;
 
     // 5. Frame-exact offline render + encode loop
     for (int64_t frameIdx = 0; frameIdx < totalFrames; ++frameIdx) {
@@ -596,10 +618,19 @@ void NativeExportSession::runWorker() {
                 const int64_t localUs = std::max<int64_t>(0, timelineUs - item.timelineStartUs);
                 const int64_t srcUs = item.timeMap.timelineToSourceUs(localUs);
                 if (dec->decodeFrameAtSourceUs(srcUs) && dec->hasFrame()) {
-                    inputs.slots[slotIdx].swTexId = dec->textureId();
-                    inputs.slots[slotIdx].is2D = true;
-                    inputs.slots[slotIdx].hasFrame = true;
-                    inputs.slots[slotIdx].stMatrix = kIdentityMat4;
+                    if (dec->isOesTexture()) {
+                        inputs.slots[slotIdx].oesTexId = dec->oesTextureId();
+                        inputs.slots[slotIdx].swTexId = 0u;
+                        inputs.slots[slotIdx].is2D = false;
+                        inputs.slots[slotIdx].hasFrame = true;
+                        inputs.slots[slotIdx].stMatrix = dec->stMatrix();
+                    } else {
+                        inputs.slots[slotIdx].swTexId = dec->textureId();
+                        inputs.slots[slotIdx].oesTexId = 0u;
+                        inputs.slots[slotIdx].is2D = true;
+                        inputs.slots[slotIdx].hasFrame = true;
+                        inputs.slots[slotIdx].stMatrix = kIdentityMat4;
+                    }
                 }
             }
         };
@@ -652,14 +683,19 @@ void NativeExportSession::runWorker() {
             return;
         }
 
-        // Interleave deterministic offline AAC audio up to current timeline timestamp
+        // Interleave deterministic offline AAC audio in ~200ms batches (eliminates per-frame audio micro-stepping)
         if (cfg.enableAudio) {
-            if (!audioEncoder.encodeUpToTimelineUs(
-                    timelineUs + frameStepUs, totalDurationUs, offlineAudioMixer, muxer, errMsg
-                )) {
-                cleanupAll(true);
-                setStateFailed(19, errMsg);
-                return;
+            const int64_t audioTargetUs = std::min<int64_t>(totalDurationUs, timelineUs + frameStepUs);
+            const bool isLastFrame = (frameIdx + 1 >= totalFrames);
+            if (isLastFrame || (audioTargetUs - lastAudioEncodedTargetUs) >= kAudioBatchWindowUs) {
+                if (!audioEncoder.encodeUpToTimelineUs(
+                        audioTargetUs, totalDurationUs, offlineAudioMixer, muxer, errMsg
+                    )) {
+                    cleanupAll(true);
+                    setStateFailed(19, errMsg);
+                    return;
+                }
+                lastAudioEncodedTargetUs = audioTargetUs;
             }
         }
 

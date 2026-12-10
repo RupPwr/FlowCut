@@ -87,6 +87,7 @@ bool NativeOboeMixer::openStreamLocked() {
     oboe::AudioStreamBuilder builder;
     builder.setDirection(oboe::Direction::Output)
         ->setSampleRate(kSampleRate)
+        ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
         ->setChannelCount(oboe::ChannelCount::Stereo)
         ->setFormat(oboe::AudioFormat::Float)
         ->setPerformanceMode(oboe::PerformanceMode::LowLatency)

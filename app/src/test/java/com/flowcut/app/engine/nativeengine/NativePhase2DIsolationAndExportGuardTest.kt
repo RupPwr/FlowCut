@@ -91,9 +91,10 @@ class NativePhase2DIsolationAndExportGuardTest {
     }
 
     @Test
-    fun nativeEngineConfig_defaultToggleRemainsFalse() {
-        assertFalse(
-            "NativeEngineConfig.USE_NATIVE_ENGINE must default to false until real-device sign-off",
+    fun nativeEngineConfig_defaultToggleIsEnabled() {
+        NativeEngineConfig.resetForTesting()
+        assertTrue(
+            "NativeEngineConfig.USE_NATIVE_ENGINE must default to true in Batch 1",
             NativeEngineConfig.USE_NATIVE_ENGINE
         )
     }

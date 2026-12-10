@@ -724,11 +724,11 @@ object NativeTimelineSnapshotMapper {
 
         val totalDurationUs = if (n == 0) 0L else msToUs(cursorMs)
 
-        // PiP video overlays (up to 4 simultaneous visible PiPs)
+        // Preserve ALL valid PiP video overlays in Snapshot v5 so long timelines with 5+ sequential PiPs
+        // are dynamically windowed across surface slots 1..4 in preview and decoded cleanly in export.
         val videoOverlays = overlays.asSequence()
             .filter { it.type == LayerType.VIDEO && it.mediaPath.isNotBlank() && it.isValid() }
             .sortedBy { it.zIndex }
-            .take(NativeVideoLayerSpec.MAX_ACTIVE_PIP)
             .toList()
 
         val overlayItems = ArrayList<NativeSnapshotVideoItem>(videoOverlays.size)

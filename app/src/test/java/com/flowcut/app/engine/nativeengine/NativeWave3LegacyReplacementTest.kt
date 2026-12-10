@@ -33,6 +33,9 @@ class NativeWave3LegacyReplacementTest {
 
     @Test
     fun circuitBreaker_tripsAndDisablesNativeModeCleanly() {
+        assertTrue(NativeEngineConfig.isNativeEngineActive())
+
+        NativeEngineConfig.setNativeEngineEnabledForTesting(false)
         assertFalse(NativeEngineConfig.isNativeEngineActive())
 
         NativeEngineConfig.setNativeEngineEnabledForTesting(true)

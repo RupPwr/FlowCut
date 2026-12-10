@@ -3,13 +3,15 @@ package com.flowcut.app.engine.nativeengine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeEngineBridgeTest {
 
     @Test
-    fun featureFlag_remainsDisabledByDefaultInPhaseA() {
-        assertFalse(NativeEngineConfig.USE_NATIVE_ENGINE)
+    fun featureFlag_defaultsToEnabledInNativeFirstConsolidation() {
+        NativeEngineConfig.resetForTesting()
+        assertTrue(NativeEngineConfig.USE_NATIVE_ENGINE)
     }
 
     @Test

@@ -189,7 +189,8 @@ class NativePhase4ExportContractTest {
     fun constrainedChipsets_enableSafeSwDecodeAndThermalPacingAutomatically() {
         val spec = OutputSpec(Aspect.R9_16, 1080, 30, Quality.HIGH, OutCodec.AVC)
 
-        // 2GB 32-bit Unisoc always forces safe FFmpeg SW decode + 4ms pacing + 128kbps audio
+        // 2GB 32-bit Unisoc forces safe FFmpeg SW decode + 128kbps audio, with 0ms sleep on Pass 0
+        // unless Android PowerManager reports SEVERE+ thermal throttling (4ms).
         val unisocPass = NativeExportPolicy.resolvePassConfig(
             spec = spec,
             choice = sampleHwChoice(codecName = "c2.unisoc.avc.encoder"),
@@ -201,11 +202,25 @@ class NativePhase4ExportContractTest {
             hasPipLayers = false
         )
         assertTrue(unisocPass.forceSoftwareDecode)
-        assertEquals(4, unisocPass.thermalPaceDelayMs)
+        assertEquals(0, unisocPass.thermalPaceDelayMs)
         assertEquals(128_000, unisocPass.audioBitrateBps)
         assertEquals(1536, unisocPass.overlayMaxBitmapDimPx)
 
-        // MediaTek single-VPU with PiP forces SW decode to prevent simultaneous VPU starvation
+        val unisocThrottledPass = NativeExportPolicy.resolvePassConfig(
+            spec = spec,
+            choice = sampleHwChoice(codecName = "c2.unisoc.avc.encoder"),
+            requestedBitrateBps = 12_000_000,
+            allowSoftware = false,
+            softwareOnly = false,
+            lowMemoryMode = false,
+            deviceProfile = unisoc2GbProfile(),
+            hasPipLayers = false,
+            isThermallyThrottled = true
+        )
+        assertEquals(4, unisocThrottledPass.thermalPaceDelayMs)
+
+        // MediaTek single-VPU with PiP forces SW decode to prevent simultaneous VPU starvation;
+        // Pass 0 avoids thermal sleep unless actually throttled.
         val mtkPipPass = NativeExportPolicy.resolvePassConfig(
             spec = spec,
             choice = sampleHwChoice(codecName = "c2.mtk.avc.encoder"),
@@ -217,7 +232,20 @@ class NativePhase4ExportContractTest {
             hasPipLayers = true
         )
         assertTrue(mtkPipPass.forceSoftwareDecode)
-        assertEquals(4, mtkPipPass.thermalPaceDelayMs)
+        assertEquals(0, mtkPipPass.thermalPaceDelayMs)
+
+        val mtkThrottledPass = NativeExportPolicy.resolvePassConfig(
+            spec = spec,
+            choice = sampleHwChoice(codecName = "c2.mtk.avc.encoder"),
+            requestedBitrateBps = 12_000_000,
+            allowSoftware = false,
+            softwareOnly = false,
+            lowMemoryMode = false,
+            deviceProfile = mediatekSingleVpuProfile(),
+            hasPipLayers = true,
+            isThermallyThrottled = true
+        )
+        assertEquals(4, mtkThrottledPass.thermalPaceDelayMs)
     }
 
     @Test
@@ -316,9 +344,10 @@ class NativePhase4ExportContractTest {
     }
 
     @Test
-    fun guardrails_nativeEngineDefaultFalse_andSingleJniGatewayEnforced() {
-        // Default must remain false until real-device verification completes
-        assertFalse(NativeEngineConfig.USE_NATIVE_ENGINE)
+    fun guardrails_nativeEngineDefaultTrue_andSingleJniGatewayEnforced() {
+        // Native C++ engine is locked as the primary default path in Batch 1
+        NativeEngineConfig.resetForTesting()
+        assertTrue(NativeEngineConfig.USE_NATIVE_ENGINE)
 
         // Single JNI gateway: NO Kotlin file other than NativeEngineBridge.kt may declare `external fun`
         val javaRoot = listOf(

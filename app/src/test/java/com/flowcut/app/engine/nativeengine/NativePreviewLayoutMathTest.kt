@@ -143,7 +143,7 @@ class NativePreviewLayoutMathTest {
     @Test
     fun `gl compositor JNI wrappers degrade safely to no-ops on JVM host`() {
         NativeEngineConfig.resetForTesting()
-        assertFalse(NativeEngineConfig.USE_NATIVE_ENGINE)
+        assertTrue(NativeEngineConfig.USE_NATIVE_ENGINE)
         val texIds = IntArray(NativePreviewLayoutMath.MAX_SLOTS)
         assertFalse(NativePreviewLayoutMath.initGl(720, texIds))
         NativePreviewLayoutMath.resizeGl(1080, 1920, 720)

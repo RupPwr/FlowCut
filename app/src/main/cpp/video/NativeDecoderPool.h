@@ -55,7 +55,11 @@ public:
      * Registers or replaces a video layer with its target ANativeWindow (acquired internally).
      * Immediately evaluates visible-window admission at the current master clock timestamp.
      */
-    bool attachLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window);
+    bool attachLayer(
+        const NativeVideoLayerSpec& spec,
+        ANativeWindow* window,
+        const NativeTimeMap* initialTimeMap = nullptr
+    );
 
     void detachLayer(int32_t layerId);
 
@@ -113,6 +117,8 @@ public:
 private:
     struct RegisteredLayer {
         NativeVideoLayerSpec spec;
+        NativeTimeMap timeMap;
+        bool hasTimeMap = false;
         int ownedFd = -1;
         ANativeWindow* window = nullptr;
     };

@@ -3,10 +3,12 @@
 #include <GLES3/gl3.h>
 #include <media/NdkMediaCodec.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "jni/NativeJvmBridge.h"
 #include "media/NativeFfmpegDemuxer.h"
 
 extern "C" {
@@ -22,11 +24,12 @@ namespace flowcut {
  *
  * Architecture:
  *  - Powered by `NativeFfmpegDemuxer` (handles `content://` FDs via `::pread` and filesystem paths).
- *  - On Pass 0 for 8-bit SDR non-quirk streams: uses NDK `AMediaCodec` ByteBuffer decode
- *    (`COLOR_FormatYUV420Flexible` / NV12 / I420 -> `libswscale` -> upright bottom-up RGBA8888 ->
- *    `GL_TEXTURE_2D`) for hardware VPU acceleration with zero Java SurfaceTexture dependency.
- *  - On Pass >= 1, HDR/10-bit/Dolby Vision, single-VPU PiP, or any HW fault: automatically
- *    switches to FFmpeg `libavcodec` + `libswscale` SW decode into the exact same `GL_TEXTURE_2D`.
+ *  - On Pass 0 for 8-bit SDR non-quirk streams: uses **Zero-Copy Hardware Surface Decoding**
+ *    (`AMediaCodec` -> `ANativeWindow*` -> `ASurfaceTexture` -> `GL_TEXTURE_EXTERNAL_OES`) directly
+ *    on the isolated export EGL context. Eliminates ByteBuffer YUV format incompatibilities,
+ *    CPU `libswscale` conversion, CPU rotation/flip, and 8–33 MB/frame `glTexSubImage2D` uploads.
+ *  - On Pass >= 1, HDR/10-bit/Dolby Vision, single-VPU contention, or any HW fault: automatically
+ *    switches to multi-threaded FFmpeg `libavcodec` + `libswscale` SW decode into `GL_TEXTURE_2D`.
  *  - Implements frame-exact `ExportDecodePolicy`: NEVER drops frames, holds the exact frame across
  *    slow-motion / VFR / 30->60fps expansion, and flushes+seeks only on backward or >1.5s forward jumps.
  */
@@ -48,20 +51,26 @@ public:
     );
 
     /**
-     * Decodes (or reuses cached exact frame) for [targetSourceUs] and ensures [textureId()] holds
-     * the upright bottom-up RGBA8888 `GL_TEXTURE_2D` on the current export GL context.
+     * Decodes (or reuses cached exact frame) for [targetSourceUs] and ensures either:
+     *  - [oesTextureId()] + [stMatrix()] holds the zero-copy OES frame (`isOesTexture() == true`), OR
+     *  - [textureId()] holds the upright bottom-up RGBA8888 `GL_TEXTURE_2D` (`isOesTexture() == false`).
      */
     bool decodeFrameAtSourceUs(int64_t targetSourceUs);
 
-    /** Releases GL texture (must be called with export EGL context current). */
+    /** Releases GL textures & SurfaceTexture handles (must be called with export EGL context current). */
     void releaseGl();
 
     /** Closes demuxer, codecs, swscale, and owned buffers. */
     void close();
 
     [[nodiscard]] bool isOpen() const noexcept { return opened_; }
-    [[nodiscard]] bool hasFrame() const noexcept { return hasUploadedFrame_ && glTexId_ != 0u; }
+    [[nodiscard]] bool isOesTexture() const noexcept { return usingHardware_ && oesTexId_ != 0u && exportSurface_.isValid(); }
+    [[nodiscard]] bool hasFrame() const noexcept {
+        return hasUploadedFrame_ && (isOesTexture() ? (oesTexId_ != 0u) : (glTexId_ != 0u));
+    }
     [[nodiscard]] GLuint textureId() const noexcept { return glTexId_; }
+    [[nodiscard]] GLuint oesTextureId() const noexcept { return oesTexId_; }
+    [[nodiscard]] const std::array<float, 16>& stMatrix() const noexcept { return oesStMatrix_; }
     [[nodiscard]] int32_t displayWidth() const noexcept { return uploadedWidth_; }
     [[nodiscard]] int32_t displayHeight() const noexcept { return uploadedHeight_; }
     [[nodiscard]] bool isUsingHardware() const noexcept { return usingHardware_; }
@@ -71,6 +80,7 @@ private:
     bool openSoftwareDecoder();
     void closeHardwareDecoder();
     void closeSoftwareDecoder();
+    void releaseOesSurfaceGl();
 
     bool stepHardwareToUs(int64_t targetSourceUs);
     bool stepSoftwareToUs(int64_t targetSourceUs);
@@ -109,14 +119,17 @@ private:
     bool usingHardware_ = false;
     bool swFallbackAttempted_ = false;
 
-    // Hardware ByteBuffer AMediaCodec state
+    // Zero-Copy Hardware Surface AMediaCodec state
     AMediaCodec* hwCodec_ = nullptr;
     AVPacket* hwPacket_ = nullptr;
-    int32_t hwColorFormat_ = 0;
-    int32_t hwStride_ = 0;
-    int32_t hwSliceHeight_ = 0;
-    int32_t hwCropLeft_ = 0;
-    int32_t hwCropTop_ = 0;
+    NativeExportSurfaceHandle exportSurface_;
+    GLuint oesTexId_ = 0;
+    std::array<float, 16> oesStMatrix_ = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
     int32_t hwWidth_ = 0;
     int32_t hwHeight_ = 0;
 
@@ -125,7 +138,7 @@ private:
     AVFrame* swFrame_ = nullptr;
     AVPacket* swPacket_ = nullptr;
 
-    // Shared SwsContext + RGBA scratch buffers
+    // Shared SwsContext + RGBA scratch buffers (SW fallback only)
     SwsContext* swsCtx_ = nullptr;
     int32_t swsSrcW_ = 0;
     int32_t swsSrcH_ = 0;
@@ -139,7 +152,7 @@ private:
     int64_t lastDecodedPtsUs_ = -1;
     int64_t lastRequestedTargetUs_ = -1;
 
-    // Export GL thread texture
+    // Export GL thread 2D fallback texture
     GLuint glTexId_ = 0;
     int32_t uploadedWidth_ = 0;
     int32_t uploadedHeight_ = 0;

@@ -563,6 +563,198 @@ void main() {
 }
 )";
 
+// 9b) DirectClipOes / DirectClip2D: 1-Pass Direct-to-Target Fast Path (skips Normalize + ClipFBO + DisplayBlit)
+// Pixel-identical to Normalize -> ClipComposite (neutral color, no chroma/blur) -> DisplayBlit (~3x less bandwidth).
+constexpr const char* kDirectClipOesFragEssl3 = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uTex0;
+uniform mat4 uStMatrix;
+uniform mat4 uFgNormMatrix;
+uniform int uBgMode;
+uniform vec4 uBgParams;
+uniform float uFlipV;
+uniform float uFlipY;
+uniform float uOpacity;
+uniform int uRotationDeg;
+
+vec4 evaluateDirectBg(vec2 screenUv) {
+    if (uBgMode == 1) {
+        return vec4(uBgParams.rgb, 1.0);
+    } else if (uBgMode == 3) {
+        int gIdx = int(uBgParams.r + 0.5);
+        vec3 cTop = vec3(0.0);
+        vec3 cBot = vec3(0.0);
+        if (gIdx == 0)      { cTop = vec3(0.12, 0.05, 0.25); cBot = vec3(0.55, 0.10, 0.45); }
+        else if (gIdx == 1) { cTop = vec3(0.05, 0.10, 0.25); cBot = vec3(0.00, 0.50, 0.65); }
+        else if (gIdx == 2) { cTop = vec3(0.65, 0.20, 0.10); cBot = vec3(0.25, 0.05, 0.15); }
+        else if (gIdx == 3) { cTop = vec3(0.05, 0.20, 0.15); cBot = vec3(0.10, 0.45, 0.40); }
+        else if (gIdx == 4) { cTop = vec3(0.10, 0.12, 0.28); cBot = vec3(0.60, 0.25, 0.35); }
+        else                { cTop = vec3(0.20, 0.20, 0.22); cBot = vec3(0.04, 0.04, 0.05); }
+        return vec4(mix(cTop, cBot, screenUv.y), 1.0);
+    }
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+void main() {
+    vec2 screenUv = vUv;
+    if (uRotationDeg == 90) {
+        screenUv = vec2(vUv.y, 1.0 - vUv.x);
+    } else if (uRotationDeg == 270) {
+        screenUv = vec2(1.0 - vUv.y, vUv.x);
+    } else if (uRotationDeg == 180) {
+        screenUv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+    }
+    if (uFlipY > 0.5) {
+        screenUv = vec2(screenUv.x, 1.0 - screenUv.y);
+    }
+
+    vec2 fgNorm = (uFgNormMatrix * vec4(screenUv, 0.0, 1.0)).xy;
+    if (uFlipV > 0.5) {
+        fgNorm.y = 1.0 - fgNorm.y;
+    }
+    vec4 bgCol = evaluateDirectBg(screenUv);
+    if (fgNorm.x < 0.0 || fgNorm.x > 1.0 || fgNorm.y < 0.0 || fgNorm.y > 1.0) {
+        fragColor = bgCol;
+        return;
+    }
+
+    vec2 stUv = (uStMatrix * vec4(fgNorm, 0.0, 1.0)).xy;
+    vec4 fgCol = texture(uTex0, stUv);
+    float alpha = clamp(fgCol.a * uOpacity, 0.0, 1.0);
+    fragColor = vec4(mix(bgCol.rgb, fgCol.rgb, alpha), 1.0);
+}
+)";
+
+constexpr const char* kDirectClipOesFragEssl1 = R"(#version 100
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+varying vec2 vUv;
+
+uniform samplerExternalOES uTex0;
+uniform mat4 uStMatrix;
+uniform mat4 uFgNormMatrix;
+uniform int uBgMode;
+uniform vec4 uBgParams;
+uniform float uFlipV;
+uniform float uFlipY;
+uniform float uOpacity;
+uniform int uRotationDeg;
+
+vec4 evaluateDirectBg(vec2 screenUv) {
+    if (uBgMode == 1) {
+        return vec4(uBgParams.rgb, 1.0);
+    } else if (uBgMode == 3) {
+        int gIdx = int(uBgParams.r + 0.5);
+        vec3 cTop = vec3(0.0);
+        vec3 cBot = vec3(0.0);
+        if (gIdx == 0)      { cTop = vec3(0.12, 0.05, 0.25); cBot = vec3(0.55, 0.10, 0.45); }
+        else if (gIdx == 1) { cTop = vec3(0.05, 0.10, 0.25); cBot = vec3(0.00, 0.50, 0.65); }
+        else if (gIdx == 2) { cTop = vec3(0.65, 0.20, 0.10); cBot = vec3(0.25, 0.05, 0.15); }
+        else if (gIdx == 3) { cTop = vec3(0.05, 0.20, 0.15); cBot = vec3(0.10, 0.45, 0.40); }
+        else if (gIdx == 4) { cTop = vec3(0.10, 0.12, 0.28); cBot = vec3(0.60, 0.25, 0.35); }
+        else                { cTop = vec3(0.20, 0.20, 0.22); cBot = vec3(0.04, 0.04, 0.05); }
+        return vec4(mix(cTop, cBot, screenUv.y), 1.0);
+    }
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+void main() {
+    vec2 screenUv = vUv;
+    if (uRotationDeg == 90) {
+        screenUv = vec2(vUv.y, 1.0 - vUv.x);
+    } else if (uRotationDeg == 270) {
+        screenUv = vec2(1.0 - vUv.y, vUv.x);
+    } else if (uRotationDeg == 180) {
+        screenUv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+    }
+    if (uFlipY > 0.5) {
+        screenUv = vec2(screenUv.x, 1.0 - screenUv.y);
+    }
+
+    vec2 fgNorm = (uFgNormMatrix * vec4(screenUv, 0.0, 1.0)).xy;
+    if (uFlipV > 0.5) {
+        fgNorm.y = 1.0 - fgNorm.y;
+    }
+    vec4 bgCol = evaluateDirectBg(screenUv);
+    if (fgNorm.x < 0.0 || fgNorm.x > 1.0 || fgNorm.y < 0.0 || fgNorm.y > 1.0) {
+        gl_FragColor = bgCol;
+        return;
+    }
+
+    vec2 stUv = (uStMatrix * vec4(fgNorm, 0.0, 1.0)).xy;
+    vec4 fgCol = texture2D(uTex0, stUv);
+    float alpha = clamp(fgCol.a * uOpacity, 0.0, 1.0);
+    gl_FragColor = vec4(mix(bgCol.rgb, fgCol.rgb, alpha), 1.0);
+}
+)";
+
+constexpr const char* kDirectClip2DFragEssl3 = R"(#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTex0;
+uniform mat4 uStMatrix;
+uniform mat4 uFgNormMatrix;
+uniform int uBgMode;
+uniform vec4 uBgParams;
+uniform float uFlipV;
+uniform float uFlipY;
+uniform float uOpacity;
+uniform int uRotationDeg;
+
+vec4 evaluateDirectBg(vec2 screenUv) {
+    if (uBgMode == 1) {
+        return vec4(uBgParams.rgb, 1.0);
+    } else if (uBgMode == 3) {
+        int gIdx = int(uBgParams.r + 0.5);
+        vec3 cTop = vec3(0.0);
+        vec3 cBot = vec3(0.0);
+        if (gIdx == 0)      { cTop = vec3(0.12, 0.05, 0.25); cBot = vec3(0.55, 0.10, 0.45); }
+        else if (gIdx == 1) { cTop = vec3(0.05, 0.10, 0.25); cBot = vec3(0.00, 0.50, 0.65); }
+        else if (gIdx == 2) { cTop = vec3(0.65, 0.20, 0.10); cBot = vec3(0.25, 0.05, 0.15); }
+        else if (gIdx == 3) { cTop = vec3(0.05, 0.20, 0.15); cBot = vec3(0.10, 0.45, 0.40); }
+        else if (gIdx == 4) { cTop = vec3(0.10, 0.12, 0.28); cBot = vec3(0.60, 0.25, 0.35); }
+        else                { cTop = vec3(0.20, 0.20, 0.22); cBot = vec3(0.04, 0.04, 0.05); }
+        return vec4(mix(cTop, cBot, screenUv.y), 1.0);
+    }
+    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+
+void main() {
+    vec2 screenUv = vUv;
+    if (uRotationDeg == 90) {
+        screenUv = vec2(vUv.y, 1.0 - vUv.x);
+    } else if (uRotationDeg == 270) {
+        screenUv = vec2(1.0 - vUv.y, vUv.x);
+    } else if (uRotationDeg == 180) {
+        screenUv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+    }
+    if (uFlipY > 0.5) {
+        screenUv = vec2(screenUv.x, 1.0 - screenUv.y);
+    }
+
+    vec2 fgNorm = (uFgNormMatrix * vec4(screenUv, 0.0, 1.0)).xy;
+    if (uFlipV > 0.5) {
+        fgNorm.y = 1.0 - fgNorm.y;
+    }
+    vec4 bgCol = evaluateDirectBg(screenUv);
+    if (fgNorm.x < 0.0 || fgNorm.x > 1.0 || fgNorm.y < 0.0 || fgNorm.y > 1.0) {
+        fragColor = bgCol;
+        return;
+    }
+
+    vec2 stUv = (uStMatrix * vec4(fgNorm, 0.0, 1.0)).xy;
+    vec4 fgCol = texture(uTex0, stUv);
+    float alpha = clamp(fgCol.a * uOpacity, 0.0, 1.0);
+    fragColor = vec4(mix(bgCol.rgb, fgCol.rgb, alpha), 1.0);
+}
+)";
+
 // =========================================================================
 // 11-12) Phase 3B Overlay Shaders (Graphic 2D & Video OES):
 //   Exact Kotlin parity: MVP transform, Crop, Mask 1..6 (Circle, RoundedRect,
@@ -1338,6 +1530,8 @@ const char* NativeShaderProgramCache::keyName(ShaderProgramKey key) noexcept {
         case ShaderProgramKey::OverlayGraphic2D: return "OverlayGraphic2D";
         case ShaderProgramKey::OverlayVideoOes: return "OverlayVideoOes";
         case ShaderProgramKey::MosaicRegion: return "MosaicRegion";
+        case ShaderProgramKey::DirectClipOes: return "DirectClipOes";
+        case ShaderProgramKey::DirectClip2D: return "DirectClip2D";
         default: return "Unknown";
     }
 }
@@ -1491,6 +1685,15 @@ bool NativeShaderProgramCache::compileProgram(ShaderProgramKey key, CachedShader
             break;
         case ShaderProgramKey::MosaicRegion:
             prog = linkProgram(kMosaicRegionVertexEssl3, kMosaicRegionFragEssl3, false, name);
+            break;
+        case ShaderProgramKey::DirectClipOes:
+            prog = linkProgram(kQuadVertexEssl3, kDirectClipOesFragEssl3, false, "DirectClipOes_essl3");
+            if (prog == 0u) {
+                prog = linkProgram(kQuadVertexEssl1, kDirectClipOesFragEssl1, true, "DirectClipOes_essl1");
+            }
+            break;
+        case ShaderProgramKey::DirectClip2D:
+            prog = linkProgram(kQuadVertexEssl3, kDirectClip2DFragEssl3, false, name);
             break;
         default:
             return false;

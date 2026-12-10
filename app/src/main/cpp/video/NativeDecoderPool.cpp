@@ -55,7 +55,11 @@ void NativeDecoderPool::setSwFrameReadyCallback(std::function<void()> callback) 
     swFrameReadyCallback_ = std::move(callback);
 }
 
-bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWindow* window) {
+bool NativeDecoderPool::attachLayer(
+    const NativeVideoLayerSpec& spec,
+    ANativeWindow* window,
+    const NativeTimeMap* initialTimeMap
+) {
     if (!spec.isValid() || window == nullptr) {
         return false;
     }
@@ -88,9 +92,13 @@ bool NativeDecoderPool::attachLayer(const NativeVideoLayerSpec& spec, ANativeWin
     entry.spec = spec;
     entry.spec.fd = dupFd;
     entry.spec.slotIndex = resolveSlotForLayer(spec);
+    if (initialTimeMap != nullptr && !initialTimeMap->empty()) {
+        entry.timeMap = *initialTimeMap;
+        entry.hasTimeMap = true;
+    }
     entry.ownedFd = dupFd;
     entry.window = window;
-    registeredLayers_.emplace(spec.layerId, entry);
+    registeredLayers_.emplace(spec.layerId, std::move(entry));
 
     const int64_t currentUs = masterClock_.getCurrentTimelineUs();
     lastWindowTimelineUs_ = currentUs;
@@ -135,6 +143,8 @@ bool NativeDecoderPool::updateLayerTiming(
     regIt->second.spec.zOrder = zOrder;
     const float speed = timeMap.effectiveSpeedAt(0);
     regIt->second.spec.playbackRate = (speed > 0.001f) ? speed : 1.0f;
+    regIt->second.timeMap = timeMap;
+    regIt->second.hasTimeMap = !timeMap.empty();
 
     auto activeIt = activeDecoders_.find(layerId);
     if (activeIt != activeDecoders_.end() && activeIt->second) {
@@ -523,6 +533,13 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             forceSoftware,
             swFrameReadyCallback_
         );
+        if (req.layer->hasTimeMap) {
+            decoder->updateTimingSpec(
+                req.layer->spec.timelineStartUs,
+                req.layer->spec.timelineEndUs,
+                req.layer->timeMap
+            );
+        }
         decoder->setPrewarmMode(req.prewarm);
         decoder->setScrubbing(isScrub);
         if (decoder->start()) {

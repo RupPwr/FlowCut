@@ -757,6 +757,166 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
     return out;
 }
 
+bool NativeGlCompositor::canUseDirectSinglePass(
+    const NativeTimelineSnapshot& snapshot,
+    const NativeVideoItem& activeClip,
+    int64_t timelineUs,
+    GLuint targetFbo
+) noexcept {
+    if (targetFbo != 0u) return false;
+    if (!activeClip.effects.colorAdjust.isNeutral()) return false;
+    if (activeClip.effects.chromaKey.enabled) return false;
+    if (activeClip.effects.background.mode == 2) return false; // Blurred background requires pyramid FBOs
+    if (activeClip.effects.filterPresetId > 0 && activeClip.effects.filterIntensity > 0.001f) return false;
+    if (activeClip.effects.effectPresetId > 0 && activeClip.effects.effectIntensity > 0.001f) return false;
+
+    for (const auto& fx : snapshot.overlayEffects) {
+        if (timelineUs >= fx.timelineStartUs && timelineUs < fx.timelineEndUs &&
+            fx.presetId > 0 && fx.intensity > 0.001f) {
+            return false;
+        }
+    }
+    for (const auto& ov : snapshot.overlayClips) {
+        if (ov.transform.visible && timelineUs >= ov.timelineStartUs && timelineUs < ov.timelineEndUs) {
+            return false;
+        }
+    }
+    for (const auto& go : snapshot.graphicOverlays) {
+        if (go.visible && timelineUs >= go.timelineStartUs && timelineUs < go.timelineEndUs) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NativeGlCompositor::tryRenderDirectSinglePass(
+    const NativeVideoItem& clip,
+    int32_t clipIndexInMain,
+    int64_t timelineUs,
+    GLuint targetFbo,
+    int32_t targetWidth,
+    int32_t targetHeight,
+    float canvasAspect,
+    int32_t encodeRotationDeg,
+    const NativeFrameInputs& inputs,
+    bool& outHasRealFrame
+) {
+    outHasRealFrame = false;
+
+    bool is2D = false;
+    GLuint rawTex = 0u;
+    std::array<float, 16> rawStMatrix = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+
+    const bool isStillOrFreeze = clip.isStill || clip.timeMap.isFreezeAt(0);
+    if (isStillOrFreeze) {
+        if (inputs.imageCache == nullptr) return false;
+        const int64_t freezeSrcUs = clip.isStill ? -1LL : clip.timeMap.timelineToSourceUs(0);
+        const std::string cacheKey = clip.isStill
+            ? clip.mediaUri
+            : (clip.mediaUri + "@freeze_" + std::to_string(freezeSrcUs));
+        int32_t imgW = 0;
+        int32_t imgH = 0;
+        const GLuint staticTex = inputs.imageCache->getOrLoadTexture(
+            cacheKey, clip.mediaUri, freezeSrcUs, imgW, imgH
+        );
+        if (staticTex == 0u) return false;
+        is2D = true;
+        rawTex = staticTex;
+        outHasRealFrame = true;
+    } else {
+        int32_t slotIdx = -1;
+        if (inputs.slotIndexForItemId) {
+            slotIdx = inputs.slotIndexForItemId(clip.itemId);
+        }
+        if (slotIdx < 0 || slotIdx >= NativeFrameInputs::kTotalSlots) {
+            slotIdx = (clipIndexInMain % 2 == 0) ? video_policy::kMainSlotA : video_policy::kMainSlotB;
+        }
+        if (!inputs.slots[slotIdx].hasFrame &&
+            inputs.fallbackMainSlot >= 0 &&
+            inputs.fallbackMainSlot < NativeFrameInputs::kTotalSlots &&
+            inputs.slots[inputs.fallbackMainSlot].hasFrame) {
+            slotIdx = inputs.fallbackMainSlot;
+        }
+        const NativeSlotFrameInput& slot = inputs.slots[slotIdx];
+        if (!slot.hasFrame) return false;
+        is2D = slot.is2D && slot.swTexId != 0u;
+        rawTex = is2D ? slot.swTexId : slot.oesTexId;
+        if (rawTex == 0u) return false;
+        rawStMatrix = slot.stMatrix;
+        outHasRealFrame = true;
+    }
+
+    const auto* prog = shaderCache_.get(
+        is2D ? ShaderProgramKey::DirectClip2D : ShaderProgramKey::DirectClipOes
+    );
+    if (!prog) return false;
+
+    NativeEvaluatedTransform baseTf;
+    baseTf.scale = clip.transform.userScale;
+    baseTf.panX = clip.transform.panX;
+    baseTf.panY = clip.transform.panY;
+    baseTf.rotationDeg = clip.transform.rotationDeg;
+    baseTf.opacity = clip.transform.opacity;
+    baseTf.flipH = clip.transform.isFlippedH;
+    baseTf.flipV = clip.transform.isFlippedV;
+    baseTf.cropLeft = clip.transform.cropL;
+    baseTf.cropTop = clip.transform.cropT;
+    baseTf.cropRight = clip.transform.cropR;
+    baseTf.cropBottom = clip.transform.cropB;
+
+    const NativeEvaluatedTransform evalTf = (!clip.keyframes.empty() || clip.animation.isActive())
+        ? NativeKeyframeEvaluator::evaluateOverlayTransform(
+              baseTf,
+              clip.keyframes,
+              clip.animation,
+              clip.timelineStartUs,
+              clip.timelineEndUs,
+              timelineUs
+          )
+        : baseTf;
+
+    float croppedSt[16];
+    composeCropOntoStMatrix(rawStMatrix.data(), croppedSt, clip);
+
+    float fgMat[16];
+    computeFgNormMatrix(fgMat, clip, evalTf, canvasAspect);
+
+    const NativeBackgroundSpec& bg = clip.effects.background;
+    float bgParams[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (bg.mode == 3 && bg.gradientIndex >= 0 && bg.gradientIndex <= 5) {
+        bgParams[0] = static_cast<float>(bg.gradientIndex);
+    } else if (bg.mode == 1) {
+        const auto argb = static_cast<uint32_t>(bg.colorArgb);
+        bgParams[0] = static_cast<float>((argb >> 16) & 0xFFu) / 255.0f;
+        bgParams[1] = static_cast<float>((argb >> 8) & 0xFFu) / 255.0f;
+        bgParams[2] = static_cast<float>(argb & 0xFFu) / 255.0f;
+        bgParams[3] = static_cast<float>((argb >> 24) & 0xFFu) / 255.0f;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+    glViewport(0, 0, targetWidth, targetHeight);
+    glUseProgram(prog->program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(is2D ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, rawTex);
+
+    if (prog->uStMatrix >= 0) glUniformMatrix4fv(prog->uStMatrix, 1, GL_FALSE, croppedSt);
+    if (prog->uFgNormMatrix >= 0) glUniformMatrix4fv(prog->uFgNormMatrix, 1, GL_FALSE, fgMat);
+    if (prog->uBgMode >= 0) glUniform1i(prog->uBgMode, bg.mode);
+    if (prog->uBgParams >= 0) glUniform4fv(prog->uBgParams, 1, bgParams);
+    if (prog->uFlipV >= 0) glUniform1f(prog->uFlipV, evalTf.flipV ? 1.0f : 0.0f);
+    if (prog->uFlipY >= 0) glUniform1f(prog->uFlipY, 0.0f);
+    if (prog->uOpacity >= 0) glUniform1f(prog->uOpacity, std::clamp(evalTf.opacity, 0.0f, 1.0f));
+    if (prog->uRotationDeg >= 0) glUniform1i(prog->uRotationDeg, encodeRotationDeg);
+
+    drawFullscreenQuad();
+    return true;
+}
+
 NativeFboTarget NativeGlCompositor::renderTransitionPass(
     GLuint texA,
     GLuint texB,
@@ -1234,6 +1394,33 @@ bool NativeGlCompositor::renderFrame(
         }
         const NativeVideoItem& activeClip = snapshot.mainClips[activeIdx];
         primaryFilterClip = &activeClip;
+
+        // 1-Pass Direct-to-Target Fast Path (skips Normalize + ClipFBO + DisplayBlit => ~3x less GPU bandwidth)
+        if (canUseDirectSinglePass(snapshot, activeClip, timelineUs, targetFbo)) {
+            bool directRendered = false;
+            if (tryRenderDirectSinglePass(
+                    activeClip,
+                    static_cast<int32_t>(activeIdx),
+                    timelineUs,
+                    targetFbo,
+                    targetWidth,
+                    targetHeight,
+                    canvasAspect,
+                    normEncRot,
+                    inputs,
+                    directRendered
+                )) {
+                if (inputs.outMainFrameRendered != nullptr) {
+                    *inputs.outMainFrameRendered = directRendered;
+                }
+                fboPool_.endFrame();
+                glBindVertexArray(0);
+                glActiveTexture(GL_TEXTURE0);
+                glUseProgram(0);
+                return true;
+            }
+        }
+
         ClipRenderOutput outClip = renderSingleClip(
             activeClip, static_cast<int32_t>(activeIdx), timelineUs, workW, workH, canvasAspect, inputs, reducedBlur
         );

@@ -96,6 +96,7 @@ struct NativeVideoTrackDecoder::FfmpegSwContext {
     int swsWidth = 0;
     int swsHeight = 0;
     AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
+    bool hasPendingPacket = false;
 
     ~FfmpegSwContext() {
         if (swsCtx) sws_freeContext(swsCtx);
@@ -275,6 +276,31 @@ int64_t NativeVideoTrackDecoder::mapTimelineToSourceUs(int64_t timelineUs) const
         std::llround(static_cast<double>(localUs) * rate)
     );
     return std::max<int64_t>(0, spec_.sourceInUs + offsetUs);
+}
+
+int64_t NativeVideoTrackDecoder::computeWallSleepUs(int64_t earlySourceUs, int64_t timelineUs) const noexcept {
+    if (earlySourceUs <= video_policy::kEarlyPresentMarginUs) {
+        return 0;
+    }
+    double clipSpeed = 1.0;
+    {
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        const int64_t clamped = std::clamp(timelineUs, liveTimelineStartUs_, liveTimelineEndUs_);
+        const int64_t localUs = std::max<int64_t>(0, clamped - liveTimelineStartUs_);
+        if (!liveTimeMap_.empty()) {
+            const float segSpeed = liveTimeMap_.effectiveSpeedAt(localUs);
+            clipSpeed = (segSpeed > 0.0f) ? static_cast<double>(segSpeed) : 1.0;
+        } else if (spec_.playbackRate > 0.01f) {
+            clipSpeed = static_cast<double>(spec_.playbackRate);
+        }
+    }
+    const float masterRate = masterClock_.getPlaybackRate();
+    const double clockSpeed = (masterRate > 0.01f) ? static_cast<double>(masterRate) : 1.0;
+    const double effectiveSpeed = std::max(0.1, clipSpeed * clockSpeed);
+    const int64_t wallEarlyUs = static_cast<int64_t>(
+        std::llround(static_cast<double>(earlySourceUs) / effectiveSpeed)
+    );
+    return std::clamp<int64_t>(wallEarlyUs - 2000, 0, 40000);
 }
 
 bool NativeVideoTrackDecoder::isCodecFatalError(int64_t status) const noexcept {
@@ -559,6 +585,10 @@ void NativeVideoTrackDecoder::seekActiveBackend(int64_t targetSourceUs) {
         if (demuxer_.isOpen()) {
             demuxer_.seekToUs(safeTarget);
             avcodec_flush_buffers(ffmpegSw_->codecCtx);
+            if (ffmpegSw_->hasPendingPacket && ffmpegSw_->packet != nullptr) {
+                av_packet_unref(ffmpegSw_->packet);
+                ffmpegSw_->hasPendingPacket = false;
+            }
             inputEos_ = false;
             outputEos_ = false;
             lastProgressMonoMs_ = monotonicNowMs();
@@ -685,7 +715,8 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
 
         const int64_t ptsUs = info.presentationTimeUs;
         if (playing) {
-            const int64_t liveTargetUs = mapTimelineToSourceUs(masterClock_.getCurrentTimelineUs());
+            const int64_t liveTimelineUs = masterClock_.getCurrentTimelineUs();
+            const int64_t liveTargetUs = mapTimelineToSourceUs(liveTimelineUs);
             if (ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs) {
                 AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
                 droppedFrames_.fetch_add(1, std::memory_order_relaxed);
@@ -697,8 +728,8 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
                 break;
             }
             const int64_t earlyUs = ptsUs - liveTargetUs;
-            if (earlyUs > video_policy::kEarlyPresentMarginUs) {
-                const int64_t sleepUs = std::min<int64_t>(earlyUs - 2000, 40000);
+            const int64_t sleepUs = computeWallSleepUs(earlyUs, liveTimelineUs);
+            if (sleepUs > 0) {
                 std::unique_lock<std::mutex> lock(wakeMutex_);
                 const uint64_t token = localWakeToken_.load(std::memory_order_acquire);
                 wakeCv_.wait_for(lock, std::chrono::microseconds(sleepUs), [&]() {
@@ -754,20 +785,38 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
         return false;
     }
 
-    if (!inputEos_) {
-        int64_t pktPtsUs = 0;
-        bool isKeyframe = false;
-        const int readStatus = demuxer_.readNextPacket(ffmpegSw_->packet, pktPtsUs, isKeyframe);
-        if (readStatus > 0) {
-            const int sendRes = avcodec_send_packet(ffmpegSw_->codecCtx, ffmpegSw_->packet);
-            av_packet_unref(ffmpegSw_->packet);
-            if (sendRes < 0 && sendRes != AVERROR(EAGAIN)) {
+    constexpr int kMaxSwFeedPerTick = 8;
+    for (int feedIter = 0;
+         feedIter < kMaxSwFeedPerTick && !inputEos_ && !stopRequested_.load(std::memory_order_acquire);
+         ++feedIter) {
+        if (!ffmpegSw_->hasPendingPacket) {
+            int64_t pktPtsUs = 0;
+            bool isKeyframe = false;
+            const int readStatus = demuxer_.readNextPacket(ffmpegSw_->packet, pktPtsUs, isKeyframe);
+            if (readStatus > 0) {
+                ffmpegSw_->hasPendingPacket = true;
+            } else if (readStatus == 0) {
+                const int eosRes = avcodec_send_packet(ffmpegSw_->codecCtx, nullptr);
+                if (eosRes == AVERROR(EAGAIN)) {
+                    break;
+                }
+                inputEos_ = true;
+                break;
+            } else {
                 return false;
             }
-        } else if (readStatus == 0) {
-            avcodec_send_packet(ffmpegSw_->codecCtx, nullptr);
-            inputEos_ = true;
+        }
+
+        const int sendRes = avcodec_send_packet(ffmpegSw_->codecCtx, ffmpegSw_->packet);
+        if (sendRes == 0) {
+            av_packet_unref(ffmpegSw_->packet);
+            ffmpegSw_->hasPendingPacket = false;
+        } else if (sendRes == AVERROR(EAGAIN)) {
+            // Preserve the unsent packet for the next tick and drain decoded frames below.
+            break;
         } else {
+            av_packet_unref(ffmpegSw_->packet);
+            ffmpegSw_->hasPendingPacket = false;
             return false;
         }
     }
@@ -799,14 +848,15 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
         }
 
         if (playing) {
-            const int64_t liveTargetUs = mapTimelineToSourceUs(masterClock_.getCurrentTimelineUs());
+            const int64_t liveTimelineUs = masterClock_.getCurrentTimelineUs();
+            const int64_t liveTargetUs = mapTimelineToSourceUs(liveTimelineUs);
             if (ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs || shouldPaceFrame(nowMs)) {
                 droppedFrames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             const int64_t earlyUs = ptsUs - liveTargetUs;
-            if (earlyUs > video_policy::kEarlyPresentMarginUs) {
-                const int64_t sleepUs = std::min<int64_t>(earlyUs - 2000, 40000);
+            const int64_t sleepUs = computeWallSleepUs(earlyUs, liveTimelineUs);
+            if (sleepUs > 0) {
                 std::unique_lock<std::mutex> lock(wakeMutex_);
                 const uint64_t token = localWakeToken_.load(std::memory_order_acquire);
                 wakeCv_.wait_for(lock, std::chrono::microseconds(sleepUs), [&]() {
