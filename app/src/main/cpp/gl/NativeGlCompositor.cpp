@@ -782,7 +782,7 @@ bool NativeGlCompositor::canUseDirectSinglePass(
         }
     }
     for (const auto& go : snapshot.graphicOverlays) {
-        if (go.visible && timelineUs >= go.timelineStartUs && timelineUs < go.timelineEndUs) {
+        if (go.transform.visible && timelineUs >= go.timelineStartUs && timelineUs < go.timelineEndUs) {
             return false;
         }
     }
@@ -812,21 +812,19 @@ bool NativeGlCompositor::tryRenderDirectSinglePass(
         0.0f, 0.0f, 0.0f, 1.0f
     };
 
-    const bool isStillOrFreeze = clip.isStill || clip.timeMap.isFreezeAt(0);
-    if (isStillOrFreeze) {
+    if (clip.usesStaticTextureCache()) {
         if (inputs.imageCache == nullptr) return false;
-        const int64_t freezeSrcUs = clip.isStill ? -1LL : clip.timeMap.timelineToSourceUs(0);
-        const std::string cacheKey = clip.isStill
-            ? clip.mediaUri
-            : (clip.mediaUri + "@freeze_" + std::to_string(freezeSrcUs));
-        int32_t imgW = 0;
-        int32_t imgH = 0;
-        const GLuint staticTex = inputs.imageCache->getOrLoadTexture(
-            cacheKey, clip.mediaUri, freezeSrcUs, imgW, imgH
+        const bool isFreeze = clip.isFreezeFrame();
+        const int64_t freezeUs = clip.timeMap.sourceStartUs();
+        const std::string cacheKey = NativeImageTextureCache::makeCacheKey(
+            clip.mediaUri, clip.isStill, isFreeze, freezeUs
         );
-        if (staticTex == 0u) return false;
+        const NativeCachedImageTexture cached = inputs.imageCache->resolveOrRequestOnGlThread(
+            cacheKey, clip.mediaUri, clip.isStill, isFreeze, freezeUs, clip.rotation
+        );
+        if (!cached.valid()) return false;
         is2D = true;
-        rawTex = staticTex;
+        rawTex = cached.texId;
         outHasRealFrame = true;
     } else {
         int32_t slotIdx = -1;
