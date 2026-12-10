@@ -342,7 +342,9 @@ void NativeExportSession::runWorker() {
     if (cfg.enableAudio) {
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            offlineAudioMixer.configureTracksOffline(stagedAudioTracks_, snap->transitions);
+            std::vector<NativeAudioTrackSpec> enrichedAudio = stagedAudioTracks_;
+            NativeAudioMixerPipeline::attachSnapshotMetadata(enrichedAudio, *snap);
+            offlineAudioMixer.configureTracksOffline(enrichedAudio, snap->transitions);
         }
         if (!audioEncoder.open(cfg, errMsg)) {
             cleanupAll(true);

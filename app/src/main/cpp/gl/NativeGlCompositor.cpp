@@ -169,12 +169,17 @@ void composeCropOntoStMatrix(
     std::memcpy(outMat, rawStMat, 16 * sizeof(float));
 }
 
-// Exact 1-to-1 port of PreviewRenderer.computeFgNormMatrix
-void computeFgNormMatrix(float* outMat, const NativeVideoItem& clip, float canvasAspect) noexcept {
+// Exact 1-to-1 port of PreviewRenderer.computeFgNormMatrix (accepting evaluated keyframes + clip animation)
+void computeFgNormMatrix(
+    float* outMat,
+    const NativeVideoItem& clip,
+    const NativeEvaluatedTransform& evalTf,
+    float canvasAspect
+) noexcept {
     setIdentity4x4(outMat);
     const float aScreen = (canvasAspect > 0.01f) ? canvasAspect : (9.0f / 16.0f);
     const float videoAspect = computeEffectiveVideoAspect(clip);
-    const float rotDeg = clip.transform.rotationDeg;
+    const float rotDeg = evalTf.rotationDeg;
 
     const float rad = rotDeg * (kPi / 180.0f);
     const float c = std::fabs(std::cos(rad));
@@ -192,17 +197,17 @@ void computeFgNormMatrix(float* outMat, const NativeVideoItem& clip, float canva
 
     translate4x4(outMat, 0.5f, 0.5f, 0.0f);
     scale4x4(outMat, scaleVidX, scaleVidY, 1.0f);
-    const float userScale = std::clamp(clip.transform.userScale, 0.1f, 10.0f);
+    const float userScale = std::clamp(evalTf.scale, 0.01f, 10.0f);
     const float sInv = 1.0f / userScale;
     scale4x4(outMat, sInv, sInv, 1.0f);
     if (std::fabs(rotDeg) > 0.001f) {
         rotateZ4x4(outMat, rotDeg);
     }
-    if (clip.transform.isFlippedH) {
+    if (evalTf.flipH) {
         scale4x4(outMat, -1.0f, 1.0f, 1.0f);
     }
     scale4x4(outMat, aScreen, 1.0f, 1.0f);
-    translate4x4(outMat, -0.5f - clip.transform.panX, -0.5f - clip.transform.panY, 0.0f);
+    translate4x4(outMat, -0.5f - evalTf.panX, -0.5f - evalTf.panY, 0.0f);
 }
 
 // Exact 1-to-1 port of PreviewRenderer.computeBgNormMatrix
@@ -532,6 +537,7 @@ NativeFboTarget NativeGlCompositor::renderBlurPyramid(
 NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
     const NativeVideoItem& clip,
     int32_t clipIndexInMain,
+    int64_t timelineUs,
     int32_t workW,
     int32_t workH,
     float canvasAspect,
@@ -658,9 +664,34 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
     glClear(GL_COLOR_BUFFER_BIT);
 
     if (srcTex2D != 0u) {
+        // Evaluate BOTH main-clip keyframes AND main-clip IN/OUT/LOOP animations (zero allocations)
+        NativeEvaluatedTransform baseTf;
+        baseTf.scale = clip.transform.userScale;
+        baseTf.panX = clip.transform.panX;
+        baseTf.panY = clip.transform.panY;
+        baseTf.rotationDeg = clip.transform.rotationDeg;
+        baseTf.opacity = clip.transform.opacity;
+        baseTf.flipH = clip.transform.isFlippedH;
+        baseTf.flipV = clip.transform.isFlippedV;
+        baseTf.cropLeft = clip.transform.cropL;
+        baseTf.cropTop = clip.transform.cropT;
+        baseTf.cropRight = clip.transform.cropR;
+        baseTf.cropBottom = clip.transform.cropB;
+
+        const NativeEvaluatedTransform evalTf = (!clip.keyframes.empty() || clip.animation.isActive())
+            ? NativeKeyframeEvaluator::evaluateOverlayTransform(
+                  baseTf,
+                  clip.keyframes,
+                  clip.animation,
+                  clip.timelineStartUs,
+                  clip.timelineEndUs,
+                  timelineUs
+              )
+            : baseTf;
+
         float fgMat[16];
         float bgMat[16];
-        computeFgNormMatrix(fgMat, clip, canvasAspect);
+        computeFgNormMatrix(fgMat, clip, evalTf, canvasAspect);
         computeBgNormMatrix(bgMat, clip, canvasAspect);
 
         glUseProgram(progComp->program);
@@ -688,8 +719,8 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
         }
         if (progComp->uBgParams >= 0) glUniform4fv(progComp->uBgParams, 1, bgParams);
         if (progComp->uBgTexValid >= 0) glUniform1f(progComp->uBgTexValid, blurFbo.valid() ? 1.0f : 0.0f);
-        if (progComp->uFlipV >= 0) glUniform1f(progComp->uFlipV, clip.transform.isFlippedV ? 1.0f : 0.0f);
-        if (progComp->uOpacity >= 0) glUniform1f(progComp->uOpacity, std::clamp(clip.transform.opacity, 0.0f, 1.0f));
+        if (progComp->uFlipV >= 0) glUniform1f(progComp->uFlipV, evalTf.flipV ? 1.0f : 0.0f);
+        if (progComp->uOpacity >= 0) glUniform1f(progComp->uOpacity, std::clamp(evalTf.opacity, 0.0f, 1.0f));
 
         // Pack all 12 Color Adjustments
         const NativeColorAdjust& a = clip.effects.colorAdjust;
@@ -1166,8 +1197,8 @@ bool NativeGlCompositor::renderFrame(
         const NativeVideoItem& clipA = snapshot.mainClips[static_cast<size_t>(idxA)];
         const NativeVideoItem& clipB = snapshot.mainClips[static_cast<size_t>(idxB)];
 
-        ClipRenderOutput outA = renderSingleClip(clipA, idxA, workW, workH, canvasAspect, inputs, reducedBlur);
-        ClipRenderOutput outB = renderSingleClip(clipB, idxB, workW, workH, canvasAspect, inputs, reducedBlur);
+        ClipRenderOutput outA = renderSingleClip(clipA, idxA, timelineUs, workW, workH, canvasAspect, inputs, reducedBlur);
+        ClipRenderOutput outB = renderSingleClip(clipB, idxB, timelineUs, workW, workH, canvasAspect, inputs, reducedBlur);
         mainRendered = outA.hasRealFrame || outB.hasRealFrame;
 
         const float linearP = static_cast<float>(timelineUs - activeTrans->timelineStartUs) /
@@ -1204,7 +1235,7 @@ bool NativeGlCompositor::renderFrame(
         const NativeVideoItem& activeClip = snapshot.mainClips[activeIdx];
         primaryFilterClip = &activeClip;
         ClipRenderOutput outClip = renderSingleClip(
-            activeClip, static_cast<int32_t>(activeIdx), workW, workH, canvasAspect, inputs, reducedBlur
+            activeClip, static_cast<int32_t>(activeIdx), timelineUs, workW, workH, canvasAspect, inputs, reducedBlur
         );
         sceneFbo = outClip.fbo;
         mainRendered = outClip.hasRealFrame;
@@ -1214,7 +1245,7 @@ bool NativeGlCompositor::renderFrame(
         *inputs.outMainFrameRendered = mainRendered;
     }
 
-    // 2) Global Visual Effect & Filter Pass (per-clip + overlay-lane FILTER / EFFECT override)
+    // 2) Global Visual Effect & Filter Pass (per-clip + overlay-lane FILTER / EFFECT override + IN/OUT/LOOP animation)
     if (sceneFbo.valid() && primaryFilterClip != nullptr) {
         int32_t filterId = primaryFilterClip->effects.filterPresetId;
         float filterInt = (filterId > 0) ? primaryFilterClip->effects.filterIntensity : 0.0f;
@@ -1223,12 +1254,19 @@ bool NativeGlCompositor::renderFrame(
 
         for (const auto& fx : snapshot.overlayEffects) {
             if (timelineUs >= fx.timelineStartUs && timelineUs < fx.timelineEndUs) {
+                const int64_t fxDurUs = std::max<int64_t>(1, fx.timelineEndUs - fx.timelineStartUs);
+                const int64_t fxLocalUs = std::clamp<int64_t>(timelineUs - fx.timelineStartUs, 0, fxDurUs);
+                const float animMult = fx.animation.isActive()
+                    ? NativeKeyframeEvaluator::evaluateFilterEffectIntensityMultiplier(
+                          fx.animation, fxLocalUs, fxDurUs
+                      )
+                    : 1.0f;
                 if (fx.isEffect) {
                     effectId = fx.presetId;
-                    effectInt = (fx.presetId > 0) ? fx.intensity : 0.0f;
+                    effectInt = (fx.presetId > 0) ? (fx.intensity * animMult) : 0.0f;
                 } else {
                     filterId = fx.presetId;
-                    filterInt = (fx.presetId > 0) ? fx.intensity : 0.0f;
+                    filterInt = (fx.presetId > 0) ? (fx.intensity * animMult) : 0.0f;
                 }
             }
         }
@@ -1445,7 +1483,11 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     const bool zeroPerFrameAlloc = draw1Ok && draw2Ok && (createdAfter2 == createdAfter1) && (reusedAfter2 > 0);
     const bool passed = allShadersOk && zeroPerFrameAlloc && (glErr == GL_NO_ERROR);
 
-    oss << "phase3Shaders=" << (allShadersOk ? "13/13 OK" : ("FAIL(" + failedShaders + ")"))
+    const size_t shaderCount = static_cast<size_t>(ShaderProgramKey::Count);
+    oss << "phase3Shaders="
+        << (allShadersOk
+                ? (std::to_string(shaderCount) + "/" + std::to_string(shaderCount) + " OK")
+                : ("FAIL(" + failedShaders + ")"))
         << " fboPool(created=" << createdAfter2 << ",reused=" << reusedAfter2
         << ",zeroAlloc=" << (zeroPerFrameAlloc ? "OK" : "FAIL") << ")"
         << " glErr=0x" << std::hex << static_cast<unsigned>(glErr) << std::dec;

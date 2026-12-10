@@ -4,6 +4,8 @@
 #include <deque>
 #include <vector>
 
+#include "core/NativeTimeMap.h"
+#include "core/NativeTimelineSnapshot.h"
 #include "media/NativeFfmpegDemuxer.h"
 
 extern "C" {
@@ -31,17 +33,21 @@ struct NativeAudioTrackSpec {
     int64_t fadeOutUs = 0;
     float speed = 1.0f;
     int32_t trackKind = static_cast<int32_t>(NativeAudioTrackKind::MainClip);
+    NativeTimeMap timeMap;
+    NativeAnimationSpec animation;
 };
 
 /**
  * Single-track RAII FFmpeg audio decoder (`NativeFfmpegDemuxer` + `libavcodec` + `libswresample`)
- * producing 48,000 Hz stereo interleaved float32 PCM (pure FFmpeg, zero linear resampler).
+ * producing 48,000 Hz stereo interleaved float32 PCM (pure FFmpeg, zero linear resampler at 1x).
  *
  * Includes:
  *  - High-precision `SwrContext` conversion from any sample format/channel layout/sample rate.
- *  - Zero-latency pass-through at 1.0x speed and pitch-preserving Hann WSOLA time-scale modification
- *    for non-1.0x playback speeds (0.25x..4.0x).
- *  - Microsecond-accurate fade-in / fade-out envelope helper.
+ *  - Zero-latency pass-through at 1.0x speed, pitch-preserving Hann WSOLA time-scale modification
+ *    for moderate non-1.0x speeds (0.1x..4.0x), and anti-aliased box-decimation resampling for
+ *    high-speed playback (>4.0x..10.0x).
+ *  - Quadratic perceptual volume (`ClipAudioContributor` parity), microsecond-accurate fade-in /
+ *    fade-out envelopes, and `AUDIO_IN/OUT/LOOP` animation gain evaluation.
  */
 class NativeAudioTrackDecoder {
 public:
@@ -60,7 +66,7 @@ public:
     bool seekToSourceUs(int64_t sourceUs);
 
     /**
-     * Produces up to [requestedFrames] stereo float32 frames into [outStereo] at [speed].
+     * Produces up to [requestedFrames] stereo float32 frames into [outStereo] at [speed] (0.1x..10.0x).
      * Returns number of frames written (`< requestedFrames` only on EOF).
      */
     int32_t readStereoFrames(float* outStereo, int32_t requestedFrames, float speed);
@@ -70,7 +76,9 @@ public:
     [[nodiscard]] int64_t currentSourceUs() const noexcept { return currentSourceUs_; }
 
     /**
-     * Computes microsecond-accurate fade-in / fade-out gain multiplied by track volume (0 if muted).
+     * Computes microsecond-accurate fade-in / fade-out envelope multiplied by quadratic perceptual
+     * volume (`ClipAudioContributor::computeEffectiveGain`) and optional `AUDIO_IN/OUT/LOOP`
+     * animation gain (`0` if muted).
      * Proportionally clamps overlapping fades so `fadeIn + fadeOut <= clipDurationUs`.
      */
     static float computeEnvelopeGain(
@@ -79,7 +87,8 @@ public:
         int64_t fadeInUs,
         int64_t fadeOutUs,
         float volume,
-        bool muted
+        bool muted,
+        const NativeAnimationSpec* animation = nullptr
     ) noexcept;
 
     /**
@@ -97,6 +106,7 @@ private:
     bool decodeMoreSourceFrames(int32_t minFramesNeeded);
     bool appendResampledFrame(const AVFrame* frame);
     int32_t produceWsolaFrames(float* outStereo, int32_t requestedFrames, float speed);
+    int32_t produceHighSpeedFrames(float* outStereo, int32_t requestedFrames, float speed);
     void resetWsolaState();
 
     NativeFfmpegDemuxer demuxer_;
@@ -109,7 +119,7 @@ private:
     std::vector<float> pcmFifo_;
     size_t pcmReadFrameOffset_ = 0;
 
-    // WSOLA state for non-1.0x pitch-preserving time scaling
+    // WSOLA state for moderate non-1.0x pitch-preserving time scaling (0.1x..4.0x)
     static constexpr int32_t kWsolaWindowFrames = 960;  // 20 ms @ 48 kHz
     static constexpr int32_t kWsolaHopFrames = 480;     // 10 ms synthesis hop (50% overlap)
     static constexpr int32_t kWsolaSearchFrames = 120;  // +-2.5 ms correlation search
@@ -119,6 +129,10 @@ private:
     size_t wsolaOutReadOffset_ = 0;
     double wsolaInputPosFrames_ = 0.0;
     bool wsolaPrimed_ = false;
+
+    // Anti-aliased high-speed (>4.0x..10.0x) fractional frame cursor & active speed mode
+    double highSpeedInputPosFrames_ = 0.0;
+    int32_t lastSpeedMode_ = 0; // 0 = 1.0x pass-through, 1 = WSOLA, 2 = >4x decimation
 
     int64_t currentSourceUs_ = 0;
     bool inputEos_ = false;

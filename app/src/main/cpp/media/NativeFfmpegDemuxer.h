@@ -49,6 +49,7 @@ struct NativeDemuxerStreamInfo {
     int32_t colorSpace = 2;
     bool isDolbyVision = false;
     int64_t videoStartTimeUs = 0;
+    int64_t videoDurationUs = 0;
     std::vector<uint8_t> videoExtradata;
     std::vector<uint8_t> annexBExtradata;
 
@@ -60,6 +61,7 @@ struct NativeDemuxerStreamInfo {
     int32_t audioSampleRate = 0;
     int32_t audioChannels = 0;
     int64_t audioStartTimeUs = 0;
+    int64_t audioDurationUs = 0;
 
     [[nodiscard]] NativeStreamColorInfo toColorInfo() const {
         NativeStreamColorInfo c;
@@ -127,6 +129,7 @@ public:
     void close();
 
     [[nodiscard]] bool isOpen() const noexcept { return fmtCtx_ != nullptr; }
+    [[nodiscard]] AVFormatContext* formatContext() const noexcept { return fmtCtx_; }
     [[nodiscard]] const NativeDemuxerStreamInfo& streamInfo() const noexcept { return info_; }
     [[nodiscard]] int activeStreamIndex() const noexcept { return activeStreamIndex_; }
     [[nodiscard]] AVStream* activeStream() const noexcept;

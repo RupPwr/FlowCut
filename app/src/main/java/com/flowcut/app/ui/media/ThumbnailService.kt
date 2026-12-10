@@ -1976,6 +1976,197 @@ class ThumbnailService(
                     }
                 }
 
+                // Wave 3: When Native C++ FFmpeg media tools are active, coalesce up to 8 queued
+                // tiles from the same video clip into ONE single-demuxer C++ batch strip pass.
+                val useNativeStrip = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+                    .shouldUseNativeFfmpegMediaTools(
+                        nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                        nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                    ) && !isStaticImagePath(task.path) && File(task.path).let { it.exists() && it.isFile }
+
+                val coalescedTasks: List<PendingTask> = if (useNativeStrip) {
+                    val extras = synchronized(queueLock) {
+                        val picked = ArrayList<PendingTask>(7)
+                        for (candidate in pendingQueue.values) {
+                            if (picked.size >= 7) break
+                            if (candidate.path != task.path) continue
+                            if (readyTileAccuracy[candidate.key] == true) continue
+                            if ((mode == ThrottleMode.SINGLE_LANE || mode == ThrottleMode.LOW_PRIORITY) &&
+                                candidate.priority >= PRIORITY_BACKGROUND_BATCH
+                            ) {
+                                continue
+                            }
+                            picked.add(candidate)
+                        }
+                        for (c in picked) {
+                            pendingQueue.remove(c.key)
+                            activeKeys.add(c.key)
+                        }
+                        picked
+                    }
+                    if (extras.isNotEmpty()) {
+                        (listOf(task) + extras).sortedBy { it.bucketUs }
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+
+                if (coalescedTasks.isNotEmpty()) {
+                    try {
+                        val maxDim = maxOf(currentProfile.tileWidthPx, currentProfile.tileHeightPx).coerceAtMost(384)
+                        val fastKeyframe = !latencyTracker.shouldUseAccurateSeek(task.path, currentProfile)
+                        val timestamps = LongArray(coalescedTasks.size) { coalescedTasks[it].bucketUs.coerceAtLeast(0L) }
+                        val cancelToken = com.flowcut.app.engine.nativeengine.NativeEngineBridge.nextThumbnailStripCancelToken()
+                        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                            if (cause is CancellationException) {
+                                com.flowcut.app.engine.nativeengine.NativeEngineBridge.cancelThumbnailStrip(cancelToken)
+                            }
+                        }
+                        val bitmaps = try {
+                            com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailStrip(
+                                filePath = task.path,
+                                timestampsUs = timestamps,
+                                maxEdgePx = maxDim,
+                                fastKeyframe = fastKeyframe,
+                                preferredConfig = Bitmap.Config.RGB_565,
+                                cancelToken = cancelToken
+                            )
+                        } finally {
+                            cancelHandle?.dispose()
+                        }
+
+                        var anyDecoded = false
+                        for (i in coalescedTasks.indices) {
+                            val item = coalescedTasks[i]
+                            val rawBmp = bitmaps.getOrNull(i)
+                            val normalized = if (rawBmp != null) {
+                                normalizeVideoTileBitmap(rawBmp, maxDim, maxDim)
+                            } else {
+                                null
+                            }
+                            if (normalized != null) {
+                                anyDecoded = true
+                                lastPath = item.path
+                                lastBucketUs = item.bucketUs
+                                failureCounts.remove(item.key)
+                                val isAcc = !fastKeyframe || item.bucketUs == 0L
+                                val byteSize = normalized.allocationByteCount.toLong().coerceAtLeast(1024L)
+                                val isCurrentlyVisible = activeVisibleKeys.contains(item.key)
+                                val isCurrentlyForeground = item.priority < PRIORITY_BACKGROUND_BATCH || isCurrentlyVisible
+                                val canPersist = shouldPersistToDisk(isAcc, currentProfile.allowAccurateRefinement) ||
+                                    latencyTracker.isCoolingDown(item.path)
+
+                                if (!isCurrentlyForeground) {
+                                    val storedInRam = publishIfHeadroomAvailable(
+                                        key = item.key,
+                                        path = item.path,
+                                        bucketUs = item.bucketUs,
+                                        img = normalized.asImageBitmap(),
+                                        byteSize = byteSize,
+                                        isAccurate = isAcc,
+                                        immediateVisible = true
+                                    )
+                                    if (canPersist) {
+                                        persistTileToDisk(
+                                            key = item.key,
+                                            clipId = clipId,
+                                            bucketUs = item.bucketUs,
+                                            fingerprint = fp,
+                                            bmp = normalized,
+                                            quality = currentProfile.webpQuality
+                                        )
+                                    }
+                                    if (!storedInRam && activeVisibleKeys.contains(item.key)) {
+                                        publish(
+                                            key = item.key,
+                                            path = item.path,
+                                            bucketUs = item.bucketUs,
+                                            img = normalized.asImageBitmap(),
+                                            byteSize = byteSize,
+                                            isAccurate = isAcc,
+                                            immediateVisible = false
+                                        )
+                                        notifyChangeThrottled(item.onChanged, triggerRevealAnim = true)
+                                    } else if (storedInRam) {
+                                        notifyChangeThrottled(item.onChanged, triggerRevealAnim = false)
+                                    } else if (!normalized.isRecycled) {
+                                        try { normalized.recycle() } catch (_: Throwable) {}
+                                    }
+                                } else {
+                                    publish(
+                                        key = item.key,
+                                        path = item.path,
+                                        bucketUs = item.bucketUs,
+                                        img = normalized.asImageBitmap(),
+                                        byteSize = byteSize,
+                                        isAccurate = isAcc,
+                                        immediateVisible = !isCurrentlyVisible
+                                    )
+                                    notifyChangeThrottled(item.onChanged, triggerRevealAnim = isCurrentlyVisible)
+                                    if (canPersist) {
+                                        enqueueDiskWrite(
+                                            key = item.key,
+                                            clipId = clipId,
+                                            bucketUs = item.bucketUs,
+                                            fingerprint = fp,
+                                            bmp = normalized,
+                                            quality = currentProfile.webpQuality,
+                                            recycleAfterWrite = false
+                                        )
+                                    }
+                                }
+                                batchTilesProcessed++
+                            } else {
+                                // Fallback for any unpopulated slot: single-tile decode (which also falls back cleanly)
+                                val itemRel = diskRelativePath(clipId, item.bucketUs, fp)
+                                val single = decodeTileBitmap(
+                                    path = item.path,
+                                    bucketUs = item.bucketUs,
+                                    key = item.key,
+                                    relPath = itemRel,
+                                    preferAccurate = true,
+                                    currentProfile = currentProfile
+                                )
+                                if (single != null) {
+                                    anyDecoded = true
+                                    lastPath = item.path
+                                    lastBucketUs = item.bucketUs
+                                    failureCounts.remove(item.key)
+                                    val sb = single.bitmap
+                                    val sBytes = sb.allocationByteCount.toLong().coerceAtLeast(1024L)
+                                    val isVis = activeVisibleKeys.contains(item.key)
+                                    publish(
+                                        key = item.key,
+                                        path = item.path,
+                                        bucketUs = item.bucketUs,
+                                        img = sb.asImageBitmap(),
+                                        byteSize = sBytes,
+                                        isAccurate = single.isAccurate,
+                                        immediateVisible = !isVis
+                                    )
+                                    notifyChangeThrottled(item.onChanged, triggerRevealAnim = isVis)
+                                    batchTilesProcessed++
+                                } else if (!poolCleared) {
+                                    failureCounts[item.key] = (failureCounts[item.key] ?: 0) + 1
+                                }
+                            }
+                        }
+                        if (anyDecoded) {
+                            continue
+                        }
+                    } finally {
+                        synchronized(queueLock) {
+                            for (c in coalescedTasks) {
+                                if (c.key != task.key) {
+                                    activeKeys.remove(c.key)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Always decode accurate timestamps for 10-second segments (zero duplicate/wrong frames!)
                 val decoded = decodeTileBitmap(
                     path = task.path,
@@ -2150,6 +2341,55 @@ class ThumbnailService(
         if (isStaticImagePath(path)) {
             val img = decodeStaticImageTile(path, maxDim, maxDim)
             return img?.let { DecodedFrame(it, isAccurate = true) }
+        }
+
+        // Wave 3: Fast C++ FFmpeg thumbnail extractor (-ljnigraphics, bounded <= 384px, HDR/10-bit safe).
+        // Zero MediaMetadataRetriever allocation when Native mode is active.
+        if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            )
+        ) {
+            coroutineContext.ensureActive()
+            val targetUs = bucketUs.coerceAtLeast(0L)
+            val isStartKeyframe = targetUs == 0L
+            val useAccurate = !isStartKeyframe &&
+                preferAccurate &&
+                latencyTracker.shouldUseAccurateSeek(path, currentProfile)
+            val t0Ns = System.nanoTime()
+            var nativeAcc = useAccurate || isStartKeyframe
+            var nativeBmp = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                filePath = path,
+                timeUs = targetUs,
+                maxEdgePx = maxDim.coerceAtMost(384),
+                fastKeyframe = !useAccurate,
+                preferredConfig = Bitmap.Config.RGB_565
+            )
+            if (useAccurate) {
+                val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
+                latencyTracker.recordAccurateDecode(
+                    path = path,
+                    elapsedMs = elapsedMs,
+                    succeeded = nativeBmp != null,
+                    profile = currentProfile
+                )
+            }
+            if (nativeBmp == null && useAccurate) {
+                nativeAcc = false
+                nativeBmp = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                    filePath = path,
+                    timeUs = targetUs,
+                    maxEdgePx = maxDim.coerceAtMost(384),
+                    fastKeyframe = true,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            }
+            if (nativeBmp != null) {
+                val normalized = normalizeVideoTileBitmap(nativeBmp, maxDim, maxDim)
+                if (normalized != null) {
+                    return DecodedFrame(normalized, isAccurate = nativeAcc)
+                }
+            }
         }
 
         val slot = checkoutRetrieverSlot(path)

@@ -319,7 +319,7 @@ class NativeTimelineSnapshotAndTimeMapTest {
 
     @Test
     fun buildSnapshot_includesLayerTypeAudioOverlaysInWireV2() {
-        assertEquals(4, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
+        assertEquals(5, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
 
         val mainClip = Clip("main_1", "/movies/main.mp4", 6000L, 1920, 1080, 0)
         val pipOverlay = OverlayItem(
@@ -370,11 +370,11 @@ class NativeTimelineSnapshotAndTimeMapTest {
         assertEquals(1.5f, snapshot.audioItems[3].speed, 1e-3f)
         assertTrue(snapshot.audioItems[7].muted)
 
-        // Verify binary v4 serialization matches NativeTimelineSnapshot::deserialize byte-for-byte
+        // Verify binary v5 serialization matches NativeTimelineSnapshot::deserialize byte-for-byte
         val (buf, written) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(snapshot)
         buf.order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(NativeTimelineSnapshotMapper.WIRE_MAGIC, buf.int)
-        assertEquals(4, buf.int) // wire version 4
+        assertEquals(5, buf.int) // wire version 5
         assertEquals(42L, buf.long)
         buf.long // totalDurationUs
         buf.int // canvasW
@@ -413,6 +413,8 @@ class NativeTimelineSnapshotAndTimeMapTest {
             buf.long // fadeInUs
             buf.long // fadeOutUs
             parsedTrackKinds.add(buf.int) // v2 trackKind
+            // v5 audio animation spec (3 ints + 3 longs = 36 bytes)
+            buf.int; buf.long; buf.int; buf.long; buf.int; buf.long
         }
 
         assertEquals(

@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "codec/NativeDeviceQuirkRegistry.h"
+#include "video/NativeColorConversion.h"
 
 namespace flowcut {
 namespace {
@@ -485,7 +486,15 @@ bool NativeOfflineVideoDecoder::stepSoftwareToUs(int64_t targetSourceUs) {
             const bool reached = (ptsUs >= targetSourceUs - tol) || inputEos_;
             if (reached && swFrame_->width > 0 && swFrame_->height > 0) {
                 const auto srcFmt = static_cast<AVPixelFormat>(swFrame_->format);
-                if (ensureSwsContext(swFrame_->width, swFrame_->height, srcFmt)) {
+                const AVColorSpace frameCs = (swFrame_->colorspace != AVCOL_SPC_UNSPECIFIED)
+                    ? swFrame_->colorspace
+                    : static_cast<AVColorSpace>(demuxer_.streamInfo().colorSpace);
+                const AVColorRange frameRange = swFrame_->color_range;
+                const AVColorTransferCharacteristic frameTrc = (swFrame_->color_trc != AVCOL_TRC_UNSPECIFIED)
+                    ? swFrame_->color_trc
+                    : static_cast<AVColorTransferCharacteristic>(demuxer_.streamInfo().colorTransfer);
+
+                if (ensureSwsContext(swFrame_->width, swFrame_->height, srcFmt, frameCs, frameRange, frameTrc)) {
                     const int32_t rgbaStride = swFrame_->width * 4;
                     rgbaTopDown_.resize(static_cast<size_t>(rgbaStride) * swFrame_->height);
                     uint8_t* dstData[4] = {rgbaTopDown_.data(), nullptr, nullptr, nullptr};
@@ -499,6 +508,13 @@ bool NativeOfflineVideoDecoder::stepSoftwareToUs(int64_t targetSourceUs) {
                         swFrame_->height,
                         dstData,
                         dstLinesize
+                    );
+                    color_conv::applyHdrToneMapInPlace(
+                        rgbaTopDown_.data(),
+                        rgbaStride,
+                        swFrame_->width,
+                        swFrame_->height,
+                        frameTrc
                     );
                     uploadRgbaToGl(rgbaTopDown_.data(), rgbaStride, swFrame_->width, swFrame_->height, rotationDegrees_);
                     lastDecodedPtsUs_ = ptsUs;
@@ -539,7 +555,14 @@ bool NativeOfflineVideoDecoder::stepSoftwareToUs(int64_t targetSourceUs) {
     return hasUploadedFrame_;
 }
 
-bool NativeOfflineVideoDecoder::ensureSwsContext(int32_t srcW, int32_t srcH, AVPixelFormat srcFmt) {
+bool NativeOfflineVideoDecoder::ensureSwsContext(
+    int32_t srcW,
+    int32_t srcH,
+    AVPixelFormat srcFmt,
+    AVColorSpace colorSpace,
+    AVColorRange colorRange,
+    AVColorTransferCharacteristic colorTrc
+) {
     if (srcW <= 0 || srcH <= 0 || srcFmt == AV_PIX_FMT_NONE) return false;
     if (swsCtx_ != nullptr && swsSrcW_ == srcW && swsSrcH_ == srcH && swsSrcFmt_ == srcFmt) {
         return true;
@@ -548,10 +571,10 @@ bool NativeOfflineVideoDecoder::ensureSwsContext(int32_t srcW, int32_t srcH, AVP
         sws_freeContext(swsCtx_);
         swsCtx_ = nullptr;
     }
-    swsCtx_ = sws_getContext(
+    swsCtx_ = color_conv::createRgbaSwsContext(
         srcW, srcH, srcFmt,
-        srcW, srcH, AV_PIX_FMT_RGBA,
-        SWS_BILINEAR, nullptr, nullptr, nullptr
+        srcW, srcH,
+        colorSpace, colorRange, colorTrc
     );
     if (swsCtx_ == nullptr) return false;
     swsSrcW_ = srcW;

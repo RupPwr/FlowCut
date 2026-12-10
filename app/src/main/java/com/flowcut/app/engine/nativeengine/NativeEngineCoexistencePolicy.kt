@@ -24,6 +24,44 @@ object NativeEngineCoexistencePolicy {
     fun shouldAllocateLegacyEngine(useNativeEngine: Boolean): Boolean = !useNativeEngine
 
     fun shouldAllocateNativeEngine(useNativeEngine: Boolean): Boolean = useNativeEngine
+
+    /**
+     * Legacy [com.flowcut.app.engine.proxy.PipProxyGenerator] background MediaCodec/MediaMuxer
+     * transcoding is completely skipped when the C++ Native Engine is active (C++ decodes source
+     * PiP clips directly via HW MediaCodec + FFmpeg SW fallback) and re-enabled if Native mode is
+     * disabled or circuit-broken.
+     */
+    fun shouldScheduleLegacyPipProxy(nativeEngineActive: Boolean): Boolean = !nativeEngineActive
+
+    /**
+     * When Native C++ mode is active, 10-bit / HLG / PQ / HDR clips MUST NOT be rejected upfront
+     * by legacy `ColorInfoCheck`; `NativeMetadataProbe` + `NativeDeviceQuirkRegistry` route them
+     * cleanly through FFmpeg SW decode + SDR tone-mapped RGBA conversion.
+     */
+    fun shouldBypassLegacyHdrRejection(nativeEngineActive: Boolean): Boolean = nativeEngineActive
+
+    /**
+     * Evaluates whether a probed video codec/MIME is accepted during import.
+     * Legacy mode restricts to 8-bit AVC/HEVC; Native FFmpeg mode unlocks 10-bit/HDR HEVC/AVC,
+     * VP8, VP9, AV1, MPEG-4, and Dolby Vision base-layer streams.
+     */
+    fun isVideoCodecAllowedForImport(codecOrMime: String, nativeEngineActive: Boolean): Boolean {
+        val lower = codecOrMime.trim().lowercase()
+        if (lower.isEmpty()) return false
+        if (!nativeEngineActive) {
+            if (lower.contains("dolby-vision") || lower.contains("dovi")) return false
+            return lower == "video/avc" || lower == "video/hevc" || lower == "h264" || lower == "hevc"
+        }
+        return lower.startsWith("video/") ||
+            lower == "h264" || lower == "hevc" || lower == "h265" ||
+            lower == "vp8" || lower == "vp9" || lower == "av1" ||
+            lower == "mpeg4" || lower == "mjpeg" || lower.contains("avc") ||
+            lower.contains("hevc") || lower.contains("dolby")
+    }
+
+    /** Routes metadata probing, thumbnails, lossless remux/audio-extract, and ExportVerifier to C++ FFmpeg. */
+    fun shouldUseNativeFfmpegMediaTools(nativeEngineActive: Boolean, nativeLibLoaded: Boolean): Boolean =
+        nativeEngineActive && nativeLibLoaded
 }
 
 /**

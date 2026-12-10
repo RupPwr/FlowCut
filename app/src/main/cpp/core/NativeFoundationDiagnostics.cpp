@@ -274,7 +274,7 @@ std::vector<uint8_t> buildSyntheticSnapshotV4(
 ) {
     SnapshotWriter w;
     w.writeU32(NativeTimelineSnapshot::kWireMagic);
-    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v4
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersionV4); // v4 backward compat
     w.writeU64(version);
     w.writeI64(4000000LL);
     w.writeI32(1080);
@@ -405,6 +405,92 @@ std::vector<uint8_t> buildSyntheticSnapshotV4(
     return w.bytes();
 }
 
+std::vector<uint8_t> buildSyntheticSnapshotV5(
+    uint64_t version,
+    int32_t mainAnimInType,
+    int32_t fxAnimInType,
+    int32_t audioAnimInType
+) {
+    SnapshotWriter w;
+    w.writeU32(NativeTimelineSnapshot::kWireMagic);
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v5
+    w.writeU64(version);
+    w.writeI64(4000000LL);
+    w.writeI32(1080);
+    w.writeI32(1920);
+    w.writeF32(30.0f);
+    w.writeU32(1u); // 1 main clip
+    w.writeU32(0u); // 0 video overlays
+    w.writeU32(1u); // 1 audio item (piecewise 8x + freeze + v5 animation)
+    w.writeU32(0u); // 0 transitions
+    w.writeU32(1u); // 1 overlayEffect (v5 animation)
+    w.writeU32(0u); // 0 graphic overlays
+
+    // Main clip with v4/v5 animation + keyframe
+    w.writeI32(101);
+    w.writeString("diag-main-1");
+    w.writeString("file:///diag/main.mp4");
+    w.writeU8(1u);
+    w.writeI32(0);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1920); w.writeI32(1080); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f); w.writeU8(1u);
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(0.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeI32(static_cast<int32_t>(0xFF000000u)); w.writeF32(0.5f); w.writeI32(-1);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    w.writeI32(0); w.writeF32(0.0f); w.writeU8(0u);
+    w.writeI32(mainAnimInType); w.writeI64(500000LL);
+    w.writeI32(1); w.writeI64(400000LL);
+    w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(1u);
+    w.writeI64(500000LL); w.writeF32(0.1f); w.writeF32(-0.05f); w.writeF32(1.2f); w.writeF32(5.0f); w.writeF32(0.95f);
+
+    // Audio item with 2 piecewise TimeMap segments (8x speed + freeze silence) + v5 animation
+    w.writeI32(201);
+    w.writeString("diag-audio-1");
+    w.writeString("file:///diag/bgm.m4a");
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(2u);
+    w.writeI64(0LL); w.writeI64(2000000LL); w.writeI64(0LL); w.writeI64(16000000LL);
+    w.writeI32(8); w.writeI32(1); w.writeU8(0u);
+    w.writeI64(2000000LL); w.writeI64(4000000LL); w.writeI64(16000000LL); w.writeI64(16000000LL);
+    w.writeI32(0); w.writeI32(1); w.writeU8(1u);
+    w.writeF32(1.5f); w.writeU8(0u);
+    w.writeI64(250000LL); w.writeI64(500000LL);
+    w.writeI32(NativeAudioItem::kTrackKindAudioOverlay);
+    w.writeI32(audioAnimInType); w.writeI64(600000LL);
+    w.writeI32(1); w.writeI64(500000LL);
+    w.writeI32(2); w.writeI64(1000000LL);
+
+    // Overlay effect with v5 animation
+    w.writeI32(301);
+    w.writeString("diag-fx-1");
+    w.writeU8(1u);
+    w.writeI32(10);
+    w.writeI64(500000LL); w.writeI64(2500000LL);
+    w.writeI32(3);
+    w.writeF32(0.75f);
+    w.writeI32(fxAnimInType); w.writeI64(400000LL);
+    w.writeI32(1); w.writeI64(400000LL);
+    w.writeI32(1); w.writeI64(800000LL);
+
+    return w.bytes();
+}
+
 struct LayerCheckResult {
     bool passed = false;
     std::string summary;
@@ -437,12 +523,14 @@ LayerCheckResult checkLayers1And2() {
     }
     const bool countRestored = (registry.activeCount() == baselineCount);
 
-    // 2. Snapshot v2 + v3 + v4 round-trip, zero-teardown param/keyframe/overlay edit diff & Export Suspend Guard
+    // 2. Snapshot v2 + v3 + v4 + v5 round-trip, zero-teardown animation/param edit diff & Export Suspend Guard
     bool snapshotV2Ok = false;
     bool snapshotV3Ok = false;
     bool snapshotV4Ok = false;
+    bool snapshotV5Ok = false;
     bool zeroTeardownOk = false;
     bool zeroTeardownV4Ok = false;
+    bool zeroTeardownV5Ok = false;
     bool suspendGuardOk = false;
     const NativeEngineHandle testHandle = registry.createEngine();
     if (auto engine = registry.find(testHandle)) {
@@ -503,6 +591,35 @@ LayerCheckResult checkLayers1And2() {
                            diffV4Edit.mediaChangedCount == 0 &&
                            diffV4Edit.graphicOverlaysChanged;
 
+        // v5 round-trip (main-clip anim + keyframes, overlayEffect anim, audio anim + 8x/freeze TimeMap)
+        const std::vector<uint8_t> bufV5 = buildSyntheticSnapshotV5(12u, 2, 1, 1);
+        const NativeSnapshotDiff diffV5 = engine->applyTimelineSnapshot(bufV5.data(), bufV5.size());
+        const auto snapV5 = engine->currentTimelineSnapshot();
+        snapshotV5Ok = diffV5.applied &&
+                       snapV5 != nullptr &&
+                       snapV5->version == 12u &&
+                       snapV5->mainClips.size() == 1u &&
+                       snapV5->mainClips[0].animation.inType == 2 &&
+                       snapV5->mainClips[0].keyframes.size() == 1u &&
+                       snapV5->audioItems.size() == 1u &&
+                       snapV5->audioItems[0].animation.inType == 1 &&
+                       snapV5->audioItems[0].timeMap.segments().size() == 2u &&
+                       std::fabs(snapV5->audioItems[0].timeMap.effectiveSpeedAt(500000LL) - 8.0f) < 0.01f &&
+                       snapV5->audioItems[0].timeMap.isFreezeAt(2500000LL) &&
+                       snapV5->overlayEffects.size() == 1u &&
+                       snapV5->overlayEffects[0].animation.inType == 1;
+
+        // Mutating main-clip, filter/effect, and audio animations must produce 0 video decoder teardowns.
+        const std::vector<uint8_t> bufV5Edit = buildSyntheticSnapshotV5(13u, 4, 2, 3);
+        const NativeSnapshotDiff diffV5Edit = engine->applyTimelineSnapshot(bufV5Edit.data(), bufV5Edit.size());
+        zeroTeardownV5Ok = diffV5Edit.applied &&
+                           diffV5Edit.addedCount == 0 &&
+                           diffV5Edit.removedCount == 0 &&
+                           diffV5Edit.mediaChangedCount == 0 &&
+                           diffV5Edit.transformOrParamsOnlyCount == 1 &&
+                           diffV5Edit.overlayEffectsChanged &&
+                           diffV5Edit.audioTopologyChanged;
+
         engine->seekTo(2500000LL);
         engine->suspendForExport();
         const bool suspendedStateOk = engine->isSuspendedForExport() &&
@@ -546,12 +663,12 @@ LayerCheckResult checkLayers1And2() {
                           (freezeMap.timelineToSourceUs(1750000LL) == 1000000LL);
 
     res.passed = handlesOk && countRestored && finalCountRestored &&
-                 snapshotV2Ok && snapshotV3Ok && snapshotV4Ok &&
-                 zeroTeardownOk && zeroTeardownV4Ok &&
+                 snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok &&
+                 zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok &&
                  suspendGuardOk && linearOk && freezeOk;
     oss << "handles5x=" << (handlesOk && countRestored && finalCountRestored ? "OK" : "FAIL")
-        << ", snapV2/V3/V4=" << (snapshotV2Ok && snapshotV3Ok && snapshotV4Ok ? "OK" : "FAIL")
-        << ", zeroTeardown=" << (zeroTeardownOk && zeroTeardownV4Ok ? "OK" : "FAIL")
+        << ", snapV2/V3/V4/V5=" << (snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok ? "OK" : "FAIL")
+        << ", zeroTeardown=" << (zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok ? "OK" : "FAIL")
         << ", suspendGuard=" << (suspendGuardOk ? "OK" : "FAIL")
         << ", timeMap(2x+freeze)=" << (linearOk && freezeOk ? "OK" : "FAIL");
     res.summary = oss.str();

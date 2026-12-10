@@ -14,7 +14,9 @@
 #include "core/NativeFoundationDiagnostics.h"
 #include "core/NativeHandleRegistry.h"
 #include "export/NativeExportSession.h"
+#include "media/NativeFfmpegRemuxer.h"
 #include "media/NativeMetadataProbe.h"
+#include "media/NativeThumbnailExtractor.h"
 
 namespace {
 
@@ -192,7 +194,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeProbeMediaMeta
         return nullptr;
     }
 
-    jmethodID ctor = env->GetMethodID(cls, "<init>", "(IIJFILjava/lang/String;IIZZ)V");
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "(IIJFILjava/lang/String;IIZZIZZJJ)V");
     if (ctor == nullptr || env->ExceptionCheck()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
@@ -212,7 +214,12 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeProbeMediaMeta
         static_cast<jint>(meta.audioSampleRate),
         static_cast<jint>(meta.audioChannels),
         meta.hasAudio ? JNI_TRUE : JNI_FALSE,
-        meta.usedFfmpeg ? JNI_TRUE : JNI_FALSE
+        meta.usedFfmpeg ? JNI_TRUE : JNI_FALSE,
+        static_cast<jint>(meta.bitDepth),
+        meta.isHdr ? JNI_TRUE : JNI_FALSE,
+        meta.hasVideo ? JNI_TRUE : JNI_FALSE,
+        static_cast<jlong>(meta.videoDurationUs),
+        static_cast<jlong>(meta.audioDurationUs)
     );
 
     if (jCodec != nullptr) env->DeleteLocalRef(jCodec);
@@ -1278,6 +1285,286 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRunExportSmoke
     std::string summary;
     flowcut::NativeExportSession::runSyntheticSmokeTest(path, summary);
     return makeSafeJString(env, summary);
+}
+
+// =========================================================================
+// Wave 3: C++ FFmpeg Thumbnail & Frame Extractor (-ljnigraphics)
+// =========================================================================
+
+namespace {
+
+bool lockBitmapAndRun(
+    JNIEnv* env,
+    jobject jBitmap,
+    const std::function<bool(const flowcut::NativeThumbnailBitmapTarget&)>& fn
+) {
+    if (jBitmap == nullptr) return false;
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, jBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return false;
+    }
+    if (info.width == 0 || info.height == 0 ||
+        (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+         info.format != ANDROID_BITMAP_FORMAT_RGB_565)) {
+        return false;
+    }
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, jBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        pixels == nullptr) {
+        return false;
+    }
+
+    flowcut::NativeThumbnailBitmapTarget target;
+    target.pixels = pixels;
+    target.width = static_cast<int32_t>(info.width);
+    target.height = static_cast<int32_t>(info.height);
+    target.strideBytes = static_cast<int32_t>(info.stride);
+    target.androidBitmapFormat = static_cast<int32_t>(info.format);
+
+    const bool ok = fn(target);
+    AndroidBitmap_unlockPixels(env, jBitmap);
+    return ok;
+}
+
+void writeRemuxMetrics(JNIEnv* env, jlongArray outMetrics, const flowcut::NativeRemuxOutcome& res) {
+    if (outMetrics == nullptr || env->GetArrayLength(outMetrics) < 5) return;
+    const jlong vals[5] = {
+        static_cast<jlong>(res.syncOffsetUs),
+        static_cast<jlong>(res.muxedDurationUs),
+        static_cast<jlong>(res.videoPacketsWritten),
+        static_cast<jlong>(res.audioPacketsWritten),
+        res.streamCopied ? 1LL : 0LL
+    };
+    env->SetLongArrayRegion(outMetrics, 0, 5, vals);
+}
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractFrameToBitmapFromPath(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring filePath,
+    jlong timeUs,
+    jboolean fastKeyframe,
+    jobject targetBitmap
+) {
+    const std::string path = fromJString(env, filePath);
+    if (path.empty() || targetBitmap == nullptr) return JNI_FALSE;
+    const bool ok = lockBitmapAndRun(env, targetBitmap, [&](const flowcut::NativeThumbnailBitmapTarget& target) {
+        return flowcut::NativeThumbnailExtractor::extractFrameFromPath(
+            path,
+            static_cast<int64_t>(timeUs),
+            fastKeyframe == JNI_TRUE,
+            target
+        );
+    });
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractFrameToBitmapFromFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint fd,
+    jlong length,
+    jlong timeUs,
+    jboolean fastKeyframe,
+    jobject targetBitmap
+) {
+    if (fd < 0 || targetBitmap == nullptr) return JNI_FALSE;
+    const bool ok = lockBitmapAndRun(env, targetBitmap, [&](const flowcut::NativeThumbnailBitmapTarget& target) {
+        return flowcut::NativeThumbnailExtractor::extractFrameFromFd(
+            static_cast<int>(fd),
+            static_cast<int64_t>(length),
+            static_cast<int64_t>(timeUs),
+            fastKeyframe == JNI_TRUE,
+            target
+        );
+    });
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractThumbnailStripFromPath(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring filePath,
+    jlongArray timestampsUs,
+    jboolean fastKeyframe,
+    jlong cancelToken,
+    jobjectArray targetBitmaps
+) {
+    const std::string path = fromJString(env, filePath);
+    if (path.empty() || timestampsUs == nullptr || targetBitmaps == nullptr) return 0;
+
+    const jsize count = std::min(env->GetArrayLength(timestampsUs), env->GetArrayLength(targetBitmaps));
+    if (count <= 0) return 0;
+
+    std::vector<int64_t> tsVec(static_cast<size_t>(count));
+    std::vector<jlong> rawTs(static_cast<size_t>(count));
+    env->GetLongArrayRegion(timestampsUs, 0, count, rawTs.data());
+    for (jsize i = 0; i < count; ++i) {
+        tsVec[static_cast<size_t>(i)] = static_cast<int64_t>(rawTs[static_cast<size_t>(i)]);
+    }
+
+    const int32_t extracted = flowcut::NativeThumbnailExtractor::extractStripFromPath(
+        path,
+        tsVec,
+        fastKeyframe == JNI_TRUE,
+        static_cast<int64_t>(cancelToken),
+        [&](size_t idx, const std::function<bool(const flowcut::NativeThumbnailBitmapTarget&)>& writer) -> bool {
+            jobject jBmp = env->GetObjectArrayElement(targetBitmaps, static_cast<jsize>(idx));
+            if (jBmp == nullptr) return false;
+            const bool ok = lockBitmapAndRun(env, jBmp, writer);
+            env->DeleteLocalRef(jBmp);
+            return ok;
+        }
+    );
+    return static_cast<jint>(extracted);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractThumbnailStripFromFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint fd,
+    jlong length,
+    jlongArray timestampsUs,
+    jboolean fastKeyframe,
+    jlong cancelToken,
+    jobjectArray targetBitmaps
+) {
+    if (fd < 0 || timestampsUs == nullptr || targetBitmaps == nullptr) return 0;
+
+    const jsize count = std::min(env->GetArrayLength(timestampsUs), env->GetArrayLength(targetBitmaps));
+    if (count <= 0) return 0;
+
+    std::vector<int64_t> tsVec(static_cast<size_t>(count));
+    std::vector<jlong> rawTs(static_cast<size_t>(count));
+    env->GetLongArrayRegion(timestampsUs, 0, count, rawTs.data());
+    for (jsize i = 0; i < count; ++i) {
+        tsVec[static_cast<size_t>(i)] = static_cast<int64_t>(rawTs[static_cast<size_t>(i)]);
+    }
+
+    const int32_t extracted = flowcut::NativeThumbnailExtractor::extractStripFromFd(
+        static_cast<int>(fd),
+        static_cast<int64_t>(length),
+        tsVec,
+        fastKeyframe == JNI_TRUE,
+        static_cast<int64_t>(cancelToken),
+        [&](size_t idx, const std::function<bool(const flowcut::NativeThumbnailBitmapTarget&)>& writer) -> bool {
+            jobject jBmp = env->GetObjectArrayElement(targetBitmaps, static_cast<jsize>(idx));
+            if (jBmp == nullptr) return false;
+            const bool ok = lockBitmapAndRun(env, jBmp, writer);
+            env->DeleteLocalRef(jBmp);
+            return ok;
+        }
+    );
+    return static_cast<jint>(extracted);
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeCancelThumbnailStrip(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong cancelToken
+) {
+    flowcut::NativeThumbnailExtractor::cancelStrip(static_cast<int64_t>(cancelToken));
+}
+
+// =========================================================================
+// Wave 3: C++ FFmpeg Lossless Trimmed MP4 Remuxer & Video-to-Audio Extractor
+// =========================================================================
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRemuxTrimmedMp4FromFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint fd,
+    jlong length,
+    jstring outputPath,
+    jlong startUs,
+    jlong endUs,
+    jint orientationHint,
+    jboolean includeAudio,
+    jlongArray outMetrics
+) {
+    const std::string outPath = fromJString(env, outputPath);
+    const flowcut::NativeRemuxOutcome res = flowcut::NativeFfmpegRemuxer::remuxTrimmedMp4FromFd(
+        static_cast<int>(fd),
+        static_cast<int64_t>(length),
+        outPath,
+        static_cast<int64_t>(startUs),
+        static_cast<int64_t>(endUs),
+        static_cast<int32_t>(orientationHint),
+        includeAudio == JNI_TRUE
+    );
+    writeRemuxMetrics(env, outMetrics, res);
+    return res.success ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRemuxTrimmedMp4FromPath(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring inputPath,
+    jstring outputPath,
+    jlong startUs,
+    jlong endUs,
+    jint orientationHint,
+    jboolean includeAudio,
+    jlongArray outMetrics
+) {
+    const std::string inPath = fromJString(env, inputPath);
+    const std::string outPath = fromJString(env, outputPath);
+    const flowcut::NativeRemuxOutcome res = flowcut::NativeFfmpegRemuxer::remuxTrimmedMp4FromPath(
+        inPath,
+        outPath,
+        static_cast<int64_t>(startUs),
+        static_cast<int64_t>(endUs),
+        static_cast<int32_t>(orientationHint),
+        includeAudio == JNI_TRUE
+    );
+    writeRemuxMetrics(env, outMetrics, res);
+    return res.success ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractAudioStreamFromFd(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint fd,
+    jlong length,
+    jstring outputPath,
+    jlongArray outMetrics
+) {
+    const std::string outPath = fromJString(env, outputPath);
+    const flowcut::NativeRemuxOutcome res = flowcut::NativeFfmpegRemuxer::extractAudioStreamFromFd(
+        static_cast<int>(fd),
+        static_cast<int64_t>(length),
+        outPath
+    );
+    writeRemuxMetrics(env, outMetrics, res);
+    return res.success ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractAudioStreamFromPath(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring inputPath,
+    jstring outputPath,
+    jlongArray outMetrics
+) {
+    const std::string inPath = fromJString(env, inputPath);
+    const std::string outPath = fromJString(env, outputPath);
+    const flowcut::NativeRemuxOutcome res = flowcut::NativeFfmpegRemuxer::extractAudioStreamFromPath(
+        inPath,
+        outPath
+    );
+    writeRemuxMetrics(env, outMetrics, res);
+    return res.success ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

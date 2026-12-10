@@ -1,4 +1,6 @@
 #include "audio/NativeAudioTrackDecoder.h"
+#include "audio/NativeAudioLimiter.h"
+#include "core/NativeKeyframeEvaluator.h"
 
 #include <android/log.h>
 
@@ -16,8 +18,9 @@ namespace {
 
 constexpr const char* kLogTag = "FlowCutAudioDec";
 constexpr float kPi = 3.14159265358979323846f;
-constexpr float kMinSpeed = 0.25f;
-constexpr float kMaxSpeed = 4.0f;
+constexpr float kMinSpeed = audio_dsp::kMinAudioSpeed;   // 0.1x (matches ClipAudioContributor.kt)
+constexpr float kMaxSpeed = audio_dsp::kMaxAudioSpeed;   // 10.0x (matches ClipAudioContributor.kt)
+constexpr float kMaxWsolaSpeed = audio_dsp::kMaxWsolaSpeed; // 4.0x WSOLA ceiling; >4x uses anti-aliased decimation
 
 int64_t framesToUs(int64_t frames) noexcept {
     return (frames * 1000000LL) / NativeAudioTrackDecoder::kOutputSampleRate;
@@ -35,12 +38,16 @@ float NativeAudioTrackDecoder::computeEnvelopeGain(
     int64_t fadeInUs,
     int64_t fadeOutUs,
     float volume,
-    bool muted
+    bool muted,
+    const NativeAnimationSpec* animation
 ) noexcept {
-    if (muted || volume <= 0.0001f || clipDurationUs <= 0) {
+    if (muted || !std::isfinite(volume) || volume <= 0.0001f || clipDurationUs <= 0) {
         return 0.0f;
     }
-    const float clampedVol = std::clamp(volume, 0.0f, 2.0f);
+    const float perceptualGain = audio_dsp::computePerceptualGain(volume);
+    if (perceptualGain <= 0.0001f) {
+        return 0.0f;
+    }
     const int64_t safeLocal = std::clamp<int64_t>(localUs, 0, clipDurationUs);
 
     int64_t effFadeIn = std::max<int64_t>(0, fadeInUs);
@@ -60,7 +67,14 @@ float NativeAudioTrackDecoder::computeEnvelopeGain(
     if (effFadeOut > 0 && remainingUs < effFadeOut) {
         env *= static_cast<float>(remainingUs) / static_cast<float>(effFadeOut);
     }
-    return clampedVol * std::clamp(env, 0.0f, 1.0f);
+
+    float animGain = 1.0f;
+    if (animation != nullptr &&
+        (animation->inType > 0 || animation->outType > 0 || animation->loopType > 0)) {
+        animGain = NativeKeyframeEvaluator::evaluateAudioAnimationGain(*animation, safeLocal, clipDurationUs);
+    }
+
+    return perceptualGain * std::clamp(env, 0.0f, 1.0f) * animGain;
 }
 
 float NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
@@ -213,6 +227,8 @@ void NativeAudioTrackDecoder::resetWsolaState() {
     wsolaOutReadOffset_ = 0;
     wsolaInputPosFrames_ = 0.0;
     wsolaPrimed_ = false;
+    highSpeedInputPosFrames_ = 0.0;
+    lastSpeedMode_ = 0;
 }
 
 bool NativeAudioTrackDecoder::seekToSourceUs(int64_t sourceUs) {
@@ -400,7 +416,7 @@ bool NativeAudioTrackDecoder::decodeMoreSourceFrames(int32_t minFramesNeeded) {
 }
 
 int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t requestedFrames, float speed) {
-    const float clampedSpeed = std::clamp(speed, kMinSpeed, kMaxSpeed);
+    const float clampedSpeed = std::clamp(speed, kMinSpeed, kMaxWsolaSpeed);
     const double analysisHop = static_cast<double>(kWsolaHopFrames) * static_cast<double>(clampedSpeed);
 
     int32_t written = 0;
@@ -499,13 +515,121 @@ int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t re
     return written;
 }
 
+int32_t NativeAudioTrackDecoder::produceHighSpeedFrames(
+    float* outStereo,
+    int32_t requestedFrames,
+    float speed
+) {
+    const float clampedSpeed = std::clamp(speed, kMaxWsolaSpeed, kMaxSpeed);
+    const double step = static_cast<double>(clampedSpeed);
+    int32_t written = 0;
+
+    while (written < requestedFrames) {
+        const int32_t remainingOut = requestedFrames - written;
+        // Decode in clean batches so high-speed (>4x..10x) stays lock-free of per-sample decode churn.
+        const int32_t batchOut = std::min<int32_t>(remainingOut, 256);
+        const int32_t neededSrc = static_cast<int32_t>(
+            std::ceil(highSpeedInputPosFrames_ + static_cast<double>(batchOut) * step)
+        ) + 4;
+        decodeMoreSourceFrames(neededSrc);
+
+        const size_t availInFrames = (pcmFifo_.size() / kOutputChannels) - pcmReadFrameOffset_;
+        if (availInFrames == 0) {
+            break;
+        }
+        const float* inBase = pcmFifo_.data() + pcmReadFrameOffset_ * kOutputChannels;
+        int32_t producedThisBatch = 0;
+
+        while (written < requestedFrames && producedThisBatch < batchOut) {
+            const int32_t i0 = static_cast<int32_t>(std::floor(highSpeedInputPosFrames_));
+            const int32_t i1 = std::max<int32_t>(
+                i0 + 1,
+                static_cast<int32_t>(std::floor(highSpeedInputPosFrames_ + step))
+            );
+            if (static_cast<size_t>(i1) > availInFrames) {
+                if (eof_ && static_cast<size_t>(i0) < availInFrames) {
+                    const size_t clampedEnd = availInFrames;
+                    float sumL = 0.0f;
+                    float sumR = 0.0f;
+                    const size_t count = clampedEnd - static_cast<size_t>(i0);
+                    for (size_t k = static_cast<size_t>(i0); k < clampedEnd; ++k) {
+                        sumL += inBase[k * kOutputChannels];
+                        sumR += inBase[k * kOutputChannels + 1];
+                    }
+                    const float inv = 1.0f / static_cast<float>(count);
+                    outStereo[static_cast<size_t>(written) * kOutputChannels] = sumL * inv;
+                    outStereo[static_cast<size_t>(written) * kOutputChannels + 1] = sumR * inv;
+                    ++written;
+                    ++producedThisBatch;
+                    highSpeedInputPosFrames_ = static_cast<double>(clampedEnd);
+                }
+                break;
+            }
+
+            // Anti-aliased box-filter decimation across [i0, i1) prevents high-frequency foldover at 4x..10x.
+            float sumL = 0.0f;
+            float sumR = 0.0f;
+            for (int32_t k = i0; k < i1; ++k) {
+                const size_t idx = static_cast<size_t>(k) * kOutputChannels;
+                sumL += inBase[idx];
+                sumR += inBase[idx + 1];
+            }
+            const float inv = 1.0f / static_cast<float>(i1 - i0);
+            const size_t dstIdx = static_cast<size_t>(written) * kOutputChannels;
+            outStereo[dstIdx] = sumL * inv;
+            outStereo[dstIdx + 1] = sumR * inv;
+
+            highSpeedInputPosFrames_ += step;
+            ++written;
+            ++producedThisBatch;
+        }
+
+        const size_t dropFrames = std::min<size_t>(
+            static_cast<size_t>(std::floor(highSpeedInputPosFrames_)),
+            availInFrames
+        );
+        if (dropFrames > 0) {
+            pcmReadFrameOffset_ += dropFrames;
+            highSpeedInputPosFrames_ -= static_cast<double>(dropFrames);
+            currentSourceUs_ += framesToUs(static_cast<int64_t>(dropFrames));
+        }
+
+        if (producedThisBatch == 0) {
+            break;
+        }
+    }
+
+    return written;
+}
+
 int32_t NativeAudioTrackDecoder::readStereoFrames(float* outStereo, int32_t requestedFrames, float speed) {
     if (!isOpen() || outStereo == nullptr || requestedFrames <= 0) {
         return 0;
     }
 
     const float clampedSpeed = std::clamp(speed, kMinSpeed, kMaxSpeed);
-    if (std::abs(clampedSpeed - 1.0f) >= 0.005f) {
+    int32_t targetMode = 0;
+    if (clampedSpeed > kMaxWsolaSpeed) {
+        targetMode = 2; // >4.0x..10.0x anti-aliased decimation
+    } else if (std::abs(clampedSpeed - 1.0f) >= 0.005f) {
+        targetMode = 1; // 0.1x..4.0x pitch-preserving Hann WSOLA
+    }
+
+    if (targetMode != lastSpeedMode_) {
+        // Cleanly reset resampler overlap state on speed-ramp regime transitions without re-opening decoder.
+        wsolaOverlap_.assign(static_cast<size_t>(kWsolaHopFrames) * kOutputChannels, 0.0f);
+        wsolaOutFifo_.clear();
+        wsolaOutReadOffset_ = 0;
+        wsolaInputPosFrames_ = 0.0;
+        wsolaPrimed_ = false;
+        highSpeedInputPosFrames_ = 0.0;
+        lastSpeedMode_ = targetMode;
+    }
+
+    if (targetMode == 2) {
+        return produceHighSpeedFrames(outStereo, requestedFrames, clampedSpeed);
+    }
+    if (targetMode == 1) {
         return produceWsolaFrames(outStereo, requestedFrames, clampedSpeed);
     }
 

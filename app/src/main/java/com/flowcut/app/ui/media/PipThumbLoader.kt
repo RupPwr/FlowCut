@@ -345,9 +345,38 @@ class PipThumbLoader(
     }
 
     private fun decodeVideoThumb(file: File, sourceTimeUs: Long, targetPx: Int): Bitmap? {
-        val retriever = MediaMetadataRetriever()
         val tUs = sourceTimeUs.coerceAtLeast(0L)
-        val option = if (tUs == 0L || !ThumbnailService.activeProfile.allowAccurateRefinement) {
+        val wantAccurate = tUs != 0L && ThumbnailService.activeProfile.allowAccurateRefinement
+
+        // Wave 3: Fast C++ FFmpeg thumbnail extraction when Native mode is active (zero MediaMetadataRetriever).
+        if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            )
+        ) {
+            var nativeRaw = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                filePath = file.absolutePath,
+                timeUs = tUs,
+                maxEdgePx = targetPx.coerceIn(32, 384),
+                fastKeyframe = !wantAccurate,
+                preferredConfig = Bitmap.Config.RGB_565
+            )
+            if (nativeRaw == null && wantAccurate) {
+                nativeRaw = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                    filePath = file.absolutePath,
+                    timeUs = tUs,
+                    maxEdgePx = targetPx.coerceIn(32, 384),
+                    fastKeyframe = true,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            }
+            if (nativeRaw != null) {
+                return ensureRgb565PreservingAspect(nativeRaw, targetPx)
+            }
+        }
+
+        val retriever = MediaMetadataRetriever()
+        val option = if (!wantAccurate) {
             MediaMetadataRetriever.OPTION_CLOSEST_SYNC
         } else {
             MediaMetadataRetriever.OPTION_CLOSEST

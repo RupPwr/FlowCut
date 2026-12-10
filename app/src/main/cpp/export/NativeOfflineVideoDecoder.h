@@ -84,7 +84,14 @@ private:
         int32_t rotationDeg
     );
 
-    bool ensureSwsContext(int32_t srcW, int32_t srcH, AVPixelFormat srcFmt);
+    bool ensureSwsContext(
+        int32_t srcW,
+        int32_t srcH,
+        AVPixelFormat srcFmt,
+        AVColorSpace colorSpace = AVCOL_SPC_UNSPECIFIED,
+        AVColorRange colorRange = AVCOL_RANGE_UNSPECIFIED,
+        AVColorTransferCharacteristic colorTrc = AVCOL_TRC_UNSPECIFIED
+    );
     bool shouldReuseCurrentFrame(int64_t targetSourceUs) const noexcept;
     bool shouldSeekBeforeStep(int64_t targetSourceUs) const noexcept;
     int64_t prerollToleranceUs() const noexcept;

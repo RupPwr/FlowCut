@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "codec/NativeDeviceQuirkRegistry.h"
+#include "video/NativeColorConversion.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -824,12 +825,20 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
         const auto srcFmt = static_cast<AVPixelFormat>(ffmpegSw_->frame->format);
         if (w <= 0 || h <= 0) continue;
 
+        const AVColorSpace frameCs = (ffmpegSw_->frame->colorspace != AVCOL_SPC_UNSPECIFIED)
+            ? ffmpegSw_->frame->colorspace
+            : static_cast<AVColorSpace>(demuxer_.streamInfo().colorSpace);
+        const AVColorRange frameRange = ffmpegSw_->frame->color_range;
+        const AVColorTransferCharacteristic frameTrc = (ffmpegSw_->frame->color_trc != AVCOL_TRC_UNSPECIFIED)
+            ? ffmpegSw_->frame->color_trc
+            : static_cast<AVColorTransferCharacteristic>(demuxer_.streamInfo().colorTransfer);
+
         if (!ffmpegSw_->swsCtx || ffmpegSw_->swsWidth != w || ffmpegSw_->swsHeight != h ||
             ffmpegSw_->swsSrcFmt != srcFmt) {
             if (ffmpegSw_->swsCtx) sws_freeContext(ffmpegSw_->swsCtx);
             if (ffmpegSw_->rgbaBuffer) av_free(ffmpegSw_->rgbaBuffer);
-            ffmpegSw_->swsCtx = sws_getContext(
-                w, h, srcFmt, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr
+            ffmpegSw_->swsCtx = color_conv::createRgbaSwsContext(
+                w, h, srcFmt, w, h, frameCs, frameRange, frameTrc
             );
             const int numBytes = av_image_get_buffer_size(AV_PIX_FMT_RGBA, w, h, 1);
             ffmpegSw_->rgbaBuffer = static_cast<uint8_t*>(av_malloc(static_cast<size_t>(std::max(1, numBytes))));
@@ -858,6 +867,13 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
                 h,
                 ffmpegSw_->rgbaFrame->data,
                 ffmpegSw_->rgbaFrame->linesize
+            );
+            color_conv::applyHdrToneMapInPlace(
+                ffmpegSw_->rgbaFrame->data[0],
+                ffmpegSw_->rgbaFrame->linesize[0],
+                w,
+                h,
+                frameTrc
             );
 
             // Publish RGBA8888 into CPU mailbox for NativeRenderThread GL_TEXTURE_2D upload

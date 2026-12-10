@@ -5,6 +5,7 @@ import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.BackgroundType
+import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
 import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
@@ -108,7 +109,25 @@ data class NativeSnapshotKeyframe(
 )
 
 /**
+ * Single piecewise-constant speed or freeze segment within a clip or audio track's local timeline.
+ * Mirrors C++ `NativeTimeSegment` (`NativeTimeMap.h`) 1-to-1.
+ */
+data class NativeSnapshotTimeSegment(
+    val localTimelineStartUs: Long,
+    val localTimelineEndUs: Long,
+    val sourceStartUs: Long,
+    val sourceEndUs: Long,
+    val speedNum: Int = 1,
+    val speedDen: Int = 1,
+    val isFreeze: Boolean = false
+) {
+    val effectiveSpeed: Float
+        get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 0f else speedNum.toFloat() / speedDen.toFloat()
+}
+
+/**
  * Timeline overlay-lane Filter (`LayerType.FILTER`) or Visual Effect (`LayerType.EFFECT`) item.
+ * Wire format v5 appends `animation` (IN / OUT / LOOP intensity animation).
  */
 data class NativeSnapshotOverlayEffectItem(
     val itemId: Int,
@@ -118,7 +137,8 @@ data class NativeSnapshotOverlayEffectItem(
     val timelineStartUs: Long,
     val timelineEndUs: Long,
     val presetId: Int,
-    val intensity: Float
+    val intensity: Float,
+    val animation: NativeSnapshotAnimation = NativeSnapshotAnimation()
 )
 
 /**
@@ -208,7 +228,9 @@ data class NativeSnapshotVideoItem(
     // Phase 3B (v4) mask, animation & keyframes
     val mask: NativeSnapshotMask = NativeSnapshotMask(),
     val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
-    val keyframes: List<NativeSnapshotKeyframe> = emptyList()
+    val keyframes: List<NativeSnapshotKeyframe> = emptyList(),
+    // Wave 2 (v5) optional piecewise multi-segment speed/freeze TimeMap
+    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList()
 ) {
     val playbackRate: Float
         get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 0f else speedNum.toFloat() / speedDen.toFloat()
@@ -256,7 +278,8 @@ data class NativeSnapshotVideoItem(
             chromaKey == other.chromaKey &&
             mask == other.mask &&
             animation == other.animation &&
-            keyframes == other.keyframes
+            keyframes == other.keyframes &&
+            timeSegments == other.timeSegments
 }
 
 data class NativeSnapshotAudioItem(
@@ -274,7 +297,9 @@ data class NativeSnapshotAudioItem(
     val muted: Boolean,
     val fadeInUs: Long,
     val fadeOutUs: Long,
-    val trackKind: Int = NativeAudioTrackSpec.TRACK_KIND_MAIN
+    val trackKind: Int = NativeAudioTrackSpec.TRACK_KIND_MAIN,
+    val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
+    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList()
 ) {
     val speed: Float
         get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 1.0f else speedNum.toFloat() / speedDen.toFloat()
@@ -335,7 +360,8 @@ object NativeTimelineSnapshotMapper {
     const val WIRE_FORMAT_VERSION_V1: Int = 1
     const val WIRE_FORMAT_VERSION_V2: Int = 2
     const val WIRE_FORMAT_VERSION_V3: Int = 3
-    const val WIRE_FORMAT_VERSION: Int = 4
+    const val WIRE_FORMAT_VERSION_V4: Int = 4
+    const val WIRE_FORMAT_VERSION: Int = 5
 
     /**
      * Deterministic 64-bit FNV-1a content hash for rasterized graphic overlays (`TEXT`, `STICKER`, `IMAGE`).
@@ -492,7 +518,10 @@ object NativeTimelineSnapshotMapper {
         liveFilterOverrides: Map<String, ClipFilterState> = RenderStateStore.liveFilterOverrides,
         junctionTransitionTypes: Map<Int, Int> = RenderStateStore.junctionTransitionTypes,
         clipVolumes: Map<String, Float> = RenderStateStore.clipVolumes,
-        isMainTrackMuted: Boolean = RenderStateStore.isMainTrackMuted
+        isMainTrackMuted: Boolean = RenderStateStore.isMainTrackMuted,
+        clipAnimations: Map<String, ClipAnimation> = RenderStateStore.clipAnimations,
+        clipKeyframes: Map<String, List<OverlayKeyframe>> = emptyMap(),
+        clipTimeSegments: Map<String, List<NativeSnapshotTimeSegment>> = emptyMap()
     ): NativeTimelineSnapshotData {
         val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0.05f) aspectRatio else 16f / 9f
         val (canvasW, canvasH) = NativePreviewLayoutMath.computePreviewFboDimensions(
@@ -556,6 +585,18 @@ object NativeTimelineSnapshotMapper {
             val cropT = if (clipTr.customCropEnabled) clipTr.cropTop.coerceIn(0f, 0.9f) else 0f
             val cropR = if (clipTr.customCropEnabled) clipTr.cropRight.coerceIn(cropL + 0.1f, 1f) else 1f
             val cropB = if (clipTr.customCropEnabled) clipTr.cropBottom.coerceIn(cropT + 0.1f, 1f) else 1f
+
+            val clipAnim = clipAnimations[clip.id] ?: ClipAnimation.DEFAULT
+            val mainAnim = NativeSnapshotAnimation(
+                inType = clipAnim.inType,
+                inDurationUs = clipAnim.inDurationUs.coerceAtLeast(0L),
+                outType = clipAnim.outType,
+                outDurationUs = clipAnim.outDurationUs.coerceAtLeast(0L),
+                loopType = clipAnim.loopType,
+                loopDurationUs = clipAnim.loopDurationUs.coerceAtLeast(0L)
+            )
+            val mainKeyframes = mapKeyframes(clipKeyframes[clip.id].orEmpty())
+            val mainTimeSegs = clipTimeSegments[clip.id].orEmpty()
 
             mainItems.add(
                 NativeSnapshotVideoItem(
@@ -624,7 +665,10 @@ object NativeTimelineSnapshotMapper {
                         keyColorArgb = clipChroma.colorArgb,
                         threshold = clipChroma.threshold,
                         shadow = clipChroma.shadow
-                    )
+                    ),
+                    animation = mainAnim,
+                    keyframes = mainKeyframes,
+                    timeSegments = mainTimeSegs
                 )
             )
 
@@ -645,7 +689,8 @@ object NativeTimelineSnapshotMapper {
                         muted = clipMuted,
                         fadeInUs = 0L,
                         fadeOutUs = 0L,
-                        trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN
+                        trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN,
+                        timeSegments = mainTimeSegs
                     )
                 )
             }
@@ -689,7 +734,11 @@ object NativeTimelineSnapshotMapper {
         val overlayItems = ArrayList<NativeSnapshotVideoItem>(videoOverlays.size)
         for (ov in videoOverlays) {
             val itemId = stableItemId(isMain = false, stableKey = ov.id)
-            val safeSpeed = if (ov.speed.isFinite() && ov.speed > 0.01f) ov.speed.coerceIn(0.1f, 8.0f) else 1.0f
+            val safeSpeed = if (ov.speed.isFinite() && ov.speed > 0.01f) {
+                ov.speed.coerceIn(NativeAudioTrackSpec.MIN_SPEED, NativeAudioTrackSpec.MAX_SPEED)
+            } else {
+                1.0f
+            }
             val speedNum = (safeSpeed * 1000f).roundToInt().coerceAtLeast(1)
             val speedDen = 1000
             val durUs = (ov.endUs - ov.startUs).coerceAtLeast(1L)
@@ -834,7 +883,15 @@ object NativeTimelineSnapshotMapper {
                     muted = aud.volume <= 0.001f,
                     fadeInUs = aud.fadeInUs.coerceAtLeast(0L),
                     fadeOutUs = aud.fadeOutUs.coerceAtLeast(0L),
-                    trackKind = NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY
+                    trackKind = NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
+                    animation = NativeSnapshotAnimation(
+                        inType = aud.animInType,
+                        inDurationUs = aud.animInDurationUs.coerceAtLeast(0L),
+                        outType = aud.animOutType,
+                        outDurationUs = aud.animOutDurationUs.coerceAtLeast(0L),
+                        loopType = aud.animLoopType,
+                        loopDurationUs = aud.animLoopDurationUs.coerceAtLeast(0L)
+                    )
                 )
             )
         }
@@ -859,7 +916,15 @@ object NativeTimelineSnapshotMapper {
                     timelineStartUs = item.startUs.coerceAtLeast(0L),
                     timelineEndUs = item.endUs.coerceAtLeast(item.startUs + 1L),
                     presetId = presetId,
-                    intensity = intensity.coerceIn(0f, 1f)
+                    intensity = intensity.coerceIn(0f, 1f),
+                    animation = NativeSnapshotAnimation(
+                        inType = item.animInType,
+                        inDurationUs = item.animInDurationUs.coerceAtLeast(0L),
+                        outType = item.animOutType,
+                        outDurationUs = item.animOutDurationUs.coerceAtLeast(0L),
+                        loopType = item.animLoopType,
+                        loopDurationUs = item.animLoopDurationUs.coerceAtLeast(0L)
+                    )
                 )
             }
             .toList()
@@ -1107,6 +1172,7 @@ object NativeTimelineSnapshotMapper {
             buf.putLong(fx.timelineEndUs)
             buf.putInt(fx.presetId)
             buf.putFloat(fx.intensity)
+            writeAnimationSpec(buf, fx.animation)
         }
         for (gfx in snapshot.graphicOverlays) {
             writeGraphicOverlayItem(buf, gfx)
@@ -1119,7 +1185,7 @@ object NativeTimelineSnapshotMapper {
 
     /**
      * Pure Kotlin binary deserializer mirroring C++ `NativeTimelineSnapshot::deserialize`
-     * (supports wire formats v1, v2, v3, and v4) for deterministic JVM round-trip verification.
+     * (supports wire formats v1, v2, v3, v4, and v5) for deterministic JVM round-trip verification.
      */
     fun deserializeFromBuffer(buffer: ByteBuffer): NativeTimelineSnapshotData? {
         val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
@@ -1131,6 +1197,7 @@ object NativeTimelineSnapshotMapper {
         if (formatVer != WIRE_FORMAT_VERSION_V1 &&
             formatVer != WIRE_FORMAT_VERSION_V2 &&
             formatVer != WIRE_FORMAT_VERSION_V3 &&
+            formatVer != WIRE_FORMAT_VERSION_V4 &&
             formatVer != WIRE_FORMAT_VERSION
         ) {
             return null
@@ -1146,7 +1213,7 @@ object NativeTimelineSnapshotMapper {
         val audioCount = dup.int
         val transitionCount = dup.int
         val overlayEffectCount = if (formatVer >= WIRE_FORMAT_VERSION_V3) dup.int else 0
-        val graphicOverlayCount = if (formatVer >= WIRE_FORMAT_VERSION) dup.int else 0
+        val graphicOverlayCount = if (formatVer >= WIRE_FORMAT_VERSION_V4) dup.int else 0
 
         fun readStr(): String {
             val len = dup.int
@@ -1169,14 +1236,26 @@ object NativeTimelineSnapshotMapper {
             var speedNum = 1
             var speedDen = 1
             var isFreeze = false
+            val parsedSegments = ArrayList<NativeSnapshotTimeSegment>(segCount.coerceAtLeast(0))
             for (s in 0 until segCount) {
-                dup.long // localStart
-                dup.long // localEnd
+                val ls = dup.long
+                val le = dup.long
                 val ss = dup.long
                 val se = dup.long
                 val sn = dup.int
                 val sd = dup.int
                 val fr = dup.get().toInt() != 0
+                parsedSegments.add(
+                    NativeSnapshotTimeSegment(
+                        localTimelineStartUs = ls,
+                        localTimelineEndUs = le,
+                        sourceStartUs = ss,
+                        sourceEndUs = se,
+                        speedNum = sn,
+                        speedDen = sd,
+                        isFreeze = fr
+                    )
+                )
                 if (s == 0) {
                     srcStart = ss
                     srcEnd = se
@@ -1185,6 +1264,7 @@ object NativeTimelineSnapshotMapper {
                     isFreeze = fr
                 }
             }
+            val timeSegments = if (parsedSegments.size > 1) parsedSegments else emptyList()
             val displayWidth = dup.int
             val displayHeight = dup.int
             val rotation = dup.int
@@ -1275,9 +1355,9 @@ object NativeTimelineSnapshotMapper {
                     threshold = dup.float,
                     shadow = dup.float
                 )
-                val mask = if (formatVer >= WIRE_FORMAT_VERSION) readMask() else NativeSnapshotMask()
-                val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimation() else NativeSnapshotAnimation()
-                val keyframes = if (formatVer >= WIRE_FORMAT_VERSION) readKeyframes() else emptyList()
+                val mask = if (formatVer >= WIRE_FORMAT_VERSION_V4) readMask() else NativeSnapshotMask()
+                val animation = if (formatVer >= WIRE_FORMAT_VERSION_V4) readAnimation() else NativeSnapshotAnimation()
+                val keyframes = if (formatVer >= WIRE_FORMAT_VERSION_V4) readKeyframes() else emptyList()
                 return NativeSnapshotVideoItem(
                     itemId = itemId,
                     stableKey = stableKey,
@@ -1317,7 +1397,8 @@ object NativeTimelineSnapshotMapper {
                     chromaKey = chroma,
                     mask = mask,
                     animation = animation,
-                    keyframes = keyframes
+                    keyframes = keyframes,
+                    timeSegments = timeSegments
                 )
             }
 
@@ -1357,6 +1438,15 @@ object NativeTimelineSnapshotMapper {
 
         val mainClips = List(mainCount) { readVideo() }
         val overlayClips = List(overlayCount) { readVideo() }
+        fun readAnimationShared(): NativeSnapshotAnimation = NativeSnapshotAnimation(
+            inType = dup.int,
+            inDurationUs = dup.long,
+            outType = dup.int,
+            outDurationUs = dup.long,
+            loopType = dup.int,
+            loopDurationUs = dup.long
+        )
+
         val audioItems = List(audioCount) {
             val itemId = dup.int
             val stableKey = readStr()
@@ -1369,11 +1459,26 @@ object NativeTimelineSnapshotMapper {
             var speedNum = 1
             var speedDen = 1
             var isFreeze = false
+            val parsedSegments = ArrayList<NativeSnapshotTimeSegment>(segCount.coerceAtLeast(0))
             for (s in 0 until segCount) {
-                dup.long; dup.long
-                val ss = dup.long; val se = dup.long
-                val sn = dup.int; val sd = dup.int
+                val ls = dup.long
+                val le = dup.long
+                val ss = dup.long
+                val se = dup.long
+                val sn = dup.int
+                val sd = dup.int
                 val fr = dup.get().toInt() != 0
+                parsedSegments.add(
+                    NativeSnapshotTimeSegment(
+                        localTimelineStartUs = ls,
+                        localTimelineEndUs = le,
+                        sourceStartUs = ss,
+                        sourceEndUs = se,
+                        speedNum = sn,
+                        speedDen = sd,
+                        isFreeze = fr
+                    )
+                )
                 if (s == 0) {
                     srcStart = ss; srcEnd = se; speedNum = sn; speedDen = sd; isFreeze = fr
                 }
@@ -1383,6 +1488,7 @@ object NativeTimelineSnapshotMapper {
             val fadeInUs = dup.long
             val fadeOutUs = dup.long
             val trackKind = if (formatVer >= WIRE_FORMAT_VERSION_V2) dup.int else NativeAudioTrackSpec.TRACK_KIND_MAIN
+            val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimationShared() else NativeSnapshotAnimation()
             NativeSnapshotAudioItem(
                 itemId = itemId,
                 stableKey = stableKey,
@@ -1398,7 +1504,9 @@ object NativeTimelineSnapshotMapper {
                 muted = muted,
                 fadeInUs = fadeInUs,
                 fadeOutUs = fadeOutUs,
-                trackKind = trackKind
+                trackKind = trackKind,
+                animation = animation,
+                timeSegments = if (parsedSegments.size > 1) parsedSegments else emptyList()
             )
         }
         val transitions = List(transitionCount) {
@@ -1411,15 +1519,25 @@ object NativeTimelineSnapshotMapper {
             )
         }
         val overlayEffects = List(overlayEffectCount) {
+            val itemId = dup.int
+            val stableKey = readStr()
+            val isEffect = dup.get().toInt() != 0
+            val zIndex = dup.int
+            val timelineStartUs = dup.long
+            val timelineEndUs = dup.long
+            val presetId = dup.int
+            val intensity = dup.float
+            val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimationShared() else NativeSnapshotAnimation()
             NativeSnapshotOverlayEffectItem(
-                itemId = dup.int,
-                stableKey = readStr(),
-                isEffect = dup.get().toInt() != 0,
-                zIndex = dup.int,
-                timelineStartUs = dup.long,
-                timelineEndUs = dup.long,
-                presetId = dup.int,
-                intensity = dup.float
+                itemId = itemId,
+                stableKey = stableKey,
+                isEffect = isEffect,
+                zIndex = zIndex,
+                timelineStartUs = timelineStartUs,
+                timelineEndUs = timelineEndUs,
+                presetId = presetId,
+                intensity = intensity,
+                animation = animation
             )
         }
         val graphicOverlays = List(graphicOverlayCount) {
@@ -1541,11 +1659,13 @@ object NativeTimelineSnapshotMapper {
     private fun estimateSizeBytes(s: NativeTimelineSnapshotData): Int {
         var total = 96
         fun videoSize(v: NativeSnapshotVideoItem): Int =
-            430 + v.stableKey.length * 3 + v.mediaUri.length * 3 + v.keyframes.size * 32
+            440 + v.stableKey.length * 3 + v.mediaUri.length * 3 +
+                v.keyframes.size * 32 + maxOf(1, v.timeSegments.size) * 44
         fun audioSize(a: NativeSnapshotAudioItem): Int =
-            160 + a.stableKey.length * 3 + a.mediaUri.length * 3
+            200 + a.stableKey.length * 3 + a.mediaUri.length * 3 +
+                maxOf(1, a.timeSegments.size) * 44
         fun fxSize(fx: NativeSnapshotOverlayEffectItem): Int =
-            64 + fx.stableKey.length * 3
+            104 + fx.stableKey.length * 3
         fun gfxSize(g: NativeSnapshotGraphicOverlayItem): Int =
             260 + g.stableKey.length * 3 + g.keyframes.size * 32
         s.mainClips.forEach { total += videoSize(it) }
@@ -1563,23 +1683,37 @@ object NativeTimelineSnapshotMapper {
         buf.put(bytes)
     }
 
-    private fun writeSingleSegmentTimeMap(
+    private fun writeTimeMapSegments(
         buf: ByteBuffer,
-        timelineDurUs: Long,
-        srcStartUs: Long,
-        srcEndUs: Long,
-        speedNum: Int,
-        speedDen: Int,
-        isFreeze: Boolean
+        segments: List<NativeSnapshotTimeSegment>,
+        fallbackTimelineDurUs: Long,
+        fallbackSrcStartUs: Long,
+        fallbackSrcEndUs: Long,
+        fallbackSpeedNum: Int,
+        fallbackSpeedDen: Int,
+        fallbackIsFreeze: Boolean
     ) {
+        if (segments.isNotEmpty()) {
+            buf.putInt(segments.size)
+            for (seg in segments) {
+                buf.putLong(seg.localTimelineStartUs.coerceAtLeast(0L))
+                buf.putLong(seg.localTimelineEndUs.coerceAtLeast(seg.localTimelineStartUs.coerceAtLeast(0L)))
+                buf.putLong(seg.sourceStartUs.coerceAtLeast(0L))
+                buf.putLong(seg.sourceEndUs.coerceAtLeast(seg.sourceStartUs.coerceAtLeast(0L)))
+                buf.putInt(if (seg.isFreeze) 0 else seg.speedNum.coerceAtLeast(0))
+                buf.putInt(seg.speedDen.coerceAtLeast(1))
+                buf.put(if (seg.isFreeze) 1.toByte() else 0.toByte())
+            }
+            return
+        }
         buf.putInt(1)
         buf.putLong(0L)
-        buf.putLong(timelineDurUs.coerceAtLeast(0L))
-        buf.putLong(srcStartUs.coerceAtLeast(0L))
-        buf.putLong(srcEndUs.coerceAtLeast(srcStartUs.coerceAtLeast(0L)))
-        buf.putInt(if (isFreeze) 0 else speedNum.coerceAtLeast(0))
-        buf.putInt(speedDen.coerceAtLeast(1))
-        buf.put(if (isFreeze) 1.toByte() else 0.toByte())
+        buf.putLong(fallbackTimelineDurUs.coerceAtLeast(0L))
+        buf.putLong(fallbackSrcStartUs.coerceAtLeast(0L))
+        buf.putLong(fallbackSrcEndUs.coerceAtLeast(fallbackSrcStartUs.coerceAtLeast(0L)))
+        buf.putInt(if (fallbackIsFreeze) 0 else fallbackSpeedNum.coerceAtLeast(0))
+        buf.putInt(fallbackSpeedDen.coerceAtLeast(1))
+        buf.put(if (fallbackIsFreeze) 1.toByte() else 0.toByte())
     }
 
     private fun writeVideoItem(buf: ByteBuffer, item: NativeSnapshotVideoItem) {
@@ -1590,14 +1724,15 @@ object NativeTimelineSnapshotMapper {
         buf.putInt(item.zOrder)
         buf.putLong(item.timelineStartUs)
         buf.putLong(item.timelineEndUs)
-        writeSingleSegmentTimeMap(
+        writeTimeMapSegments(
             buf = buf,
-            timelineDurUs = item.timelineEndUs - item.timelineStartUs,
-            srcStartUs = item.sourceStartUs,
-            srcEndUs = item.sourceEndUs,
-            speedNum = item.speedNum,
-            speedDen = item.speedDen,
-            isFreeze = item.isFreeze
+            segments = item.timeSegments,
+            fallbackTimelineDurUs = item.timelineEndUs - item.timelineStartUs,
+            fallbackSrcStartUs = item.sourceStartUs,
+            fallbackSrcEndUs = item.sourceEndUs,
+            fallbackSpeedNum = item.speedNum,
+            fallbackSpeedDen = item.speedDen,
+            fallbackIsFreeze = item.isFreeze
         )
         buf.putInt(item.displayWidth)
         buf.putInt(item.displayHeight)
@@ -1747,20 +1882,22 @@ object NativeTimelineSnapshotMapper {
         writeString(buf, item.mediaUri)
         buf.putLong(item.timelineStartUs)
         buf.putLong(item.timelineEndUs)
-        writeSingleSegmentTimeMap(
+        writeTimeMapSegments(
             buf = buf,
-            timelineDurUs = item.timelineEndUs - item.timelineStartUs,
-            srcStartUs = item.sourceStartUs,
-            srcEndUs = item.sourceEndUs,
-            speedNum = item.speedNum,
-            speedDen = item.speedDen,
-            isFreeze = item.isFreeze
+            segments = item.timeSegments,
+            fallbackTimelineDurUs = item.timelineEndUs - item.timelineStartUs,
+            fallbackSrcStartUs = item.sourceStartUs,
+            fallbackSrcEndUs = item.sourceEndUs,
+            fallbackSpeedNum = item.speedNum,
+            fallbackSpeedDen = item.speedDen,
+            fallbackIsFreeze = item.isFreeze
         )
         buf.putFloat(item.volume)
         buf.put(if (item.muted) 1.toByte() else 0.toByte())
         buf.putLong(item.fadeInUs)
         buf.putLong(item.fadeOutUs)
         buf.putInt(item.trackKind)
+        writeAnimationSpec(buf, item.animation)
     }
 }
 

@@ -64,6 +64,16 @@ public:
     );
 
     /**
+     * Attaches piecewise `NativeTimeMap` (speed ramps + freeze-frame silence) and `NativeAnimationSpec`
+     * (`AUDIO_IN/OUT/LOOP`) from the active `NativeTimelineSnapshot` onto staged `NativeAudioTrackSpec`s
+     * for both real-time preview and deterministic offline export.
+     */
+    static void attachSnapshotMetadata(
+        std::vector<NativeAudioTrackSpec>& specs,
+        const NativeTimelineSnapshot& snapshot
+    );
+
+    /**
      * Synchronously mixes [frameCount] stereo float32 frames starting at [startTimelineUs] into
      * [outInterleavedStereo] (length >= frameCount * 2) using the exact same FFmpeg decode,
      * libswresample 48kHz, fade-in/out, WSOLA speed, and equal-power transition crossfade math
@@ -115,6 +125,7 @@ private:
 
     int64_t mixCursorUs_ = 0;
     uint64_t observedSeekGen_ = 0;
+    float busHeadroomGain_ = 1.0f;
     std::atomic<size_t> configuredTrackCount_{0};
 
     std::mutex controlMutex_;

@@ -65,7 +65,6 @@ public:
 private:
     bool openStreamLocked();
     void closeStreamLocked();
-    static inline float softLimit(float x) noexcept;
 
     NativeMasterClock& clock_;
     NativeAudioMixerPipeline& mixerPipeline_;

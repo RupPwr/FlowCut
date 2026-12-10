@@ -1,4 +1,5 @@
 #include "audio/NativeOboeMixer.h"
+#include "audio/NativeAudioLimiter.h"
 
 #include <android/log.h>
 
@@ -118,12 +119,6 @@ void NativeOboeMixer::closeStreamLocked() {
     }
 }
 
-inline float NativeOboeMixer::softLimit(float x) noexcept {
-    if (x >= 1.5f) return 1.0f;
-    if (x <= -1.5f) return -1.0f;
-    return x - (x * x * x) * (4.0f / 27.0f);
-}
-
 oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
     oboe::AudioStream* audioStream,
     void* audioData,
@@ -167,8 +162,8 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
                 env = std::max(targetGain, env - rampStep);
             }
             const size_t idx = static_cast<size_t>(f) * kChannels;
-            out[idx] = softLimit(out[idx] * env);
-            out[idx + 1] = softLimit(out[idx + 1] * env);
+            out[idx] = audio_dsp::softLimitSample(out[idx] * env);
+            out[idx + 1] = audio_dsp::softLimitSample(out[idx + 1] * env);
         }
         currentRampGain_ = env;
     }

@@ -151,6 +151,8 @@ struct NativeOverlayEffectItem {
     int64_t timelineEndUs = 0;
     int32_t presetId = 0;
     float intensity = 1.0f;
+    // Wave 2 (v5): Filter/Effect IN/OUT/LOOP animation curve
+    NativeAnimationSpec animation;
 
     bool operator==(const NativeOverlayEffectItem& other) const noexcept = default;
 };
@@ -255,21 +257,24 @@ struct NativeAudioItem {
     int64_t fadeInUs = 0;
     int64_t fadeOutUs = 0;
     int32_t trackKind = kTrackKindMain;
+    // Wave 2 (v5): Audio overlay IN/OUT/LOOP gain envelope animation
+    NativeAnimationSpec animation;
 
     bool operator==(const NativeAudioItem& other) const noexcept = default;
 };
 
 /**
  * Immutable versioned timeline snapshot pushed from Kotlin across the single JNI gateway.
- * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v4; fully
- * backward compatible with v1, v2, and v3).
+ * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v5; fully
+ * backward compatible with v1, v2, v3, and v4).
  */
 struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireMagic = 0x4E534346u; // 'FCSN' little-endian
     static constexpr uint32_t kWireFormatVersionV1 = 1u;
     static constexpr uint32_t kWireFormatVersionV2 = 2u;
     static constexpr uint32_t kWireFormatVersionV3 = 3u;
-    static constexpr uint32_t kWireFormatVersion = 4u;
+    static constexpr uint32_t kWireFormatVersionV4 = 4u;
+    static constexpr uint32_t kWireFormatVersion = 5u;
 
     uint64_t version = 0;
     int64_t totalDurationUs = 0;

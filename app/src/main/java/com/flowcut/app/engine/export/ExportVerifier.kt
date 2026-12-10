@@ -219,6 +219,55 @@ object ExportVerifier {
             )
         }
 
+        // Wave 3: Route post-export verification through C++ FFmpeg NativeMetadataProbe when
+        // Native mode is active (zero MediaExtractor/MediaMetadataRetriever overhead or OEM quirks).
+        if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            )
+        ) {
+            val nativeMeta = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                .probeMediaMetadataFromPath(file.absolutePath)
+            if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.displayWidth > 0 && nativeMeta.displayHeight > 0) {
+                val effFps = if (nativeMeta.fps > 0.1f) nativeMeta.fps.toDouble() else 0.0
+                val vidDurMs = (if (nativeMeta.videoDurationUs > 0L) nativeMeta.videoDurationUs else nativeMeta.durationUs) / 1000L
+                val audDurMs = if (nativeMeta.hasAudio) {
+                    (if (nativeMeta.audioDurationUs > 0L) nativeMeta.audioDurationUs else nativeMeta.durationUs) / 1000L
+                } else {
+                    0L
+                }
+                val estVideoSamples = if (vidDurMs > 0L && effFps > 0.1) {
+                    ((vidDurMs.toDouble() / 1000.0) * effFps).roundToInt().coerceAtLeast(1)
+                } else {
+                    1
+                }
+                val estAudioSamples = if (nativeMeta.hasAudio && audDurMs > 0L) {
+                    (audDurMs.toDouble() / 21.333).roundToInt().coerceAtLeast(1)
+                } else if (nativeMeta.hasAudio) {
+                    1
+                } else {
+                    0
+                }
+                return verifyMetrics(
+                    requestedSpec = requestedSpec,
+                    expectedWidth = expectedWidth,
+                    expectedHeight = expectedHeight,
+                    actualWidth = nativeMeta.displayWidth,
+                    actualHeight = nativeMeta.displayHeight,
+                    actualFps = effFps,
+                    videoSampleCount = estVideoSamples,
+                    fileSizeBytes = fileSize,
+                    codecName = codecName,
+                    isHardwareEncoded = isHardwareEncoded,
+                    expectAudioTrack = expectAudioTrack,
+                    hasAudioTrack = nativeMeta.hasAudio,
+                    audioSampleCount = estAudioSamples,
+                    videoDurationMs = vidDurMs,
+                    audioDurationMs = audDurMs
+                )
+            }
+        }
+
         var actualWidth = 0
         var actualHeight = 0
         var formatFps = 0.0

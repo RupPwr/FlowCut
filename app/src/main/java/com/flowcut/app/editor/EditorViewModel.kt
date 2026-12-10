@@ -248,7 +248,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val projectStore = ProjectStore(application)
     private val settingsStore = AppSettingsStore(application)
     private val proxyStore = ProxyStore(application)
-    private val pipProxyGenerator = PipProxyGenerator(application, proxyStore, viewModelScope)
+    @Volatile
+    private var pipProxyGeneratorCreated: Boolean = false
+    private val pipProxyGenerator: PipProxyGenerator by lazy {
+        pipProxyGeneratorCreated = true
+        PipProxyGenerator(application, proxyStore, viewModelScope)
+    }
     private val clipImporter = ClipImporter(application)
     private val stillClipGenerator = StillClipGenerator(application)
     private val exportEngine = ExportEngine(application)
@@ -1863,82 +1868,103 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
-        // Validate video track and reject HDR / 10-bit
-        val extractor = MediaExtractor()
-        var videoTrackFormat: MediaFormat? = null
-        try {
-            extractor.setDataSource(mediaPath)
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                if (mime.startsWith("video/")) {
-                    videoTrackFormat = format
-                    break
-                }
-            }
-        } catch (_: Throwable) {
-        } finally {
-            try { extractor.release() } catch (_: Throwable) {}
-        }
-
-        if (videoTrackFormat == null) {
-            showToast("Unsupported video format")
-            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-            return null
-        }
-
-        val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
-        val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
-        val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-        val isDolbyVision = videoMime.contains("dolby-vision", ignoreCase = true)
-        if (isDolbyVision) {
-            showToast("HDR / 10-bit videos abhi support nahi hain.")
-            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-            return null
-        }
-        if (!isAvc && !isHevc) {
-            showToast("Unsupported video format")
-            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-            return null
-        }
-
-        val verdict = ColorInfoCheck.check(videoTrackFormat)
-        if (verdict != ColorInfoCheck.Verdict.OK) {
-            showToast("HDR / 10-bit videos abhi support nahi hain.")
-            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-            return null
-        }
-
-        val endUs = startUs + durationUs
-        var naturalDurUs = 0L
-        val formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
-            videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH)
-        } else 0
-        val formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
-            videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT)
-        } else 0
-        val formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-            videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION)
-        } else -1
-
-        var retrW = 0
-        var retrH = 0
-        var retrRot = 0
-
+        val nativeActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
         val nativeMeta = if (
-            com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
-            com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                nativeEngineActive = nativeActive,
+                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            )
         ) {
             com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
         } else {
             null
         }
-        if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+
+        val endUs = startUs + durationUs
+        var naturalDurUs = 0L
+        var formatW = 0
+        var formatH = 0
+        var formatRot = -1
+        var retrW = 0
+        var retrH = 0
+        var retrRot = 0
+
+        if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.width > 0 && nativeMeta.height > 0 && nativeMeta.durationUs > 0L) {
+            // Native C++ FFmpeg probe succeeded: bypass MediaExtractor, MediaMetadataRetriever, and legacy
+            // ColorInfoCheck HDR/10-bit upfront rejection (C++ NativeDeviceQuirkRegistry routes HDR/10-bit to SW+tone-map).
+            if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
+                    nativeMeta.videoCodec,
+                    nativeEngineActive = true
+                )
+            ) {
+                showToast("Unsupported video format")
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return null
+            }
             naturalDurUs = nativeMeta.durationUs
             retrW = nativeMeta.width
             retrH = nativeMeta.height
             retrRot = nativeMeta.rotation
         } else {
+            // Legacy Kotlin fallback (or when Native mode is inactive / circuit-broken)
+            val extractor = MediaExtractor()
+            var videoTrackFormat: MediaFormat? = null
+            try {
+                extractor.setDataSource(mediaPath)
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("video/")) {
+                        videoTrackFormat = format
+                        break
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { extractor.release() } catch (_: Throwable) {}
+            }
+
+            if (videoTrackFormat == null) {
+                showToast("Unsupported video format")
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                return null
+            }
+
+            val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+            val bypassHdrReject = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+                .shouldBypassLegacyHdrRejection(nativeActive)
+            if (!bypassHdrReject) {
+                val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+                val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+                val isDolbyVision = videoMime.contains("dolby-vision", ignoreCase = true)
+                if (isDolbyVision) {
+                    showToast("HDR / 10-bit videos abhi support nahi hain.")
+                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                    return null
+                }
+                if (!isAvc && !isHevc) {
+                    showToast("Unsupported video format")
+                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                    return null
+                }
+                val verdict = ColorInfoCheck.check(videoTrackFormat)
+                if (verdict != ColorInfoCheck.Verdict.OK) {
+                    showToast("HDR / 10-bit videos abhi support nahi hain.")
+                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                    return null
+                }
+            }
+
+            formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+                videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH)
+            } else 0
+            formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+                videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT)
+            } else 0
+            formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION)
+            } else -1
+
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(mediaPath)
@@ -2039,66 +2065,86 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         val outcome = withContext(Dispatchers.IO) {
-            val extractor = MediaExtractor()
-            var videoTrackFormat: MediaFormat? = null
-            try {
-                extractor.setDataSource(mediaPath)
-                for (i in 0 until extractor.trackCount) {
-                    val format = extractor.getTrackFormat(i)
-                    val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("video/")) {
-                        videoTrackFormat = format
-                        break
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try { extractor.release() } catch (_: Throwable) {}
-            }
-
-            if (videoTrackFormat == null) {
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-            }
-
-            val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
-            val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
-            val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-            if (videoMime.contains("dolby-vision", ignoreCase = true)) {
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
-            }
-            if (!isAvc && !isHevc) {
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-            }
-            if (ColorInfoCheck.check(videoTrackFormat) != ColorInfoCheck.Verdict.OK) {
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
-            }
-
-            val formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
-            val formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
-            val formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION) else -1
-            var naturalDurUs = 0L
-            var retrW = 0
-            var retrH = 0
-            var retrRot = 0
-
+            val nativeActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
             val nativeMeta = if (
-                com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
-                com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                    nativeEngineActive = nativeActive,
+                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                )
             ) {
                 com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
             } else {
                 null
             }
-            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+
+            var formatW = 0
+            var formatH = 0
+            var formatRot = -1
+            var naturalDurUs = 0L
+            var retrW = 0
+            var retrH = 0
+            var retrRot = 0
+
+            if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.width > 0 && nativeMeta.height > 0 && nativeMeta.durationUs > 0L) {
+                if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
+                        nativeMeta.videoCodec,
+                        nativeEngineActive = true
+                    )
+                ) {
+                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                    return@withContext ProbeOutcome(errorToast = "Unsupported video format")
+                }
                 naturalDurUs = nativeMeta.durationUs
                 retrW = nativeMeta.width
                 retrH = nativeMeta.height
                 retrRot = nativeMeta.rotation
             } else {
+                val extractor = MediaExtractor()
+                var videoTrackFormat: MediaFormat? = null
+                try {
+                    extractor.setDataSource(mediaPath)
+                    for (i in 0 until extractor.trackCount) {
+                        val format = extractor.getTrackFormat(i)
+                        val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                        if (mime.startsWith("video/")) {
+                            videoTrackFormat = format
+                            break
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { extractor.release() } catch (_: Throwable) {}
+                }
+
+                if (videoTrackFormat == null) {
+                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                    return@withContext ProbeOutcome(errorToast = "Unsupported video format")
+                }
+
+                val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+                val bypassHdrReject = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+                    .shouldBypassLegacyHdrRejection(nativeActive)
+                if (!bypassHdrReject) {
+                    val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+                    val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+                    if (videoMime.contains("dolby-vision", ignoreCase = true)) {
+                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                        return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
+                    }
+                    if (!isAvc && !isHevc) {
+                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                        return@withContext ProbeOutcome(errorToast = "Unsupported video format")
+                    }
+                    if (ColorInfoCheck.check(videoTrackFormat) != ColorInfoCheck.Verdict.OK) {
+                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+                        return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
+                    }
+                }
+
+                formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
+                formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION) else -1
+
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(mediaPath)
@@ -2172,6 +2218,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun schedulePipProxyForAddedVideoLayer(added: OverlayItem) {
+        if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
+                com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
+            )
+        ) {
+            // Native C++ engine decodes original PiP media directly (HW + FFmpeg SW fallback) with zero proxy transcoding.
+            return
+        }
         val mediaPath = added.mediaPath
         if (mediaPath.isEmpty()) return
         // Always warm ProxyStore's lock-free in-memory lookup off Main/GL thread.
@@ -4553,8 +4606,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val file = java.io.File(clip.path)
             if (file.exists()) {
                 if (
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE &&
-                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                    com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                        nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                        nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                    )
                 ) {
                     val nativeDurUs = com.flowcut.app.engine.nativeengine.NativeEngineBridge
                         .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
@@ -6547,6 +6602,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun warmProxiesForVideoLayers() {
+        if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
+                com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
+            )
+        ) {
+            return
+        }
         val videoLayers = _layerItems.filter { it.type == LayerType.VIDEO && it.mediaPath.isNotEmpty() }
         if (videoLayers.isEmpty()) return
         val totalVideoPips = videoLayers.size
@@ -6578,7 +6639,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             projectStore.clearAll()
             proxyStore.clearAll()
-            pipProxyGenerator.cancelAll()
+            if (pipProxyGeneratorCreated) {
+                pipProxyGenerator.cancelAll()
+            }
             undoHistory.clear()
             clipTimeMaps.clear()
             clipNaturalDurations.clear()
@@ -8258,7 +8321,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             GalleryThumbnailCache.clear()
             com.flowcut.app.ui.DraftThumbnailCache.clear()
         } catch (_: Throwable) {}
-        pipProxyGenerator.release()
+        if (pipProxyGeneratorCreated) {
+            pipProxyGenerator.release()
+        }
         previewEngine?.release()
     }
 }

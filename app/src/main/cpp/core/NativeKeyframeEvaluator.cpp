@@ -382,6 +382,102 @@ float NativeKeyframeEvaluator::evaluateFilterEffectIntensityMultiplier(
     return std::clamp(mult, 0.0f, 1.0f);
 }
 
+float NativeKeyframeEvaluator::evaluateAudioAnimationGain(
+    const NativeAnimationSpec& anim,
+    int64_t localUs,
+    int64_t layerDurationUs
+) noexcept {
+    if (!anim.isActive()) return 1.0f;
+    const int64_t safeDurUs = std::max<int64_t>(1, layerDurationUs);
+    const int64_t clampedLocalUs = std::clamp<int64_t>(localUs, 0, safeDurUs);
+    const int64_t remainingUs = std::max<int64_t>(0, safeDurUs - clampedLocalUs);
+    const int64_t effInDurUs = resolveEffectiveInDurationUs(
+        safeDurUs, anim.inType, anim.inDurationUs, anim.outType, anim.outDurationUs
+    );
+    const int64_t effOutDurUs = resolveEffectiveOutDurationUs(
+        safeDurUs, anim.inType, anim.inDurationUs, anim.outType, anim.outDurationUs
+    );
+
+    float gain = 1.0f;
+    if (anim.inType > 0 && effInDurUs > 0 && clampedLocalUs < effInDurUs) {
+        const float p = std::clamp(
+            static_cast<float>(clampedLocalUs) / static_cast<float>(effInDurUs), 0.0f, 1.0f
+        );
+        const float smooth = p * p * (3.0f - 2.0f * p);
+        const float inv = 1.0f - p;
+        switch (anim.inType) {
+            case 1: // Linear Fade In
+                gain *= p;
+                break;
+            case 2: // Smooth S-Curve Swell
+                gain *= smooth;
+                break;
+            case 3: // Fast Rise
+                gain *= (1.0f - inv * inv * inv);
+                break;
+            case 4: // Pulse Rise
+                gain *= std::clamp(p * (0.6f + 0.4f * std::fabs(std::sin(p * 3.0f * kPi))), 0.0f, 1.0f);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (anim.outType > 0 && effOutDurUs > 0 && remainingUs < effOutDurUs) {
+        const float p = std::clamp(
+            static_cast<float>(remainingUs) / static_cast<float>(effOutDurUs), 0.0f, 1.0f
+        );
+        const float smooth = p * p * (3.0f - 2.0f * p);
+        switch (anim.outType) {
+            case 1: // Linear Fade Out
+                gain *= p;
+                break;
+            case 2: // Smooth Tail
+                gain *= smooth;
+                break;
+            case 3: // Quick Drop
+                gain *= (p * p);
+                break;
+            case 4: // Pulse Fade
+                gain *= std::clamp(p * (0.6f + 0.4f * std::fabs(std::sin(p * 3.0f * kPi))), 0.0f, 1.0f);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (anim.loopType > 0) {
+        const int64_t periodUs = std::clamp(anim.loopDurationUs, kMinLoopDurationUs, kMaxLoopDurationUs);
+        const float cycleFrac = static_cast<float>(clampedLocalUs % periodUs) / static_cast<float>(periodUs);
+        const float phase = cycleFrac * kTwoPi;
+        switch (anim.loopType) {
+            case 1: // Pulse Beat
+                gain *= (0.45f + 0.55f * (0.5f + 0.5f * std::cos(phase)));
+                break;
+            case 2: // Breathe Wave
+                gain *= (0.35f + 0.65f * (0.5f - 0.5f * std::cos(phase)));
+                break;
+            case 3: // Tremolo
+                gain *= (0.50f + 0.50f * (0.5f + 0.5f * std::sin(phase * 3.0f)));
+                break;
+            case 4: { // Heartbeat double-thump
+                float beat = 0.45f;
+                if (cycleFrac < 0.18f) {
+                    beat = 0.5f + 0.5f * std::sin((cycleFrac / 0.18f) * kPi);
+                } else if (cycleFrac >= 0.24f && cycleFrac <= 0.40f) {
+                    beat = 0.45f + 0.45f * std::sin(((cycleFrac - 0.24f) / 0.16f) * kPi);
+                }
+                gain *= std::clamp(beat, 0.35f, 1.0f);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    return std::clamp(gain, 0.0f, 1.0f);
+}
+
 void NativeKeyframeEvaluator::computeOverlayMvp(
     std::array<float, 16>& outMvp,
     const NativeEvaluatedTransform& transform,

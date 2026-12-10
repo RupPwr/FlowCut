@@ -163,6 +163,7 @@ private:
     ClipRenderOutput renderSingleClip(
         const NativeVideoItem& clip,
         int32_t clipIndexInMain,
+        int64_t timelineUs,
         int32_t workW,
         int32_t workH,
         float canvasAspect,

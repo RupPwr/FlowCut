@@ -98,6 +98,16 @@ public:
     ) noexcept;
 
     /**
+     * Evaluates an amplitude/gain envelope multiplier [0..1] for Audio/Music layers
+     * (1-to-1 parity with Kotlin LayerAnimationEvaluator.evaluateAudioAnimationGain).
+     */
+    static float evaluateAudioAnimationGain(
+        const NativeAnimationSpec& anim,
+        int64_t localUs,
+        int64_t layerDurationUs
+    ) noexcept;
+
+    /**
      * Computes column-major 4x4 OpenGL MVP matrix matching `TransitionRenderer.computeOverlayMvp`.
      */
     static void computeOverlayMvp(

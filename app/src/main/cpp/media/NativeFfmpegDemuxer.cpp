@@ -317,8 +317,13 @@ bool NativeFfmpegDemuxer::inspectStreams() {
             if (st->start_time != AV_NOPTS_VALUE) {
                 info_.videoStartTimeUs = av_rescale_q(st->start_time, st->time_base, AVRational{1, 1000000});
             }
-            if (info_.durationUs <= 0 && st->duration != AV_NOPTS_VALUE && st->duration > 0) {
-                info_.durationUs = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000000});
+            if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
+                info_.videoDurationUs = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000000});
+                if (info_.durationUs <= 0) {
+                    info_.durationUs = info_.videoDurationUs;
+                }
+            } else {
+                info_.videoDurationUs = info_.durationUs;
             }
             if (par->extradata != nullptr && par->extradata_size > 0) {
                 info_.videoExtradata.assign(par->extradata, par->extradata + par->extradata_size);
@@ -341,8 +346,13 @@ bool NativeFfmpegDemuxer::inspectStreams() {
             if (st->start_time != AV_NOPTS_VALUE) {
                 info_.audioStartTimeUs = av_rescale_q(st->start_time, st->time_base, AVRational{1, 1000000});
             }
-            if (info_.durationUs <= 0 && st->duration != AV_NOPTS_VALUE && st->duration > 0) {
-                info_.durationUs = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000000});
+            if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
+                info_.audioDurationUs = av_rescale_q(st->duration, st->time_base, AVRational{1, 1000000});
+                if (info_.durationUs <= 0) {
+                    info_.durationUs = info_.audioDurationUs;
+                }
+            } else {
+                info_.audioDurationUs = info_.durationUs;
             }
         }
     }

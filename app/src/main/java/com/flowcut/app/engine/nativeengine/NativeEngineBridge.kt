@@ -39,11 +39,28 @@ data class NativeMediaMetadata(
     val audioSampleRate: Int,
     val audioChannels: Int,
     val hasAudio: Boolean,
-    val usedFfmpeg: Boolean = false
+    val usedFfmpeg: Boolean = false,
+    val bitDepth: Int = 8,
+    val isHdr: Boolean = false,
+    val hasVideo: Boolean = width > 0 && height > 0,
+    val videoDurationUs: Long = durationUs,
+    val audioDurationUs: Long = if (hasAudio) durationUs else 0L
 ) {
     val displayWidth: Int get() = if (rotation == 90 || rotation == 270) height else width
     val displayHeight: Int get() = if (rotation == 90 || rotation == 270) width else height
 }
+
+/**
+ * Result of C++ FFmpeg lossless trimmed MP4 remux or Video-to-Audio stream extraction.
+ */
+data class NativeRemuxResult(
+    val success: Boolean = false,
+    val syncOffsetUs: Long = 0L,
+    val muxedDurationUs: Long = 0L,
+    val videoPacketsWritten: Long = 0L,
+    val audioPacketsWritten: Long = 0L,
+    val streamCopied: Boolean = true
+)
 
 /**
  * Summary of an incremental snapshot commit reported back by C++ `NativeTimelineGraph`.
@@ -195,8 +212,43 @@ data class NativeAudioTrackSpec(
         const val TRACK_KIND_AUDIO_OVERLAY: Int = 2
         const val MIN_VOLUME: Float = 0.0f
         const val MAX_VOLUME: Float = 2.0f
-        const val MIN_SPEED: Float = 0.25f
-        const val MAX_SPEED: Float = 4.0f
+        const val MAX_PERCEPTUAL_GAIN: Float = 4.0f
+        const val MIN_SPEED: Float = 0.1f
+        const val MAX_SPEED: Float = 10.0f
+        const val MAX_WSOLA_SPEED: Float = 4.0f
+
+        /**
+         * Exact Kotlin mirror of C++ `audio_dsp::computePerceptualGain` & `ClipAudioContributor.computeEffectiveGain`:
+         * - `0.0..1.0`: quadratic perceptual curve (`v^2`)
+         * - `1.0..2.0`: linear high-impact boost up to `4.0x` (+12 dB)
+         */
+        fun computePerceptualGain(sliderVol: Float): Float {
+            if (!sliderVol.isFinite() || sliderVol <= 0.0001f) return 0.0f
+            val v = sliderVol.coerceIn(MIN_VOLUME, MAX_VOLUME)
+            return if (v <= 1.0f) v * v else 1.0f + (v - 1.0f) * 3.0f
+        }
+
+        /**
+         * Exact Kotlin mirror of C++ `audio_dsp::computeMultiStreamHeadroomGain` & `ClipAudioContributor.computeMultiStreamHeadroomGain`:
+         * `1.0f / sqrt(activeStreamCount)` when `activeStreamCount > 1`, else `1.0f`.
+         */
+        fun computeMultiStreamHeadroomGain(activeStreamCount: Int): Float {
+            if (activeStreamCount <= 1) return 1.0f
+            return (1.0 / kotlin.math.sqrt(activeStreamCount.toDouble())).toFloat()
+        }
+
+        /**
+         * Exact Kotlin mirror of C++ `audio_dsp::softLimitSample` (shared by BOTH Preview `NativeOboeMixer`
+         * and Export `NativeAudioMixerPipeline`) & `ClipAudioContributor.softLimit`.
+         */
+        fun softLimit(x: Float): Float {
+            if (!x.isFinite()) return 0.0f
+            val absX = kotlin.math.abs(x)
+            if (absX <= 0.6f) return x
+            val sign = if (x >= 0.0f) 1.0f else -1.0f
+            val diff = absX - 0.6f
+            return sign * (0.6f + 0.39f * (diff / (0.39f + diff)))
+        }
 
         /**
          * Filters invalid windows and clamps volumes/offsets/fades/speed for unlimited simultaneous tracks.
@@ -209,7 +261,8 @@ data class NativeAudioTrackSpec(
                 .toList()
 
         /**
-         * Pure mirror of `NativeAudioTrackDecoder::computeEnvelopeGain` for JVM verification.
+         * Pure mirror of `NativeAudioTrackDecoder::computeEnvelopeGain` for JVM verification
+         * (quadratic perceptual gain * fade-in/out envelope * optional `AUDIO_IN/OUT/LOOP` animation gain).
          */
         fun computeEnvelopeGain(
             localUs: Long,
@@ -217,12 +270,14 @@ data class NativeAudioTrackSpec(
             fadeInUs: Long,
             fadeOutUs: Long,
             volume: Float,
-            muted: Boolean
+            muted: Boolean,
+            animation: NativeSnapshotAnimation? = null
         ): Float {
             if (muted || !volume.isFinite() || volume <= 0.0001f || clipDurationUs <= 0L) {
                 return 0.0f
             }
-            val clampedVol = volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+            val perceptualGain = computePerceptualGain(volume)
+            if (perceptualGain <= 0.0001f) return 0.0f
             val safeLocal = localUs.coerceIn(0L, clipDurationUs)
             var effFadeIn = fadeInUs.coerceAtLeast(0L)
             var effFadeOut = fadeOutUs.coerceAtLeast(0L)
@@ -240,7 +295,21 @@ data class NativeAudioTrackSpec(
             if (effFadeOut > 0L && remainingUs < effFadeOut) {
                 env *= remainingUs.toFloat() / effFadeOut.toFloat()
             }
-            return clampedVol * env.coerceIn(0.0f, 1.0f)
+            val animGain = if (animation != null && (animation.inType > 0 || animation.outType > 0 || animation.loopType > 0)) {
+                com.flowcut.app.engine.LayerAnimationEvaluator.evaluateAudioAnimationGain(
+                    inType = animation.inType,
+                    inDurationUs = animation.inDurationUs,
+                    outType = animation.outType,
+                    outDurationUs = animation.outDurationUs,
+                    loopType = animation.loopType,
+                    loopDurationUs = animation.loopDurationUs,
+                    localUs = safeLocal,
+                    layerDurationUs = clipDurationUs
+                )
+            } else {
+                1.0f
+            }
+            return perceptualGain * env.coerceIn(0.0f, 1.0f) * animGain
         }
     }
 }
@@ -1012,6 +1081,415 @@ object NativeEngineBridge {
     }
 
     // =========================================================================
+    // Wave 3: C++ FFmpeg Thumbnail & Frame Extractor (-ljnigraphics)
+    // =========================================================================
+
+    private const val MAX_STRIP_THUMB_EDGE_PX = 384
+    private const val MAX_SINGLE_FRAME_EDGE_PX = 1080
+    private val stripCancelTokenSeq = java.util.concurrent.atomic.AtomicLong(1L)
+
+    // Tiny bounded cache of display aspect ratios (path -> Pair(dispW, dispH)) to avoid redundant probes per tile
+    private val thumbDimCacheLock = Any()
+    private val thumbDimCache = object : LinkedHashMap<String, Pair<Int, Int>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int>>?): Boolean = size > 64
+    }
+
+    fun nextThumbnailStripCancelToken(): Long = stripCancelTokenSeq.getAndIncrement()
+
+    fun cancelThumbnailStrip(cancelToken: Long) {
+        if (cancelToken == 0L || !ensureLoaded()) return
+        try { nativeCancelThumbnailStrip(cancelToken) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Computes aspect-ratio-preserving bounded thumbnail dimensions clamped to `[16..maxEdgePx]`.
+     */
+    fun computeBoundedThumbSize(
+        displayWidth: Int,
+        displayHeight: Int,
+        maxEdgePx: Int = MAX_STRIP_THUMB_EDGE_PX
+    ): Pair<Int, Int> {
+        val safeMax = maxEdgePx.coerceIn(16, MAX_SINGLE_FRAME_EDGE_PX)
+        if (displayWidth <= 0 || displayHeight <= 0) return safeMax to safeMax
+        val longSide = maxOf(displayWidth, displayHeight)
+        val scale = if (longSide > safeMax) safeMax.toFloat() / longSide.toFloat() else 1.0f
+        val w = (displayWidth * scale).toInt().coerceIn(2, safeMax)
+        val h = (displayHeight * scale).toInt().coerceIn(2, safeMax)
+        return w to h
+    }
+
+    private fun resolveThumbDimensionsForPath(path: String, maxEdgePx: Int): Pair<Int, Int> {
+        val cached = synchronized(thumbDimCacheLock) { thumbDimCache[path] }
+        if (cached != null) {
+            return computeBoundedThumbSize(cached.first, cached.second, maxEdgePx)
+        }
+        val meta = probeMediaMetadataFromPath(path)
+        if (meta != null && meta.displayWidth > 0 && meta.displayHeight > 0) {
+            synchronized(thumbDimCacheLock) {
+                thumbDimCache[path] = meta.displayWidth to meta.displayHeight
+            }
+            return computeBoundedThumbSize(meta.displayWidth, meta.displayHeight, maxEdgePx)
+        }
+        val safe = maxEdgePx.coerceIn(16, MAX_STRIP_THUMB_EDGE_PX)
+        return safe to safe
+    }
+
+    /**
+     * Extracts a single video frame at [timeUs] directly into the caller-provided [targetBitmap]
+     * (`ARGB_8888` or `RGB_565`) via C++ FFmpeg + `libswscale` + `-ljnigraphics`.
+     */
+    fun extractFrameToBitmap(
+        filePath: String,
+        timeUs: Long,
+        targetBitmap: Bitmap,
+        fastKeyframe: Boolean = true
+    ): Boolean {
+        if (filePath.isBlank() || targetBitmap.isRecycled || !ensureLoaded()) return false
+        return try {
+            nativeExtractFrameToBitmapFromPath(
+                filePath,
+                timeUs.coerceAtLeast(0L),
+                fastKeyframe,
+                targetBitmap
+            )
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun extractFrameToBitmapFromFd(
+        fd: Int,
+        length: Long,
+        timeUs: Long,
+        targetBitmap: Bitmap,
+        fastKeyframe: Boolean = true
+    ): Boolean {
+        if (fd < 0 || targetBitmap.isRecycled || !ensureLoaded()) return false
+        return try {
+            nativeExtractFrameToBitmapFromFd(
+                fd,
+                length,
+                timeUs.coerceAtLeast(0L),
+                fastKeyframe,
+                targetBitmap
+            )
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Allocates an aspect-preserving bounded `Bitmap` (`<= 384px` for timeline strips) and extracts
+     * a single frame via C++ FFmpeg. Automatically recycles the bitmap on failure.
+     */
+    fun extractScaledThumbnailBitmap(
+        filePath: String,
+        timeUs: Long,
+        maxEdgePx: Int = MAX_STRIP_THUMB_EDGE_PX,
+        fastKeyframe: Boolean = true,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565
+    ): Bitmap? {
+        if (filePath.isBlank() || !ensureLoaded()) return null
+        val boundedEdge = maxEdgePx.coerceIn(32, MAX_STRIP_THUMB_EDGE_PX)
+        val (w, h) = resolveThumbDimensionsForPath(filePath, boundedEdge)
+        val safeConfig = if (preferredConfig == Bitmap.Config.RGB_565 || preferredConfig == Bitmap.Config.ARGB_8888) {
+            preferredConfig
+        } else {
+            Bitmap.Config.RGB_565
+        }
+        val bmp = try {
+            Bitmap.createBitmap(w, h, safeConfig)
+        } catch (_: Throwable) {
+            return null
+        }
+        val ok = extractFrameToBitmap(filePath, timeUs, bmp, fastKeyframe)
+        if (!ok) {
+            try { bmp.recycle() } catch (_: Throwable) {}
+            return null
+        }
+        return bmp
+    }
+
+    /**
+     * Opens the FFmpeg demuxer & decoder ONCE for [filePath] and extracts frames for every
+     * timestamp in [timestampsUs] directly into [targetBitmaps]. Returns extracted frame count.
+     */
+    fun extractThumbnailStrip(
+        filePath: String,
+        timestampsUs: LongArray,
+        targetBitmaps: Array<Bitmap>,
+        fastKeyframe: Boolean = true,
+        cancelToken: Long = 0L
+    ): Int {
+        if (filePath.isBlank() || timestampsUs.isEmpty() || targetBitmaps.isEmpty() || !ensureLoaded()) {
+            return 0
+        }
+        return try {
+            nativeExtractThumbnailStripFromPath(
+                filePath,
+                timestampsUs,
+                fastKeyframe,
+                cancelToken,
+                targetBitmaps
+            )
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    fun extractThumbnailStripFromFd(
+        fd: Int,
+        length: Long,
+        timestampsUs: LongArray,
+        targetBitmaps: Array<Bitmap>,
+        fastKeyframe: Boolean = true,
+        cancelToken: Long = 0L
+    ): Int {
+        if (fd < 0 || timestampsUs.isEmpty() || targetBitmaps.isEmpty() || !ensureLoaded()) {
+            return 0
+        }
+        return try {
+            nativeExtractThumbnailStripFromFd(
+                fd,
+                length,
+                timestampsUs,
+                fastKeyframe,
+                cancelToken,
+                targetBitmaps
+            )
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    /**
+     * Convenience batch strip extractor: allocates bounded (`<= 384px`) `Bitmap`s for [timestampsUs],
+     * extracts them in a single C++ FFmpeg demuxer/decoder session, and recycles any unpopulated slots.
+     */
+    fun extractScaledThumbnailStrip(
+        filePath: String,
+        timestampsUs: LongArray,
+        maxEdgePx: Int = MAX_STRIP_THUMB_EDGE_PX,
+        fastKeyframe: Boolean = true,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565,
+        cancelToken: Long = 0L
+    ): List<Bitmap?> {
+        if (filePath.isBlank() || timestampsUs.isEmpty() || !ensureLoaded()) return emptyList()
+        val boundedEdge = maxEdgePx.coerceIn(32, MAX_STRIP_THUMB_EDGE_PX)
+        val (w, h) = resolveThumbDimensionsForPath(filePath, boundedEdge)
+        val safeConfig = if (preferredConfig == Bitmap.Config.RGB_565 || preferredConfig == Bitmap.Config.ARGB_8888) {
+            preferredConfig
+        } else {
+            Bitmap.Config.RGB_565
+        }
+        val bitmaps = ArrayList<Bitmap>(timestampsUs.size)
+        try {
+            for (i in timestampsUs.indices) {
+                bitmaps.add(Bitmap.createBitmap(w, h, safeConfig))
+            }
+        } catch (_: Throwable) {
+            for (b in bitmaps) {
+                try { b.recycle() } catch (_: Throwable) {}
+            }
+            return emptyList()
+        }
+        val arr = bitmaps.toTypedArray()
+        val count = extractThumbnailStrip(filePath, timestampsUs, arr, fastKeyframe, cancelToken)
+        if (count <= 0) {
+            for (b in arr) {
+                try { b.recycle() } catch (_: Throwable) {}
+            }
+            return emptyList()
+        }
+        return List(arr.size) { idx ->
+            if (idx < count) {
+                arr[idx]
+            } else {
+                try { arr[idx].recycle() } catch (_: Throwable) {}
+                null
+            }
+        }
+    }
+
+    // =========================================================================
+    // Wave 3: C++ FFmpeg Lossless Trimmed MP4 Remux & Video-to-Audio Extraction
+    // =========================================================================
+
+    fun remuxTrimmedMp4FromFd(
+        fd: Int,
+        length: Long,
+        outputPath: String,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int = 0,
+        includeAudio: Boolean = true
+    ): NativeRemuxResult {
+        if (fd < 0 || outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        val outMetrics = LongArray(5)
+        val ok = try {
+            nativeRemuxTrimmedMp4FromFd(
+                fd = fd,
+                length = length,
+                outputPath = outputPath,
+                startUs = startUs.coerceAtLeast(0L),
+                endUs = endUs.coerceAtLeast(startUs.coerceAtLeast(0L)),
+                orientationHint = orientationHint,
+                includeAudio = includeAudio,
+                outMetrics = outMetrics
+            )
+        } catch (_: Throwable) {
+            false
+        }
+        return NativeRemuxResult(
+            success = ok,
+            syncOffsetUs = outMetrics[0],
+            muxedDurationUs = outMetrics[1],
+            videoPacketsWritten = outMetrics[2],
+            audioPacketsWritten = outMetrics[3],
+            streamCopied = outMetrics[4] != 0L
+        )
+    }
+
+    fun remuxTrimmedMp4FromPath(
+        inputPath: String,
+        outputPath: String,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int = 0,
+        includeAudio: Boolean = true
+    ): NativeRemuxResult {
+        if (inputPath.isBlank() || outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        val outMetrics = LongArray(5)
+        val ok = try {
+            nativeRemuxTrimmedMp4FromPath(
+                inputPath = inputPath,
+                outputPath = outputPath,
+                startUs = startUs.coerceAtLeast(0L),
+                endUs = endUs.coerceAtLeast(startUs.coerceAtLeast(0L)),
+                orientationHint = orientationHint,
+                includeAudio = includeAudio,
+                outMetrics = outMetrics
+            )
+        } catch (_: Throwable) {
+            false
+        }
+        return NativeRemuxResult(
+            success = ok,
+            syncOffsetUs = outMetrics[0],
+            muxedDurationUs = outMetrics[1],
+            videoPacketsWritten = outMetrics[2],
+            audioPacketsWritten = outMetrics[3],
+            streamCopied = outMetrics[4] != 0L
+        )
+    }
+
+    /**
+     * Opens a read-only PFD for [uri], invokes C++ FFmpeg lossless trimmed MP4 remux (C++ `::dup()`s
+     * the FD synchronously), and closes the PFD in `finally` with zero FD leaks.
+     */
+    fun remuxTrimmedMp4FromUri(
+        context: Context,
+        uri: Uri,
+        outputPath: String,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int = 0,
+        includeAudio: Boolean = true
+    ): NativeRemuxResult {
+        if (outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = if (uri.scheme == "content") {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } else {
+                openReadOnlyPfd(context, uri.toString())
+            } ?: return NativeRemuxResult()
+            remuxTrimmedMp4FromFd(
+                fd = pfd.fd,
+                length = pfd.statSize,
+                outputPath = outputPath,
+                startUs = startUs,
+                endUs = endUs,
+                orientationHint = orientationHint,
+                includeAudio = includeAudio
+            )
+        } catch (_: Throwable) {
+            NativeRemuxResult()
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    fun extractAudioStreamFromFd(
+        fd: Int,
+        length: Long,
+        outputPath: String
+    ): NativeRemuxResult {
+        if (fd < 0 || outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        val outMetrics = LongArray(5)
+        val ok = try {
+            nativeExtractAudioStreamFromFd(fd, length, outputPath, outMetrics)
+        } catch (_: Throwable) {
+            false
+        }
+        return NativeRemuxResult(
+            success = ok,
+            syncOffsetUs = outMetrics[0],
+            muxedDurationUs = outMetrics[1],
+            videoPacketsWritten = outMetrics[2],
+            audioPacketsWritten = outMetrics[3],
+            streamCopied = outMetrics[4] != 0L
+        )
+    }
+
+    fun extractAudioStreamFromPath(
+        inputPath: String,
+        outputPath: String
+    ): NativeRemuxResult {
+        if (inputPath.isBlank() || outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        val outMetrics = LongArray(5)
+        val ok = try {
+            nativeExtractAudioStreamFromPath(inputPath, outputPath, outMetrics)
+        } catch (_: Throwable) {
+            false
+        }
+        return NativeRemuxResult(
+            success = ok,
+            syncOffsetUs = outMetrics[0],
+            muxedDurationUs = outMetrics[1],
+            videoPacketsWritten = outMetrics[2],
+            audioPacketsWritten = outMetrics[3],
+            streamCopied = outMetrics[4] != 0L
+        )
+    }
+
+    /**
+     * Extracts ONLY the audio track from [uri] directly into a lightweight `.m4a` at [outputPath]
+     * via FFmpeg lossless stream copy (or fast AAC transcode for Opus/Vorbis/PCM), closing the PFD
+     * in `finally` with zero FD leaks and zero full-video cache duplication.
+     */
+    fun extractAudioStreamFromUri(
+        context: Context,
+        uri: Uri,
+        outputPath: String
+    ): NativeRemuxResult {
+        if (outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = if (uri.scheme == "content") {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } else {
+                openReadOnlyPfd(context, uri.toString())
+            } ?: return NativeRemuxResult()
+            extractAudioStreamFromFd(pfd.fd, pfd.statSize, outputPath)
+        } catch (_: Throwable) {
+            NativeRemuxResult()
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    // =========================================================================
     // Consolidated JNI Native Method Declarations (ONLY place in Kotlin codebase)
     // =========================================================================
 
@@ -1191,4 +1669,65 @@ object NativeEngineBridge {
     ): Boolean
     private external fun nativeExportGetStatusDetail(exportHandle: Long): String?
     private external fun nativeRunExportSmokeTest(outputPath: String): String?
+
+    private external fun nativeExtractFrameToBitmapFromPath(
+        filePath: String,
+        timeUs: Long,
+        fastKeyframe: Boolean,
+        targetBitmap: Bitmap
+    ): Boolean
+    private external fun nativeExtractFrameToBitmapFromFd(
+        fd: Int,
+        length: Long,
+        timeUs: Long,
+        fastKeyframe: Boolean,
+        targetBitmap: Bitmap
+    ): Boolean
+    private external fun nativeExtractThumbnailStripFromPath(
+        filePath: String,
+        timestampsUs: LongArray,
+        fastKeyframe: Boolean,
+        cancelToken: Long,
+        targetBitmaps: Array<Bitmap>
+    ): Int
+    private external fun nativeExtractThumbnailStripFromFd(
+        fd: Int,
+        length: Long,
+        timestampsUs: LongArray,
+        fastKeyframe: Boolean,
+        cancelToken: Long,
+        targetBitmaps: Array<Bitmap>
+    ): Int
+    private external fun nativeCancelThumbnailStrip(cancelToken: Long)
+
+    private external fun nativeRemuxTrimmedMp4FromFd(
+        fd: Int,
+        length: Long,
+        outputPath: String,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int,
+        includeAudio: Boolean,
+        outMetrics: LongArray
+    ): Boolean
+    private external fun nativeRemuxTrimmedMp4FromPath(
+        inputPath: String,
+        outputPath: String,
+        startUs: Long,
+        endUs: Long,
+        orientationHint: Int,
+        includeAudio: Boolean,
+        outMetrics: LongArray
+    ): Boolean
+    private external fun nativeExtractAudioStreamFromFd(
+        fd: Int,
+        length: Long,
+        outputPath: String,
+        outMetrics: LongArray
+    ): Boolean
+    private external fun nativeExtractAudioStreamFromPath(
+        inputPath: String,
+        outputPath: String,
+        outMetrics: LongArray
+    ): Boolean
 }

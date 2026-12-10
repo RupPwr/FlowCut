@@ -429,7 +429,7 @@ internal fun rememberEditorMediaLaunchers(
                     val result = withContext(Dispatchers.IO) {
                         val cachePath = copyUriToCacheFile(context, uri, "audio_local_") ?: return@withContext null
                         var durMs = 5000L
-                        val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) {
+                        val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()) {
                             com.flowcut.app.engine.nativeengine.NativeEngineBridge
                                 .probeMediaMetadataFromPathOrUri(context, cachePath)
                         } else {
@@ -486,31 +486,60 @@ internal fun rememberEditorMediaLaunchers(
             coroutineScope.launch {
                 vm.setProcessingEdit(true)
                 try {
-                    val cachePath = withContext(Dispatchers.IO) {
-                        copyUriToCacheFile(context, uri, "audio_extract_")
-                    }
-                    if (cachePath != null) {
-                        var durMs = 5000L
-                        withContext(Dispatchers.IO) {
-                            val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) {
-                                com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                                    .probeMediaMetadataFromPathOrUri(context, cachePath)
+                    val extractOutcome = withContext(Dispatchers.IO) {
+                        val useNativeExtract = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+                            .shouldUseNativeFfmpegMediaTools(
+                                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                            )
+                        var extractedPath: String? = null
+                        var extractedDurUs = 0L
+                        if (useNativeExtract) {
+                            val uniqueSuffix = java.util.UUID.randomUUID().toString().substring(0, 8)
+                            val outFile = File(
+                                persistentMediaDir(context),
+                                "audio_extract_${System.currentTimeMillis()}_${uniqueSuffix}.m4a"
+                            )
+                            val res = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                                .extractAudioStreamFromUri(context, uri, outFile.absolutePath)
+                            if (res.success && outFile.exists() && outFile.length() > 0L) {
+                                extractedPath = outFile.absolutePath
+                                extractedDurUs = res.muxedDurationUs
                             } else {
-                                null
-                            }
-                            if (nativeMeta != null && nativeMeta.durationUs > 0L) {
-                                durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
-                            } else {
-                                val retriever = android.media.MediaMetadataRetriever()
-                                try {
-                                    retriever.setDataSource(cachePath)
-                                    durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                                } catch (_: Exception) {
-                                } finally {
-                                    try { retriever.release() } catch (_: Exception) {}
-                                }
+                                try { outFile.delete() } catch (_: Throwable) {}
                             }
                         }
+                        val finalPath = extractedPath ?: copyUriToCacheFile(context, uri, "audio_extract_")
+                        if (finalPath == null) {
+                            null
+                        } else {
+                            var durMs = if (extractedDurUs > 0L) (extractedDurUs / 1000L).coerceAtLeast(100L) else 0L
+                            if (durMs <= 0L) {
+                                val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()) {
+                                    com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                                        .probeMediaMetadataFromPathOrUri(context, finalPath)
+                                } else {
+                                    null
+                                }
+                                if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                                    durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
+                                } else {
+                                    val retriever = android.media.MediaMetadataRetriever()
+                                    try {
+                                        retriever.setDataSource(finalPath)
+                                        durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
+                                    } catch (_: Exception) {
+                                        durMs = 5000L
+                                    } finally {
+                                        try { retriever.release() } catch (_: Exception) {}
+                                    }
+                                }
+                            }
+                            finalPath to durMs.coerceAtLeast(100L)
+                        }
+                    }
+                    if (extractOutcome != null) {
+                        val (cachePath, durMs) = extractOutcome
                         val playheadUs = playbackController.playhead.timeUs
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
@@ -836,16 +865,38 @@ internal fun EditorSeekAndCoverEffects(
                         } else {
                             null
                         }
-                    } else {
-                        val retriever = android.media.MediaMetadataRetriever()
-                        try {
-                            if (file.exists()) {
+                    } else if (file.exists()) {
+                        val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
+                        val inUs = tm?.inUs ?: 0L
+                        val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
+                        val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
+                        val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
+
+                        val nativeRaw = if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
+                                .shouldUseNativeFfmpegMediaTools(
+                                    nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                                )
+                        ) {
+                            com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                                filePath = targetClip.path,
+                                timeUs = sourceTimeUs,
+                                maxEdgePx = 128,
+                                fastKeyframe = true,
+                                preferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                            )
+                        } else {
+                            null
+                        }
+
+                        if (nativeRaw != null) {
+                            val scaled = android.graphics.Bitmap.createScaledBitmap(nativeRaw, 76, 84, true)
+                            if (scaled != nativeRaw && !nativeRaw.isRecycled) nativeRaw.recycle()
+                            scaled.asImageBitmap()
+                        } else {
+                            val retriever = android.media.MediaMetadataRetriever()
+                            try {
                                 retriever.setDataSource(targetClip.path)
-                                val tm = resolvedViewModel?.clipTimeMaps?.get(targetClip.id)
-                                val inUs = tm?.inUs ?: 0L
-                                val speedFactor = if (tm != null && tm.speedDen > 0) tm.speedNum.toDouble() / tm.speedDen.toDouble() else 1.0
-                                val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
-                                val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
                                 val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
                                     retriever.getScaledFrameAtTime(
                                         sourceTimeUs,
@@ -869,14 +920,14 @@ internal fun EditorSeekAndCoverEffects(
                                 } else {
                                     null
                                 }
-                            } else {
+                            } catch (_: Exception) {
                                 null
+                            } finally {
+                                try { retriever.release() } catch (_: Exception) {}
                             }
-                        } catch (_: Exception) {
-                            null
-                        } finally {
-                            try { retriever.release() } catch (_: Exception) {}
                         }
+                    } else {
+                        null
                     }
                 } else {
                     null

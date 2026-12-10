@@ -753,7 +753,8 @@ class NativeExportEngine(private val context: Context) {
             liveFilterOverrides = renderState.liveFilterOverrides,
             junctionTransitionTypes = renderState.junctionTransitionTypes,
             clipVolumes = renderState.clipVolumes,
-            isMainTrackMuted = renderState.isMainTrackMuted
+            isMainTrackMuted = renderState.isMainTrackMuted,
+            clipAnimations = renderState.clipAnimations
         )
     }
 

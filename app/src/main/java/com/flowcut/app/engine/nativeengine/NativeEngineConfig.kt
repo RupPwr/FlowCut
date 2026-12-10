@@ -36,6 +36,12 @@ object NativeEngineConfig {
     val USE_NATIVE_ENGINE: Boolean
         get() = cachedEnabled
 
+    /**
+     * Authoritative runtime check for whether the Native C++20/FFmpeg engine is active
+     * (enabled in config AND not tripped by [NativeEngineCircuitBreaker]).
+     */
+    fun isNativeEngineActive(): Boolean = cachedEnabled && !NativeEngineCircuitBreaker.isTripped()
+
     /** Current runtime value of the opt-in Live Native Perf HUD toggle (defaults to `false`). */
     val SHOW_NATIVE_PERF_HUD: Boolean
         get() = cachedPerfHudEnabled
@@ -73,6 +79,9 @@ object NativeEngineConfig {
         cachedEnabled = enabled
         _nativeEngineEnabledFlow.value = enabled
         initialized = true
+        if (enabled) {
+            NativeEngineCircuitBreaker.reset()
+        }
         try {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -102,12 +111,49 @@ object NativeEngineConfig {
         }
     }
 
-    /** Test helper to reset in-memory flags back to safe default `false`. */
+    /** Test helper to toggle in-memory native engine flag without Android Context. */
+    internal fun setNativeEngineEnabledForTesting(enabled: Boolean) {
+        cachedEnabled = enabled
+        _nativeEngineEnabledFlow.value = enabled
+        initialized = true
+    }
+
+    /** Test helper to reset in-memory flags and circuit breaker back to safe default `false`. */
     internal fun resetForTesting() {
         cachedEnabled = false
         cachedPerfHudEnabled = false
         _nativeEngineEnabledFlow.value = false
         _nativePerfHudEnabledFlow.value = false
         initialized = false
+        NativeEngineCircuitBreaker.reset()
+    }
+}
+
+/**
+ * Process-scoped safety circuit breaker for the Native C++ engine.
+ * When tripped, [NativeEngineConfig.isNativeEngineActive] returns `false` and all Wave 3
+ * pipelines (PipProxyGenerator, legacy MediaMetadataRetriever/ColorInfoCheck/MediaExtractor/
+ * MediaMuxer fallbacks) seamlessly re-engage.
+ */
+object NativeEngineCircuitBreaker {
+    @Volatile
+    private var tripped: Boolean = false
+
+    @Volatile
+    private var lastReason: String = ""
+
+    fun isTripped(): Boolean = tripped
+
+    val tripReason: String
+        get() = lastReason
+
+    fun trip(reason: String) {
+        lastReason = reason
+        tripped = true
+    }
+
+    fun reset() {
+        tripped = false
+        lastReason = ""
     }
 }

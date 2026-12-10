@@ -73,6 +73,8 @@ add_library(flowcut_native SHARED
     gl/NativeSurfaceSlotManager.cpp
     media/NativeFfmpegDemuxer.cpp
     media/NativeMetadataProbe.cpp
+    media/NativeThumbnailExtractor.cpp
+    media/NativeFfmpegRemuxer.cpp
     export/NativeFfmpegMp4Muxer.cpp
     export/NativeOfflineAudioEncoder.cpp
     export/NativeHardwareVideoEncoder.cpp

@@ -17,6 +17,11 @@ struct NativeMediaMetadataResult {
     int32_t audioChannels = 0;
     bool hasAudio = false;
     bool usedFfmpeg = false;
+    int32_t bitDepth = 8;
+    bool isHdr = false;
+    bool hasVideo = false;
+    int64_t videoDurationUs = 0;
+    int64_t audioDurationUs = 0;
 };
 
 /**

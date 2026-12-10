@@ -195,7 +195,7 @@ public:
             item.effects.colorAdjust.saturation = item.effects.saturation - 1.0f;
         }
 
-        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersionV4) {
             if (!readMaskSpec(item.mask) ||
                 !readAnimationSpec(item.animation) ||
                 !readKeyframes(item.keyframes)) {
@@ -320,6 +320,9 @@ public:
         } else {
             item.trackKind = NativeAudioItem::kTrackKindMain;
         }
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readAnimationSpec(item.animation)) return false;
+        }
         return true;
     }
 
@@ -331,7 +334,7 @@ public:
                readI64(item.timelineEndUs);
     }
 
-    bool readOverlayEffectItem(NativeOverlayEffectItem& item) {
+    bool readOverlayEffectItem(NativeOverlayEffectItem& item, uint32_t formatVersion) {
         uint8_t isEffectByte = 0;
         if (!readI32(item.itemId) ||
             !readString(item.stableKey) ||
@@ -344,6 +347,9 @@ public:
             return false;
         }
         item.isEffect = (isEffectByte != 0);
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readAnimationSpec(item.animation)) return false;
+        }
         return true;
     }
 
@@ -366,6 +372,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
         (formatVer != kWireFormatVersionV1 &&
          formatVer != kWireFormatVersionV2 &&
          formatVer != kWireFormatVersionV3 &&
+         formatVer != kWireFormatVersionV4 &&
          formatVer != kWireFormatVersion)) {
         return false;
     }
@@ -393,7 +400,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     if (formatVer >= kWireFormatVersionV3) {
         if (!reader.readU32(overlayEffectCount)) return false;
     }
-    if (formatVer >= kWireFormatVersion) {
+    if (formatVer >= kWireFormatVersionV4) {
         if (!reader.readU32(graphicOverlayCount)) return false;
     }
 
@@ -437,7 +444,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     parsed.overlayEffects.reserve(overlayEffectCount);
     for (uint32_t i = 0; i < overlayEffectCount; ++i) {
         NativeOverlayEffectItem item;
-        if (!reader.readOverlayEffectItem(item)) return false;
+        if (!reader.readOverlayEffectItem(item, formatVer)) return false;
         parsed.overlayEffects.push_back(std::move(item));
     }
 

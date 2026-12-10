@@ -341,54 +341,6 @@ void NativeEngine::applySnapshotTransformsAndTimings(
             }
         });
     }
-
-    if (glCompositor_) {
-        std::array<float, NativeGlCompositor::kMaxSlots * NativeGlCompositor::kFloatsPerTransform> packed{};
-        auto packSlot = [&packed](int slot, const NativeClipTransform& tr, bool visible) {
-            const int base = slot * NativeGlCompositor::kFloatsPerTransform;
-            packed[base + 0] = tr.centerX;
-            packed[base + 1] = tr.centerY;
-            packed[base + 2] = tr.scaleX;
-            packed[base + 3] = tr.scaleY;
-            packed[base + 4] = tr.rotationRad;
-            packed[base + 5] = tr.cropL;
-            packed[base + 6] = tr.cropT;
-            packed[base + 7] = tr.cropR;
-            packed[base + 8] = tr.cropB;
-            packed[base + 9] = visible ? tr.opacity : 0.0f;
-            packed[base + 10] = visible ? 1.0f : 0.0f;
-        };
-
-        NativeClipTransform defaultHidden;
-        defaultHidden.visible = false;
-        defaultHidden.opacity = 0.0f;
-
-        if (!snapshot.mainClips.empty()) {
-            const int64_t nowUs = masterClock_.getCurrentTimelineUs();
-            const NativeVideoItem* activeMain = &snapshot.mainClips.front();
-            for (const auto& mc : snapshot.mainClips) {
-                if (nowUs >= mc.timelineStartUs && nowUs < mc.timelineEndUs) {
-                    activeMain = &mc;
-                    break;
-                }
-            }
-            packSlot(0, activeMain->transform, activeMain->transform.visible);
-        } else {
-            packSlot(0, defaultHidden, false);
-        }
-
-        const int pipSlots = NativeGlCompositor::kMaxSlots - 1;
-        for (int i = 0; i < pipSlots; ++i) {
-            if (static_cast<size_t>(i) < snapshot.overlayClips.size()) {
-                const auto& ov = snapshot.overlayClips[static_cast<size_t>(i)];
-                packSlot(i + 1, ov.transform, ov.transform.visible);
-            } else {
-                packSlot(i + 1, defaultHidden, false);
-            }
-        }
-
-        glCompositor_->updateLayerTransforms(packed.data(), NativeGlCompositor::kMaxSlots);
-    }
 }
 
 bool NativeEngine::attachDisplaySurface(
@@ -424,7 +376,11 @@ void NativeEngine::requestRender() {
 
 bool NativeEngine::configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs) {
     if (shutdownDone_.load(std::memory_order_acquire) || !audioMixerPipeline_) return false;
-    return audioMixerPipeline_->configureTracks(specs);
+    std::vector<NativeAudioTrackSpec> enriched = specs;
+    if (auto snap = timelineGraph_.currentSnapshot()) {
+        NativeAudioMixerPipeline::attachSnapshotMetadata(enriched, *snap);
+    }
+    return audioMixerPipeline_->configureTracks(enriched);
 }
 
 bool NativeEngine::play() {

@@ -70,6 +70,8 @@
 -keep class com.flowcut.app.engine.nativeengine.NativeExportPassConfig { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeExportLifecycleMachine { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativePerfMetrics { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeRemuxResult { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeEngineCircuitBreaker { *; }
 
 
 
