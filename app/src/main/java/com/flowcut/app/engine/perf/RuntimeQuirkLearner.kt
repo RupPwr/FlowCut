@@ -33,6 +33,7 @@ sealed class RuntimeFailureSignal {
     data object OPERATING_RATE_CONFIGURE_FAILURE : RuntimeFailureSignal()
     data object MAIN_HW_DECODE_STALL : RuntimeFailureSignal()
     data object PIP_HW_DECODE_STALL : RuntimeFailureSignal()
+    @Deprecated("Legacy proxy pipeline removed; kept solely for backward-safe signal key handling")
     data object PROXY_ENCODE_ALIGNMENT_OR_STALL : RuntimeFailureSignal()
     data object MULTI_PIP_CONTENTION : RuntimeFailureSignal()
     data object SUSTAINED_SEVERE_PREVIEW_JANK : RuntimeFailureSignal()
@@ -232,6 +233,7 @@ class RuntimeQuirkLearner(
         store.removeAll(keys)
     }
 
+    @Suppress("DEPRECATION")
     private fun signalKey(signal: RuntimeFailureSignal): String? = when (signal) {
         RuntimeFailureSignal.OPERATING_RATE_CONFIGURE_FAILURE -> SIG_OP_RATE
         RuntimeFailureSignal.MAIN_HW_DECODE_STALL -> SIG_MAIN_STALL

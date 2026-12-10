@@ -62,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -80,6 +81,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.BuildConfig
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
+import com.flowcut.app.engine.nativeengine.NativeEngineCircuitBreaker
+import com.flowcut.app.engine.nativeengine.NativeEngineConfig
+import com.flowcut.app.engine.nativeengine.NativeSafeModeSource
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.storage.AppLanguage
 import com.flowcut.app.storage.AppSettingsState
 import com.flowcut.app.storage.FaqCategory
@@ -140,6 +146,40 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var isCalculatingCache by remember { mutableStateOf(true) }
     var isClearingCache by remember { mutableStateOf(false) }
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastVersionTapMs by remember { mutableLongStateOf(0L) }
+    var isRunningDiagnostics by remember { mutableStateOf(false) }
+    var diagnosticsReport by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        NativeEngineConfig.initialize(context)
+    }
+
+    val nativeSafeModeActive by NativeEngineConfig.nativeSafeModeFlow.collectAsState()
+    val nativeSafeModeSource by NativeEngineConfig.nativeSafeModeSourceFlow.collectAsState()
+    val devDiagnosticsUnlocked by NativeEngineConfig.developerDiagnosticsUnlockedFlow.collectAsState()
+    val nativePerfHudEnabled by NativeEngineConfig.nativePerfHudEnabledFlow.collectAsState()
+    val diagVisibility = NativeEngineConfig.resolveSettingsDiagnosticsVisibility(
+        isDeveloperUnlocked = devDiagnosticsUnlocked,
+        safeModeActive = nativeSafeModeActive,
+        safeModeSource = nativeSafeModeSource
+    )
+
+    val handleVersionRowTap: () -> Unit = {
+        val nowMs = System.currentTimeMillis()
+        val result = NativeEngineConfig.evaluateDeveloperUnlockTap(
+            currentTaps = versionTapCount,
+            alreadyUnlocked = devDiagnosticsUnlocked,
+            nowMs = nowMs,
+            lastTapMs = lastVersionTapMs
+        )
+        versionTapCount = result.nextTapCount
+        lastVersionTapMs = nowMs
+        if (result.unlockedNow) {
+            NativeEngineConfig.setDeveloperDiagnosticsUnlocked(context, true)
+        }
+        result.toastMessage?.let(onShowMessage)
+    }
 
     fun refreshCacheSize() {
         scope.launch {
@@ -180,7 +220,25 @@ fun SettingsScreen(
                     settings = settings,
                     cacheLabel = if (isCalculatingCache) "Calculating..." else SettingsLogic.formatByteSize(cacheBytes),
                     versionLabel = "FlowCut $versionName",
+                    versionSubtitle = "Version $versionName (Build $versionCode)",
+                    showCompatibilityBanner = diagVisibility.showCompatibilityBanner,
+                    showDeveloperDiagnostics = diagVisibility.showDeveloperDiagnostics,
+                    nativeSafeModeActive = nativeSafeModeActive,
+                    nativeSafeModeSource = nativeSafeModeSource,
+                    nativePerfHudEnabled = nativePerfHudEnabled,
+                    isRunningDiagnostics = isRunningDiagnostics,
+                    runtimeTierLabel = if (nativeSafeModeActive) {
+                        "LOW (Safe Mode)"
+                    } else {
+                        DeviceCapabilityStore.currentDeviceTier().name
+                    },
+                    pendingInitCount = NativeEngineCircuitBreaker.pendingNativeInitCount,
+                    tripReason = NativeEngineCircuitBreaker.tripReason,
                     onBackClick = onBackClick,
+                    onRestoreStandardModeClick = {
+                        NativeEngineConfig.resetSafeMode(context)
+                        onShowMessage("Standard performance mode restored")
+                    },
                     onLanguageClick = { showLanguageDialog = true },
                     onVideoSettingClick = { currentSubScreen = SettingsSubScreen.VIDEO_SETTINGS },
                     onFaqClick = { currentSubScreen = SettingsSubScreen.FAQ },
@@ -198,7 +256,43 @@ fun SettingsScreen(
                     },
                     onResetAdaptiveProfileClick = { showResetAdaptiveProfileDialog = true },
                     onLegalClick = { currentSubScreen = SettingsSubScreen.LEGAL },
-                    onVersionClick = { showAboutDialog = true }
+                    onVersionClick = handleVersionRowTap,
+                    onAboutClick = { showAboutDialog = true },
+                    onToggleForceSafeMode = { enabled ->
+                        if (enabled) {
+                            NativeEngineConfig.setSafeModeEnabled(
+                                context,
+                                true,
+                                "Forced in Developer Diagnostics"
+                            )
+                        } else {
+                            NativeEngineConfig.resetSafeMode(context)
+                        }
+                    },
+                    onTogglePerfHud = { enabled ->
+                        NativeEngineConfig.setNativePerfHudEnabled(context, enabled)
+                    },
+                    onRunFoundationDiagnostics = {
+                        if (isRunningDiagnostics) return@SettingsMainContent
+                        isRunningDiagnostics = true
+                        scope.launch {
+                            val report = withContext(Dispatchers.Default) {
+                                NativeEngineBridge.runFoundationDiagnostics()
+                            }
+                            diagnosticsReport = report
+                            isRunningDiagnostics = false
+                        }
+                    },
+                    onResetCircuitBreaker = {
+                        NativeEngineConfig.resetSafeMode(context)
+                        onShowMessage("Circuit breaker reset to NORMAL")
+                    },
+                    onHideDeveloperDiagnostics = {
+                        versionTapCount = 0
+                        lastVersionTapMs = 0L
+                        NativeEngineConfig.setDeveloperDiagnosticsUnlocked(context, false)
+                        onShowMessage("Developer Diagnostics hidden")
+                    }
                 )
             }
 
@@ -378,6 +472,46 @@ fun SettingsScreen(
         )
     }
 
+    // Native Foundation Diagnostics Result Dialog
+    diagnosticsReport?.let { report ->
+        val overallPass = report.contains("OVERALL: PASS")
+        FlowCutCustomDialog(
+            onDismissRequest = { diagnosticsReport = null },
+            title = if (overallPass) "Native Foundation: PASS" else "Native Foundation: CHECK",
+            confirmAction = FlowCutDialogAction(
+                label = "Copy Report",
+                role = FlowCutDialogActionRole.PRIMARY,
+                onClick = {
+                    copyTextToClipboard(context, "FlowCut Native Diagnostics", report)
+                    onShowMessage("Diagnostics report copied")
+                }
+            ),
+            dismissAction = FlowCutDialogAction(
+                label = "Close",
+                role = FlowCutDialogActionRole.NEUTRAL,
+                onClick = { diagnosticsReport = null }
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 340.dp)
+                    .verticalScroll(rememberScrollState())
+                    .clip(FlowCutShapes.Control)
+                    .background(FlowCutTheme.colors.surface0)
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = report,
+                    color = FlowCutTheme.colors.textPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    lineHeight = 15.sp
+                )
+            }
+        }
+    }
+
     // About FlowCut Dialog
     if (showAboutDialog) {
         FlowCutCustomDialog(
@@ -456,7 +590,18 @@ private fun SettingsMainContent(
     settings: AppSettingsState,
     cacheLabel: String,
     versionLabel: String,
+    versionSubtitle: String,
+    showCompatibilityBanner: Boolean,
+    showDeveloperDiagnostics: Boolean,
+    nativeSafeModeActive: Boolean,
+    nativeSafeModeSource: NativeSafeModeSource,
+    nativePerfHudEnabled: Boolean,
+    isRunningDiagnostics: Boolean,
+    runtimeTierLabel: String,
+    pendingInitCount: Int,
+    tripReason: String,
     onBackClick: () -> Unit,
+    onRestoreStandardModeClick: () -> Unit,
     onLanguageClick: () -> Unit,
     onVideoSettingClick: () -> Unit,
     onFaqClick: () -> Unit,
@@ -465,7 +610,13 @@ private fun SettingsMainContent(
     onClearCacheClick: () -> Unit,
     onResetAdaptiveProfileClick: () -> Unit,
     onLegalClick: () -> Unit,
-    onVersionClick: () -> Unit
+    onVersionClick: () -> Unit,
+    onAboutClick: () -> Unit,
+    onToggleForceSafeMode: (Boolean) -> Unit,
+    onTogglePerfHud: (Boolean) -> Unit,
+    onRunFoundationDiagnostics: () -> Unit,
+    onResetCircuitBreaker: () -> Unit,
+    onHideDeveloperDiagnostics: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
     val dividerColor = colors.border.copy(alpha = 0.55f)
@@ -483,6 +634,52 @@ private fun SettingsMainContent(
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 28.dp)
         ) {
+            if (showCompatibilityBanner) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 10.dp)
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.surface1)
+                        .border(1.dp, colors.accent.copy(alpha = 0.45f), FlowCutShapes.Control)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Compatibility Mode Active",
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "FlowCut automatically adjusted performance for stability on this device",
+                        color = colors.textMuted,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(FlowCutShapes.Control)
+                                .background(colors.bgAccent)
+                                .border(1.dp, colors.accent, FlowCutShapes.Control)
+                                .clickable { onRestoreStandardModeClick() }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                text = "Restore Standard Mode",
+                                color = colors.accent,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
             // Section 1: General
             SettingsSectionHeader(title = "General")
 
@@ -551,11 +748,194 @@ private fun SettingsMainContent(
             )
             SettingsRowDivider(dividerColor)
 
-            SettingsRowItem(
-                icon = Icons.Outlined.Info,
-                title = versionLabel,
-                onClick = onVersionClick
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onVersionClick)
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Info,
+                    contentDescription = versionLabel,
+                    tint = colors.textPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(24.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = versionLabel,
+                        color = colors.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = versionSubtitle,
+                        color = colors.textMuted,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.surface1)
+                        .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                        .clickable { onAboutClick() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "About",
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            if (showDeveloperDiagnostics) {
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingsSectionHeader(title = "Developer Diagnostics")
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp)
+                        .clip(FlowCutShapes.Control)
+                        .background(colors.surface1)
+                        .border(1.dp, colors.border, FlowCutShapes.Control)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Circuit Breaker: ${nativeSafeModeSource.name}",
+                            color = colors.textPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Tier: $runtimeTierLabel · Pending Inits: $pendingInitCount",
+                            color = colors.textMuted,
+                            fontSize = 12.sp
+                        )
+                        if (tripReason.isNotBlank()) {
+                            Text(
+                                text = "Reason: $tripReason",
+                                color = colors.textSecondary,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
+
+                    SettingsSwitchRow(
+                        title = "Show Native Perf HUD",
+                        subtitle = "Overlay live preview FPS, governor tier, HW/SW decoders & export stats",
+                        checked = nativePerfHudEnabled,
+                        onCheckedChange = onTogglePerfHud
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(FlowCutShapes.Control)
+                            .background(colors.surface0)
+                            .border(1.dp, colors.border, FlowCutShapes.Control)
+                            .clickable(enabled = !isRunningDiagnostics) {
+                                onRunFoundationDiagnostics()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isRunningDiagnostics) "Running 5-Layer Diagnostics..." else "Run Foundation Diagnostics",
+                                color = colors.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Verifies C++20 Graph, FFmpeg, Oboe, MediaCodec & EGL/GLES3 on this device",
+                                color = colors.textMuted,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                        if (isRunningDiagnostics) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent
+                            )
+                        } else {
+                            Text(
+                                text = "RUN",
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    SettingsSwitchRow(
+                        title = "Force Safe Mode (QA / Software Decode)",
+                        subtitle = if (nativeSafeModeActive) {
+                            "Software decode & LOW-tier caps active until reset"
+                        } else {
+                            "Force CPU software decode/encode & conservative caps for QA testing"
+                        },
+                        checked = nativeSafeModeActive,
+                        onCheckedChange = onToggleForceSafeMode
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(FlowCutShapes.Control)
+                                .background(colors.surface0)
+                                .border(1.dp, colors.border, FlowCutShapes.Control)
+                                .clickable { onResetCircuitBreaker() }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Reset Circuit Breaker",
+                                color = colors.textPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(FlowCutShapes.Control)
+                                .background(colors.surface0)
+                                .border(1.dp, colors.border, FlowCutShapes.Control)
+                                .clickable { onHideDeveloperDiagnostics() }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Hide Developer Diagnostics",
+                                color = colors.textMuted,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -725,158 +1105,6 @@ private fun VideoSettingsSubScreen(
                 checked = videoSettings.keepScreenOnPreview,
                 onCheckedChange = { onUpdate(videoSettings.copy(keepScreenOnPreview = it)) }
             )
-
-            HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.5f))
-
-            Text(
-                text = "DIAGNOSTICS & TROUBLESHOOTING",
-                color = colors.textMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.6.sp
-            )
-
-            val settingsContext = LocalContext.current
-            val diagnosticsScope = rememberCoroutineScope()
-            var nativeSafeModeEnabled by remember {
-                mutableStateOf(
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isSafeModeActive()
-                )
-            }
-            var nativePerfHudEnabled by remember {
-                mutableStateOf(
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativePerfHudEnabled(settingsContext)
-                )
-            }
-            var isRunningDiagnostics by remember { mutableStateOf(false) }
-            var diagnosticsReport by remember { mutableStateOf<String?>(null) }
-
-            SettingsSwitchRow(
-                title = "Safe Mode (Software Decode — Slower, Troubleshooting Only)",
-                subtitle = if (nativeSafeModeEnabled) {
-                    "WARNING: Slow software decode & LOW-tier 540p caps active. Disable for smooth hardware playback & fast export."
-                } else {
-                    "Troubleshooting fallback only: forces slower CPU software decode/encode if device hardware video drivers fail."
-                },
-                checked = nativeSafeModeEnabled,
-                onCheckedChange = { enabled ->
-                    nativeSafeModeEnabled = enabled
-                    if (enabled) {
-                        com.flowcut.app.engine.nativeengine.NativeEngineConfig.setSafeModeEnabled(
-                            settingsContext,
-                            true,
-                            "Enabled by user in Settings"
-                        )
-                    } else {
-                        com.flowcut.app.engine.nativeengine.NativeEngineConfig.resetSafeMode(settingsContext)
-                    }
-                }
-            )
-
-            SettingsSwitchRow(
-                title = "Show Native Perf HUD",
-                subtitle = "Overlay live preview FPS, governor tier, HW/SW decoders & export stats",
-                checked = nativePerfHudEnabled,
-                onCheckedChange = { enabled ->
-                    nativePerfHudEnabled = enabled
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.setNativePerfHudEnabled(
-                        settingsContext,
-                        enabled
-                    )
-                }
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(FlowCutShapes.Control)
-                    .background(colors.surface1)
-                    .border(1.dp, colors.border, FlowCutShapes.Control)
-                    .clickable(enabled = !isRunningDiagnostics) {
-                        isRunningDiagnostics = true
-                        diagnosticsScope.launch {
-                            val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                com.flowcut.app.engine.nativeengine.NativeEngineBridge.runFoundationDiagnostics()
-                            }
-                            diagnosticsReport = report
-                            isRunningDiagnostics = false
-                        }
-                    }
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (isRunningDiagnostics) "Running 5-Layer Diagnostics..." else "Run Foundation Diagnostics",
-                        color = colors.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "Verifies C++20 Graph, FFmpeg, Oboe, MediaCodec & EGL/GLES3 on this device",
-                        color = colors.textMuted,
-                        fontSize = 11.5.sp
-                    )
-                }
-                if (isRunningDiagnostics) {
-                    androidx.compose.material3.CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.accent
-                    )
-                } else {
-                    Text(
-                        text = "RUN",
-                        color = colors.accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            diagnosticsReport?.let { report ->
-                val overallPass = report.contains("OVERALL: PASS")
-                FlowCutCustomDialog(
-                    onDismissRequest = { diagnosticsReport = null },
-                    title = if (overallPass) "Native Foundation: PASS" else "Native Foundation: CHECK",
-                    confirmAction = FlowCutDialogAction(
-                        label = "Copy Report",
-                        role = FlowCutDialogActionRole.PRIMARY,
-                        onClick = {
-                            copyTextToClipboard(settingsContext, "FlowCut Native Diagnostics", report)
-                            android.widget.Toast.makeText(
-                                settingsContext,
-                                "Diagnostics report copied",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    ),
-                    dismissAction = FlowCutDialogAction(
-                        label = "Close",
-                        role = FlowCutDialogActionRole.NEUTRAL,
-                        onClick = { diagnosticsReport = null }
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 340.dp)
-                            .verticalScroll(rememberScrollState())
-                            .clip(FlowCutShapes.Control)
-                            .background(colors.surface0)
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            text = report,
-                            color = colors.textPrimary,
-                            fontSize = 11.sp,
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                            lineHeight = 15.sp
-                        )
-                    }
-                }
-            }
 
             Spacer(modifier = Modifier.height(12.dp))
         }

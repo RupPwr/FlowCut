@@ -288,4 +288,27 @@ class ExportDevicePolicyTest {
         assertEquals(ExportThermalLevel.CRITICAL, ExportDevicePolicy.mapAndroidThermalStatus(4))
         assertEquals(ExportThermalLevel.CRITICAL, ExportDevicePolicy.mapAndroidThermalStatus(6))
     }
+
+    @Test
+    fun midExportLivePacing_preservesRetryFloorAndEscalatesDynamicallyOnHeatOrLowRam() {
+        // Cool Pass 0 keeps 0ms delay; Pass 1 baseline delay (10ms) stays >= 10ms even when cool.
+        val coolDecision = ExportDevicePolicy.evaluatePacing(
+            profile = midRangeAndroid13,
+            signals = ExportRuntimeSignals(availableRamMb = 2048L, thermalLevel = ExportThermalLevel.NORMAL),
+            isHardwareEncoder = true
+        )
+        assertEquals(0, com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveLivePaceDelayMs(0, coolDecision))
+        assertEquals(10, com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveLivePaceDelayMs(10, coolDecision))
+
+        // Mid-export thermal escalation to SEVERE + critical RAM escalates live delay above baseline and requests cache/GPU trim.
+        val severeLowRamDecision = ExportDevicePolicy.evaluatePacing(
+            profile = midRangeAndroid13,
+            signals = ExportRuntimeSignals(availableRamMb = 300L, isLowMemory = true, thermalLevel = ExportThermalLevel.SEVERE),
+            isHardwareEncoder = true,
+            isHighRes = true
+        )
+        assertEquals(22, com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveLivePaceDelayMs(10, severeLowRamDecision))
+        assertTrue(severeLowRamDecision.shouldTrimCaches)
+        assertTrue(severeLowRamDecision.shouldFlushGpu)
+    }
 }

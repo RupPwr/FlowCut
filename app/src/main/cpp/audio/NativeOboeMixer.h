@@ -56,6 +56,8 @@ public:
     [[nodiscard]] int32_t activeSampleRate() const;
     [[nodiscard]] int32_t activeFramesPerBurst() const;
 
+    void setAudioDuckGain(float gain) noexcept;
+
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream* audioStream,
         void* audioData,
@@ -78,6 +80,7 @@ private:
     std::atomic<bool> streamOpened_{false};
     std::atomic<uint64_t> fadeTriggerGeneration_{0};
     std::atomic<int64_t> callbackCount_{0};
+    std::atomic<float> duckGain_{1.0f};
 
     // Audio-thread-private de-click envelope state (accessed ONLY in onAudioReady)
     float currentRampGain_{0.0f};

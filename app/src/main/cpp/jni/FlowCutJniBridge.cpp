@@ -787,6 +787,18 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetPlaybackRat
     engine->setPlaybackRate(static_cast<float>(rate));
 }
 
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetAudioDuckGain(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jfloat gain
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->setAudioDuckGain(static_cast<float>(gain));
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeGetMasterClockUs(
     JNIEnv* /* env */,
@@ -1467,6 +1479,30 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportCancel(
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportSetThermalPaceDelayMs(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jint delayMs
+) {
+    if (auto session = lookupExportSession(exportHandle)) {
+        session->setThermalPaceDelayMs(static_cast<int32_t>(delayMs));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportTrimMemory(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong exportHandle,
+    jint level
+) {
+    if (auto session = lookupExportSession(exportHandle)) {
+        session->requestTrimMemory(static_cast<int32_t>(level));
+    }
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportPollProgress(
     JNIEnv* env,
@@ -1825,6 +1861,29 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeIsSafeMode(
     jobject /* thiz */
 ) {
     return flowcut::NativeDeviceQuirkRegistry::instance().isSafeMode() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSyncLearnedQuirks(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jboolean disableOperatingRateKey,
+    jboolean preferSoftwareMainDecode,
+    jboolean preferSoftwarePipDecode,
+    jint maxSafeExportHeight
+) {
+    flowcut::NativeDeviceQuirkRegistry::instance().applyPersistedLearnedQuirks(
+        disableOperatingRateKey == JNI_TRUE,
+        preferSoftwareMainDecode == JNI_TRUE,
+        preferSoftwarePipDecode == JNI_TRUE,
+        static_cast<int32_t>(maxSafeExportHeight)
+    );
+    const auto engines = flowcut::NativeHandleRegistry::instance().snapshotAll();
+    for (const auto& engine : engines) {
+        if (engine) {
+            engine->refreshSafeModeProfile();
+        }
+    }
 }
 
 } // extern "C"

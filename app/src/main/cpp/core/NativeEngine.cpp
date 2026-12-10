@@ -37,6 +37,13 @@ void populateGovernorAndExportMetrics(
 ) {
     out.governorTier = NativePerformanceGovernor::tierName(govSnap.tier);
     out.governorCapPx = govSnap.activePreviewCapPx;
+    out.governorStepDowns = govSnap.stepDownCount;
+    out.emaFrameTimeMs = govSnap.emaFrameTimeMs;
+    const NativeQuirkTelemetrySnapshot quirkSnap =
+        NativeDeviceQuirkRegistry::instance().telemetrySnapshot();
+    out.quirkOpRateFailures = quirkSnap.operatingRateFailures;
+    out.quirkMainHwFailures = quirkSnap.mainHwFailures;
+    out.quirkPipHwFailures = quirkSnap.pipHwFailures;
     const NativeLastExportMetrics exp = NativeExportSession::lastCompletedExportMetrics();
     if (exp.valid) {
         out.hasLastExport = true;
@@ -525,6 +532,11 @@ void NativeEngine::setPlaybackRate(float rate) {
     masterClock_.setPlaybackRate(rate);
 }
 
+void NativeEngine::setAudioDuckGain(float gain) noexcept {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (oboeMixer_) oboeMixer_->setAudioDuckGain(gain);
+}
+
 int64_t NativeEngine::getMasterClockUs() const noexcept {
     return masterClock_.getCurrentTimelineUs();
 }
@@ -753,18 +765,24 @@ std::string NativeEngine::formatPerfMetricsJson(const NativePerfMetricsSnapshot&
         0,
         static_cast<int64_t>(std::llround(static_cast<double>(std::max(0.0f, m.previewFps)) * 10.0))
     );
+    const int64_t emaHundredths = std::max<int64_t>(
+        0,
+        static_cast<int64_t>(std::llround(static_cast<double>(std::max(0.0f, m.emaFrameTimeMs)) * 100.0))
+    );
     const int64_t speedHundredths = std::max<int64_t>(
         0,
         static_cast<int64_t>(std::llround(static_cast<double>(std::max(0.0f, m.lastExportSpeedX)) * 100.0))
     );
     const std::string safeTier = m.governorTier.empty() ? "MID" : m.governorTier;
 
-    char buf[512];
+    char buf[768];
     std::snprintf(
         buf,
         sizeof(buf),
         "{\"previewFps\":%lld.%lld,\"droppedFrames\":%lld,\"governorTier\":\"%s\","
-        "\"governorCapPx\":%d,\"renderWidth\":%d,\"renderHeight\":%d,"
+        "\"governorCapPx\":%d,\"governorStepDowns\":%d,\"emaFrameTimeMs\":%lld.%02lld,"
+        "\"quirkOpRateFailures\":%d,\"quirkMainHwFailures\":%d,\"quirkPipHwFailures\":%d,"
+        "\"renderWidth\":%d,\"renderHeight\":%d,"
         "\"mainHwDecoders\":%d,\"mainSwDecoders\":%d,"
         "\"pipHwDecoders\":%d,\"pipSwDecoders\":%d,"
         "\"hasLastExport\":%s,\"lastExportWidth\":%d,\"lastExportHeight\":%d,"
@@ -775,6 +793,12 @@ std::string NativeEngine::formatPerfMetricsJson(const NativePerfMetricsSnapshot&
         static_cast<long long>(std::max<int64_t>(0, m.droppedFrames)),
         safeTier.c_str(),
         m.governorCapPx,
+        std::max<int32_t>(0, m.governorStepDowns),
+        static_cast<long long>(emaHundredths / 100),
+        static_cast<long long>(emaHundredths % 100),
+        std::max<int32_t>(0, m.quirkOpRateFailures),
+        std::max<int32_t>(0, m.quirkMainHwFailures),
+        std::max<int32_t>(0, m.quirkPipHwFailures),
         m.renderWidth,
         m.renderHeight,
         m.mainHwDecoders,

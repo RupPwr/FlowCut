@@ -129,4 +129,41 @@ class Phase4MultiDraftAndTierPolicyTest {
         assertEquals(256, highBudget.thumbnailMemEntries)
         assertEquals(1080, highBudget.recommendedExportResolution)
     }
+
+    @Test
+    fun projectStore_atomicWriteTextSafelyHandlesEnospcWithoutCorruptingDraftOrLeakingTemp() {
+        val tempDir = java.nio.file.Files.createTempDirectory("flowcut_enospc_test").toFile()
+        try {
+            val draftFile = java.io.File(tempDir, "draft_1.json")
+            val initialResult = ProjectStore.atomicWriteTextSafely(
+                target = draftFile,
+                content = """{"draftId":"1","title":"Valid"}"""
+            )
+            assertTrue(initialResult.isSuccess)
+            assertEquals("""{"draftId":"1","title":"Valid"}""", draftFile.readText())
+
+            var loggedError: String? = null
+            val enospcResult = ProjectStore.atomicWriteTextSafely(
+                target = draftFile,
+                content = """{"draftId":"1","title":"NewEdit"}""",
+                onFailureLog = { msg, _ -> loggedError = msg },
+                tempWriter = { file, bytes ->
+                    // Simulate partial write followed by ENOSPC IOException
+                    file.writeBytes(bytes.copyOf(8))
+                    throw java.io.IOException("ENOSPC: No space left on device")
+                }
+            )
+
+            assertTrue("ENOSPC must return Result.failure cleanly instead of crashing coroutine", enospcResult.isFailure)
+            assertTrue(enospcResult.exceptionOrNull() is java.io.IOException)
+            assertTrue(loggedError?.contains("ENOSPC") == true)
+            // Original valid draft must remain intact on disk
+            assertEquals("""{"draftId":"1","title":"Valid"}""", draftFile.readText())
+            // Orphaned .tmp file must be cleaned up
+            val leftoverTmps = tempDir.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
+            assertEquals(emptyList<java.io.File>(), leftoverTmps)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

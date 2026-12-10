@@ -6,17 +6,13 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.media.MediaMetadataRetriever
-import android.media.ThumbnailUtils
-import android.os.Build
-import android.util.Size
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.RenderStateStore
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
 import com.flowcut.app.model.Clip
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.storage.StillClipMediaDecoder
-import java.io.File
 
 /**
  * Bridges FlowCut's real Export Pipeline (`ExportState`, `RenderStateStore`, `Clip`)
@@ -80,42 +76,25 @@ object LithographyExportBridge {
                 preferredConfig = Bitmap.Config.ARGB_8888
             )
         }
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(clip.path)
-            // Sample ~12% into the clip (avoids pure-black fade-in frame 0 when possible)
-            val sampleUs = ((clip.durationMs.coerceAtLeast(1_000L) * 0.12f).toLong()
-                .coerceIn(0L, 4_000L)) * 1_000L
-
-            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    sampleUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    maxDim,
-                    maxDim
-                )
-            } else {
-                retriever.getFrameAtTime(sampleUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-            if (frame != null) return frame
-        } catch (_: Throwable) {
-            // Fall through to ThumbnailUtils fallback
-        } finally {
-            try { retriever.release() } catch (_: Throwable) {}
-        }
-
-        return try {
-            val file = File(clip.path)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ThumbnailUtils.createVideoThumbnail(file, Size(maxDim, maxDim), null)
-            } else {
-                @Suppress("DEPRECATION")
-                ThumbnailUtils.createVideoThumbnail(
-                    clip.path,
-                    android.provider.MediaStore.Video.Thumbnails.MINI_KIND
-                )
-            }
-        } catch (_: Throwable) {
+        // Sample ~12% into the clip (avoids pure-black fade-in frame 0 when possible), with frame-0 fallback.
+        val sampleUs = ((clip.durationMs.coerceAtLeast(1_000L) * 0.12f).toLong()
+            .coerceIn(0L, 4_000L)) * 1_000L
+        val safeMax = maxDim.coerceIn(32, 1080)
+        return NativeEngineBridge.extractScaledThumbnailBitmap(
+            filePath = clip.path,
+            timeUs = sampleUs,
+            maxEdgePx = safeMax,
+            fastKeyframe = true,
+            preferredConfig = Bitmap.Config.ARGB_8888
+        ) ?: if (sampleUs > 0L) {
+            NativeEngineBridge.extractScaledThumbnailBitmap(
+                filePath = clip.path,
+                timeUs = 0L,
+                maxEdgePx = safeMax,
+                fastKeyframe = true,
+                preferredConfig = Bitmap.Config.ARGB_8888
+            )
+        } else {
             null
         }
     }

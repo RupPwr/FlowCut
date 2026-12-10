@@ -54,6 +54,9 @@
 -keep class com.flowcut.app.engine.nativeengine.IncrementalVideoDiffEntry { *; }
 -keep class com.flowcut.app.engine.nativeengine.IncrementalVideoDiffKind { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativePreviewController { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeQuirkTelemetrySync { *; }
+-keep class com.flowcut.app.engine.nativeengine.PreviewAudioFocusCoordinator { *; }
+-keep class com.flowcut.app.engine.nativeengine.AudioFocusGateway { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy { *; }
 -keep class com.flowcut.app.engine.nativeengine.ActivePreviewBackend { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeExportSuspendGuard { *; }

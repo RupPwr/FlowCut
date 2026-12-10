@@ -171,7 +171,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.BitrateTable
-import com.flowcut.app.engine.export.ExportBenchmark
 import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.ExportEstimator

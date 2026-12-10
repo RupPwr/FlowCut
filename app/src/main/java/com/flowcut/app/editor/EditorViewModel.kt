@@ -4,9 +4,6 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
 import java.util.concurrent.Executors
@@ -289,6 +286,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val clipTimeMaps = mutableMapOf<String, TimeMap>()
     val clipNaturalDurations = java.util.concurrent.ConcurrentHashMap<String, Long>()
     val pathNaturalDurationsCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val imageBoundsCacheLock = Any()
+    private val imageBoundsCache = object : LinkedHashMap<String, Pair<Int, Int>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int>>?): Boolean = size > 128
+    }
 
     fun cancelImport() {
         val job = activeImportJob
@@ -342,8 +343,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var temporaryPreviewStickers: List<OverlayItem> = emptyList()
     private var temporaryPreviewReplaceTargetId: String? = null
 
-    private fun resolveImageStickerDimensions(mediaPath: String): Pair<Int, Int> {
+    private fun getCachedImageDimensions(mediaPath: String): Pair<Int, Int>? {
+        if (mediaPath.isBlank()) return null
+        return synchronized(imageBoundsCacheLock) { imageBoundsCache[mediaPath] }
+    }
+
+    private fun decodeImageBoundsWithExifIo(mediaPath: String): Pair<Int, Int> {
         if (mediaPath.isBlank()) return 0 to 0
+        getCachedImageDimensions(mediaPath)?.let { return it }
         return try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(mediaPath, opts)
@@ -359,13 +366,48 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     w = h
                     h = tmp
                 }
-                w to h
+                val dims = w to h
+                synchronized(imageBoundsCacheLock) {
+                    imageBoundsCache[mediaPath] = dims
+                }
+                dims
             } else {
                 0 to 0
             }
         } catch (_: Throwable) {
             0 to 0
         }
+    }
+
+    private fun resolveCachedImageDimensionsOrSchedule(
+        mediaPath: String,
+        onResolvedMain: (Int, Int) -> Unit
+    ): Pair<Int, Int> {
+        if (mediaPath.isBlank()) return 0 to 0
+        getCachedImageDimensions(mediaPath)?.let { return it }
+        viewModelScope.launch(Dispatchers.IO) {
+            val (w, h) = decodeImageBoundsWithExifIo(mediaPath)
+            if (w > 0 && h > 0) {
+                withContext(Dispatchers.Main) {
+                    onResolvedMain(w, h)
+                }
+            }
+        }
+        return 0 to 0
+    }
+
+    private fun patchOverlayDimensionsIfMatching(
+        overlayId: String,
+        expectedMediaPath: String,
+        w: Int,
+        h: Int
+    ) {
+        val idx = _layerItems.indexOfFirst { it.id == overlayId && it.mediaPath == expectedMediaPath }
+        if (idx < 0) return
+        val cur = _layerItems[idx]
+        if (cur.intrinsicWidth == w && cur.intrinsicHeight == h) return
+        _layerItems[idx] = cur.copy(intrinsicWidth = w, intrinsicHeight = h)
+        syncLayerPlan(audioChanged = false, scheduleSave = false)
     }
 
     /**
@@ -392,7 +434,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             showToast(getLayerCapLimitMessage(LayerType.STICKER))
             return false
         }
-        val (intrinsicW, intrinsicH) = resolveImageStickerDimensions(mediaPath)
+        var builtTempItemId: String? = null
+        val (intrinsicW, intrinsicH) = resolveCachedImageDimensionsOrSchedule(mediaPath) { w, h ->
+            val targetId = builtTempItemId ?: return@resolveCachedImageDimensionsOrSchedule
+            val cur = temporaryPreviewStickers.firstOrNull() ?: return@resolveCachedImageDimensionsOrSchedule
+            if (cur.id == targetId && cur.mediaPath == mediaPath && (cur.intrinsicWidth != w || cur.intrinsicHeight != h)) {
+                temporaryPreviewStickers = listOf(cur.copy(intrinsicWidth = w, intrinsicHeight = h))
+                syncLayerPlan(audioChanged = false, scheduleSave = false)
+            }
+        }
         val tempItem = com.flowcut.app.ui.StickerPreviewSessionLogic.buildTemporaryPreviewItem(
             stickerGlyph = stickerGlyph,
             mediaPath = mediaPath,
@@ -404,6 +454,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             replaceTarget = replaceTarget
         ) ?: return false
 
+        builtTempItemId = tempItem.id
         temporaryPreviewReplaceTargetId = replaceTarget?.id
         temporaryPreviewStickers = listOf(tempItem)
         syncLayerPlan(audioChanged = false, scheduleSave = false)
@@ -1727,30 +1778,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         val endUs = startUs + durationUs
-        var intrinsicWidth = 0
-        var intrinsicHeight = 0
-        try {
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(mediaPath, boundsOpts)
-            var w = boundsOpts.outWidth
-            var h = boundsOpts.outHeight
-            if (w > 0 && h > 0) {
-                val exif = ExifInterface(mediaPath)
-                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                    orientation == ExifInterface.ORIENTATION_ROTATE_270
-                ) {
-                    val tmp = w
-                    w = h
-                    h = tmp
-                }
-                intrinsicWidth = w
-                intrinsicHeight = h
-            }
-        } catch (_: Throwable) {}
+        val newItemId = UUID.randomUUID().toString()
+        val (intrinsicWidth, intrinsicHeight) = resolveCachedImageDimensionsOrSchedule(mediaPath) { w, h ->
+            patchOverlayDimensionsIfMatching(newItemId, mediaPath, w, h)
+        }
 
         val item = OverlayItem(
-            id = UUID.randomUUID().toString(),
+            id = newItemId,
             type = LayerType.STICKER,
             laneIndex = -1,
             zIndex = 0,
@@ -1763,7 +1797,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         return if (addLayerItem(item)) _layerItems.lastOrNull() else null
     }
 
-    fun addImageOverlay(
+    suspend fun addImageOverlay(
         mediaPath: String,
         startUs: Long,
         durationUs: Long = 3_000_000L
@@ -1773,27 +1807,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         val endUs = startUs + durationUs
-        var intrinsicWidth = 0
-        var intrinsicHeight = 0
-        try {
-            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(mediaPath, boundsOpts)
-            var w = boundsOpts.outWidth
-            var h = boundsOpts.outHeight
-            if (w > 0 && h > 0) {
-                val exif = ExifInterface(mediaPath)
-                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                    orientation == ExifInterface.ORIENTATION_ROTATE_270
-                ) {
-                    val tmp = w
-                    w = h
-                    h = tmp
-                }
-                intrinsicWidth = w
-                intrinsicHeight = h
-            }
-        } catch (_: Throwable) {}
+        val (intrinsicWidth, intrinsicHeight) = withContext(Dispatchers.IO) {
+            decodeImageBoundsWithExifIo(mediaPath)
+        }
 
         val item = OverlayItem(
             id = UUID.randomUUID().toString(),
@@ -1807,6 +1823,47 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             intrinsicHeight = intrinsicHeight
         )
         return if (addLayerItem(item)) _layerItems.lastOrNull() else null
+    }
+
+    private data class ValidatedVideoOverlayMeta(
+        val errorToast: String? = null,
+        val displayW: Int = 0,
+        val displayH: Int = 0,
+        val naturalDurUs: Long = 0L
+    )
+
+    private fun validateNativeVideoOverlayMeta(
+        mediaPath: String,
+        nativeMeta: com.flowcut.app.engine.nativeengine.NativeMediaMetadata?
+    ): ValidatedVideoOverlayMeta {
+        if (nativeMeta == null || !nativeMeta.hasVideo || nativeMeta.width <= 0 || nativeMeta.height <= 0 || nativeMeta.durationUs <= 0L) {
+            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            return ValidatedVideoOverlayMeta(errorToast = "Unsupported video format")
+        }
+        if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
+                nativeMeta.videoCodec,
+                nativeEngineActive = true
+            )
+        ) {
+            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            return ValidatedVideoOverlayMeta(errorToast = "Unsupported video format")
+        }
+        val canonicalRot = if (nativeMeta.rotation in listOf(0, 90, 180, 270)) nativeMeta.rotation else 0
+        val displayW = if (canonicalRot == 90 || canonicalRot == 270) nativeMeta.height else nativeMeta.width
+        val displayH = if (canonicalRot == 90 || canonicalRot == 270) nativeMeta.width else nativeMeta.height
+        val shortSide = minOf(displayW, displayH)
+        val longSide = maxOf(displayW, displayH)
+        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            return ValidatedVideoOverlayMeta(
+                errorToast = "Video resolution (${displayW}x${displayH}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+            )
+        }
+        return ValidatedVideoOverlayMeta(
+            displayW = displayW,
+            displayH = displayH,
+            naturalDurUs = nativeMeta.durationUs
+        )
     }
 
     fun addVideoOverlay(
@@ -1832,119 +1889,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
 
-        val endUs = startUs + durationUs
-        var naturalDurUs = 0L
-        var formatW = 0
-        var formatH = 0
-        var formatRot = -1
-        var retrW = 0
-        var retrH = 0
-        var retrRot = 0
-
-        if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.width > 0 && nativeMeta.height > 0 && nativeMeta.durationUs > 0L) {
-            // Native C++ FFmpeg probe succeeded (C++ NativeDeviceQuirkRegistry handles HDR/10-bit via SW + tone-map).
-            if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
-                    nativeMeta.videoCodec,
-                    nativeEngineActive = true
-                )
-            ) {
-                showToast("Unsupported video format")
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return null
-            }
-            naturalDurUs = nativeMeta.durationUs
-            retrW = nativeMeta.width
-            retrH = nativeMeta.height
-            retrRot = nativeMeta.rotation
-        } else {
-            val extractor = MediaExtractor()
-            var videoTrackFormat: MediaFormat? = null
-            try {
-                extractor.setDataSource(mediaPath)
-                for (i in 0 until extractor.trackCount) {
-                    val format = extractor.getTrackFormat(i)
-                    val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("video/")) {
-                        videoTrackFormat = format
-                        break
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try { extractor.release() } catch (_: Throwable) {}
-            }
-
-            if (videoTrackFormat == null) {
-                showToast("Unsupported video format")
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return null
-            }
-
-            formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
-                videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH)
-            } else 0
-            formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
-                videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT)
-            } else 0
-            formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-                videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION)
-            } else -1
-
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(mediaPath)
-                val widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                val heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                val rotationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                val durMsStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                naturalDurUs = (durMsStr?.toLongOrNull() ?: 0L) * 1000L
-                retrW = widthStr?.toIntOrNull() ?: 0
-                retrH = heightStr?.toIntOrNull() ?: 0
-                retrRot = rotationStr?.toIntOrNull() ?: 0
-            } catch (_: Throwable) {
-            } finally {
-                try { retriever.release() } catch (_: Throwable) {}
-            }
-        }
-
-        val canonicalRot = when {
-            formatRot in listOf(0, 90, 180, 270) -> formatRot
-            retrRot in listOf(0, 90, 180, 270) -> retrRot
-            else -> 0
-        }
-
-        val rawW: Int
-        val rawH: Int
-        if (formatW > 0 && formatH > 0) {
-            rawW = formatW
-            rawH = formatH
-        } else if (retrW > 0 && retrH > 0) {
-            if ((canonicalRot == 90 || canonicalRot == 270) && retrW < retrH) {
-                // Guard against OEM MediaMetadataRetriever implementations that already return pre-rotated display dimensions
-                rawW = retrH
-                rawH = retrW
-            } else {
-                rawW = retrW
-                rawH = retrH
-            }
-        } else {
-            rawW = maxOf(formatW, retrW)
-            rawH = maxOf(formatH, retrH)
-        }
-
-        val displayW = if (canonicalRot == 90 || canonicalRot == 270) rawH else rawW
-        val displayH = if (canonicalRot == 90 || canonicalRot == 270) rawW else rawH
-        val shortSide = minOf(displayW, displayH)
-        val longSide = maxOf(displayW, displayH)
-
-        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
-            showToast("Video resolution (${displayW}x${displayH}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px).")
-            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+        val outcome = validateNativeVideoOverlayMeta(mediaPath, nativeMeta)
+        if (outcome.errorToast != null) {
+            showToast(outcome.errorToast)
             return null
         }
-
-        val intrinsicWidth = displayW
-        val intrinsicHeight = displayH
 
         val item = OverlayItem(
             id = UUID.randomUUID().toString(),
@@ -1952,11 +1901,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             laneIndex = -1,
             zIndex = 0,
             startUs = startUs,
-            endUs = endUs,
+            endUs = startUs + durationUs,
             mediaPath = mediaPath,
-            intrinsicWidth = intrinsicWidth,
-            intrinsicHeight = intrinsicHeight,
-            naturalDurationUs = if (naturalDurUs > 0L) naturalDurUs else durationUs
+            intrinsicWidth = outcome.displayW,
+            intrinsicHeight = outcome.displayH,
+            naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
         )
         return if (addLayerItem(item)) _layerItems.lastOrNull() else null
     }
@@ -1978,114 +1927,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
-        data class ProbeOutcome(
-            val errorToast: String? = null,
-            val displayW: Int = 0,
-            val displayH: Int = 0,
-            val naturalDurUs: Long = 0L
-        )
-
         val outcome = withContext(Dispatchers.IO) {
             val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded) {
                 com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
             } else {
                 null
             }
-
-            var formatW = 0
-            var formatH = 0
-            var formatRot = -1
-            var naturalDurUs = 0L
-            var retrW = 0
-            var retrH = 0
-            var retrRot = 0
-
-            if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.width > 0 && nativeMeta.height > 0 && nativeMeta.durationUs > 0L) {
-                if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
-                        nativeMeta.videoCodec,
-                        nativeEngineActive = true
-                    )
-                ) {
-                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                    return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-                }
-                naturalDurUs = nativeMeta.durationUs
-                retrW = nativeMeta.width
-                retrH = nativeMeta.height
-                retrRot = nativeMeta.rotation
-            } else {
-                val extractor = MediaExtractor()
-                var videoTrackFormat: MediaFormat? = null
-                try {
-                    extractor.setDataSource(mediaPath)
-                    for (i in 0 until extractor.trackCount) {
-                        val format = extractor.getTrackFormat(i)
-                        val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-                        if (mime.startsWith("video/")) {
-                            videoTrackFormat = format
-                            break
-                        }
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    try { extractor.release() } catch (_: Throwable) {}
-                }
-
-                if (videoTrackFormat == null) {
-                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                    return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-                }
-
-                formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
-                formatH = if (videoTrackFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoTrackFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
-                formatRot = if (videoTrackFormat.containsKey(MediaFormat.KEY_ROTATION)) videoTrackFormat.getInteger(MediaFormat.KEY_ROTATION) else -1
-
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(mediaPath)
-                    naturalDurUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
-                    retrW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    retrH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                    retrRot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                } catch (_: Throwable) {
-                } finally {
-                    try { retriever.release() } catch (_: Throwable) {}
-                }
-            }
-
-            val canonicalRot = when {
-                formatRot in listOf(0, 90, 180, 270) -> formatRot
-                retrRot in listOf(0, 90, 180, 270) -> retrRot
-                else -> 0
-            }
-            val rawW: Int
-            val rawH: Int
-            if (formatW > 0 && formatH > 0) {
-                rawW = formatW
-                rawH = formatH
-            } else if (retrW > 0 && retrH > 0) {
-                if ((canonicalRot == 90 || canonicalRot == 270) && retrW < retrH) {
-                    rawW = retrH
-                    rawH = retrW
-                } else {
-                    rawW = retrW
-                    rawH = retrH
-                }
-            } else {
-                rawW = maxOf(formatW, retrW)
-                rawH = maxOf(formatH, retrH)
-            }
-            val displayW = if (canonicalRot == 90 || canonicalRot == 270) rawH else rawW
-            val displayH = if (canonicalRot == 90 || canonicalRot == 270) rawW else rawH
-            val shortSide = minOf(displayW, displayH)
-            val longSide = maxOf(displayW, displayH)
-            if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
-                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                return@withContext ProbeOutcome(
-                    errorToast = "Video resolution (${displayW}x${displayH}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
-                )
-            }
-            ProbeOutcome(displayW = displayW, displayH = displayH, naturalDurUs = naturalDurUs)
+            validateNativeVideoOverlayMeta(mediaPath, nativeMeta)
         }
 
         if (outcome.errorToast != null) {
@@ -2487,25 +2335,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         var intrinsicW = item.intrinsicWidth
         var intrinsicH = item.intrinsicHeight
         if (newMediaPath.isNotEmpty()) {
-            try {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(newMediaPath, opts)
-                var w = opts.outWidth
-                var h = opts.outHeight
-                if (w > 0 && h > 0) {
-                    val exif = ExifInterface(newMediaPath)
-                    val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                    if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                        orientation == ExifInterface.ORIENTATION_ROTATE_270
-                    ) {
-                        val tmp = w
-                        w = h
-                        h = tmp
-                    }
-                    intrinsicW = w
-                    intrinsicH = h
-                }
-            } catch (_: Throwable) {}
+            val (w, h) = resolveCachedImageDimensionsOrSchedule(newMediaPath) { resolvedW, resolvedH ->
+                patchOverlayDimensionsIfMatching(item.id, newMediaPath, resolvedW, resolvedH)
+            }
+            intrinsicW = w
+            intrinsicH = h
         } else if (newTextOrEmoji.isNotEmpty()) {
             intrinsicW = 0
             intrinsicH = 0
@@ -4451,60 +4285,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pathNaturalDurationsCache[clip.path]?.let { return it }
         return try {
             val file = java.io.File(clip.path)
-            if (file.exists()) {
-                if (
-                    com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
-                        nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                        nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                    )
-                ) {
-                    val nativeDurUs = com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                        .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
-                    if (nativeDurUs > 0L) {
-                        pathNaturalDurationsCache[clip.path] = nativeDurUs
-                        return nativeDurUs
-                    }
+            if (file.exists() &&
+                com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                    nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                )
+            ) {
+                val nativeDurUs = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                    .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
+                if (nativeDurUs > 0L) {
+                    pathNaturalDurationsCache[clip.path] = nativeDurUs
+                    return nativeDurUs
                 }
-                var containerDurUs = 0L
-                val retriever = android.media.MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(file.absolutePath)
-                    val durStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    containerDurUs = durStr?.toLongOrNull()?.let { msToUs(it) } ?: 0L
-                } finally {
-                    try { retriever.release() } catch (_: Exception) {}
-                }
-
-                var videoTrackDurUs = 0L
-                val extractor = android.media.MediaExtractor()
-                try {
-                    extractor.setDataSource(file.absolutePath)
-                    for (i in 0 until extractor.trackCount) {
-                        val fmt = extractor.getTrackFormat(i)
-                        val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: ""
-                        if (mime.startsWith("video/")) {
-                            if (fmt.containsKey(android.media.MediaFormat.KEY_DURATION)) {
-                                videoTrackDurUs = fmt.getLong(android.media.MediaFormat.KEY_DURATION).coerceAtLeast(0L)
-                            }
-                            break
-                        }
-                    }
-                } catch (_: Exception) {
-                } finally {
-                    try { extractor.release() } catch (_: Exception) {}
-                }
-
-                val dur = when {
-                    videoTrackDurUs > 0L && containerDurUs > 0L -> minOf(containerDurUs, videoTrackDurUs)
-                    videoTrackDurUs > 0L -> videoTrackDurUs
-                    containerDurUs > 0L -> containerDurUs
-                    else -> msToUs(clip.durationMs)
-                }
-                pathNaturalDurationsCache[clip.path] = dur
-                dur
-            } else {
-                msToUs(clip.durationMs)
             }
+            msToUs(clip.durationMs)
         } catch (_: Exception) {
             msToUs(clip.durationMs)
         }
@@ -5522,14 +5316,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val nowMs = SystemClock.uptimeMillis()
                 val uiJankPct = UiPerfMonitor.sampleWindowJankPct()
+                val sessionHandle = com.flowcut.app.engine.nativeengine.NativePreviewController
+                    .activeSessionHandleForTelemetry()
+                val nativeMetrics = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                    .getPerfMetrics(sessionHandle)
+                com.flowcut.app.engine.nativeengine.NativeQuirkTelemetrySync.shared.ingestMetrics(nativeMetrics)
+                val isPlayingActive = _uiState.value.isPlaying
+                val nativePressure = com.flowcut.app.engine.perf.NativePreviewPressureEvaluator.resolvePressure(
+                    isPlaying = isPlayingActive,
+                    emaFrameTimeMs = nativeMetrics.emaFrameTimeMs,
+                    governorStepDowns = nativeMetrics.governorStepDowns,
+                    uiJankPct = uiJankPct
+                )
+                val effectiveLatePct = maxOf(
+                    uiJankPct,
+                    if (isPlayingActive && nativeMetrics.emaFrameTimeMs > 20.0f) 15f else 0f
+                )
                 val level = qualityGovernor.update(
                     nowMs = nowMs,
                     moderate = thermalMonitor.isModerate,
                     severe = thermalMonitor.isSevere,
                     headroom = thermalMonitor.headroom,
-                    lateFramePct = uiJankPct,
+                    lateFramePct = effectiveLatePct,
                     memLow = isMemoryPressureActive.get(),
-                    budgetPressure = com.flowcut.app.engine.perf.FrameBudgetPressure.CALM
+                    budgetPressure = nativePressure
                 )
 
                 val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
@@ -5813,8 +5623,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         if (isNewerProjectBlocked) return
         val draft = buildFullProjectDraft()
         if (draft.project.clips.isEmpty() && draft.draftId.isBlank()) return
-        val savedSummary = projectStore.saveDraft(draft)
-        val refreshedList = projectStore.listDrafts()
+        val savedResult = projectStore.saveDraftSafely(draft)
+        val savedSummary = savedResult.getOrNull() ?: return
+        val refreshedList = try {
+            projectStore.listDrafts()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            android.util.Log.w("EditorViewModel", "Failed refreshing draft list after save: ${t.message}")
+            _uiState.value.savedDrafts
+        }
         _uiState.update {
             it.copy(
                 activeDraftId = savedSummary.id,

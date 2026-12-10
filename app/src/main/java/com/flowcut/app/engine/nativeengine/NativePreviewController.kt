@@ -1,8 +1,13 @@
 package com.flowcut.app.engine.nativeengine
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.SurfaceTexture
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -40,7 +45,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class NativePreviewController(
     context: Context,
-    private val onFirstFrameLatched: () -> Unit = {}
+    private val onFirstFrameLatched: () -> Unit = {},
+    private val onExternalPlaybackPause: (() -> Unit)? = null
 ) {
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -92,6 +98,75 @@ class NativePreviewController(
     @Volatile private var cachedOverlays: List<OverlayItem> = emptyList()
     @Volatile private var cachedTimeMaps: Map<String, TimeMap> = emptyMap()
     @Volatile private var cachedTransitions: List<Transition> = emptyList()
+
+    private val noisyReceiverRegistered = AtomicBoolean(false)
+    private val audioFocusCoordinator = PreviewAudioFocusCoordinator(
+        gateway = PreviewAudioFocusCoordinator.createAndroidGateway(appContext, mainHandler) { focusChange ->
+            handleAudioFocusChangeInternal(focusChange)
+        },
+        onPauseRequested = { pauseFromAudioPolicy() },
+        onDuckGainChanged = { gain ->
+            if (!released && sessionHandle != 0L) {
+                NativeEngineBridge.setAudioDuckGain(sessionHandle, gain)
+            }
+        }
+    )
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (released) return
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                audioFocusCoordinator.handleBecomingNoisy()
+            }
+        }
+    }
+
+    private fun handleAudioFocusChangeInternal(focusChange: Int) {
+        if (!released) {
+            audioFocusCoordinator.handleAudioFocusChange(focusChange)
+        }
+    }
+
+    private fun pauseFromAudioPolicy() {
+        if (released || sessionHandle == 0L) return
+        if (playing) {
+            setPlaying(false)
+            notifyExternalPlaybackPauseOnMain()
+        }
+    }
+
+    private fun notifyExternalPlaybackPauseOnMain() {
+        val cb = onExternalPlaybackPause ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cb.invoke()
+        } else {
+            mainHandler.post {
+                if (!released) cb.invoke()
+            }
+        }
+    }
+
+    private fun registerBecomingNoisyReceiver() {
+        if (!noisyReceiverRegistered.compareAndSet(false, true)) return
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appContext.registerReceiver(becomingNoisyReceiver, filter)
+            }
+        } catch (_: Throwable) {
+            noisyReceiverRegistered.set(false)
+        }
+    }
+
+    private fun unregisterBecomingNoisyReceiver() {
+        if (!noisyReceiverRegistered.compareAndSet(true, false)) return
+        try {
+            appContext.unregisterReceiver(becomingNoisyReceiver)
+        } catch (_: Throwable) {
+        }
+    }
 
     private val controlSyncRunnable = Runnable {
         renderStateSyncPending.set(false)
@@ -192,8 +267,12 @@ class NativePreviewController(
             activeControllers.add(this)
             RenderStateStore.addStateChangeListener(renderStateChangeListener)
             MemoryPressureCoordinator.register(memoryTrimParticipant)
+            registerBecomingNoisyReceiver()
         }
     }
+
+    val isPlayingNow: Boolean
+        get() = playing && !released
 
     /** Backwards-compatible alias for call sites expecting `glSurfaceView` (`View` / `SurfaceView`). */
     val glSurfaceView: SurfaceView
@@ -233,18 +312,28 @@ class NativePreviewController(
 
     fun setPlaying(isPlayingNow: Boolean) {
         if (released || sessionHandle == 0L || playing == isPlayingNow) return
-        if (isPlayingNow && !exportSuspendGuard.canStartPlayback()) {
-            Log.d(DIAG_TAG, "Ignoring play() while NativePreviewController is suspended for export")
-            return
-        }
-        playing = isPlayingNow
         if (isPlayingNow) {
+            if (!exportSuspendGuard.canStartPlayback()) {
+                Log.d(DIAG_TAG, "Ignoring play() while NativePreviewController is suspended for export")
+                return
+            }
+            if (!audioFocusCoordinator.requestFocusForPlaybackStart()) {
+                Log.w(DIAG_TAG, "AudioFocus denied; keeping preview playback paused")
+                playing = false
+                NativeEngineBridge.pause(sessionHandle)
+                NativeEngineBridge.requestRender(sessionHandle)
+                notifyExternalPlaybackPauseOnMain()
+                return
+            }
+            playing = true
             scrubbing = false
             NativeEngineBridge.play(sessionHandle)
             firstFrameCheckRunnable.schedule(checks = 12)
         } else {
+            playing = false
             NativeEngineBridge.pause(sessionHandle)
             NativeEngineBridge.requestRender(sessionHandle)
+            audioFocusCoordinator.abandonFocusOnPauseOrStop()
         }
     }
 
@@ -254,6 +343,7 @@ class NativePreviewController(
         scrubbing = isScrubbingNow
         if (isScrubbingNow) {
             playing = false
+            audioFocusCoordinator.abandonFocusOnPauseOrStop()
         }
         NativeEngineBridge.setScrubbing(sessionHandle, isScrubbingNow)
         NativeEngineBridge.requestRender(sessionHandle)
@@ -350,6 +440,8 @@ class NativePreviewController(
 
         playing = false
         scrubbing = false
+        audioFocusCoordinator.abandonFocusOnPauseOrStop()
+        syncQuirkTelemetryFromNative()
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
         NativeEngineBridge.suspendForExport(sessionHandle)
 
@@ -407,6 +499,7 @@ class NativePreviewController(
     fun onHostPause() {
         if (released) return
         setPlaying(false)
+        syncQuirkTelemetryFromNative()
     }
 
     /**
@@ -421,6 +514,7 @@ class NativePreviewController(
         playing = false
         scrubbing = false
         firstFrameReported = false
+        audioFocusCoordinator.abandonFocusOnPauseOrStop()
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
 
         controlHandler.post {
@@ -473,6 +567,9 @@ class NativePreviewController(
         activeControllers.remove(this)
         RenderStateStore.removeStateChangeListener(renderStateChangeListener)
         MemoryPressureCoordinator.unregister(memoryTrimParticipant)
+        unregisterBecomingNoisyReceiver()
+        audioFocusCoordinator.abandonFocusOnPauseOrStop()
+        syncQuirkTelemetryFromNative()
         playing = false
         scrubbing = false
         renderStateSyncPending.set(false)
@@ -879,10 +976,23 @@ class NativePreviewController(
         }
     }
 
+    private fun syncQuirkTelemetryFromNative() {
+        if (sessionHandle == 0L) return
+        try {
+            val metrics = NativeEngineBridge.getPerfMetrics(sessionHandle)
+            NativeQuirkTelemetrySync.shared.ingestMetrics(metrics)
+        } catch (_: Throwable) {
+        }
+    }
+
     companion object {
         private const val DIAG_TAG = "FlowCutNativeDiag"
         private val activeControllers: MutableSet<NativePreviewController> =
             Collections.newSetFromMap(ConcurrentHashMap())
+
+        /** Returns an active native preview session handle for telemetry sync, or 0L if none. */
+        fun activeSessionHandleForTelemetry(): Long =
+            activeControllers.firstOrNull { !it.released && it.sessionHandle != 0L }?.sessionHandle ?: 0L
 
         /** Suspends all live native preview sessions before an export begins. Idempotent & thread-safe. */
         fun suspendActiveForExport() {

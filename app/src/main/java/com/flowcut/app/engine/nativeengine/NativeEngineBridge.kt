@@ -99,6 +99,11 @@ data class NativePerfMetrics(
     val droppedFrames: Long = 0L,
     val governorTier: String = "MID",
     val governorCapPx: Int = 720,
+    val governorStepDowns: Int = 0,
+    val emaFrameTimeMs: Float = 0f,
+    val quirkOpRateFailures: Int = 0,
+    val quirkMainHwFailures: Int = 0,
+    val quirkPipHwFailures: Int = 0,
     val renderWidth: Int = 0,
     val renderHeight: Int = 0,
     val mainHwDecoders: Int = 0,
@@ -483,6 +488,25 @@ object NativeEngineBridge {
         return try { nativeIsSafeMode() } catch (_: Throwable) { false }
     }
 
+    /** Synchronizes persisted Kotlin `LearnedQuirks` into C++ `NativeDeviceQuirkRegistry`. */
+    fun syncLearnedQuirks(
+        disableOperatingRateKey: Boolean,
+        preferSoftwareMainDecode: Boolean,
+        preferSoftwarePipDecode: Boolean,
+        maxSafeExportHeight: Int
+    ) {
+        if (!ensureLoaded()) return
+        try {
+            nativeSyncLearnedQuirks(
+                disableOperatingRateKey = disableOperatingRateKey,
+                preferSoftwareMainDecode = preferSoftwareMainDecode,
+                preferSoftwarePipDecode = preferSoftwarePipDecode,
+                maxSafeExportHeight = maxSafeExportHeight.coerceAtLeast(0)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     // =========================================================================
     // Capabilities, Header-Only Media Probing & Native FFmpeg Waveforms
     // =========================================================================
@@ -544,15 +568,21 @@ object NativeEngineBridge {
         }
     }
 
+    private fun openUriReadOnlyPfd(context: Context, uri: Uri): ParcelFileDescriptor? = try {
+        if (uri.scheme == "content") {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        } else {
+            openReadOnlyPfd(context, uri.toString())
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     fun probeMediaMetadataFromUri(context: Context, uri: Uri): NativeMediaMetadata? {
         if (!ensureLoaded()) return null
         var pfd: ParcelFileDescriptor? = null
         return try {
-            pfd = if (uri.scheme == "content") {
-                context.contentResolver.openFileDescriptor(uri, "r")
-            } else {
-                openReadOnlyPfd(context, uri.toString())
-            } ?: return null
+            pfd = openUriReadOnlyPfd(context, uri) ?: return null
             nativeProbeMediaMetadata(pfd.fd, pfd.statSize)
         } catch (_: Throwable) {
             null
@@ -719,6 +749,12 @@ object NativeEngineBridge {
         if (handle == 0L || !ensureLoaded()) return
         val safeRate = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.1f, 8.0f) else 1.0f
         try { nativeSetPlaybackRate(handle, safeRate) } catch (_: Throwable) {}
+    }
+
+    fun setAudioDuckGain(handle: Long, gain: Float) {
+        if (handle == 0L || !ensureLoaded()) return
+        val safeGain = if (gain.isFinite()) gain.coerceIn(0.0f, 1.0f) else 1.0f
+        try { nativeSetAudioDuckGain(handle, safeGain) } catch (_: Throwable) {}
     }
 
     fun getMasterClockUs(): Long = getMasterClockUs(currentSessionHandle())
@@ -1057,6 +1093,16 @@ object NativeEngineBridge {
         try { nativeExportCancel(exportHandle) } catch (_: Throwable) {}
     }
 
+    fun exportSetThermalPaceDelayMs(exportHandle: Long, delayMs: Int) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeExportSetThermalPaceDelayMs(exportHandle, delayMs.coerceIn(0, 100)) } catch (_: Throwable) {}
+    }
+
+    fun exportTrimMemory(exportHandle: Long, level: Int) {
+        if (exportHandle == 0L || !ensureLoaded()) return
+        try { nativeExportTrimMemory(exportHandle, level.coerceIn(0, 2)) } catch (_: Throwable) {}
+    }
+
     fun exportPollProgress(exportHandle: Long, includeStatusDetail: Boolean = false): NativeExportProgressState {
         if (exportHandle == 0L || !ensureLoaded()) return NativeExportProgressState()
         val longs = LongArray(7)
@@ -1156,6 +1202,13 @@ object NativeEngineBridge {
         return w to h
     }
 
+    private fun normalizeThumbConfig(preferredConfig: Bitmap.Config): Bitmap.Config =
+        if (preferredConfig == Bitmap.Config.RGB_565 || preferredConfig == Bitmap.Config.ARGB_8888) {
+            preferredConfig
+        } else {
+            Bitmap.Config.RGB_565
+        }
+
     private fun resolveThumbDimensionsForPath(path: String, maxEdgePx: Int): Pair<Int, Int> {
         val cached = synchronized(thumbDimCacheLock) { thumbDimCache[path] }
         if (cached != null) {
@@ -1168,7 +1221,28 @@ object NativeEngineBridge {
             }
             return computeBoundedThumbSize(meta.displayWidth, meta.displayHeight, maxEdgePx)
         }
-        val safe = maxEdgePx.coerceIn(16, MAX_STRIP_THUMB_EDGE_PX)
+        val safe = maxEdgePx.coerceIn(16, MAX_SINGLE_FRAME_EDGE_PX)
+        return safe to safe
+    }
+
+    private fun resolveThumbDimensionsForFd(
+        cacheKey: String,
+        fd: Int,
+        length: Long,
+        maxEdgePx: Int
+    ): Pair<Int, Int> {
+        val cached = synchronized(thumbDimCacheLock) { thumbDimCache[cacheKey] }
+        if (cached != null) {
+            return computeBoundedThumbSize(cached.first, cached.second, maxEdgePx)
+        }
+        val meta = probeMediaMetadata(fd, length)
+        if (meta != null && meta.displayWidth > 0 && meta.displayHeight > 0) {
+            synchronized(thumbDimCacheLock) {
+                thumbDimCache[cacheKey] = meta.displayWidth to meta.displayHeight
+            }
+            return computeBoundedThumbSize(meta.displayWidth, meta.displayHeight, maxEdgePx)
+        }
+        val safe = maxEdgePx.coerceIn(16, MAX_SINGLE_FRAME_EDGE_PX)
         return safe to safe
     }
 
@@ -1217,8 +1291,8 @@ object NativeEngineBridge {
     }
 
     /**
-     * Allocates an aspect-preserving bounded `Bitmap` (`<= 384px` for timeline strips) and extracts
-     * a single frame via C++ FFmpeg. Automatically recycles the bitmap on failure.
+     * Allocates an aspect-preserving bounded `Bitmap` (`<= 1080px`) and extracts a single frame
+     * via C++ FFmpeg. Automatically recycles the bitmap on failure.
      */
     fun extractScaledThumbnailBitmap(
         filePath: String,
@@ -1228,13 +1302,9 @@ object NativeEngineBridge {
         preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565
     ): Bitmap? {
         if (filePath.isBlank() || !ensureLoaded()) return null
-        val boundedEdge = maxEdgePx.coerceIn(32, MAX_STRIP_THUMB_EDGE_PX)
+        val boundedEdge = maxEdgePx.coerceIn(32, MAX_SINGLE_FRAME_EDGE_PX)
         val (w, h) = resolveThumbDimensionsForPath(filePath, boundedEdge)
-        val safeConfig = if (preferredConfig == Bitmap.Config.RGB_565 || preferredConfig == Bitmap.Config.ARGB_8888) {
-            preferredConfig
-        } else {
-            Bitmap.Config.RGB_565
-        }
+        val safeConfig = normalizeThumbConfig(preferredConfig)
         val bmp = try {
             Bitmap.createBitmap(w, h, safeConfig)
         } catch (_: Throwable) {
@@ -1246,6 +1316,42 @@ object NativeEngineBridge {
             return null
         }
         return bmp
+    }
+
+    /**
+     * Opens ONE read-only [ParcelFileDescriptor] for [uri] (`content://`, `file://`, or local path),
+     * probes dimensions and extracts a bounded frame via C++ FFmpeg, then closes the PFD cleanly.
+     */
+    fun extractScaledThumbnailBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        timeUs: Long = 0L,
+        maxEdgePx: Int = MAX_STRIP_THUMB_EDGE_PX,
+        fastKeyframe: Boolean = true,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565
+    ): Bitmap? {
+        if (!ensureLoaded()) return null
+        var pfd: ParcelFileDescriptor? = null
+        var bmp: Bitmap? = null
+        return try {
+            pfd = openUriReadOnlyPfd(context, uri) ?: return null
+            val boundedEdge = maxEdgePx.coerceIn(32, MAX_SINGLE_FRAME_EDGE_PX)
+            val (w, h) = resolveThumbDimensionsForFd(uri.toString(), pfd.fd, pfd.statSize, boundedEdge)
+            val safeConfig = normalizeThumbConfig(preferredConfig)
+            bmp = Bitmap.createBitmap(w, h, safeConfig)
+            val ok = extractFrameToBitmapFromFd(pfd.fd, pfd.statSize, timeUs, bmp, fastKeyframe)
+            if (!ok) {
+                try { bmp.recycle() } catch (_: Throwable) {}
+                null
+            } else {
+                bmp.also { bmp = null }
+            }
+        } catch (_: Throwable) {
+            try { bmp?.recycle() } catch (_: Throwable) {}
+            null
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
     }
 
     /**
@@ -1315,14 +1421,51 @@ object NativeEngineBridge {
         if (filePath.isBlank() || timestampsUs.isEmpty() || !ensureLoaded()) return emptyList()
         val boundedEdge = maxEdgePx.coerceIn(32, MAX_STRIP_THUMB_EDGE_PX)
         val (w, h) = resolveThumbDimensionsForPath(filePath, boundedEdge)
-        val safeConfig = if (preferredConfig == Bitmap.Config.RGB_565 || preferredConfig == Bitmap.Config.ARGB_8888) {
-            preferredConfig
-        } else {
-            Bitmap.Config.RGB_565
+        return allocateAndExtractStrip(w, h, timestampsUs.size, preferredConfig) { arr ->
+            extractThumbnailStrip(filePath, timestampsUs, arr, fastKeyframe, cancelToken)
         }
-        val bitmaps = ArrayList<Bitmap>(timestampsUs.size)
+    }
+
+    /**
+     * Opens ONE read-only [ParcelFileDescriptor] for [uri], allocates bounded (`<= 384px`) `Bitmap`s,
+     * extracts all [timestampsUs] in a single C++ FFmpeg session, and closes the PFD cleanly.
+     */
+    fun extractScaledThumbnailStripFromUri(
+        context: Context,
+        uri: Uri,
+        timestampsUs: LongArray,
+        maxEdgePx: Int = MAX_STRIP_THUMB_EDGE_PX,
+        fastKeyframe: Boolean = true,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565,
+        cancelToken: Long = 0L
+    ): List<Bitmap?> {
+        if (timestampsUs.isEmpty() || !ensureLoaded()) return emptyList()
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = openUriReadOnlyPfd(context, uri) ?: return emptyList()
+            val boundedEdge = maxEdgePx.coerceIn(32, MAX_STRIP_THUMB_EDGE_PX)
+            val (w, h) = resolveThumbDimensionsForFd(uri.toString(), pfd.fd, pfd.statSize, boundedEdge)
+            allocateAndExtractStrip(w, h, timestampsUs.size, preferredConfig) { arr ->
+                extractThumbnailStripFromFd(pfd.fd, pfd.statSize, timestampsUs, arr, fastKeyframe, cancelToken)
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    private inline fun allocateAndExtractStrip(
+        w: Int,
+        h: Int,
+        count: Int,
+        preferredConfig: Bitmap.Config,
+        extractor: (Array<Bitmap>) -> Int
+    ): List<Bitmap?> {
+        val safeConfig = normalizeThumbConfig(preferredConfig)
+        val bitmaps = ArrayList<Bitmap>(count)
         try {
-            for (i in timestampsUs.indices) {
+            for (i in 0 until count) {
                 bitmaps.add(Bitmap.createBitmap(w, h, safeConfig))
             }
         } catch (_: Throwable) {
@@ -1332,15 +1475,15 @@ object NativeEngineBridge {
             return emptyList()
         }
         val arr = bitmaps.toTypedArray()
-        val count = extractThumbnailStrip(filePath, timestampsUs, arr, fastKeyframe, cancelToken)
-        if (count <= 0) {
+        val extractedCount = extractor(arr)
+        if (extractedCount <= 0) {
             for (b in arr) {
                 try { b.recycle() } catch (_: Throwable) {}
             }
             return emptyList()
         }
         return List(arr.size) { idx ->
-            if (idx < count) {
+            if (idx < extractedCount) {
                 arr[idx]
             } else {
                 try { arr[idx].recycle() } catch (_: Throwable) {}
@@ -1437,11 +1580,7 @@ object NativeEngineBridge {
         if (outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
         var pfd: ParcelFileDescriptor? = null
         return try {
-            pfd = if (uri.scheme == "content") {
-                context.contentResolver.openFileDescriptor(uri, "r")
-            } else {
-                openReadOnlyPfd(context, uri.toString())
-            } ?: return NativeRemuxResult()
+            pfd = openUriReadOnlyPfd(context, uri) ?: return NativeRemuxResult()
             remuxTrimmedMp4FromFd(
                 fd = pfd.fd,
                 length = pfd.statSize,
@@ -1514,11 +1653,7 @@ object NativeEngineBridge {
         if (outputPath.isBlank() || !ensureLoaded()) return NativeRemuxResult()
         var pfd: ParcelFileDescriptor? = null
         return try {
-            pfd = if (uri.scheme == "content") {
-                context.contentResolver.openFileDescriptor(uri, "r")
-            } else {
-                openReadOnlyPfd(context, uri.toString())
-            } ?: return NativeRemuxResult()
+            pfd = openUriReadOnlyPfd(context, uri) ?: return NativeRemuxResult()
             extractAudioStreamFromFd(pfd.fd, pfd.statSize, outputPath)
         } catch (_: Throwable) {
             NativeRemuxResult()
@@ -1540,6 +1675,12 @@ object NativeEngineBridge {
     private external fun nativeTrimMemory(handle: Long, level: Int)
     private external fun nativeSetSafeMode(enabled: Boolean)
     private external fun nativeIsSafeMode(): Boolean
+    private external fun nativeSyncLearnedQuirks(
+        disableOperatingRateKey: Boolean,
+        preferSoftwareMainDecode: Boolean,
+        preferSoftwarePipDecode: Boolean,
+        maxSafeExportHeight: Int
+    )
     private external fun nativeRunFoundationDiagnostics(): String?
     private external fun nativeGetCapabilities(handle: Long): NativeCapabilities?
     private external fun nativeProbeMediaMetadata(fd: Int, length: Long): NativeMediaMetadata?
@@ -1589,6 +1730,7 @@ object NativeEngineBridge {
     private external fun nativeSeekTo(handle: Long, timelineUs: Long)
     private external fun nativeSetScrubbing(handle: Long, isScrubbing: Boolean)
     private external fun nativeSetPlaybackRate(handle: Long, rate: Float)
+    private external fun nativeSetAudioDuckGain(handle: Long, gain: Float)
     private external fun nativeGetMasterClockUs(handle: Long): Long
     private external fun nativeReleaseAudio(handle: Long)
 
@@ -1705,6 +1847,8 @@ object NativeEngineBridge {
     private external fun nativeExportPause(exportHandle: Long)
     private external fun nativeExportResume(exportHandle: Long)
     private external fun nativeExportCancel(exportHandle: Long)
+    private external fun nativeExportSetThermalPaceDelayMs(exportHandle: Long, delayMs: Int)
+    private external fun nativeExportTrimMemory(exportHandle: Long, level: Int)
     private external fun nativeExportPollProgress(
         exportHandle: Long,
         outLongs: LongArray,

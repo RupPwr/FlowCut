@@ -147,6 +147,7 @@ class RuntimeQuirkLearnerTest {
         assertEquals(2160, DeviceCapabilityStore.currentMatrix().maxSafeExportResolution)
     }
 
+    @Suppress("DEPRECATION")
     @Test
     fun environmentSignatureChange_and30DayTtlExpiry_autoResetLearnedQuirks() {
         val store = InMemoryRuntimeQuirkStore()
@@ -211,5 +212,69 @@ class RuntimeQuirkLearnerTest {
         // Continues at t=30_000ms -> still at most once per session
         governor.update(30_000L, false, false, Float.NaN, 50f, false, FrameBudgetPressure.SEVERE_JANK)
         assertEquals(1, reportedCount)
+    }
+
+    @Test
+    fun nativeQuirkTelemetrySync_promotesCppCountersIntoPersistentLearnerAcrossRestarts() {
+        val store = InMemoryRuntimeQuirkStore()
+        val learner1 = RuntimeQuirkLearner(store = store, environmentSignature = "fp_cpp|200", clockMs = { 5_000L })
+        DeviceCapabilityStore.updateProfile(unknownHighEndProfile())
+        DeviceCapabilityStore.attachQuirkLearner(learner1)
+
+        var syncToCppCalls = 0
+        val sync = com.flowcut.app.engine.nativeengine.NativeQuirkTelemetrySync(
+            recordSignal = DeviceCapabilityStore::recordRuntimeFailure,
+            onPromoted = { syncToCppCalls++ }
+        )
+
+        // 1st C++ operating-rate & main/pip failure poll: count=1 each -> NOT promoted yet
+        val ingested1 = sync.ingestMetrics(
+            com.flowcut.app.engine.nativeengine.NativePerfMetrics(
+                quirkOpRateFailures = 1,
+                quirkMainHwFailures = 1,
+                quirkPipHwFailures = 1
+            )
+        )
+        assertEquals(3, ingested1)
+        assertEquals(0, syncToCppCalls)
+        assertFalse(DeviceCapabilityStore.currentQuirks().disableOperatingRateKey)
+        assertFalse(DeviceCapabilityStore.currentQuirks().preferSoftwareMainDecode)
+        assertFalse(DeviceCapabilityStore.currentQuirks().preferSoftwarePipDecode)
+
+        // Redundant duplicate poll with same counts -> 0 new events ingested
+        assertEquals(
+            0,
+            sync.ingestMetrics(
+                com.flowcut.app.engine.nativeengine.NativePerfMetrics(
+                    quirkOpRateFailures = 1,
+                    quirkMainHwFailures = 1,
+                    quirkPipHwFailures = 1
+                )
+            )
+        )
+
+        // 2nd fault occurrence in C++ -> reaches promotion threshold (2), persists & syncs back to C++
+        val ingested2 = sync.ingestMetrics(
+            com.flowcut.app.engine.nativeengine.NativePerfMetrics(
+                quirkOpRateFailures = 2,
+                quirkMainHwFailures = 2,
+                quirkPipHwFailures = 2
+            )
+        )
+        assertEquals(3, ingested2)
+        assertEquals(1, syncToCppCalls)
+        assertTrue(DeviceCapabilityStore.currentQuirks().disableOperatingRateKey)
+        assertTrue(DeviceCapabilityStore.currentQuirks().preferSoftwareMainDecode)
+        assertTrue(DeviceCapabilityStore.currentQuirks().preferSoftwarePipDecode)
+
+        // Simulated cold process restart: new RuntimeQuirkLearner over same store restores overrides
+        val learnerAfterRestart = RuntimeQuirkLearner(
+            store = store,
+            environmentSignature = "fp_cpp|200",
+            clockMs = { 10_000L }
+        )
+        assertTrue(learnerAfterRestart.currentLearnedQuirks().disableOperatingRateKey)
+        assertTrue(learnerAfterRestart.currentLearnedQuirks().preferSoftwareMainDecode)
+        assertTrue(learnerAfterRestart.currentLearnedQuirks().preferSoftwarePipDecode)
     }
 }

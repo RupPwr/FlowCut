@@ -2,6 +2,33 @@ package com.flowcut.app.engine.perf
 
 enum class Level { FULL, REDUCED, MINIMAL }
 
+/** Proactive frame-budget pressure signal derived from native GL/governor telemetry. */
+enum class FrameBudgetPressure { CALM, MODERATE_JANK, SEVERE_JANK }
+
+/**
+ * Pure Kotlin classifier mapping native C++ frame-time EMA, governor step-downs, and UI JankStats
+ * into [FrameBudgetPressure] for [QualityGovernor] without `android.*` dependencies.
+ */
+object NativePreviewPressureEvaluator {
+    fun resolvePressure(
+        isPlaying: Boolean,
+        emaFrameTimeMs: Float,
+        governorStepDowns: Int,
+        uiJankPct: Float
+    ): FrameBudgetPressure {
+        if (uiJankPct >= 35f) return FrameBudgetPressure.SEVERE_JANK
+        if (isPlaying) {
+            if (governorStepDowns >= 2 || emaFrameTimeMs >= 28.0f) {
+                return FrameBudgetPressure.SEVERE_JANK
+            }
+            if (governorStepDowns >= 1 || emaFrameTimeMs > 20.0f) {
+                return FrameBudgetPressure.MODERATE_JANK
+            }
+        }
+        return if (uiJankPct > 12f) FrameBudgetPressure.MODERATE_JANK else FrameBudgetPressure.CALM
+    }
+}
+
 /**
  * Pure Kotlin performance state machine governing runtime quality levels.
  * Zero android.* dependencies to ensure 100% JVM unit testability.
@@ -45,7 +72,7 @@ class QualityGovernor(
      * @param headroom Forecast thermal headroom (1.0 = throttling threshold, NaN = unsupported).
      * @param lateFramePct Percentage of rendered frames exceeding deadline over recent sampling window.
      * @param memLow True if system reported low memory (e.g. TRIM_MEMORY_RUNNING_CRITICAL).
-     * @param budgetPressure Proactive rolling frame-budget signal from [RenderFrameBudgetTracker].
+     * @param budgetPressure Proactive rolling frame-budget signal from native GL & UI telemetry.
      */
     fun update(
         nowMs: Long,

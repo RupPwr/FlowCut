@@ -471,7 +471,7 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
     AMediaCodec* dec = AMediaCodec_createDecoderByType(info.videoMimeType.c_str());
     if (dec == nullptr) {
         NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
-            info.videoMimeType, info.width, info.height, spec_.layerId, true
+            info.videoMimeType, info.width, info.height, spec_.layerId, true, spec_.isMain
         );
         demuxer_.close();
         return false;
@@ -493,6 +493,9 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
         if (cleanFmt != nullptr) {
             cfgStatus = AMediaCodec_configure(dec, cleanFmt, window_, nullptr, 0);
             AMediaFormat_delete(cleanFmt);
+            if (cfgStatus == AMEDIA_OK) {
+                NativeDeviceQuirkRegistry::instance().recordOperatingRateFailure();
+            }
         }
     }
 
@@ -504,7 +507,7 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
             spec_.layerId, info.videoMimeType.c_str(), static_cast<int>(cfgStatus)
         );
         NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
-            info.videoMimeType, info.width, info.height, spec_.layerId, true
+            info.videoMimeType, info.width, info.height, spec_.layerId, true, spec_.isMain
         );
         AMediaCodec_delete(dec);
         demuxer_.close();
@@ -520,7 +523,7 @@ bool NativeVideoTrackDecoder::openHardwareCodec() {
             spec_.layerId, info.videoMimeType.c_str(), static_cast<int>(startStatus)
         );
         NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
-            info.videoMimeType, info.width, info.height, spec_.layerId, true
+            info.videoMimeType, info.width, info.height, spec_.layerId, true, spec_.isMain
         );
         AMediaCodec_delete(dec);
         demuxer_.close();
@@ -1166,7 +1169,7 @@ void NativeVideoTrackDecoder::decodeLoop() {
                 spec_.layerId, stepOk ? 1 : 0, watchdogStalled ? 1 : 0
             );
             NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
-                videoMime_, videoWidth_, videoHeight_, spec_.layerId, !stepOk
+                videoMime_, videoWidth_, videoHeight_, spec_.layerId, !stepOk, spec_.isMain
             );
             if (openSoftwareFallback()) {
                 seekActiveBackend(targetSourceUs);

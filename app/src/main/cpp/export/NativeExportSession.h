@@ -73,6 +73,8 @@ public:
     void resume();
     void cancel();
     void stopAndJoin();
+    void setThermalPaceDelayMs(int32_t delayMs) noexcept;
+    void requestTrimMemory(int32_t level) noexcept;
 
     [[nodiscard]] NativeExportProgress getProgress() const;
 
@@ -103,6 +105,8 @@ private:
     bool started_ = false;
     bool paused_ = false;
     std::atomic<bool> cancelRequested_{false};
+    std::atomic<int32_t> thermalPaceDelayMs_{0};
+    std::atomic<int32_t> pendingTrimLevel_{-1};
 
     NativeExportConfig config_;
     std::shared_ptr<NativeTimelineSnapshot> snapshot_;

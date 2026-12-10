@@ -2,7 +2,6 @@ package com.flowcut.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -1121,32 +1120,56 @@ private suspend fun decodeFilmstripThumbnailsProgressive(
     shouldCancel: () -> Boolean = { false },
     onFrameDecoded: suspend (Int, ImageBitmap) -> Unit
 ): Boolean {
-    if (shouldCancel()) return false
+    if (shouldCancel() || count <= 0) return false
     try {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
     } catch (_: Throwable) {}
 
-    val retriever = MediaMetadataRetriever()
-    var completedAll = true
-    try {
-        retriever.setDataSource(context, uri)
-        val safeDurUs = maxOf(1_000_000L, durationMs * 1000L)
-        for (i in 0 until count) {
-            if (shouldCancel()) {
-                completedAll = false
-                break
-            }
-            val frac = (i.toDouble() + 0.5) / count.toDouble()
-            val timeUs = (safeDurUs * frac).toLong().coerceIn(0L, safeDurUs - 1L)
-            val bmp = retrieveRgb565ScaledFrame(retriever, timeUs, thumbW, thumbH)
-            if (bmp != null) {
-                onFrameDecoded(i, bmp.asImageBitmap())
-            }
+    val safeDurUs = maxOf(1_000_000L, durationMs * 1000L)
+    val timestampsUs = LongArray(count) { i ->
+        val frac = (i.toDouble() + 0.5) / count.toDouble()
+        (safeDurUs * frac).toLong().coerceIn(0L, safeDurUs - 1L)
+    }
+    val cancelToken = com.flowcut.app.engine.nativeengine.NativeEngineBridge.nextThumbnailStripCancelToken()
+    val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+        if (cause is kotlinx.coroutines.CancellationException) {
+            com.flowcut.app.engine.nativeengine.NativeEngineBridge.cancelThumbnailStrip(cancelToken)
         }
-    } catch (_: Throwable) {
-        completedAll = false
+    }
+    val bitmaps = try {
+        com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailStripFromUri(
+            context = context,
+            uri = uri,
+            timestampsUs = timestampsUs,
+            maxEdgePx = maxOf(thumbW, thumbH).coerceIn(32, 384),
+            fastKeyframe = true,
+            preferredConfig = Bitmap.Config.RGB_565,
+            cancelToken = cancelToken
+        )
     } finally {
-        try { retriever.release() } catch (_: Throwable) {}
+        cancelHandle?.dispose()
+    }
+    if (shouldCancel()) {
+        for (bmp in bitmaps) {
+            try { bmp?.recycle() } catch (_: Throwable) {}
+        }
+        return false
+    }
+    var completedAll = bitmaps.isNotEmpty()
+    for (i in 0 until count) {
+        if (shouldCancel()) {
+            completedAll = false
+            for (rem in i until bitmaps.size) {
+                try { bitmaps[rem]?.recycle() } catch (_: Throwable) {}
+            }
+            break
+        }
+        val bmp = bitmaps.getOrNull(i)
+        if (bmp != null) {
+            onFrameDecoded(i, bmp.asImageBitmap())
+        } else {
+            completedAll = false
+        }
     }
     return completedAll
 }
@@ -1161,51 +1184,12 @@ private fun decodeSingleThumbnail(
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
     } catch (_: Throwable) {}
 
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(context, uri)
-        retrieveRgb565ScaledFrame(retriever, 0L, thumbW, thumbH)?.asImageBitmap()
-    } catch (_: Throwable) {
-        null
-    } finally {
-        try { retriever.release() } catch (_: Throwable) {}
-    }
-}
-
-private fun retrieveRgb565ScaledFrame(
-    retriever: MediaMetadataRetriever,
-    timeUs: Long,
-    thumbW: Int,
-    thumbH: Int
-): Bitmap? {
-    return try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val params = MediaMetadataRetriever.BitmapParams().apply {
-                    preferredConfig = Bitmap.Config.RGB_565
-                }
-                retriever.getScaledFrameAtTime(
-                    timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    thumbW,
-                    thumbH,
-                    params
-                )?.let { return it }
-            } catch (_: Throwable) {
-                // Fall back on vendor HAL quirks
-            }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(
-                timeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                thumbW,
-                thumbH
-            )
-        } else {
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        }
-    } catch (_: Throwable) {
-        null
-    }
+    return com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+        context = context,
+        uri = uri,
+        timeUs = 0L,
+        maxEdgePx = maxOf(thumbW, thumbH).coerceIn(32, 384),
+        fastKeyframe = true,
+        preferredConfig = Bitmap.Config.RGB_565
+    )?.asImageBitmap()
 }

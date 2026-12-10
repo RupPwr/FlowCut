@@ -10,6 +10,7 @@ import com.flowcut.app.storage.decodeFullDraft
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -287,5 +288,201 @@ class NativeBatch3ConsolidationAndSafeModeTest {
             "Expected all 33 legacy Kotlin media engine files to be deleted, still present: $stillPresent",
             stillPresent.isEmpty()
         )
+    }
+
+    @Test
+    fun autoTrippedSafeModeHealsCleanlyOnAppUpdate() {
+        val baseTimeMs = 1_700_000_000_000L
+
+        // Same versionCode within 7 days keeps AUTO_TRIPPED active.
+        val sameVerOutcome = NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Auto Safe Mode after 2 consecutive native init failures",
+            pendingInitCount = 2,
+            sourceName = NativeSafeModeSource.AUTO_TRIPPED.name,
+            trippedVersionCode = 10L,
+            trippedAtMs = baseTimeMs,
+            currentVersionCode = 10L,
+            nowMs = baseTimeMs + 60_000L
+        )
+        assertEquals(AutoHealOutcome.NONE, sameVerOutcome)
+        assertTrue(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.AUTO_TRIPPED, NativeEngineCircuitBreaker.safeModeSource)
+
+        // App update (versionCode 10 -> 11) auto-heals completely back to NORMAL & 0 pending failures.
+        val upgradeOutcome = NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Auto Safe Mode after 2 consecutive native init failures",
+            pendingInitCount = 2,
+            sourceName = NativeSafeModeSource.AUTO_TRIPPED.name,
+            trippedVersionCode = 10L,
+            trippedAtMs = baseTimeMs,
+            currentVersionCode = 11L,
+            nowMs = baseTimeMs + 60_000L
+        )
+        assertEquals(AutoHealOutcome.HEALED_ON_APP_UPDATE, upgradeOutcome)
+        assertFalse(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.NORMAL, NativeEngineCircuitBreaker.safeModeSource)
+        assertEquals(0, NativeEngineCircuitBreaker.pendingNativeInitCount)
+        assertEquals("", NativeEngineCircuitBreaker.tripReason)
+    }
+
+    @Test
+    fun autoTrippedSafeModeHealsAfterSevenDayCooldownWithOneShotRetryProtection() {
+        val t0 = 1_700_000_000_000L
+        val justBeforeCooldown = t0 + NativeEngineCircuitBreaker.AUTO_HEAL_COOLDOWN_MS - 1L
+        val afterCooldown = t0 + NativeEngineCircuitBreaker.AUTO_HEAL_COOLDOWN_MS
+
+        // Before 7 days -> stays tripped.
+        val beforeOutcome = NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Auto Safe Mode after 2 consecutive native init failures",
+            pendingInitCount = 2,
+            sourceName = NativeSafeModeSource.AUTO_TRIPPED.name,
+            trippedVersionCode = 5L,
+            trippedAtMs = t0,
+            currentVersionCode = 5L,
+            nowMs = justBeforeCooldown
+        )
+        assertEquals(AutoHealOutcome.NONE, beforeOutcome)
+        assertTrue(NativeEngineCircuitBreaker.isSafeModeActive())
+
+        // At >= 7 days -> heals to HW mode with pendingNativeInitCount = 1 (1-shot protection).
+        val healOutcome = NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Auto Safe Mode after 2 consecutive native init failures",
+            pendingInitCount = 2,
+            sourceName = NativeSafeModeSource.AUTO_TRIPPED.name,
+            trippedVersionCode = 5L,
+            trippedAtMs = t0,
+            currentVersionCode = 5L,
+            nowMs = afterCooldown
+        )
+        assertEquals(AutoHealOutcome.HEALED_ON_COOLDOWN, healOutcome)
+        assertFalse(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.NORMAL, NativeEngineCircuitBreaker.safeModeSource)
+        assertEquals(1, NativeEngineCircuitBreaker.pendingNativeInitCount)
+
+        // First init start executes the 1-shot HW recovery attempt (bumping persisted pending count to 2).
+        assertFalse(NativeEngineCircuitBreaker.markNativeInitStarted(versionCode = 5L, nowMs = afterCooldown))
+        assertEquals(2, NativeEngineCircuitBreaker.pendingNativeInitCount)
+        assertFalse(NativeEngineCircuitBreaker.isSafeModeActive())
+
+        // Case A: If that 1-shot recovery crashes mid-init, next launch re-trips IMMEDIATELY after 1 crash.
+        NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = false,
+            reason = "",
+            pendingInitCount = NativeEngineCircuitBreaker.pendingNativeInitCount,
+            currentVersionCode = 5L,
+            nowMs = afterCooldown + 5_000L
+        )
+        assertTrue(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.AUTO_TRIPPED, NativeEngineCircuitBreaker.safeModeSource)
+
+        // Case B: If 1-shot HW recovery succeeds cleanly, markNativeInitSucceeded clears counter to 0.
+        NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Auto Safe Mode after 2 consecutive native init failures",
+            pendingInitCount = 2,
+            sourceName = NativeSafeModeSource.AUTO_TRIPPED.name,
+            trippedVersionCode = 5L,
+            trippedAtMs = t0,
+            currentVersionCode = 5L,
+            nowMs = afterCooldown
+        )
+        assertFalse(NativeEngineCircuitBreaker.markNativeInitStarted(versionCode = 5L, nowMs = afterCooldown))
+        NativeEngineCircuitBreaker.markNativeInitSucceeded()
+        assertEquals(0, NativeEngineCircuitBreaker.pendingNativeInitCount)
+        assertFalse(NativeEngineCircuitBreaker.isSafeModeActive())
+    }
+
+    @Test
+    fun manualDebugSafeModeIsNeverAutoClearedByVersionOrCooldown() {
+        val t0 = 1_700_000_000_000L
+        NativeEngineConfig.setSafeModeEnabled(null, true, "Forced in Developer Diagnostics")
+        assertTrue(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.MANUAL_DEBUG, NativeEngineConfig.currentSafeModeSource())
+
+        // Simulate app upgrade + > 30 days elapsed: MANUAL_DEBUG remains active until explicit reset.
+        val outcome = NativeEngineCircuitBreaker.restorePersistedState(
+            safeMode = true,
+            reason = "Forced in Developer Diagnostics",
+            pendingInitCount = 0,
+            sourceName = NativeSafeModeSource.MANUAL_DEBUG.name,
+            trippedVersionCode = 1L,
+            trippedAtMs = t0,
+            currentVersionCode = 99L,
+            nowMs = t0 + (30L * 24L * 60L * 60L * 1000L)
+        )
+        assertEquals(AutoHealOutcome.NONE, outcome)
+        assertTrue(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.MANUAL_DEBUG, NativeEngineCircuitBreaker.safeModeSource)
+
+        NativeEngineConfig.resetSafeMode(null)
+        assertFalse(NativeEngineCircuitBreaker.isSafeModeActive())
+        assertEquals(NativeSafeModeSource.NORMAL, NativeEngineCircuitBreaker.safeModeSource)
+    }
+
+    @Test
+    fun settingsVisibilityAndSevenTapUnlockFollowReleaseAndQaRules() {
+        // 1. Normal release state: both Developer Diagnostics and user Compatibility Banner stay hidden.
+        val releaseNormal = NativeEngineConfig.resolveSettingsDiagnosticsVisibility(
+            isDeveloperUnlocked = false,
+            safeModeActive = false,
+            safeModeSource = NativeSafeModeSource.NORMAL
+        )
+        assertFalse(releaseNormal.showDeveloperDiagnostics)
+        assertFalse(releaseNormal.showCompatibilityBanner)
+
+        // 2. Auto-tripped release state: show ONLY user-facing Compatibility Banner, never Dev section.
+        val releaseAutoTripped = NativeEngineConfig.resolveSettingsDiagnosticsVisibility(
+            isDeveloperUnlocked = false,
+            safeModeActive = true,
+            safeModeSource = NativeSafeModeSource.AUTO_TRIPPED
+        )
+        assertFalse(releaseAutoTripped.showDeveloperDiagnostics)
+        assertTrue(releaseAutoTripped.showCompatibilityBanner)
+
+        // 3. Manual QA Safe Mode never triggers user Compatibility Banner.
+        val releaseManualHidden = NativeEngineConfig.resolveSettingsDiagnosticsVisibility(
+            isDeveloperUnlocked = false,
+            safeModeActive = true,
+            safeModeSource = NativeSafeModeSource.MANUAL_DEBUG
+        )
+        assertFalse(releaseManualHidden.showCompatibilityBanner)
+        assertFalse(releaseManualHidden.showDeveloperDiagnostics)
+
+        // 4. 7-tap unlock progression on App Version row.
+        var taps = 0
+        var nowMs = 1_000L
+        var lastTapMs = 0L
+        for (step in 1..3) {
+            val res = NativeEngineConfig.evaluateDeveloperUnlockTap(taps, false, nowMs, lastTapMs)
+            assertNull(res.toastMessage)
+            assertFalse(res.unlockedNow)
+            taps = res.nextTapCount
+            lastTapMs = nowMs
+            nowMs += 200L
+        }
+        for (step in 4..6) {
+            val res = NativeEngineConfig.evaluateDeveloperUnlockTap(taps, false, nowMs, lastTapMs)
+            assertFalse(res.unlockedNow)
+            assertTrue(res.toastMessage?.contains("Developer Diagnostics") == true)
+            taps = res.nextTapCount
+            lastTapMs = nowMs
+            nowMs += 200L
+        }
+        val seventh = NativeEngineConfig.evaluateDeveloperUnlockTap(taps, false, nowMs, lastTapMs)
+        assertTrue(seventh.unlockedNow)
+        assertEquals(0, seventh.nextTapCount)
+        assertEquals("Developer Diagnostics unlocked", seventh.toastMessage)
+
+        val unlockedVisibility = NativeEngineConfig.resolveSettingsDiagnosticsVisibility(
+            isDeveloperUnlocked = true,
+            safeModeActive = false,
+            safeModeSource = NativeSafeModeSource.NORMAL
+        )
+        assertTrue(unlockedVisibility.showDeveloperDiagnostics)
+        assertFalse(unlockedVisibility.showCompatibilityBanner)
     }
 }

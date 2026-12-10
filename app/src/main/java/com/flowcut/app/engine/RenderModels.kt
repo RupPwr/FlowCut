@@ -1,15 +1,12 @@
 package com.flowcut.app.engine
 
 import android.opengl.Matrix
-import com.flowcut.app.core.feature.FrameCtx
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.ClipFilterParams
 import com.flowcut.app.core.model.TransitionType
 import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.core.playback.PlayheadReader
 import com.flowcut.app.core.time.usToMs
-import com.flowcut.app.core.timeline.ActiveSet
-import com.flowcut.app.core.timeline.TimelineSnapshot
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -74,17 +71,6 @@ class ResolvedFrame {
         generation = 0
         tUs = 0L
     }
-}
-
-/**
- * Reusable [FrameCtx] implementation without heap allocation.
- */
-class MutableFrameCtx : FrameCtx {
-    override var tUs: Long = 0L
-    override var snapshot: TimelineSnapshot = TimelineSnapshot.EMPTY
-    override var active: ActiveSet = ActiveSet(0)
-    override var outputWidth: Int = PREVIEW_W
-    override var outputHeight: Int = PREVIEW_H
 }
 
 /**

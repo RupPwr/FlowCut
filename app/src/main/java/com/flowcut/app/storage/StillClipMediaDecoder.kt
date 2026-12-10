@@ -3,15 +3,11 @@ package com.flowcut.app.storage
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Shader
-import android.graphics.SurfaceTexture
 import android.media.ExifInterface
-import android.view.Surface
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -197,73 +193,6 @@ object StillClipMediaDecoder {
             working
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    fun renderDirectStillToSurface(
-        surface: Surface,
-        surfaceTexture: SurfaceTexture?,
-        clipWidth: Int,
-        clipHeight: Int,
-        path: String
-    ): Boolean {
-        if (!surface.isValid || path.isEmpty()) return false
-        val file = File(path)
-        if (!file.exists() || !file.isFile) return false
-
-        val colorDesc = if (isColorPresetPath(path)) readColorDescriptor(path) else null
-        if (isColorPresetPath(path) && colorDesc == null) return false
-
-        val targetW = when {
-            clipWidth > 0 -> clipWidth.coerceIn(64, 1920)
-            colorDesc != null -> colorDesc.width.coerceIn(64, 1920)
-            else -> 1080
-        }
-        val targetH = when {
-            clipHeight > 0 -> clipHeight.coerceIn(64, 1920)
-            colorDesc != null -> colorDesc.height.coerceIn(64, 1920)
-            else -> 1920
-        }
-
-        val bitmapToDraw: Bitmap? = if (colorDesc == null) {
-            decodePreviewBitmap(
-                path = path,
-                maxW = targetW,
-                maxH = targetH,
-                preferredConfig = Bitmap.Config.ARGB_8888
-            ) ?: return false
-        } else {
-            null
-        }
-
-        return try {
-            try {
-                surfaceTexture?.setDefaultBufferSize(targetW, targetH)
-            } catch (_: Throwable) {}
-
-            val canvas = surface.lockCanvas(null) ?: return false
-            try {
-                val cw = canvas.width.coerceAtLeast(1)
-                val ch = canvas.height.coerceAtLeast(1)
-                if (colorDesc != null) {
-                    drawColorDescriptor(canvas, cw, ch, colorDesc)
-                } else if (bitmapToDraw != null) {
-                    canvas.drawColor(Color.BLACK)
-                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                    val srcRect = Rect(0, 0, bitmapToDraw.width, bitmapToDraw.height)
-                    val dstRect = Rect(0, 0, cw, ch)
-                    canvas.drawBitmap(bitmapToDraw, srcRect, dstRect, paint)
-                }
-            } finally {
-                surface.unlockCanvasAndPost(canvas)
-            }
-            true
-        } catch (_: Throwable) {
-            false
-        } finally {
-            if (bitmapToDraw != null && !bitmapToDraw.isRecycled) {
-                bitmapToDraw.recycle()
-            }
         }
     }
 

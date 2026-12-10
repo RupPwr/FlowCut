@@ -1,7 +1,10 @@
 package com.flowcut.app.engine.nativeengine
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -15,14 +18,18 @@ import com.flowcut.app.engine.export.BitrateTable
 import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportDevicePolicy
 import com.flowcut.app.engine.export.ExportMediaStoreWriter
+import com.flowcut.app.engine.export.ExportPacingDecision
 import com.flowcut.app.engine.export.ExportPhase
 import com.flowcut.app.engine.export.ExportProgressSnapshot
 import com.flowcut.app.engine.export.ExportProgressTracker
+import com.flowcut.app.engine.export.ExportRuntimeSignals
+import com.flowcut.app.engine.export.ExportThermalLevel
 import com.flowcut.app.engine.export.ExportVerificationException
 import com.flowcut.app.engine.export.ExportVerificationResult
 import com.flowcut.app.engine.export.ExportVerifier
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
+import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Tier
 import com.flowcut.app.model.Clip as ModelClip
@@ -80,6 +87,10 @@ object NativeExportPolicy {
 
     const val CODEC_ID_H264: Int = 0
     const val CODEC_ID_HEVC: Int = 1
+
+    /** Resolves effective per-frame export pacing delay without accelerating retry passes below baseline. */
+    fun resolveLivePaceDelayMs(basePassDelayMs: Int, decision: ExportPacingDecision): Int =
+        maxOf(basePassDelayMs.coerceAtLeast(0), decision.delayMs.toInt().coerceAtLeast(0)).coerceIn(0, 100)
 
     /** Returns true if [codecName] is a DRM/secure codec that MUST NEVER be selected for offline export. */
     fun isSecureCodecName(codecName: String): Boolean {
@@ -362,6 +373,8 @@ class NativeExportEngine(private val context: Context) {
     companion object {
         private const val TAG = "FLOWCUT_NATIVE_EXPORT"
         private const val POLL_INTERVAL_MS = 80L
+        private const val PACING_EVAL_INTERVAL_MS = 1600L
+        private const val MEMORY_TRIM_COOLDOWN_MS = 4000L
     }
 
     private val lifecycle = NativeExportLifecycleMachine()
@@ -610,6 +623,17 @@ class NativeExportEngine(private val context: Context) {
             emitSnapshot(tracker.onRenderStarted(SystemClock.elapsedRealtime()))
 
             // 8. Non-blocking coroutine poll loop using suspending delay()
+            val effectiveProfile = deviceProfile ?: try {
+                DeviceCapabilityStore.getOrInitialize(context).profile
+            } catch (_: Throwable) {
+                DeviceCapabilityStore.currentProfile()
+            }
+            val isHighResExport = passConfig.displayWidth >= 1440 || passConfig.displayHeight >= 1440
+            var lastPacingEvalMs = 0L
+            var lastHeadroomSampleMs = 0L
+            var lastHeadroomValue = Float.NaN
+            var lastMemTrimMs = 0L
+            var lastAppliedPaceDelayMs = passConfig.thermalPaceDelayMs
             var wasPaused = false
             var lastReportedFrames = -1
             var finalState = NativeExportProgressState()
@@ -622,6 +646,41 @@ class NativeExportEngine(private val context: Context) {
                 val poll = NativeEngineBridge.exportPollProgress(exportHandle)
                 finalState = poll
                 val nowMs = SystemClock.elapsedRealtime()
+
+                if (poll.state == NativeExportProgressState.STATE_RUNNING &&
+                    (nowMs - lastPacingEvalMs) >= PACING_EVAL_INTERVAL_MS
+                ) {
+                    lastPacingEvalMs = nowMs
+                    val sampleHeadroom = (nowMs - lastHeadroomSampleMs) >= 10_000L
+                    val signals = sampleExportRuntimeSignals(
+                        sampleHeadroomNow = sampleHeadroom,
+                        cachedHeadroom = lastHeadroomValue
+                    )
+                    if (sampleHeadroom) {
+                        lastHeadroomSampleMs = nowMs
+                        lastHeadroomValue = signals.thermalHeadroom
+                    }
+                    val decision = ExportDevicePolicy.evaluatePacing(
+                        profile = effectiveProfile,
+                        signals = signals,
+                        isHardwareEncoder = activeEncoderIsHw,
+                        isHighRes = isHighResExport
+                    )
+                    val targetDelayMs = NativeExportPolicy.resolveLivePaceDelayMs(
+                        basePassDelayMs = passConfig.thermalPaceDelayMs,
+                        decision = decision
+                    )
+                    if (targetDelayMs != lastAppliedPaceDelayMs) {
+                        lastAppliedPaceDelayMs = targetDelayMs
+                        NativeEngineBridge.exportSetThermalPaceDelayMs(exportHandle, targetDelayMs)
+                    }
+                    if ((decision.shouldTrimCaches || decision.shouldFlushGpu) &&
+                        (nowMs - lastMemTrimMs) >= MEMORY_TRIM_COOLDOWN_MS
+                    ) {
+                        lastMemTrimMs = nowMs
+                        NativeEngineBridge.exportTrimMemory(exportHandle, if (decision.shouldFlushGpu) 2 else 1)
+                    }
+                }
 
                 when (poll.state) {
                     NativeExportProgressState.STATE_PAUSED -> {
@@ -717,11 +776,85 @@ class NativeExportEngine(private val context: Context) {
             activeExportHandle.set(0L)
             NativeEngineBridge.destroyExportSession(exportHandle)
             try {
+                NativeQuirkTelemetrySync.shared.ingestMetrics(NativeEngineBridge.getPerfMetrics(0L))
+            } catch (_: Throwable) {}
+            try {
                 if (tempFile.exists()) {
                     tempFile.delete()
                 }
             } catch (_: Throwable) {}
         }
+    }
+
+    private fun sampleExportRuntimeSignals(
+        sampleHeadroomNow: Boolean,
+        cachedHeadroom: Float
+    ): ExportRuntimeSignals {
+        val pm = try {
+            context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        } catch (_: Throwable) {
+            null
+        }
+        val thermalLevel = if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                ExportDevicePolicy.mapAndroidThermalStatus(pm.currentThermalStatus)
+            } catch (_: Throwable) {
+                ExportThermalLevel.NORMAL
+            }
+        } else {
+            ExportThermalLevel.NORMAL
+        }
+        val headroom = if (sampleHeadroomNow && pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                pm.getThermalHeadroom(10)
+            } catch (_: Throwable) {
+                Float.NaN
+            }
+        } else {
+            cachedHeadroom
+        }
+        val powerSave = try {
+            pm?.isPowerSaveMode == true
+        } catch (_: Throwable) {
+            false
+        }
+
+        var availableRamMb = 2048L
+        var isLowMemory = false
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val memInfo = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(memInfo)
+                availableRamMb = (memInfo.availMem / (1024L * 1024L)).coerceAtLeast(0L)
+                isLowMemory = memInfo.lowMemory
+            }
+        } catch (_: Throwable) {
+        }
+
+        var batteryPct = 100
+        var isCharging = false
+        try {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            if (bm != null) {
+                val cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                if (cap in 0..100) {
+                    batteryPct = cap
+                }
+                isCharging = bm.isCharging
+            }
+        } catch (_: Throwable) {
+        }
+
+        return ExportRuntimeSignals(
+            availableRamMb = availableRamMb,
+            isLowMemory = isLowMemory,
+            thermalLevel = thermalLevel,
+            thermalHeadroom = headroom,
+            batteryPercent = batteryPct,
+            isPowerSaveMode = powerSave,
+            isCharging = isCharging
+        )
     }
 
     private fun collectExportOverlays(renderState: ExportRenderState): List<OverlayItem> {

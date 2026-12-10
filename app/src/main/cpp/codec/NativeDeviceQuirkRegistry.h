@@ -45,6 +45,12 @@ struct NativeDeviceQuirks {
     int32_t maxSafeExportHeight = 0; // 0 = uncapped
 };
 
+struct NativeQuirkTelemetrySnapshot {
+    int32_t operatingRateFailures = 0;
+    int32_t mainHwFailures = 0;
+    int32_t pipHwFailures = 0;
+};
+
 /**
  * Video stream color, bit-depth, and geometry metadata extracted by `NativeFfmpegDemuxer`.
  */
@@ -163,8 +169,23 @@ public:
         int32_t width,
         int32_t height,
         int32_t layerId,
-        bool immediateForceSoftware
+        bool immediateForceSoftware,
+        bool isMainLayer = true
     );
+
+    /** Records an OEM `AMediaCodec_configure` failure caused by floating operating-rate key. */
+    void recordOperatingRateFailure();
+
+    /** Applies persisted Kotlin `LearnedQuirks` overrides into C++ on startup / reset. */
+    void applyPersistedLearnedQuirks(
+        bool disableOperatingRateKey,
+        bool preferSoftwareMainDecode,
+        bool preferSoftwarePipDecode,
+        int32_t maxSafeExportHeight
+    );
+
+    /** Snapshot of cumulative C++ runtime quirk fault counters exported to Kotlin `RuntimeQuirkLearner`. */
+    [[nodiscard]] NativeQuirkTelemetrySnapshot telemetrySnapshot() const;
 
     bool isRuntimeForcedSoftware(
         const std::string& mimeType,
@@ -204,6 +225,17 @@ private:
     std::unordered_map<int32_t, int32_t> layerFailureCounts_;
     int32_t totalMainHwFailures_ = 0;
     int32_t totalPipHwFailures_ = 0;
+
+    // Monotonic C++ telemetry counters synced into persistent Kotlin RuntimeQuirkLearner
+    int32_t telemetryOpRateFailures_ = 0;
+    int32_t telemetryMainHwFailures_ = 0;
+    int32_t telemetryPipHwFailures_ = 0;
+
+    // Persisted overrides mirrored from Kotlin DeviceCapabilityStore
+    bool persistedDisableOpRate_ = false;
+    bool persistedPreferSwMain_ = false;
+    bool persistedPreferSwPip_ = false;
+    int32_t persistedMaxSafeExportHeight_ = 0;
 };
 
 } // namespace flowcut

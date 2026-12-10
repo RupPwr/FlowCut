@@ -4,7 +4,6 @@ import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
@@ -271,39 +270,13 @@ object GalleryThumbnailCache {
     }
 
     private fun decodeVideoFallbackFrame(context: Context, uri: Uri, targetPx: Int): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val params = MediaMetadataRetriever.BitmapParams().apply {
-                        preferredConfig = Bitmap.Config.RGB_565
-                    }
-                    retriever.getScaledFrameAtTime(
-                        0L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        targetPx,
-                        targetPx,
-                        params
-                    )?.let { return it }
-                } catch (_: Throwable) {
-                    // Fall back on vendor HAL quirks
-                }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    0L,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    targetPx,
-                    targetPx
-                )
-            } else {
-                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            try { retriever.release() } catch (_: Throwable) {}
-        }
+        return com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+            context = context,
+            uri = uri,
+            timeUs = 0L,
+            maxEdgePx = targetPx.coerceAtLeast(32),
+            fastKeyframe = true,
+            preferredConfig = Bitmap.Config.RGB_565
+        )
     }
 }

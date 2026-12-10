@@ -1,9 +1,6 @@
 package com.flowcut.app.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
-import android.os.Build
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
@@ -294,55 +291,13 @@ private object ClipReorderThumbnailCache {
         try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
         } catch (_: Throwable) {}
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            val safeTimeUs = sourceInUs.coerceAtLeast(0L)
-            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                try {
-                    val params = MediaMetadataRetriever.BitmapParams().apply {
-                        preferredConfig = Bitmap.Config.RGB_565
-                    }
-                    retriever.getScaledFrameAtTime(
-                        safeTimeUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        TARGET_SIZE_PX,
-                        TARGET_SIZE_PX,
-                        params
-                    )
-                } catch (_: Throwable) {
-                    null
-                } ?: retriever.getScaledFrameAtTime(
-                    safeTimeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    TARGET_SIZE_PX,
-                    TARGET_SIZE_PX
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(
-                    safeTimeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    TARGET_SIZE_PX,
-                    TARGET_SIZE_PX
-                )
-            } else {
-                retriever.getFrameAtTime(safeTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            }
-            if (raw != null && (raw.width > TARGET_SIZE_PX * 2 || raw.height > TARGET_SIZE_PX * 2)) {
-                val scale = TARGET_SIZE_PX.toFloat() / minOf(raw.width, raw.height).coerceAtLeast(1)
-                val outW = (raw.width * scale).toInt().coerceAtLeast(1)
-                val outH = (raw.height * scale).toInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(raw, outW, outH, true)
-                if (scaled !== raw) raw.recycle()
-                scaled
-            } else {
-                raw
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { retriever.release() }
-        }
+        return com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+            filePath = path,
+            timeUs = sourceInUs.coerceAtLeast(0L),
+            maxEdgePx = TARGET_SIZE_PX * 2,
+            fastKeyframe = true,
+            preferredConfig = Bitmap.Config.RGB_565
+        )
     }
 }
 

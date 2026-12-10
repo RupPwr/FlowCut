@@ -168,11 +168,18 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::currentQuirks() const {
         }
         return q;
     }
-    if (totalMainHwFailures_ >= kRuntimeStallForceSwThreshold) {
+    if (persistedDisableOpRate_ || telemetryOpRateFailures_ >= kRuntimeStallForceSwThreshold) {
+        q.disableOperatingRateKey = true;
+    }
+    if (persistedPreferSwMain_ || totalMainHwFailures_ >= kRuntimeStallForceSwThreshold) {
         q.preferSoftwareMainDecode = true;
     }
-    if (totalPipHwFailures_ >= kRuntimeStallForceSwThreshold) {
+    if (persistedPreferSwPip_ || totalPipHwFailures_ >= kRuntimeStallForceSwThreshold) {
         q.preferSoftwarePipDecode = true;
+    }
+    if (persistedMaxSafeExportHeight_ > 0 &&
+        (q.maxSafeExportHeight == 0 || persistedMaxSafeExportHeight_ < q.maxSafeExportHeight)) {
+        q.maxSafeExportHeight = persistedMaxSafeExportHeight_;
     }
     return q;
 }
@@ -432,19 +439,22 @@ void NativeDeviceQuirkRegistry::recordHwCodecFailure(
     int32_t width,
     int32_t height,
     int32_t layerId,
-    bool immediateForceSoftware
+    bool immediateForceSoftware,
+    bool isMainLayer
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
     const int32_t delta = immediateForceSoftware ? kRuntimeStallForceSwThreshold : 1;
+    const bool isDiagTest = (mimeType == "video/x-flowcut-diag-test") || (layerId == -991122);
     if (!mimeType.empty()) {
         const std::string key = makeFailureKey(mimeType, width, height);
         codecFailureCounts_[key] += delta;
         __android_log_print(
             ANDROID_LOG_WARN,
             kLogTag,
-            "Runtime quirk learner recorded HW failure: key=%s layerId=%d count=%d immediate=%d",
+            "Runtime quirk learner recorded HW failure: key=%s layerId=%d main=%d count=%d immediate=%d",
             key.c_str(),
             layerId,
+            isMainLayer ? 1 : 0,
             codecFailureCounts_[key],
             immediateForceSoftware ? 1 : 0
         );
@@ -452,6 +462,59 @@ void NativeDeviceQuirkRegistry::recordHwCodecFailure(
     if (layerId != 0) {
         layerFailureCounts_[layerId] += delta;
     }
+    if (!isDiagTest) {
+        if (isMainLayer) {
+            totalMainHwFailures_ += delta;
+            ++telemetryMainHwFailures_;
+        } else {
+            totalPipHwFailures_ += delta;
+            ++telemetryPipHwFailures_;
+        }
+    }
+}
+
+void NativeDeviceQuirkRegistry::recordOperatingRateFailure() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++telemetryOpRateFailures_;
+    __android_log_print(
+        ANDROID_LOG_WARN,
+        kLogTag,
+        "Runtime quirk learner recorded operating-rate configure failure (count=%d)",
+        telemetryOpRateFailures_
+    );
+}
+
+void NativeDeviceQuirkRegistry::applyPersistedLearnedQuirks(
+    bool disableOperatingRateKey,
+    bool preferSoftwareMainDecode,
+    bool preferSoftwarePipDecode,
+    int32_t maxSafeExportHeight
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool hadPersisted = persistedDisableOpRate_ || persistedPreferSwMain_ ||
+                              persistedPreferSwPip_ || persistedMaxSafeExportHeight_ > 0;
+    persistedDisableOpRate_ = disableOperatingRateKey;
+    persistedPreferSwMain_ = preferSoftwareMainDecode;
+    persistedPreferSwPip_ = preferSoftwarePipDecode;
+    persistedMaxSafeExportHeight_ = std::max<int32_t>(0, maxSafeExportHeight);
+
+    const bool hasPersistedNow = persistedDisableOpRate_ || persistedPreferSwMain_ ||
+                                 persistedPreferSwPip_ || persistedMaxSafeExportHeight_ > 0;
+    if (hadPersisted && !hasPersistedNow) {
+        codecFailureCounts_.clear();
+        layerFailureCounts_.clear();
+        totalMainHwFailures_ = 0;
+        totalPipHwFailures_ = 0;
+    }
+}
+
+NativeQuirkTelemetrySnapshot NativeDeviceQuirkRegistry::telemetrySnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    NativeQuirkTelemetrySnapshot out;
+    out.operatingRateFailures = telemetryOpRateFailures_;
+    out.mainHwFailures = telemetryMainHwFailures_;
+    out.pipHwFailures = telemetryPipHwFailures_;
+    return out;
 }
 
 bool NativeDeviceQuirkRegistry::isRuntimeForcedSoftware(
@@ -498,6 +561,13 @@ void NativeDeviceQuirkRegistry::resetRuntimeLearned() {
     layerFailureCounts_.clear();
     totalMainHwFailures_ = 0;
     totalPipHwFailures_ = 0;
+    telemetryOpRateFailures_ = 0;
+    telemetryMainHwFailures_ = 0;
+    telemetryPipHwFailures_ = 0;
+    persistedDisableOpRate_ = false;
+    persistedPreferSwMain_ = false;
+    persistedPreferSwPip_ = false;
+    persistedMaxSafeExportHeight_ = 0;
 }
 
 int32_t NativeDeviceQuirkRegistry::resolveEffectiveHwDecoderCap(int32_t requestedCap) const {

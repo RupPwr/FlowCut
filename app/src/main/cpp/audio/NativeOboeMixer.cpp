@@ -130,6 +130,11 @@ void NativeOboeMixer::closeStreamLocked() {
     }
 }
 
+void NativeOboeMixer::setAudioDuckGain(float gain) noexcept {
+    const float clamped = std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 1.0f;
+    duckGain_.store(clamped, std::memory_order_release);
+}
+
 oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
     oboe::AudioStream* audioStream,
     void* audioData,
@@ -163,6 +168,7 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
         );
 
         const float targetGain = playing ? 1.0f : 0.0f;
+        const float duckGain = duckGain_.load(std::memory_order_acquire);
         const float rampStep = 1.0f / kDeclickRampFrames;
         float env = currentRampGain_;
 
@@ -173,8 +179,8 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
                 env = std::max(targetGain, env - rampStep);
             }
             const size_t idx = static_cast<size_t>(f) * kChannels;
-            out[idx] = audio_dsp::softLimitSample(out[idx] * env);
-            out[idx + 1] = audio_dsp::softLimitSample(out[idx + 1] * env);
+            out[idx] = audio_dsp::softLimitSample(out[idx] * env * duckGain);
+            out[idx + 1] = audio_dsp::softLimitSample(out[idx + 1] * env * duckGain);
         }
         currentRampGain_ = env;
     }

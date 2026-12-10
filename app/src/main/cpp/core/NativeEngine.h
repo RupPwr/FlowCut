@@ -37,6 +37,11 @@ struct NativePerfMetricsSnapshot {
     int64_t droppedFrames = 0;
     std::string governorTier = "MID";
     int32_t governorCapPx = 720;
+    int32_t governorStepDowns = 0;
+    float emaFrameTimeMs = 0.0f;
+    int32_t quirkOpRateFailures = 0;
+    int32_t quirkMainHwFailures = 0;
+    int32_t quirkPipHwFailures = 0;
     int32_t renderWidth = 0;
     int32_t renderHeight = 0;
     int32_t mainHwDecoders = 0;
@@ -136,6 +141,7 @@ public:
     void seekTo(int64_t timelineUs);
     void setScrubbing(bool scrubbing);
     void setPlaybackRate(float rate);
+    void setAudioDuckGain(float gain) noexcept;
     int64_t getMasterClockUs() const noexcept;
     void releaseAudio();
 

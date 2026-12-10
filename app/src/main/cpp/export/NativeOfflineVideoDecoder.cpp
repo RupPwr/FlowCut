@@ -174,12 +174,18 @@ bool NativeOfflineVideoDecoder::openHardwareDecoder() {
     );
     AMediaFormat_delete(fmt);
     if (cfgStatus != AMEDIA_OK) {
+        NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
+            info.videoMimeType, info.width, info.height, /*layerId=*/0, true, isMainTrack_
+        );
         AMediaCodec_delete(codec);
         releaseOesSurfaceGl();
         return false;
     }
 
     if (AMediaCodec_start(codec) != AMEDIA_OK) {
+        NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
+            info.videoMimeType, info.width, info.height, /*layerId=*/0, true, isMainTrack_
+        );
         AMediaCodec_delete(codec);
         releaseOesSurfaceGl();
         return false;
@@ -336,6 +342,10 @@ bool NativeOfflineVideoDecoder::decodeFrameAtSourceUs(int64_t targetSourceUs) {
     if (usingHardware_) {
         ok = stepHardwareToUs(safeTargetUs);
         if (!ok && !swFallbackAttempted_) {
+            const auto& info = demuxer_.streamInfo();
+            NativeDeviceQuirkRegistry::instance().recordHwCodecFailure(
+                info.videoMimeType, hwWidth_, hwHeight_, /*layerId=*/0, false, isMainTrack_
+            );
             __android_log_print(
                 ANDROID_LOG_WARN, kLogTag,
                 "Offline Zero-Copy HW OES decode fault at %lldus; switching seamlessly to FFmpeg SW",

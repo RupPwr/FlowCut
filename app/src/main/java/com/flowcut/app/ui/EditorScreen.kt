@@ -131,7 +131,6 @@ import java.io.File
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.flowcut.app.ALL_FEATURES
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -279,10 +278,12 @@ fun EditorScreen(
         .nativePerfHudEnabledFlow
         .collectAsState()
     var nativeFirstFrameLatched by remember { mutableStateOf(false) }
+    val onPlaybackStateChangeState = rememberUpdatedState(onPlaybackStateChange)
     val nativePreviewController = remember(context) {
         NativePreviewController(
             context = context,
-            onFirstFrameLatched = { nativeFirstFrameLatched = true }
+            onFirstFrameLatched = { nativeFirstFrameLatched = true },
+            onExternalPlaybackPause = { onPlaybackStateChangeState.value.invoke(false) }
         )
     }
     val nativePreviewControllerState = rememberUpdatedState(nativePreviewController)
@@ -339,7 +340,6 @@ fun EditorScreen(
     var timelineBoundsInRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
 
     val isPlayingState = rememberUpdatedState(isPlaying)
-    val onPlaybackStateChangeState = rememberUpdatedState(onPlaybackStateChange)
     val onPlayheadUpdateState = rememberUpdatedState(onPlayheadUpdate)
 
     val localLoadingManager = remember(coroutineScope, resolvedViewModel) {
@@ -412,7 +412,7 @@ fun EditorScreen(
             }
             controller.seekToMs(startMs)
             controller.setPlaying(true)
-            onPlaybackStateChange(true)
+            onPlaybackStateChange(controller.isPlayingNow)
         }
     }
 
@@ -5024,11 +5024,21 @@ private object FirstClipThumbnailCache {
         return try {
             val file = java.io.File(path)
             if (!file.exists()) return null
-            val bmp = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                android.media.ThumbnailUtils.createVideoThumbnail(file, android.util.Size(540, 960), null)
+            val bmp = if (com.flowcut.app.storage.StillClipMediaDecoder.isDirectStillClipPath(path)) {
+                com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmap(
+                    path = path,
+                    maxW = 540,
+                    maxH = 960,
+                    preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                )
             } else {
-                @Suppress("DEPRECATION")
-                android.media.ThumbnailUtils.createVideoThumbnail(path, android.provider.MediaStore.Video.Thumbnails.MINI_KIND)
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                    filePath = path,
+                    timeUs = 0L,
+                    maxEdgePx = 960,
+                    fastKeyframe = true,
+                    preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                )
             }
             if (bmp != null) {
                 cache.put(path, bmp)

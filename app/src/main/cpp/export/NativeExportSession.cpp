@@ -153,6 +153,8 @@ bool NativeExportSession::start(const NativeExportConfig& config) {
         started_ = true;
         paused_ = false;
         cancelRequested_.store(false, std::memory_order_release);
+        thermalPaceDelayMs_.store(std::clamp(config.thermalPaceDelayMs, 0, 100), std::memory_order_release);
+        pendingTrimLevel_.store(-1, std::memory_order_release);
     }
 
     {
@@ -210,6 +212,19 @@ void NativeExportSession::stopAndJoin() {
         workerThread_.join();
     }
     imageCache_.shutdown();
+}
+
+void NativeExportSession::setThermalPaceDelayMs(int32_t delayMs) noexcept {
+    thermalPaceDelayMs_.store(std::clamp<int32_t>(delayMs, 0, 100), std::memory_order_release);
+}
+
+void NativeExportSession::requestTrimMemory(int32_t level) noexcept {
+    const int32_t clamped = std::clamp<int32_t>(level, 0, 2);
+    int32_t prev = pendingTrimLevel_.load(std::memory_order_acquire);
+    while (clamped > prev &&
+           !pendingTrimLevel_.compare_exchange_weak(
+               prev, clamped, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
 }
 
 NativeExportProgress NativeExportSession::getProgress() const {
@@ -582,7 +597,6 @@ void NativeExportSession::runWorker() {
     };
 
     const int64_t frameStepUs = std::max<int64_t>(1, 1000000LL / static_cast<int64_t>(fps));
-    const int32_t thermalDelayMs = std::clamp(cfg.thermalPaceDelayMs, 0, 50);
     constexpr int64_t kAudioBatchWindowUs = 200000LL; // ~200ms MP4 interleave batches (6x fewer audio calls)
     int64_t lastAudioEncodedTargetUs = 0;
 
@@ -857,9 +871,19 @@ void NativeExportSession::runWorker() {
             progress_.encodedAudioPackets = muxer.audioPacketsWritten();
         }
 
-        // Adaptive thermal pacing on Pass >= 1 or low-RAM budget devices (keeps SoC thermals stable)
-        if (thermalDelayMs > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(thermalDelayMs));
+        const int32_t trimLevel = pendingTrimLevel_.exchange(-1, std::memory_order_acq_rel);
+        if (trimLevel >= 0) {
+            compositor.trimMemoryOnGlThread(trimLevel);
+            // Keep at least conservative LRU caches in export so active stills/overlays stay valid.
+            const int32_t cacheTrim = std::min<int32_t>(trimLevel, 1);
+            imageCache_.trimMemoryOnGlThread(cacheTrim);
+            overlayCache_.trimMemoryOnGlThread(cacheTrim);
+        }
+
+        // Dynamic thermal/battery/RAM pacing updated live by Kotlin ExportDevicePolicy
+        const int32_t liveThermalDelayMs = thermalPaceDelayMs_.load(std::memory_order_acquire);
+        if (liveThermalDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(liveThermalDelayMs));
         }
     }
 

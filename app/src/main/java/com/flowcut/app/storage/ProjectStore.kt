@@ -15,6 +15,7 @@ import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.OverlayKeyframe
 import com.flowcut.app.model.CURRENT_PROJECT_SCHEMA
 import com.flowcut.app.model.Project
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -687,36 +688,22 @@ class ProjectStore(private val context: Context) {
     }
 
     private fun atomicWriteText(target: File, content: String) {
-        val parent = target.parentFile
-        if (parent != null && !parent.exists()) parent.mkdirs()
-        val tempFile = File(parent, "${target.name}.${UUID.randomUUID()}.tmp")
-        val bytes = content.toByteArray(Charsets.UTF_8)
-        try {
-            java.io.FileOutputStream(tempFile).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                try {
-                    fos.fd.sync()
-                } catch (_: Throwable) {
-                    // Best-effort durability sync (some virtual/test FS may not support fsync)
-                }
-            }
-            if (tempFile.exists()) {
-                if (!tempFile.renameTo(target)) {
-                    java.io.FileOutputStream(target).use { fos ->
-                        fos.write(bytes)
-                        fos.flush()
-                        try { fos.fd.sync() } catch (_: Throwable) {}
-                    }
-                    tempFile.delete()
-                }
-            }
-        } finally {
-            if (tempFile.exists()) {
-                try { tempFile.delete() } catch (_: Exception) {}
-            }
-        }
+        val result = writeTextSafely(target, content)
+        result.exceptionOrNull()?.let { throw it }
     }
+
+    private fun writeTextSafely(target: File, content: String): Result<Unit> =
+        atomicWriteTextSafely(
+            target = target,
+            content = content,
+            onFailureLog = { msg, err ->
+                try {
+                    android.util.Log.w("ProjectStore", msg, err)
+                } catch (_: Throwable) {
+                    System.err.println("ProjectStore: $msg")
+                }
+            }
+        )
 
     private fun readIndexSync(): ProjectDraftIndex {
         if (!indexFile.exists()) return ProjectDraftIndex()
@@ -890,6 +877,25 @@ class ProjectStore(private val context: Context) {
         ioMutex.withLock { saveDraftLocked(draft) }
     }
 
+    /**
+     * Non-throwing auto-save wrapper catching disk-full (`ENOSPC` / `IOException`) and logging cleanly
+     * without crashing background coroutines while propagating coroutine cancellation normally.
+     */
+    suspend fun saveDraftSafely(draft: FullProjectDraft): Result<ProjectDraftSummary> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(ioMutex.withLock { saveDraftLocked(draft) })
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            try {
+                android.util.Log.w("ProjectStore", "Auto-save draft failed: ${t.message}", t)
+            } catch (_: Throwable) {
+                System.err.println("ProjectStore: Auto-save draft failed: ${t.message}")
+            }
+            Result.failure(t)
+        }
+    }
+
     suspend fun loadDraft(draftId: String): FullProjectDraft? = withContext(Dispatchers.IO) {
         ioMutex.withLock { loadDraftLocked(draftId) }
     }
@@ -1003,6 +1009,41 @@ class ProjectStore(private val context: Context) {
         cleanupOrphanClipsAcrossAllDrafts(extraActiveProject = activeProject)
 
     companion object {
+        internal fun atomicWriteTextSafely(
+            target: File,
+            content: String,
+            onFailureLog: (String, Throwable) -> Unit = { _, _ -> },
+            tempWriter: (File, ByteArray) -> Unit = { file, data ->
+                java.io.FileOutputStream(file).use { fos ->
+                    fos.write(data)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {
+                        // Best-effort durability sync (some virtual/test FS may not support fsync)
+                    }
+                }
+            }
+        ): Result<Unit> {
+            val parent = target.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tempFile = File(parent, "${target.name}.${UUID.randomUUID()}.tmp")
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            return runCatching {
+                tempWriter(tempFile, bytes)
+                if (tempFile.exists() && !tempFile.renameTo(target)) {
+                    tempWriter(target, bytes)
+                    tempFile.delete()
+                }
+            }.onFailure { err ->
+                onFailureLog("atomicWriteText failed for ${target.name}: ${err.message}", err)
+            }.also {
+                if (tempFile.exists()) {
+                    try { tempFile.delete() } catch (_: Exception) {}
+                }
+            }
+        }
+
         internal fun isSidecarForActivePath(filePath: String, activePaths: Set<String>): Boolean {
             if (!filePath.endsWith(".idx", ignoreCase = true)) return false
             val stem = filePath.dropLast(4)

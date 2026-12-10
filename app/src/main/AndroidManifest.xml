@@ -17,6 +17,7 @@
         android:required="true" />
 
     <application
+        android:name=".FlowCutApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="FlowCut"

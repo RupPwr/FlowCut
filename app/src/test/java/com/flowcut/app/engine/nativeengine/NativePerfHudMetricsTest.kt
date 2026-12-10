@@ -82,6 +82,11 @@ class NativePerfHudMetricsTest {
         val swExport = NativePerfMetrics(
             governorTier = "LOW",
             governorCapPx = 540,
+            governorStepDowns = 2,
+            emaFrameTimeMs = 24.5f,
+            quirkOpRateFailures = 1,
+            quirkMainHwFailures = 3,
+            quirkPipHwFailures = 2,
             hasLastExport = true,
             lastExportWidth = 720,
             lastExportHeight = 1280,
@@ -91,5 +96,22 @@ class NativePerfHudMetricsTest {
         )
         assertEquals("LOW / 540p", swExport.governorResolutionLabel())
         assertEquals("Exp 720x1280 SW P2 0.85x", swExport.lastExportLabel())
+
+        val rawQuirkJson = """
+            {
+              "previewFps": 30.0,
+              "governorStepDowns": 2,
+              "emaFrameTimeMs": 28.75,
+              "quirkOpRateFailures": 1,
+              "quirkMainHwFailures": 3,
+              "quirkPipHwFailures": 2
+            }
+        """.trimIndent()
+        val parsedQuirk = NativePerfMetrics.fromJson(rawQuirkJson)
+        assertEquals(2, parsedQuirk.governorStepDowns)
+        assertEquals(28.75f, parsedQuirk.emaFrameTimeMs, 0.01f)
+        assertEquals(1, parsedQuirk.quirkOpRateFailures)
+        assertEquals(3, parsedQuirk.quirkMainHwFailures)
+        assertEquals(2, parsedQuirk.quirkPipHwFailures)
     }
 }

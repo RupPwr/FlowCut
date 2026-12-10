@@ -2,7 +2,6 @@ package com.flowcut.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -1143,84 +1142,45 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     val targetW = (thumbProfile.galleryThumbSizePx * 4 / 3).coerceIn(220, 380)
     val targetH = (targetW * 4 / 3).coerceIn(280, 480)
 
-    // Handle custom image cover files directly without MediaMetadataRetriever
-    val lower = path.lowercase(Locale.US)
-    val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-        lower.endsWith(".png") || lower.endsWith(".webp")
-    if (isImage) {
-        val decoded = try {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, opts)
-            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
-            var sample = 1
-            val maxDim = maxOf(opts.outWidth, opts.outHeight)
-            while (maxDim / (sample * 2) >= targetW) sample *= 2
-            BitmapFactory.decodeFile(
-                path,
-                BitmapFactory.Options().apply {
-                    inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                }
+    // Handle custom image cover files and .fcolor stills directly without invoking FFmpeg video probing
+    if (com.flowcut.app.storage.StillClipMediaDecoder.isDirectStillClipPath(path)) {
+        val decoded = if (com.flowcut.app.storage.StillClipMediaDecoder.isColorPresetPath(path)) {
+            com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmap(
+                path = path,
+                maxW = targetW,
+                maxH = targetH,
+                preferredConfig = Bitmap.Config.RGB_565
             )
-        } catch (_: Exception) {
-            null
+        } else {
+            try {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, opts)
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+                var sample = 1
+                val maxDim = maxOf(opts.outWidth, opts.outHeight)
+                while (maxDim / (sample * 2) >= targetW) sample *= 2
+                BitmapFactory.decodeFile(
+                    path,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                )
+            } catch (_: Exception) {
+                null
+            }
         }
         if (decoded != null) DraftThumbnailCache.put(path, coverTimeUs, decoded)
         return decoded
     }
 
-    val retriever = MediaMetadataRetriever()
-    val result = try {
-        retriever.setDataSource(path)
-        val safeUs = coverTimeUs.coerceAtLeast(0L)
-        val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            try {
-                val params = MediaMetadataRetriever.BitmapParams().apply {
-                    preferredConfig = Bitmap.Config.RGB_565
-                }
-                retriever.getScaledFrameAtTime(
-                    safeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    targetW,
-                    targetH,
-                    params
-                )
-            } catch (_: Throwable) {
-                null
-            } ?: retriever.getScaledFrameAtTime(
-                safeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                targetW,
-                targetH
-            )
-        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(
-                safeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                targetW,
-                targetH
-            ) ?: retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        } else {
-            retriever.getFrameAtTime(safeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        }
-        if (raw != null && (raw.width > targetH || raw.height > targetH)) {
-            val scale = targetH.toFloat() / maxOf(raw.width, raw.height).toFloat()
-            val scaled = Bitmap.createScaledBitmap(
-                raw,
-                (raw.width * scale).toInt().coerceAtLeast(1),
-                (raw.height * scale).toInt().coerceAtLeast(1),
-                true
-            )
-            if (scaled != raw) raw.recycle()
-            scaled
-        } else {
-            raw
-        }
-    } catch (_: Exception) {
-        null
-    } finally {
-        try { retriever.release() } catch (_: Exception) {}
-    }
+    val result = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+        filePath = path,
+        timeUs = coverTimeUs.coerceAtLeast(0L),
+        maxEdgePx = targetH,
+        fastKeyframe = true,
+        preferredConfig = Bitmap.Config.RGB_565
+    )
     if (result != null) DraftThumbnailCache.put(path, coverTimeUs, result)
     return result
 }

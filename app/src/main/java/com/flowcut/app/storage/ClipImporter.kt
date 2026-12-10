@@ -1,8 +1,6 @@
 package com.flowcut.app.storage
 
 import android.content.Context
-import android.media.MediaCodec
-import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -16,14 +14,10 @@ import com.flowcut.app.model.MAX_CLIP_MS
 import com.flowcut.app.model.MAX_TOTAL_MS
 import com.flowcut.app.model.MIN_CLIP_MS
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -49,10 +43,7 @@ data class ImportedSegmentResult(
 
 class ClipImporter(private val context: Context) {
 
-    private val importerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
     fun release() {
-        importerScope.cancel()
     }
 
     private val clipsDir: File
@@ -263,10 +254,6 @@ class ClipImporter(private val context: Context) {
             }
             onProgressFraction(1f)
 
-            importerScope.launch {
-                KeyframeIndex.build(destFile.absolutePath, destFile.absolutePath.replace(".mp4", ".idx"))
-            }
-
             return ImportValidationResult.Success(
                 Clip(
                     id = clipId,
@@ -426,8 +413,7 @@ class ClipImporter(private val context: Context) {
     private data class RemuxOutcome(
         val success: Boolean,
         val syncOffsetUs: Long = 0L,
-        val muxedDurationUs: Long = 0L,
-        val syncKeyframesMs: List<Long> = emptyList()
+        val muxedDurationUs: Long = 0L
     )
 
     private fun importSingleConfirmedSegment(
@@ -501,7 +487,6 @@ class ClipImporter(private val context: Context) {
 
             var clipTimeMap: TimeMap
             var naturalDurationUs: Long
-            var prebuiltKeyframes: List<Long> = emptyList()
 
             if (remux.success && tempFile.exists() && tempFile.length() > 1024L) {
                 val (tm, natDur) = TrimmedRemuxPlanner.computePostRemuxTimeMap(
@@ -512,7 +497,6 @@ class ClipImporter(private val context: Context) {
                 )
                 clipTimeMap = tm
                 naturalDurationUs = natDur
-                prebuiltKeyframes = remux.syncKeyframesMs
                 onProgressFraction(extractWeightEnd)
             } else {
                 // Only fall back to direct copy for small files (<= 250 MB); never hang copying multi-GB videos.
@@ -548,18 +532,6 @@ class ClipImporter(private val context: Context) {
                 tempFile.delete()
             }
             onProgressFraction(1f)
-
-            val indexPath = destFile.absolutePath.replace(".mp4", ".idx")
-            if (prebuiltKeyframes.isNotEmpty()) {
-                // Zero-cost keyframe index captured during the single remux pass (no redundant MediaExtractor scan!)
-                importerScope.launch {
-                    KeyframeIndex.writeSyncKeyframes(indexPath, prebuiltKeyframes)
-                }
-            } else {
-                importerScope.launch {
-                    KeyframeIndex.build(destFile.absolutePath, indexPath)
-                }
-            }
 
             val finalDurationMs = usToMs(clipTimeMap.outUs - clipTimeMap.inUs).coerceAtLeast(MIN_CLIP_MS)
             val clip = Clip(
@@ -730,10 +702,6 @@ class ClipImporter(private val context: Context) {
             }
             onProgressFraction(1f)
 
-            importerScope.launch {
-                KeyframeIndex.build(destFile.absolutePath, destFile.absolutePath.replace(".mp4", ".idx"))
-            }
-
             val clip = Clip(
                 id = clipId,
                 path = destFile.absolutePath,
@@ -752,20 +720,6 @@ class ClipImporter(private val context: Context) {
             tempFile.delete()
             destFile.delete()
             return ImportValidationResult.Error("Unsupported video format")
-        }
-    }
-
-    companion object {
-
-        internal fun mapExtractorFlagsToCodecFlags(extractorFlags: Int): Int {
-            var codecFlags = 0
-            if ((extractorFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-            }
-            if ((extractorFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
-                codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
-            }
-            return codecFlags
         }
     }
 }

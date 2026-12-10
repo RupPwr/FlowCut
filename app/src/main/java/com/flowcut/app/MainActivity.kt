@@ -50,7 +50,6 @@ import com.flowcut.app.ui.EditorScreen
 import com.flowcut.app.engine.perf.SessionGuard
 import com.flowcut.app.engine.perf.PreviewEventLog
 import com.flowcut.app.engine.perf.PreviewEventType
-import com.flowcut.app.engine.perf.PreviewWatchdog
 import com.flowcut.app.engine.perf.ResourceTracker
 import com.flowcut.app.ui.FlowCutProgressDialog
 import com.flowcut.app.ui.FlowCutTheme
@@ -382,7 +381,6 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         PreviewEventLog.log(PreviewEventType.ACTIVITY_LIFECYCLE, reason = "onPause")
-        PreviewWatchdog.onActivityPauseOrStop("MainActivity.onPause")
         jankStats?.isTrackingEnabled = false
         viewModel.onAppBackground()
     }
@@ -390,7 +388,6 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         PreviewEventLog.log(PreviewEventType.ACTIVITY_LIFECYCLE, reason = "onStop")
-        PreviewWatchdog.onActivityPauseOrStop("MainActivity.onStop")
         ResourceTracker.logAliveCounts("MainActivity.onStop")
         viewModel.onAppStop()
     }
