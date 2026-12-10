@@ -358,45 +358,47 @@ bool NativeOfflineVideoDecoder::stepHardwareToUs(int64_t targetSourceUs) {
     if (hwCodec_ == nullptr || hwPacket_ == nullptr || !exportSurface_.isValid()) return false;
 
     const int64_t tol = prerollToleranceUs();
-    int maxIterations = 800;
+    int maxIterations = 2000;
     int consecutiveIdlePolls = 0;
 
     while (maxIterations-- > 0 && !outputEos_) {
         bool didWork = false;
 
-        // 1. Feed compressed packet(s) without blocking while input slots are ready
-        if (!inputEos_) {
+        // 1. Batch-feed available input slots without blocking so B-frame/DPB pipelines never starve
+        for (int feedIter = 0; feedIter < 8 && !inputEos_; ++feedIter) {
             const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(hwCodec_, 0);
-            if (inIdx >= 0) {
-                didWork = true;
-                size_t inCap = 0;
-                uint8_t* inBuf = AMediaCodec_getInputBuffer(hwCodec_, static_cast<size_t>(inIdx), &inCap);
-                int64_t pktPtsUs = 0;
-                bool isKey = false;
-                const int readRes = demuxer_.readNextPacket(hwPacket_, pktPtsUs, isKey);
-                if (readRes == 1 && inBuf != nullptr && static_cast<size_t>(hwPacket_->size) <= inCap) {
-                    std::memcpy(inBuf, hwPacket_->data, static_cast<size_t>(hwPacket_->size));
-                    AMediaCodec_queueInputBuffer(
-                        hwCodec_, static_cast<size_t>(inIdx), 0,
-                        static_cast<size_t>(hwPacket_->size),
-                        static_cast<uint64_t>(std::max<int64_t>(0, pktPtsUs)),
-                        0
-                    );
-                    av_packet_unref(hwPacket_);
-                } else {
-                    av_packet_unref(hwPacket_);
-                    AMediaCodec_queueInputBuffer(
-                        hwCodec_, static_cast<size_t>(inIdx), 0, 0, 0,
-                        AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
-                    );
-                    inputEos_ = true;
-                }
+            if (inIdx < 0) {
+                break;
+            }
+            didWork = true;
+            size_t inCap = 0;
+            uint8_t* inBuf = AMediaCodec_getInputBuffer(hwCodec_, static_cast<size_t>(inIdx), &inCap);
+            int64_t pktPtsUs = 0;
+            bool isKey = false;
+            const int readRes = demuxer_.readNextPacket(hwPacket_, pktPtsUs, isKey);
+            if (readRes == 1 && inBuf != nullptr && static_cast<size_t>(hwPacket_->size) <= inCap) {
+                std::memcpy(inBuf, hwPacket_->data, static_cast<size_t>(hwPacket_->size));
+                AMediaCodec_queueInputBuffer(
+                    hwCodec_, static_cast<size_t>(inIdx), 0,
+                    static_cast<size_t>(hwPacket_->size),
+                    static_cast<uint64_t>(std::max<int64_t>(0, pktPtsUs)),
+                    0
+                );
+                av_packet_unref(hwPacket_);
+            } else {
+                av_packet_unref(hwPacket_);
+                AMediaCodec_queueInputBuffer(
+                    hwCodec_, static_cast<size_t>(inIdx), 0, 0, 0,
+                    AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
+                );
+                inputEos_ = true;
+                break;
             }
         }
 
-        // 2. Drain decoded surface buffer (non-blocking first; short wait only when pipeline is idle)
+        // 2. Drain decoded surface buffer (non-blocking first; 500us short backoff only when idle)
         AMediaCodecBufferInfo info{};
-        const int64_t outTimeoutUs = didWork ? 0LL : 2000LL;
+        const int64_t outTimeoutUs = didWork ? 0LL : 500LL;
         const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(hwCodec_, &info, outTimeoutUs);
         if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* fmt = AMediaCodec_getOutputFormat(hwCodec_);
@@ -424,7 +426,7 @@ bool NativeOfflineVideoDecoder::stepHardwareToUs(int64_t targetSourceUs) {
         if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER || outIdx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
             if (!didWork) {
                 ++consecutiveIdlePolls;
-                if (consecutiveIdlePolls > 250) {
+                if (consecutiveIdlePolls > 1000) {
                     return false;
                 }
             } else {

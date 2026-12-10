@@ -224,8 +224,18 @@ bool NativeHardwareVideoEncoder::configureFormatLadder(
         );
         AMediaFormat_delete(fmt);
         if (st == AMEDIA_OK) {
+            __android_log_print(
+                ANDROID_LOG_INFO, kLogTag,
+                "Configured encoder '%s' on format ladder tier=%d",
+                explicitName.empty() ? mime : explicitName.c_str(), tier
+            );
             return true;
         }
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag,
+            "Encoder '%s' tier=%d configure failed (status=%d)",
+            explicitName.empty() ? mime : explicitName.c_str(), tier, static_cast<int>(st)
+        );
         // Never call AMediaCodec_stop() on an unstarted/failed-configure codec;
         // delete and allocate a fresh instance for the next tier.
         AMediaCodec_delete(codec);

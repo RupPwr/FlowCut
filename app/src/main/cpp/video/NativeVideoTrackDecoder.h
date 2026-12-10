@@ -125,6 +125,7 @@ private:
     std::atomic<bool> prewarmMode_{false};
     std::atomic<bool> prewarmFrameRendered_{false};
     std::atomic<bool> scrubbing_{false};
+    std::atomic<bool> forceReseekRequested_{false};
     std::atomic<uint64_t> localWakeToken_{0};
     std::atomic<int32_t> activeMode_{static_cast<int32_t>(NativeDecodeMode::NONE)};
     std::atomic<int64_t> droppedFrames_{0};
@@ -156,6 +157,9 @@ private:
     int64_t lastProgressMonoMs_ = 0;
     int64_t lastRenderedMonoMs_ = 0;
     int64_t lastRenderedSourceUs_ = -1;
+    int64_t lastDecodedSourceUs_ = -1;
+    int64_t lastHardSeekMonoMs_ = -1000;
+    int64_t lastHardSeekSourceUs_ = -1;
     uint64_t observedSeekGen_ = 0;
     int64_t lastPausedTargetUs_ = -1;
     bool lastPausedWasKeyframeSnap_ = false;

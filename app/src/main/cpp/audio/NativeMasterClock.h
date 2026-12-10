@@ -68,6 +68,11 @@ private:
     // Audio-thread-private progression state (accessed ONLY inside onAudioCallbackRendered)
     uint64_t rtObservedControlEpoch_{0};
     int64_t rtTimelineUs_{0};
+    int64_t rtAnchorMonoNs_{0};
+
+    // Per-epoch monotonic floor ensuring interpolation handoffs never step backwards
+    alignas(64) mutable std::atomic<uint64_t> highWaterEpoch_{1};
+    alignas(64) mutable std::atomic<int64_t> highWaterTimelineUs_{0};
 };
 
 } // namespace flowcut

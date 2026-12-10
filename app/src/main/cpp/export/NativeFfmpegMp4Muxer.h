@@ -89,6 +89,10 @@ public:
     [[nodiscard]] bool headerWritten() const noexcept { return headerWritten_; }
     [[nodiscard]] int64_t videoPacketsWritten() const noexcept { return videoPacketCount_; }
     [[nodiscard]] int64_t audioPacketsWritten() const noexcept { return audioPacketCount_; }
+    [[nodiscard]] int64_t videoMuxUs() const noexcept { return videoMuxUs_; }
+    [[nodiscard]] int64_t audioMuxUs() const noexcept { return audioMuxUs_; }
+    [[nodiscard]] int64_t finalizeMuxUs() const noexcept { return finalizeMuxUs_; }
+    [[nodiscard]] int64_t totalMuxUs() const noexcept { return videoMuxUs_ + audioMuxUs_ + finalizeMuxUs_; }
 
 private:
     struct BufferedPacket {
@@ -156,6 +160,9 @@ private:
     int64_t lastAudioPtsTicks_ = -1;
     int64_t videoPacketCount_ = 0;
     int64_t audioPacketCount_ = 0;
+    int64_t videoMuxUs_ = 0;
+    int64_t audioMuxUs_ = 0;
+    int64_t finalizeMuxUs_ = 0;
 };
 
 } // namespace flowcut

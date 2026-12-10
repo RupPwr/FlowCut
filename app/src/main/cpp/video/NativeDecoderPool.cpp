@@ -69,12 +69,24 @@ void NativeDecoderPool::teardownWorkerLoop() {
         }
 
         if (victimWindow != nullptr) {
-            std::lock_guard<std::mutex> lock(teardownMutex_);
-            auto it = retiringWindows_.find(victimWindow);
-            if (it != retiringWindows_.end()) {
-                if (--it->second <= 0) {
-                    retiringWindows_.erase(it);
+            bool windowCleared = false;
+            std::function<void()> wakeCb;
+            {
+                std::lock_guard<std::mutex> lock(teardownMutex_);
+                auto it = retiringWindows_.find(victimWindow);
+                if (it != retiringWindows_.end()) {
+                    if (--it->second <= 0) {
+                        retiringWindows_.erase(it);
+                        windowCleared = true;
+                    }
                 }
+                if (windowCleared) {
+                    wakeCb = retireWakeCallback_;
+                }
+            }
+            teardownDoneCv_.notify_all();
+            if (windowCleared && wakeCb) {
+                wakeCb();
             }
         }
     }
@@ -91,6 +103,7 @@ void NativeDecoderPool::drainTeardownWorkerForShutdown() {
         teardownWorkerStarted_ = false;
     }
     teardownCv_.notify_all();
+    teardownDoneCv_.notify_all();
     if (toJoin.joinable()) {
         toJoin.join();
     }
@@ -104,6 +117,16 @@ bool NativeDecoderPool::isWindowRetiring(ANativeWindow* window) const {
     std::lock_guard<std::mutex> lock(teardownMutex_);
     auto it = retiringWindows_.find(window);
     return it != retiringWindows_.end() && it->second > 0;
+}
+
+bool NativeDecoderPool::waitForWindowNotRetiring(ANativeWindow* window, int64_t timeoutMs) {
+    if (window == nullptr || timeoutMs <= 0) return !isWindowRetiring(window);
+    std::unique_lock<std::mutex> lock(teardownMutex_);
+    return teardownDoneCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+        if (teardownStop_) return true;
+        auto it = retiringWindows_.find(window);
+        return it == retiringWindows_.end() || it->second <= 0;
+    });
 }
 
 int32_t NativeDecoderPool::resolveSlotForLayer(const NativeVideoLayerSpec& spec) noexcept {
@@ -140,6 +163,11 @@ void NativeDecoderPool::setSwDecodeTier(NativePerformanceTier tier, int32_t acti
 void NativeDecoderPool::setSwFrameReadyCallback(std::function<void()> callback) {
     std::lock_guard<std::mutex> lock(poolMutex_);
     swFrameReadyCallback_ = std::move(callback);
+}
+
+void NativeDecoderPool::setRetireWakeCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(teardownMutex_);
+    retireWakeCallback_ = std::move(callback);
 }
 
 bool NativeDecoderPool::attachLayer(
@@ -320,23 +348,40 @@ NativeLayerStats NativeDecoderPool::getLayerStats(int32_t layerId) const {
 }
 
 NativeDecoderPoolPerfStats NativeDecoderPool::getPerfStats() const {
-    std::lock_guard<std::mutex> lock(poolMutex_);
+    // Strictly lock-free read of atomics updated by reconcileWindowLocked() / retire / suspend.
     NativeDecoderPoolPerfStats out;
-    out.droppedFrames = retiredDroppedFrames_;
+    out.mainHwCount = statMainHwCount_.load(std::memory_order_acquire);
+    out.mainSwCount = statMainSwCount_.load(std::memory_order_acquire);
+    out.pipHwCount = statPipHwCount_.load(std::memory_order_acquire);
+    out.pipSwCount = statPipSwCount_.load(std::memory_order_acquire);
+    out.droppedFrames = statDroppedFrames_.load(std::memory_order_acquire);
+    return out;
+}
+
+void NativeDecoderPool::publishPerfStatsLocked() {
+    int32_t mainHw = 0;
+    int32_t mainSw = 0;
+    int32_t pipHw = 0;
+    int32_t pipSw = 0;
+    int64_t dropped = retiredDroppedFrames_;
     for (const auto& kv : activeDecoders_) {
         if (!kv.second) continue;
         const NativeLayerStats s = kv.second->getStats();
-        out.droppedFrames += std::max<int64_t>(0, s.droppedFrames);
+        dropped += std::max<int64_t>(0, s.droppedFrames);
         const auto regIt = registeredLayers_.find(kv.first);
         const bool isMain = (regIt != registeredLayers_.end() && regIt->second.spec.isMain);
         if (s.activeMode == NativeDecodeMode::HW_MEDIACODEC) {
-            if (isMain) ++out.mainHwCount; else ++out.pipHwCount;
+            if (isMain) ++mainHw; else ++pipHw;
         } else if (s.activeMode == NativeDecodeMode::SW_FFMPEG ||
                    s.activeMode == NativeDecodeMode::SW_MEDIACODEC) {
-            if (isMain) ++out.mainSwCount; else ++out.pipSwCount;
+            if (isMain) ++mainSw; else ++pipSw;
         }
     }
-    return out;
+    statMainHwCount_.store(mainHw, std::memory_order_release);
+    statMainSwCount_.store(mainSw, std::memory_order_release);
+    statPipHwCount_.store(pipHw, std::memory_order_release);
+    statPipSwCount_.store(pipSw, std::memory_order_release);
+    statDroppedFrames_.store(std::max<int64_t>(0, dropped), std::memory_order_release);
 }
 
 std::string NativeDecoderPool::formatHeartbeatSummary() const {
@@ -394,6 +439,7 @@ void NativeDecoderPool::suspendAll() {
     }
     activeDecoders_.clear();
     slotToLayerId_.fill(-1);
+    publishPerfStatsLocked();
 }
 
 void NativeDecoderPool::resumeFromSuspend() {
@@ -422,6 +468,7 @@ void NativeDecoderPool::releaseAll() {
     sharedFdPool_.clearWeakIndex();
     retiredDroppedFrames_ = 0;
     activeMainSlotIndex_.store(video_policy::kMainSlotA, std::memory_order_release);
+    publishPerfStatsLocked();
 }
 
 void NativeDecoderPool::releaseRegisteredLayerResources(RegisteredLayer& layer) {
@@ -646,11 +693,20 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             continue;
         }
 
+        // Never connect a new AMediaCodec (nor force unnecessary SW fallback) onto an
+        // ANativeWindow whose retiring MediaCodec has not finished disconnecting yet.
+        // - For pre-warming clips ahead of a cut, defer spawn by 1 tick (~2-5ms) with zero block.
+        // - For immediately active clips (seek / cut / PiP), wait cleanly only on that window's disconnect.
+        if (isWindowRetiring(req.layer->window)) {
+            if (req.prewarm) {
+                continue;
+            }
+            waitForWindowNotRetiring(req.layer->window, /*timeoutMs=*/250);
+        }
+
         const bool isMainLayer = req.layer->spec.isMain;
-        const bool windowBusyRetiring = isWindowRetiring(req.layer->window);
         const bool wantHw =
             !req.layer->spec.preferSoftwareDecode &&
-            !windowBusyRetiring &&
             (hwSlotsUsed < effectiveHwCap) &&
             (isMainLayer || !routePipToSw);
         const bool forceSoftware = !wantHw;
@@ -689,7 +745,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
     }
 
-    // 8) Rebuild slot -> active layerId map for SW RGBA frame lookup on NativeRenderThread.
+    // 8) Rebuild slot -> active layerId map & update lock-free HUD stats.
     slotToLayerId_.fill(-1);
     for (const auto& kv : activeDecoders_) {
         if (!kv.second) continue;
@@ -698,6 +754,7 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
             slotToLayerId_[slot] = kv.first;
         }
     }
+    publishPerfStatsLocked();
 }
 
 } // namespace flowcut

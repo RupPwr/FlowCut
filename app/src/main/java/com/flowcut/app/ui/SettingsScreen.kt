@@ -726,6 +726,16 @@ private fun VideoSettingsSubScreen(
                 onCheckedChange = { onUpdate(videoSettings.copy(keepScreenOnPreview = it)) }
             )
 
+            HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.5f))
+
+            Text(
+                text = "DIAGNOSTICS & TROUBLESHOOTING",
+                color = colors.textMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp
+            )
+
             val settingsContext = LocalContext.current
             val diagnosticsScope = rememberCoroutineScope()
             var nativeSafeModeEnabled by remember {
@@ -742,11 +752,11 @@ private fun VideoSettingsSubScreen(
             var diagnosticsReport by remember { mutableStateOf<String?>(null) }
 
             SettingsSwitchRow(
-                title = "Native Safe Mode (SW Fallback)",
+                title = "Safe Mode (Software Decode — Slower, Troubleshooting Only)",
                 subtitle = if (nativeSafeModeEnabled) {
-                    "Active: forcing FFmpeg SW decode/encode & LOW-tier RAM/GPU ceilings. Toggle off to reset."
+                    "WARNING: Slow software decode & LOW-tier 540p caps active. Disable for smooth hardware playback & fast export."
                 } else {
-                    "Force software decode/encode and conservative GPU/RAM caps if a device driver misbehaves"
+                    "Troubleshooting fallback only: forces slower CPU software decode/encode if device hardware video drivers fail."
                 },
                 checked = nativeSafeModeEnabled,
                 onCheckedChange = { enabled ->

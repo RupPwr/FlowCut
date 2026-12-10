@@ -26,8 +26,13 @@ namespace flowcut {
 namespace {
 
 constexpr const char* kLogTag = "FlowCutNativeDiag";
-constexpr int64_t kDequeueTimeoutUs = 8000;
-constexpr int kMaxDrainPerTick = 8;
+constexpr int64_t kDequeueTimeoutUs = 3000;
+constexpr int kMaxFeedPerTick = 8;
+constexpr int kMaxDrainPerTick = 16;
+
+// Globally monotonic generation counter shared across all SW decoder instances so
+// reusing Surface slots (0 <-> 5) never stalls a new clip behind an older clip's slot generation.
+std::atomic<uint64_t> gGlobalSwFrameSeq{0};
 
 int64_t resolveFileLength(int fd, int64_t requested) {
     if (requested > 0) return requested;
@@ -236,6 +241,7 @@ void NativeVideoTrackDecoder::notifyWake() {
 }
 
 void NativeVideoTrackDecoder::notifySeek() {
+    forceReseekRequested_.store(true, std::memory_order_release);
     notifyWake();
 }
 
@@ -316,7 +322,8 @@ void NativeVideoTrackDecoder::updateTimingSpec(
         liveTimelineEndUs_ = std::max<int64_t>(liveTimelineStartUs_, timelineEndUs);
         liveTimeMap_ = timeMap;
     }
-    notifySeek();
+    forceReseekRequested_.store(true, std::memory_order_release);
+    notifyWake();
 }
 
 int64_t NativeVideoTrackDecoder::mapTimelineToSourceUs(int64_t timelineUs) const noexcept {
@@ -355,7 +362,7 @@ int64_t NativeVideoTrackDecoder::computeWallSleepUs(int64_t earlySourceUs, int64
     const int64_t wallEarlyUs = static_cast<int64_t>(
         std::llround(static_cast<double>(earlySourceUs) / effectiveSpeed)
     );
-    return std::clamp<int64_t>(wallEarlyUs - 2000, 0, 40000);
+    return std::clamp<int64_t>(wallEarlyUs - 2000, 0, 150000);
 }
 
 bool NativeVideoTrackDecoder::isCodecFatalError(int64_t status) const noexcept {
@@ -629,6 +636,9 @@ bool NativeVideoTrackDecoder::openSoftwareFallback() {
 
 void NativeVideoTrackDecoder::seekActiveBackend(int64_t targetSourceUs) {
     const int64_t safeTarget = std::max<int64_t>(0, targetSourceUs);
+    lastDecodedSourceUs_ = -1;
+    lastHardSeekSourceUs_ = safeTarget;
+    lastHardSeekMonoMs_ = monotonicNowMs();
     const NativeDecodeMode mode = activeMode();
     if (mode == NativeDecodeMode::HW_MEDIACODEC) {
         if (demuxer_.isOpen() && codec_ != nullptr) {
@@ -671,7 +681,8 @@ void NativeVideoTrackDecoder::publishSwRgbaFrameSwap(
         swFrameMailbox_.height = height;
         swFrameMailbox_.ptsUs = ptsUs;
         swFrameMailbox_.rotationDegrees = rotationDegrees;
-        swFrameMailbox_.generation = ++swFrameCounter_;
+        swFrameCounter_ = gGlobalSwFrameSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        swFrameMailbox_.generation = swFrameCounter_;
         swFrameConsumed_ = false;
     }
 
@@ -688,51 +699,65 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
 ) {
     if (codec_ == nullptr || !demuxer_.isOpen() || hwPacket_ == nullptr) return false;
 
-    // 1) Feed one Annex-B packet from NativeFfmpegDemuxer if available and not at EOS.
-    if (!inputEos_) {
-        const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(codec_, kDequeueTimeoutUs);
-        if (inIdx >= 0) {
-            size_t bufSize = 0;
-            uint8_t* buf = AMediaCodec_getInputBuffer(codec_, static_cast<size_t>(inIdx), &bufSize);
-            if (buf != nullptr && bufSize > 0) {
-                int64_t pktPtsUs = 0;
-                bool isKeyframe = false;
-                const int readStatus = demuxer_.readNextPacket(hwPacket_, pktPtsUs, isKeyframe);
-                if (readStatus <= 0) {
-                    AMediaCodec_queueInputBuffer(
-                        codec_, static_cast<size_t>(inIdx), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
-                    );
-                    inputEos_ = true;
-                } else {
-                    const size_t copyBytes = std::min<size_t>(
-                        bufSize,
-                        static_cast<size_t>(std::max<int>(0, hwPacket_->size))
-                    );
-                    if (copyBytes > 0 && hwPacket_->data != nullptr) {
-                        std::memcpy(buf, hwPacket_->data, copyBytes);
-                    }
-                    const uint32_t flags = isKeyframe ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0u;
-                    const media_status_t qRes = AMediaCodec_queueInputBuffer(
-                        codec_,
-                        static_cast<size_t>(inIdx),
-                        0,
-                        copyBytes,
-                        static_cast<uint64_t>(std::max<int64_t>(0, pktPtsUs)),
-                        flags
-                    );
-                    av_packet_unref(hwPacket_);
-                    if (isCodecFatalError(static_cast<int64_t>(qRes))) return false;
-                }
-            }
-        } else if (isCodecFatalError(static_cast<int64_t>(inIdx))) {
+    // 1) Feed available Annex-B packets non-blockingly so B-frame/DPB pipelines never starve.
+    bool fedAnyInput = false;
+    for (int feedIter = 0;
+         feedIter < kMaxFeedPerTick && !inputEos_ && !stopRequested_.load(std::memory_order_acquire);
+         ++feedIter) {
+        const ssize_t inIdx = AMediaCodec_dequeueInputBuffer(codec_, 0);
+        if (inIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+            break;
+        }
+        if (isCodecFatalError(static_cast<int64_t>(inIdx))) {
             return false;
         }
+        if (inIdx < 0) {
+            break;
+        }
+
+        size_t bufSize = 0;
+        uint8_t* buf = AMediaCodec_getInputBuffer(codec_, static_cast<size_t>(inIdx), &bufSize);
+        if (buf == nullptr || bufSize == 0) {
+            break;
+        }
+
+        int64_t pktPtsUs = 0;
+        bool isKeyframe = false;
+        const int readStatus = demuxer_.readNextPacket(hwPacket_, pktPtsUs, isKeyframe);
+        if (readStatus <= 0) {
+            AMediaCodec_queueInputBuffer(
+                codec_, static_cast<size_t>(inIdx), 0, 0, 0, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM
+            );
+            inputEos_ = true;
+            fedAnyInput = true;
+            break;
+        }
+        const size_t copyBytes = std::min<size_t>(
+            bufSize,
+            static_cast<size_t>(std::max<int>(0, hwPacket_->size))
+        );
+        if (copyBytes > 0 && hwPacket_->data != nullptr) {
+            std::memcpy(buf, hwPacket_->data, copyBytes);
+        }
+        const uint32_t flags = isKeyframe ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0u;
+        const media_status_t qRes = AMediaCodec_queueInputBuffer(
+            codec_,
+            static_cast<size_t>(inIdx),
+            0,
+            copyBytes,
+            static_cast<uint64_t>(std::max<int64_t>(0, pktPtsUs)),
+            flags
+        );
+        av_packet_unref(hwPacket_);
+        if (isCodecFatalError(static_cast<int64_t>(qRes))) return false;
+        fedAnyInput = true;
     }
 
     // 2) Drain output buffers with smart frame dropping & fast scrub keyframe-snap.
     for (int iter = 0; iter < kMaxDrainPerTick && !stopRequested_.load(std::memory_order_acquire); ++iter) {
         AMediaCodecBufferInfo info{};
-        const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codec_, &info, kDequeueTimeoutUs);
+        const int64_t outTimeoutUs = (iter == 0 && !fedAnyInput) ? kDequeueTimeoutUs : 0;
+        const ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codec_, &info, outTimeoutUs);
         if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
             break;
         }
@@ -758,18 +783,18 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
         }
 
         const int64_t ptsUs = info.presentationTimeUs;
+        lastDecodedSourceUs_ = ptsUs;
         if (playing) {
             const int64_t liveTimelineUs = masterClock_.getCurrentTimelineUs();
             const int64_t liveTargetUs = mapTimelineToSourceUs(liveTimelineUs);
-            if (ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs) {
+            if (!inputEos_ && ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs) {
                 AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
                 droppedFrames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            if (shouldPaceFrame(nowMs)) {
+            if (!spec_.isMain && shouldPaceFrame(nowMs)) {
                 AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
-                droppedFrames_.fetch_add(1, std::memory_order_relaxed);
-                break;
+                continue;
             }
             const int64_t earlyUs = ptsUs - liveTargetUs;
             const int64_t sleepUs = computeWallSleepUs(earlyUs, liveTimelineUs);
@@ -778,8 +803,19 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
                 const uint64_t token = localWakeToken_.load(std::memory_order_acquire);
                 wakeCv_.wait_for(lock, std::chrono::microseconds(sleepUs), [&]() {
                     return stopRequested_.load(std::memory_order_acquire) ||
+                           !masterClock_.isPlaying() ||
+                           prewarmMode_.load(std::memory_order_acquire) ||
+                           scrubbing_.load(std::memory_order_acquire) ||
                            localWakeToken_.load(std::memory_order_acquire) != token;
                 });
+                if (stopRequested_.load(std::memory_order_acquire) ||
+                    !masterClock_.isPlaying() ||
+                    prewarmMode_.load(std::memory_order_acquire) ||
+                    scrubbing_.load(std::memory_order_acquire) ||
+                    localWakeToken_.load(std::memory_order_acquire) != token) {
+                    AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
+                    break;
+                }
             }
             AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), true);
             const int64_t count = renderedFrames_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -795,9 +831,8 @@ bool NativeVideoTrackDecoder::stepMediaCodec(
             lastRenderedMonoMs_ = monotonicNowMs();
             break;
         } else if (forceExactFrame) {
-            if (!fastKeyframeSnap && ptsUs < targetSourceUs - video_policy::kEarlyPresentMarginUs) {
+            if (!fastKeyframeSnap && !inputEos_ && ptsUs < targetSourceUs - video_policy::kEarlyPresentMarginUs) {
                 AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), false);
-                droppedFrames_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             AMediaCodec_releaseOutputBuffer(codec_, static_cast<size_t>(outIdx), true);
@@ -890,12 +925,16 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
             );
             ptsUs = std::max<int64_t>(0, rawUs - startUs);
         }
+        lastDecodedSourceUs_ = ptsUs;
 
         if (playing) {
             const int64_t liveTimelineUs = masterClock_.getCurrentTimelineUs();
             const int64_t liveTargetUs = mapTimelineToSourceUs(liveTimelineUs);
-            if (ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs || shouldPaceFrame(nowMs)) {
+            if (!inputEos_ && ptsUs < liveTargetUs - video_policy::kLateDropThresholdUs) {
                 droppedFrames_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (!spec_.isMain && shouldPaceFrame(nowMs)) {
                 continue;
             }
             const int64_t earlyUs = ptsUs - liveTargetUs;
@@ -905,12 +944,21 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
                 const uint64_t token = localWakeToken_.load(std::memory_order_acquire);
                 wakeCv_.wait_for(lock, std::chrono::microseconds(sleepUs), [&]() {
                     return stopRequested_.load(std::memory_order_acquire) ||
+                           !masterClock_.isPlaying() ||
+                           prewarmMode_.load(std::memory_order_acquire) ||
+                           scrubbing_.load(std::memory_order_acquire) ||
                            localWakeToken_.load(std::memory_order_acquire) != token;
                 });
+                if (stopRequested_.load(std::memory_order_acquire) ||
+                    !masterClock_.isPlaying() ||
+                    prewarmMode_.load(std::memory_order_acquire) ||
+                    scrubbing_.load(std::memory_order_acquire) ||
+                    localWakeToken_.load(std::memory_order_acquire) != token) {
+                    break;
+                }
             }
-        } else if (forceExactFrame && !fastKeyframeSnap &&
+        } else if (forceExactFrame && !fastKeyframeSnap && !inputEos_ &&
                    ptsUs < targetSourceUs - video_policy::kEarlyPresentMarginUs) {
-            droppedFrames_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
 
@@ -1049,13 +1097,20 @@ void NativeVideoTrackDecoder::decodeLoop() {
             lastPausedTargetUs_ = -1;
         }
 
-        const bool seekChanged = (seekGen != observedSeekGen_);
+        const bool seekChanged = (seekGen != observedSeekGen_) ||
+            forceReseekRequested_.exchange(false, std::memory_order_acq_rel);
         const bool scrubSettledNeedsExact = !isScrubbing && !isPrewarming && lastPausedWasKeyframeSnap_;
-        const bool farBehind = !isPrewarming && (lastRenderedSourceUs_ >= 0) &&
-            (targetSourceUs > lastRenderedSourceUs_ + video_policy::kHardSeekThresholdUs ||
-             targetSourceUs + video_policy::kLateDropThresholdUs < lastRenderedSourceUs_);
+        const int64_t catchupPosUs = std::max(lastRenderedSourceUs_, lastDecodedSourceUs_);
+        const int64_t loopNowMs = monotonicNowMs();
+        const bool farAhead = !isPrewarming && (lastRenderedSourceUs_ >= 0) &&
+            (lastRenderedSourceUs_ > targetSourceUs + video_policy::kHardSeekThresholdUs);
+        const bool farBehind = !isPrewarming && (catchupPosUs >= 0) &&
+            (targetSourceUs > catchupPosUs + video_policy::kHardSeekThresholdUs) &&
+            ((loopNowMs - lastHardSeekMonoMs_) >= 500) &&
+            (lastHardSeekSourceUs_ < 0 ||
+             targetSourceUs > lastHardSeekSourceUs_ + video_policy::kHardSeekThresholdUs);
 
-        if (seekChanged || farBehind || scrubSettledNeedsExact) {
+        if (seekChanged || farAhead || farBehind || scrubSettledNeedsExact) {
             observedSeekGen_ = seekGen;
             seekActiveBackend(targetSourceUs);
             lastRenderedSourceUs_ = -1;

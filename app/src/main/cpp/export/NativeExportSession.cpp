@@ -7,10 +7,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 
 #include "audio/NativeAudioMixerPipeline.h"
@@ -285,7 +290,20 @@ void NativeExportSession::runWorker() {
     std::unordered_map<int32_t, std::unique_ptr<NativeOfflineVideoDecoder>> videoDecoders;
     GLuint syntheticClipTex = 0u;
 
+    std::mutex audioQueueMutex;
+    std::condition_variable audioQueueCv;
+    std::deque<NativeEncodedAudioPacket> encodedAudioQueue;
+    std::atomic<bool> audioWorkerStop{false};
+    bool audioWorkerFailed = false;
+    std::string audioWorkerErr;
+    std::thread audioThread;
+
     auto cleanupAll = [&](bool abortOutput) {
+        audioWorkerStop.store(true, std::memory_order_release);
+        audioQueueCv.notify_all();
+        if (audioThread.joinable()) {
+            audioThread.join();
+        }
         if (egl.isInitialized()) {
             egl.makeCurrentPbuffer();
             for (auto& kv : videoDecoders) {
@@ -323,20 +341,72 @@ void NativeExportSession::runWorker() {
         return;
     }
 
-    // 2. Configure deterministic offline audio mixer + FFmpeg AAC encoder
+    // 2. Open FFmpeg AAC encoder and run offline audio mix + encode concurrently with video pipeline
     if (cfg.enableAudio) {
+        std::vector<NativeAudioTrackSpec> enrichedAudio;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
-            std::vector<NativeAudioTrackSpec> enrichedAudio = stagedAudioTracks_;
-            NativeAudioMixerPipeline::attachSnapshotMetadata(enrichedAudio, *snap);
-            offlineAudioMixer.configureTracksOffline(enrichedAudio, snap->transitions);
+            enrichedAudio = stagedAudioTracks_;
         }
+        NativeAudioMixerPipeline::attachSnapshotMetadata(enrichedAudio, *snap);
+
         if (!audioEncoder.open(cfg, errMsg)) {
             cleanupAll(true);
             setStateFailed(11, errMsg);
             return;
         }
         muxer.setAudioCodecConfig(audioEncoder.extradata(), audioEncoder.extradataSize());
+
+        audioThread = std::thread([&, enrichedAudio = std::move(enrichedAudio)]() {
+            offlineAudioMixer.configureTracksOffline(enrichedAudio, snap->transitions);
+            constexpr int64_t kWorkerBatchUs = 200000LL;
+            for (int64_t t = kWorkerBatchUs; ; t += kWorkerBatchUs) {
+                if (cancelRequested_.load(std::memory_order_acquire) ||
+                    audioWorkerStop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                {
+                    std::unique_lock<std::mutex> lk(audioQueueMutex);
+                    audioQueueCv.wait(lk, [&]() {
+                        return cancelRequested_.load(std::memory_order_acquire) ||
+                               audioWorkerStop.load(std::memory_order_acquire) ||
+                               encodedAudioQueue.size() < 256u;
+                    });
+                    if (cancelRequested_.load(std::memory_order_acquire) ||
+                        audioWorkerStop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+                const int64_t target = std::min(t, totalDurationUs);
+                std::vector<NativeEncodedAudioPacket> batch;
+                std::string localErr;
+                if (!audioEncoder.encodeBatchBuffered(target, totalDurationUs, offlineAudioMixer, batch, localErr)) {
+                    std::lock_guard<std::mutex> lk(audioQueueMutex);
+                    audioWorkerFailed = true;
+                    audioWorkerErr = localErr;
+                    break;
+                }
+                if (target >= totalDurationUs) {
+                    if (!audioEncoder.flushBuffered(batch, localErr)) {
+                        std::lock_guard<std::mutex> lk(audioQueueMutex);
+                        audioWorkerFailed = true;
+                        audioWorkerErr = localErr;
+                        break;
+                    }
+                }
+                if (!batch.empty()) {
+                    std::lock_guard<std::mutex> lk(audioQueueMutex);
+                    for (auto& pkt : batch) {
+                        encodedAudioQueue.push_back(std::move(pkt));
+                    }
+                    audioQueueCv.notify_all();
+                }
+                if (target >= totalDurationUs) {
+                    break;
+                }
+            }
+            audioQueueCv.notify_all();
+        });
     }
 
     // 3. Open NDK AMediaCodec surface-input video encoder
@@ -516,6 +586,52 @@ void NativeExportSession::runWorker() {
     constexpr int64_t kAudioBatchWindowUs = 200000LL; // ~200ms MP4 interleave batches (6x fewer audio calls)
     int64_t lastAudioEncodedTargetUs = 0;
 
+    int64_t totalDecodeUs = 0;
+    int64_t totalDecOpenUs = 0;
+    int64_t totalGlRenderUs = 0;
+    int64_t totalSwapUs = 0;
+    int64_t totalEncDrainUs = 0;
+    int64_t totalAudioUs = 0;
+    int64_t fastPathFrames = 0;
+
+    const int64_t setupUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - exportStartMono
+    ).count();
+
+    if (!egl.makeCurrentWindow()) {
+        cleanupAll(true);
+        setStateFailed(16, "eglMakeCurrent(encoder surface) failed");
+        return;
+    }
+
+    auto drainReadyAudioPackets = [&](int64_t upToPtsUs, bool drainAllRemaining) -> bool {
+        if (!cfg.enableAudio) return true;
+        std::vector<NativeEncodedAudioPacket> toMux;
+        {
+            std::lock_guard<std::mutex> lk(audioQueueMutex);
+            if (audioWorkerFailed) {
+                errMsg = audioWorkerErr.empty() ? "Concurrent offline audio worker failed" : audioWorkerErr;
+                return false;
+            }
+            while (!encodedAudioQueue.empty()) {
+                if (!drainAllRemaining && encodedAudioQueue.front().ptsUs > upToPtsUs) {
+                    break;
+                }
+                toMux.push_back(std::move(encodedAudioQueue.front()));
+                encodedAudioQueue.pop_front();
+            }
+        }
+        if (!toMux.empty()) {
+            audioQueueCv.notify_all();
+            for (const auto& pkt : toMux) {
+                if (!muxer.writeAudioPacket(pkt.data.data(), pkt.data.size(), pkt.ptsUs, pkt.durationUs, errMsg)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
     // 5. Frame-exact offline render + encode loop
     for (int64_t frameIdx = 0; frameIdx < totalFrames; ++frameIdx) {
         if (!waitIfPausedOrCancelled()) {
@@ -637,6 +753,16 @@ void NativeExportSession::runWorker() {
             }
         };
 
+        bool usedFastPath = false;
+        inputs.outUsedDirectSinglePass = &usedFastPath;
+        inputs.slotIndexForItemId = [&itemSlotMap](int32_t itemId) -> int32_t {
+            auto it = itemSlotMap.find(itemId);
+            return (it != itemSlotMap.end()) ? it->second : -1;
+        };
+
+        const auto decodeStart = std::chrono::steady_clock::now();
+        const bool hadMainDecBefore = !activeMainItems.empty() &&
+            (videoDecoders.find(activeMainItems[0]->itemId) != videoDecoders.end());
         if (!activeMainItems.empty()) {
             bindDecodedItemToSlot(*activeMainItems[0], video_policy::kMainSlotA);
             inputs.fallbackMainSlot = video_policy::kMainSlotA;
@@ -648,55 +774,62 @@ void NativeExportSession::runWorker() {
             // Slots 1..4 are reserved for active PiP layers (Slot 0 = Main A, Slot 5 = Main B)
             bindDecodedItemToSlot(*activePipItems[i], 1 + static_cast<int32_t>(i));
         }
-
-        inputs.slotIndexForItemId = [&itemSlotMap](int32_t itemId) -> int32_t {
-            auto it = itemSlotMap.find(itemId);
-            return (it != itemSlotMap.end()) ? it->second : -1;
-        };
+        const int64_t decElapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - decodeStart
+        ).count();
+        if (!hadMainDecBefore && !activeMainItems.empty()) {
+            totalDecOpenUs += decElapsedUs;
+        }
+        totalDecodeUs += decElapsedUs;
 
         // Render frame through the exact shared GLES 3.0 render graph directly into AMediaCodec surface
-        if (!egl.makeCurrentWindow()) {
-            cleanupAll(true);
-            setStateFailed(16, "eglMakeCurrent(encoder surface) failed");
-            return;
-        }
+        const auto glStart = std::chrono::steady_clock::now();
         compositor.renderFrame(*snap, timelineUs, 0u, cfg.width, cfg.height, inputs);
-
-        // Drain queued encoder outputs before queuing next surface buffer to prevent BufferQueue stalls.
-        if (!videoEncoder.drainOutput(muxer, /*waitForEos=*/false, errMsg)) {
-            cleanupAll(true);
-            setStateFailed(18, errMsg);
-            return;
+        totalGlRenderUs += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - glStart
+        ).count();
+        if (usedFastPath) {
+            ++fastPathFrames;
         }
 
         // Non-zero monotonic EGL timestamp (+1ms offset) avoids driver 0L / CLOCK_MONOTONIC fallback
         // on frame 0 that causes MediaCodec GraphicBufferSource to drop subsequent frames.
         const int64_t ptsNs = ((frameIdx * 1000000000LL) / static_cast<int64_t>(fps)) + 1000000LL;
+        const auto swapStart = std::chrono::steady_clock::now();
         if (!egl.swapBuffers(ptsNs)) {
             cleanupAll(true);
             setStateFailed(17, "eglSwapBuffers(encoder surface) failed");
             return;
         }
+        totalSwapUs += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - swapStart
+        ).count();
 
-        // Non-blocking drain of encoded video packets -> FFmpeg MP4 muxer
+        // Single pipelined non-blocking drain per frame right after swapBuffers
+        const auto drainStart = std::chrono::steady_clock::now();
         if (!videoEncoder.drainOutput(muxer, /*waitForEos=*/false, errMsg)) {
             cleanupAll(true);
             setStateFailed(18, errMsg);
             return;
         }
+        totalEncDrainUs += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - drainStart
+        ).count();
 
-        // Interleave deterministic offline AAC audio in ~200ms batches (eliminates per-frame audio micro-stepping)
+        // Drain pre-encoded AAC packets from concurrent audio thread in ~200ms MP4 interleave batches
         if (cfg.enableAudio) {
             const int64_t audioTargetUs = std::min<int64_t>(totalDurationUs, timelineUs + frameStepUs);
             const bool isLastFrame = (frameIdx + 1 >= totalFrames);
             if (isLastFrame || (audioTargetUs - lastAudioEncodedTargetUs) >= kAudioBatchWindowUs) {
-                if (!audioEncoder.encodeUpToTimelineUs(
-                        audioTargetUs, totalDurationUs, offlineAudioMixer, muxer, errMsg
-                    )) {
+                const auto audStart = std::chrono::steady_clock::now();
+                if (!drainReadyAudioPackets(audioTargetUs, /*drainAllRemaining=*/false)) {
                     cleanupAll(true);
                     setStateFailed(19, errMsg);
                     return;
                 }
+                totalAudioUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - audStart
+                ).count();
                 lastAudioEncodedTargetUs = audioTargetUs;
             }
         }
@@ -737,21 +870,32 @@ void NativeExportSession::runWorker() {
         return;
     }
 
+    const auto eosDrainStart = std::chrono::steady_clock::now();
     if (!videoEncoder.signalEndOfInputStream(errMsg) ||
         !videoEncoder.drainOutput(muxer, /*waitForEos=*/true, errMsg)) {
         cleanupAll(true);
         setStateFailed(20, errMsg);
         return;
     }
+    const int64_t eosOnlyDrainUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - eosDrainStart
+    ).count();
+    totalEncDrainUs += eosOnlyDrainUs;
 
-    // 7. Encode remaining audio up to exact totalDurationUs and flush AAC encoder
+    // 7. Join concurrent audio worker and flush remaining AAC packets into MP4 muxer
     if (cfg.enableAudio) {
-        if (!audioEncoder.encodeUpToTimelineUs(totalDurationUs, totalDurationUs, offlineAudioMixer, muxer, errMsg) ||
-            !audioEncoder.flush(muxer, errMsg)) {
+        const auto audFlushStart = std::chrono::steady_clock::now();
+        if (audioThread.joinable()) {
+            audioThread.join();
+        }
+        if (!drainReadyAudioPackets(totalDurationUs, /*drainAllRemaining=*/true)) {
             cleanupAll(true);
             setStateFailed(21, errMsg);
             return;
         }
+        totalAudioUs += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - audFlushStart
+        ).count();
     }
 
     const int64_t finalVidPkts = muxer.videoPacketsWritten();
@@ -764,9 +908,16 @@ void NativeExportSession::runWorker() {
         setStateFailed(22, errMsg);
         return;
     }
+    const int64_t muxTotalUs = muxer.totalMuxUs();
+    const int64_t muxVidUs = muxer.videoMuxUs();
+    const int64_t muxAudUs = muxer.audioMuxUs();
 
     // 9. Clean RAII teardown of all GPU/codec/FD resources
+    const auto cleanupStart = std::chrono::steady_clock::now();
     cleanupAll(false);
+    const int64_t cleanupUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - cleanupStart
+    ).count();
 
     const int64_t totalElapsedMs = std::max<int64_t>(
         1,
@@ -777,6 +928,39 @@ void NativeExportSession::runWorker() {
     const double exportedDurationMs = static_cast<double>(totalDurationUs) / 1000.0;
     const float speedXRealtime = static_cast<float>(
         std::max(0.0, exportedDurationMs / static_cast<double>(totalElapsedMs))
+    );
+    const int64_t decodeMs = totalDecodeUs / 1000;
+    const int64_t decOpenMs = totalDecOpenUs / 1000;
+    const int64_t glRenderMs = totalGlRenderUs / 1000;
+    const int64_t swapMs = totalSwapUs / 1000;
+    const int64_t encDrainMs = std::max<int64_t>(0, (totalEncDrainUs - muxVidUs) / 1000);
+    const int64_t eosDrainMs = eosOnlyDrainUs / 1000;
+    const int64_t audioMs = std::max<int64_t>(0, (totalAudioUs - muxAudUs) / 1000);
+    const int64_t muxMs = muxTotalUs / 1000;
+    const int64_t setupMs = setupUs / 1000;
+    const int64_t cleanupMs = cleanupUs / 1000;
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kLogTag,
+        "EXPORT_STAGE_TIMING: %dx%d @%dfps hw=%d setupMs=%lld (decF0Ms=%lld) decodeMs=%lld glRenderMs=%lld swapMs=%lld encDrainMs=%lld (eosWaitMs=%lld) audioMs=%lld muxMs=%lld cleanupMs=%lld fastPathFrames=%lld/%lld totalElapsedMs=%lld speedX=%.2fx",
+        cfg.width,
+        cfg.height,
+        fps,
+        finalEncoderIsHw ? 1 : 0,
+        static_cast<long long>(setupMs),
+        static_cast<long long>(decOpenMs),
+        static_cast<long long>(decodeMs),
+        static_cast<long long>(glRenderMs),
+        static_cast<long long>(swapMs),
+        static_cast<long long>(encDrainMs),
+        static_cast<long long>(eosDrainMs),
+        static_cast<long long>(audioMs),
+        static_cast<long long>(muxMs),
+        static_cast<long long>(cleanupMs),
+        static_cast<long long>(fastPathFrames),
+        static_cast<long long>(totalFrames),
+        static_cast<long long>(totalElapsedMs),
+        speedXRealtime
     );
     {
         std::lock_guard<std::mutex> lock(gLastExportMetricsMutex);

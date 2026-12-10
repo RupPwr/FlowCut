@@ -77,12 +77,16 @@ class NativePreviewController(
     private val overlayTextureUploader = NativeOverlayTextureUploader(appContext)
     private val renderStateSyncPending = AtomicBoolean(false)
     private val pendingCommitForceAttachAll = AtomicBoolean(false)
+    private val hasRenderStateDirty = AtomicBoolean(false)
 
     @Volatile private var glReady: Boolean = false
     @Volatile private var playing: Boolean = false
     @Volatile private var scrubbing: Boolean = false
     @Volatile private var released: Boolean = false
     @Volatile private var firstFrameReported: Boolean = false
+    @Volatile private var hasCommittedInitialSnapshot: Boolean = false
+    @Volatile private var lastCommittedSnapshotData: NativeTimelineSnapshotData? = null
+    @Volatile private var lastCommittedOverlays: List<OverlayItem> = emptyList()
     @Volatile private var currentAspectRatio: Float = 16f / 9f
     @Volatile private var cachedClips: List<Clip> = emptyList()
     @Volatile private var cachedOverlays: List<OverlayItem> = emptyList()
@@ -109,6 +113,7 @@ class NativePreviewController(
 
     private val renderStateChangeListener: () -> Unit = {
         if (!released && sessionHandle != 0L && cachedClips.isNotEmpty()) {
+            hasRenderStateDirty.set(true)
             scheduleCommitOnControlThread(forceAttachAll = false)
         }
     }
@@ -206,11 +211,23 @@ class NativePreviewController(
         transitions: List<Transition> = emptyList()
     ) {
         if (released) return
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0.05f) aspectRatio else 16f / 9f
+        if (hasCommittedInitialSnapshot &&
+            !hasRenderStateDirty.get() &&
+            !renderStateSyncPending.get() &&
+            cachedClips == clips &&
+            cachedOverlays == overlays &&
+            cachedTimeMaps == clipTimeMaps &&
+            cachedTransitions == transitions &&
+            kotlin.math.abs(currentAspectRatio - safeAspect) < 1e-4f
+        ) {
+            return
+        }
         cachedClips = clips
         cachedOverlays = overlays
         cachedTimeMaps = clipTimeMaps
         cachedTransitions = transitions
-        currentAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0.05f) aspectRatio else 16f / 9f
+        currentAspectRatio = safeAspect
         scheduleCommitOnControlThread(forceAttachAll = false)
     }
 
@@ -540,7 +557,11 @@ class NativePreviewController(
                     setOnFrameAvailableListener({
                         if (!released && sessionHandle != 0L) {
                             NativeEngineBridge.markSlotFrameAvailable(sessionHandle, slot)
-                            NativeEngineBridge.requestRender(sessionHandle)
+                            // During playback, AChoreographer vsync drives swaps cleanly at display cadence;
+                            // avoid off-vsync double swaps except when paused or before playback starts.
+                            if (!playing) {
+                                NativeEngineBridge.requestRender(sessionHandle)
+                            }
                             val isMainSlot = slot == NativeVideoLayerSpec.MAIN_SLOT_A ||
                                 slot == NativeVideoLayerSpec.MAIN_SLOT_B
                             if (isMainSlot && !firstFrameReported) {
@@ -562,15 +583,28 @@ class NativePreviewController(
         if (released || sessionHandle == 0L) return
         synchronized(syncLock) {
             if (released) return
+            hasRenderStateDirty.set(false)
+            val overlaysCopy = cachedOverlays.toList()
             snapshotVersion += 1L
             val nextSnapshot = NativeTimelineSnapshotMapper.buildSnapshot(
                 version = snapshotVersion,
                 clips = cachedClips,
-                overlays = cachedOverlays,
+                overlays = overlaysCopy,
                 aspectRatio = currentAspectRatio,
                 clipTimeMaps = cachedTimeMaps,
                 transitions = cachedTransitions
             )
+
+            val prevCommitted = if (forceAttachAll) null else lastCommittedSnapshotData
+            if (prevCommitted != null &&
+                glReady &&
+                !exportSuspendGuard.isSuspended &&
+                prevCommitted == nextSnapshot.copy(version = prevCommitted.version) &&
+                lastCommittedOverlays == overlaysCopy
+            ) {
+                hasCommittedInitialSnapshot = true
+                return
+            }
 
             val (buf, writtenBytes) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(
                 snapshot = nextSnapshot,
@@ -799,12 +833,15 @@ class NativePreviewController(
             val govInfo = NativeEngineBridge.getPerformanceGovernorInfo(sessionHandle)
             overlayTextureUploader.syncOverlays(
                 sessionHandle = sessionHandle,
-                overlays = cachedOverlays,
+                overlays = overlaysCopy,
                 maxBitmapDimPx = govInfo.maxOverlayBitmapDimPx
             )
 
             lastAttachedSnapshot = nextSnapshot
+            lastCommittedSnapshotData = nextSnapshot
+            lastCommittedOverlays = overlaysCopy
             lastAudioItems = nextSnapshot.audioItems
+            hasCommittedInitialSnapshot = true
 
             if (diffSummary.applied) {
                 NativeEngineBridge.requestRender(sessionHandle)

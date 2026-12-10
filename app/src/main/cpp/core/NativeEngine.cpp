@@ -68,6 +68,11 @@ NativeEngine::NativeEngine()
                 renderThread_->requestRender();
             }
         });
+        videoPool_->setRetireWakeCallback([this]() {
+            if (!shutdownDone_.load(std::memory_order_acquire) && renderThread_) {
+                renderThread_->requestRender();
+            }
+        });
         if (perfGovernor_) {
             videoPool_->setSwDecodeTier(perfGovernor_->currentTier(), perfGovernor_->activePreviewCapPx());
         }
@@ -93,6 +98,7 @@ void NativeEngine::shutdown() {
     masterClock_.pause();
     if (videoPool_) {
         videoPool_->setSwFrameReadyCallback(nullptr);
+        videoPool_->setRetireWakeCallback(nullptr);
     }
     if (imageCache_) {
         imageCache_->setTextureReadyCallback(nullptr);

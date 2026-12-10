@@ -19,6 +19,8 @@ int64_t NativeMasterClock::monotonicNowNs() noexcept {
 }
 
 void NativeMasterClock::publishControlAnchor(int64_t timelineUs, int64_t monoNs, uint64_t epoch) noexcept {
+    highWaterTimelineUs_.store(timelineUs, std::memory_order_release);
+    highWaterEpoch_.store(epoch, std::memory_order_release);
     const uint32_t nextIdx = activeControlSlot_.load(std::memory_order_relaxed) ^ 1U;
     AnchorSlot& slot = controlSlots_[nextIdx];
     slot.timelineUs.store(timelineUs, std::memory_order_relaxed);
@@ -87,21 +89,42 @@ void NativeMasterClock::onAudioCallbackRendered(
     const AnchorSlot& ctrl = controlSlots_[ctrlIdx];
     const uint64_t ctrlEpoch = ctrl.controlEpoch.load(std::memory_order_acquire);
 
+    const int64_t wallNowNs = monotonicNowNs();
+    const int64_t cbMonoNs = (presentationMonoNs > 0) ? presentationMonoNs : wallNowNs;
+    const float rate = playbackRate_.load(std::memory_order_relaxed);
+    const double burstWallUs = (static_cast<double>(framesRendered) * 1000000.0) / static_cast<double>(sampleRate);
+    const int64_t burstWallNs = static_cast<int64_t>(std::llround(burstWallUs * 1000.0));
+    const int64_t deltaUs = static_cast<int64_t>(std::llround(burstWallUs * static_cast<double>(rate)));
+
     if (rtObservedControlEpoch_ != ctrlEpoch) {
-        rtTimelineUs_ = ctrl.timelineUs.load(std::memory_order_relaxed);
+        const int64_t ctrlUs = ctrl.timelineUs.load(std::memory_order_relaxed);
+        const int64_t ctrlMonoNs = ctrl.monoNs.load(std::memory_order_relaxed);
+        const int64_t warmupNs = std::max<int64_t>(0, cbMonoNs - ctrlMonoNs);
+        const int64_t warmupUs = static_cast<int64_t>(
+            (static_cast<double>(warmupNs) / 1000.0) * static_cast<double>(rate)
+        );
+        rtTimelineUs_ = ctrlUs + warmupUs + deltaUs;
+        rtAnchorMonoNs_ = cbMonoNs + burstWallNs;
         rtObservedControlEpoch_ = ctrlEpoch;
+    } else {
+        rtTimelineUs_ += deltaUs;
+        if (presentationMonoNs > 0) {
+            rtAnchorMonoNs_ = presentationMonoNs;
+        } else {
+            rtAnchorMonoNs_ += burstWallNs;
+            const int64_t errNs = (cbMonoNs + burstWallNs) - rtAnchorMonoNs_;
+            if (std::abs(errNs) > 50000000LL) {
+                rtAnchorMonoNs_ = cbMonoNs + burstWallNs;
+            } else {
+                rtAnchorMonoNs_ += errNs / 20;
+            }
+        }
     }
 
-    const float rate = playbackRate_.load(std::memory_order_relaxed);
-    const double deltaUs = (static_cast<double>(framesRendered) * 1000000.0 / static_cast<double>(sampleRate)) *
-        static_cast<double>(rate);
-    rtTimelineUs_ += static_cast<int64_t>(deltaUs);
-
-    const int64_t anchorNs = (presentationMonoNs > 0) ? presentationMonoNs : monotonicNowNs();
     const uint32_t nextAudioIdx = activeAudioSlot_.load(std::memory_order_relaxed) ^ 1U;
     AnchorSlot& out = audioSlots_[nextAudioIdx];
     out.timelineUs.store(rtTimelineUs_, std::memory_order_relaxed);
-    out.monoNs.store(anchorNs, std::memory_order_relaxed);
+    out.monoNs.store(rtAnchorMonoNs_, std::memory_order_relaxed);
     out.controlEpoch.store(ctrlEpoch, std::memory_order_release);
     activeAudioSlot_.store(nextAudioIdx, std::memory_order_release);
 }
@@ -119,6 +142,7 @@ int64_t NativeMasterClock::getCurrentTimelineUs() const noexcept {
 
     const int64_t nowNs = monotonicNowNs();
     const float rate = playbackRate_.load(std::memory_order_acquire);
+    int64_t candidateUs = -1;
 
     if (audioStreamHealthy_.load(std::memory_order_acquire)) {
         const uint32_t audioIdx = activeAudioSlot_.load(std::memory_order_acquire);
@@ -128,21 +152,34 @@ int64_t NativeMasterClock::getCurrentTimelineUs() const noexcept {
             const int64_t aTimelineUs = audio.timelineUs.load(std::memory_order_relaxed);
             const int64_t aMonoNs = audio.monoNs.load(std::memory_order_relaxed);
             const int64_t deltaNs = nowNs - aMonoNs;
-            // Clamp interpolation window to avoid wild jumps on suspended callbacks.
             const int64_t clampedDeltaNs = std::clamp<int64_t>(deltaNs, -100000000LL, 250000000LL);
             const int64_t interpUs = static_cast<int64_t>(
                 (static_cast<double>(clampedDeltaNs) / 1000.0) * static_cast<double>(rate)
             );
-            return std::max<int64_t>(0, aTimelineUs + interpUs);
+            candidateUs = std::max<int64_t>(0, aTimelineUs + interpUs);
         }
     }
 
-    // Smooth CLOCK_MONOTONIC fallback when audio stream is silent/recovering or warming up.
-    const int64_t elapsedNs = std::max<int64_t>(0, nowNs - ctrlMonoNs);
-    const int64_t elapsedUs = static_cast<int64_t>(
-        (static_cast<double>(elapsedNs) / 1000.0) * static_cast<double>(rate)
-    );
-    return std::max<int64_t>(0, ctrlTimelineUs + elapsedUs);
+    if (candidateUs < 0) {
+        // Smooth CLOCK_MONOTONIC fallback when audio stream is silent/recovering or warming up.
+        const int64_t elapsedNs = std::max<int64_t>(0, nowNs - ctrlMonoNs);
+        const int64_t elapsedUs = static_cast<int64_t>(
+            (static_cast<double>(elapsedNs) / 1000.0) * static_cast<double>(rate)
+        );
+        candidateUs = std::max<int64_t>(0, ctrlTimelineUs + elapsedUs);
+    }
+
+    if (highWaterEpoch_.load(std::memory_order_acquire) == ctrlEpoch) {
+        int64_t prev = highWaterTimelineUs_.load(std::memory_order_acquire);
+        while (candidateUs > prev) {
+            if (highWaterTimelineUs_.compare_exchange_weak(
+                    prev, candidateUs, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return candidateUs;
+            }
+        }
+        return std::max<int64_t>(candidateUs, prev);
+    }
+    return candidateUs;
 }
 
 bool NativeMasterClock::isPlaying() const noexcept {

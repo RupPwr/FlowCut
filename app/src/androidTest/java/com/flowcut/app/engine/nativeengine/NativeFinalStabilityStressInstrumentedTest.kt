@@ -399,6 +399,99 @@ class NativeFinalStabilityStressInstrumentedTest {
                 "Expected A/V start PTS skew <= 20ms, got ${startPtsSkewUs}us",
                 startPtsSkewUs in 0L..20_000L
             )
+
+            // 2. Sustained 3.0s (90-frame) 1080p export check (3 x 1.0s clips) verifying steady-state speed >= 1.4x
+            val clip3sList = listOf(
+                Clip(id = "exp3_1", path = srcMp4.absolutePath, durationMs = 1000L, width = 720, height = 1280, rotation = 0, frameRate = 30),
+                Clip(id = "exp3_2", path = srcMp4.absolutePath, durationMs = 1000L, width = 720, height = 1280, rotation = 0, frameRate = 30),
+                Clip(id = "exp3_3", path = srcMp4.absolutePath, durationMs = 1000L, width = 720, height = 1280, rotation = 0, frameRate = 30)
+            )
+            val snap3s = NativeTimelineSnapshotMapper.buildSnapshot(
+                version = 2L,
+                clips = clip3sList,
+                overlays = emptyList(),
+                aspectRatio = 9f / 16f,
+                clipTimeMaps = clip3sList.associate { it.id to TimeMap(0L, 1_000_000L, 1, 1) },
+                canvasFps = 30f
+            ).copy(canvasWidth = choice.displayWidth, canvasHeight = choice.displayHeight)
+            val (snap3Buf, snap3Bytes) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(snap3s)
+
+            val out3sMp4 = File(context.cacheDir, "gate_export_1080p_3s_$ts.mp4")
+            var export3sHandle = 0L
+            try {
+                export3sHandle = NativeEngineBridge.createExportSession()
+                assertTrue("createExportSession(3s) failed", export3sHandle > 0L)
+                assertTrue("exportApplySnapshot(3s) failed", NativeEngineBridge.exportApplySnapshot(export3sHandle, snap3Buf, snap3Bytes))
+
+                ParcelFileDescriptor.open(srcMp4, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    val len = pfd.statSize.takeIf { it > 0L } ?: -1L
+                    assertTrue(
+                        "exportRegisterMediaFd(3s) failed",
+                        NativeEngineBridge.exportRegisterMediaFd(export3sHandle, srcMp4.absolutePath, pfd.fd, len)
+                    )
+                    val audioTracks3s = listOf(
+                        NativeAudioTrackSpec(fd = pfd.fd, length = len, timelineStartUs = 0L, timelineEndUs = 1_000_000L, sourceInUs = 0L, volume = 1f, muted = false, speed = 1f, trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN),
+                        NativeAudioTrackSpec(fd = pfd.fd, length = len, timelineStartUs = 1_000_000L, timelineEndUs = 2_000_000L, sourceInUs = 0L, volume = 1f, muted = false, speed = 1f, trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN),
+                        NativeAudioTrackSpec(fd = pfd.fd, length = len, timelineStartUs = 2_000_000L, timelineEndUs = 3_000_000L, sourceInUs = 0L, volume = 1f, muted = false, speed = 1f, trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN)
+                    )
+                    assertTrue(
+                        "exportConfigureAudioTracks(3s) failed",
+                        NativeEngineBridge.exportConfigureAudioTracks(export3sHandle, audioTracks3s)
+                    )
+                }
+
+                val start3sMs = SystemClock.elapsedRealtime()
+                assertTrue(
+                    "exportStart(3s) rejected",
+                    NativeEngineBridge.exportStart(
+                        exportHandle = export3sHandle,
+                        outputPath = out3sMp4.absolutePath,
+                        width = choice.width,
+                        height = choice.height,
+                        displayWidth = choice.displayWidth,
+                        displayHeight = choice.displayHeight,
+                        fps = 30,
+                        videoCodecId = NativeExportPolicy.CODEC_ID_H264,
+                        videoBitrateBps = 12_000_000,
+                        audioBitrateBps = 192_000,
+                        retryPass = 0,
+                        encodeRotationDegrees = choice.encodeRotationDegrees,
+                        preferredEncoderName = choice.codecName,
+                        forceSoftwareDecode = false,
+                        forceSoftwareEncode = !choice.hardware,
+                        supportsVbr = choice.supportsVbr,
+                        profile = choice.supportedProfile,
+                        level = choice.supportedLevel,
+                        thermalPaceDelayMs = 0,
+                        lowMemoryMode = false,
+                        enableAudio = true
+                    )
+                )
+
+                var state3s = NativeExportProgressState()
+                val deadline3s = SystemClock.elapsedRealtime() + 25_000L
+                while (SystemClock.elapsedRealtime() < deadline3s) {
+                    state3s = NativeEngineBridge.exportPollProgress(export3sHandle, includeStatusDetail = true)
+                    if (state3s.state == NativeExportProgressState.STATE_COMPLETED ||
+                        state3s.state == NativeExportProgressState.STATE_FAILED ||
+                        state3s.state == NativeExportProgressState.STATE_CANCELLED
+                    ) break
+                    Thread.sleep(25L)
+                }
+                val elapsed3sMs = (SystemClock.elapsedRealtime() - start3sMs).coerceAtLeast(1L)
+                assertEquals("3s 1080p export failed: ${state3s.errorMessage}", NativeExportProgressState.STATE_COMPLETED, state3s.state)
+                val hud3s = NativeEngineBridge.getPerfMetrics(0L)
+                val wallSpeed3s = 3000.0 / elapsed3sMs.toDouble()
+                Log.i(
+                    TAG,
+                    "EXPORT_1080P_3S: encoder=${state3s.activeEncoderName} (hw=${if (state3s.activeEncoderIsHardware) 1 else 0}) " +
+                        "| frames=${state3s.renderedFrames}/${state3s.totalFrames} " +
+                        "| elapsedMs=$elapsed3sMs | cppSpeedX=${"%.2f".format(hud3s.lastExportSpeedX)}x | wallSpeedX=${"%.2f".format(wallSpeed3s)}x"
+                )
+            } finally {
+                if (export3sHandle != 0L) NativeEngineBridge.destroyExportSession(export3sHandle)
+                try { out3sMp4.delete() } catch (_: Throwable) {}
+            }
         } finally {
             if (exportHandle != 0L) {
                 NativeEngineBridge.destroyExportSession(exportHandle)

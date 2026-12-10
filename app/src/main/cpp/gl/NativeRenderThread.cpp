@@ -128,15 +128,22 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
         texIds[0], texIds[1], texIds[2], texIds[3], texIds[4], texIds[5]
     );
 
+    bool wasPlayingLoop = false;
     while (!stopRequested_.load(std::memory_order_acquire)) {
         drainCommands();
         if (stopRequested_.load(std::memory_order_acquire)) break;
 
         const bool isPlaying = playing_.load(std::memory_order_acquire);
+        const bool justStartedPlaying = isPlaying && !wasPlayingLoop;
+        wasPlayingLoop = isPlaying;
         const bool hasWindow = egl_.hasWindowSurface();
         const bool onDemand = renderRequested_.exchange(false, std::memory_order_acq_rel);
 
-        if (hasWindow && (vsyncDue_ || onDemand)) {
+        // During playback with AChoreographer attached, pace buffer swaps strictly on
+        // display vsync callbacks (vsyncDue_) so FrameAvailable/SW callbacks never force
+        // extra mid-vsync SurfaceFlinger swaps or skew PerfGovernor frame timings.
+        const bool allowOnDemandDraw = !isPlaying || justStartedPlaying || (choreographer_ == nullptr);
+        if (hasWindow && (vsyncDue_ || (onDemand && allowOnDemandDraw))) {
             const int64_t presentNs = vsyncDue_ ? lastVsyncTimeNs_ : 0;
             vsyncDue_ = false;
             renderOnce(presentNs);

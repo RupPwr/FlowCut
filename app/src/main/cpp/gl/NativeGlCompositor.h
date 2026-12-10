@@ -63,6 +63,7 @@ struct NativeFrameInputs {
     int32_t encodeRotationDegrees = 0;         // 0, 90, 180, 270 (landscape-only 4K portrait HW encoder rotation blit)
     std::function<int32_t(int32_t)> slotIndexForItemId;
     bool* outMainFrameRendered = nullptr;
+    bool* outUsedDirectSinglePass = nullptr;
 };
 
 /**

@@ -182,12 +182,11 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
     rtWasPlaying_ = playing;
 
     if (playing && audioStream != nullptr) {
-        int64_t framePosition = 0;
-        int64_t timeNanoseconds = 0;
-        const oboe::Result tsRes = audioStream->getTimestamp(CLOCK_MONOTONIC, &framePosition, &timeNanoseconds);
-        const int64_t anchorNs = (tsRes == oboe::Result::OK && timeNanoseconds > 0) ? timeNanoseconds : 0;
+        // Anchor directly to CLOCK_MONOTONIC at callback completion time (anchorNs = 0).
+        // Using audioStream->getTimestamp() introduces hardware HAL latency/staircase jumps
+        // relative to callback buffer writes on MediaTek shared AAudio streams.
         const int32_t sr = audioStream->getSampleRate() > 0 ? audioStream->getSampleRate() : kSampleRate;
-        clock_.onAudioCallbackRendered(numFrames, sr, anchorNs);
+        clock_.onAudioCallbackRendered(numFrames, sr, 0);
     }
 
     return oboe::DataCallbackResult::Continue;

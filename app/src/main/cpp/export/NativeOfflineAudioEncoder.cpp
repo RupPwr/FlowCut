@@ -128,11 +128,12 @@ size_t NativeOfflineAudioEncoder::extradataSize() const noexcept {
         : 0u;
 }
 
-bool NativeOfflineAudioEncoder::encodeUpToTimelineUs(
+bool NativeOfflineAudioEncoder::encodeStepsUpTo(
     int64_t targetTimelineUs,
     int64_t totalDurationUs,
     NativeAudioMixerPipeline& mixer,
-    NativeFfmpegMp4Muxer& muxer,
+    NativeFfmpegMp4Muxer* muxer,
+    std::vector<NativeEncodedAudioPacket>* outPackets,
     std::string& outError
 ) {
     if (codecCtx_ == nullptr || frame_ == nullptr || packet_ == nullptr || swrCtx_ == nullptr) {
@@ -194,12 +195,32 @@ bool NativeOfflineAudioEncoder::encodeUpToTimelineUs(
         }
 
         encodedSamples_ += frameSize_;
-        if (!drainEncodedPackets(muxer, outError)) {
+        if (!drainEncodedPackets(muxer, outPackets, outError)) {
             return false;
         }
     }
 
     return true;
+}
+
+bool NativeOfflineAudioEncoder::encodeUpToTimelineUs(
+    int64_t targetTimelineUs,
+    int64_t totalDurationUs,
+    NativeAudioMixerPipeline& mixer,
+    NativeFfmpegMp4Muxer& muxer,
+    std::string& outError
+) {
+    return encodeStepsUpTo(targetTimelineUs, totalDurationUs, mixer, &muxer, nullptr, outError);
+}
+
+bool NativeOfflineAudioEncoder::encodeBatchBuffered(
+    int64_t targetTimelineUs,
+    int64_t totalDurationUs,
+    NativeAudioMixerPipeline& mixer,
+    std::vector<NativeEncodedAudioPacket>& outPackets,
+    std::string& outError
+) {
+    return encodeStepsUpTo(targetTimelineUs, totalDurationUs, mixer, nullptr, &outPackets, outError);
 }
 
 bool NativeOfflineAudioEncoder::flush(NativeFfmpegMp4Muxer& muxer, std::string& outError) {
@@ -209,11 +230,25 @@ bool NativeOfflineAudioEncoder::flush(NativeFfmpegMp4Muxer& muxer, std::string& 
         outError = "avcodec_send_frame(AAC flush) failed: " + avErrToString(err);
         return false;
     }
-    return drainEncodedPackets(muxer, outError);
+    return drainEncodedPackets(&muxer, nullptr, outError);
+}
+
+bool NativeOfflineAudioEncoder::flushBuffered(
+    std::vector<NativeEncodedAudioPacket>& outPackets,
+    std::string& outError
+) {
+    if (codecCtx_ == nullptr) return true;
+    const int err = avcodec_send_frame(codecCtx_, nullptr);
+    if (err < 0 && err != AVERROR_EOF) {
+        outError = "avcodec_send_frame(AAC flush) failed: " + avErrToString(err);
+        return false;
+    }
+    return drainEncodedPackets(nullptr, &outPackets, outError);
 }
 
 bool NativeOfflineAudioEncoder::drainEncodedPackets(
-    NativeFfmpegMp4Muxer& muxer,
+    NativeFfmpegMp4Muxer* muxer,
+    std::vector<NativeEncodedAudioPacket>* outPackets,
     std::string& outError
 ) {
     while (true) {
@@ -231,13 +266,22 @@ bool NativeOfflineAudioEncoder::drainEncodedPackets(
         const int64_t durSamples = (packet_->duration > 0) ? packet_->duration : frameSize_;
         const int64_t durUs = (durSamples * 1000000LL) / static_cast<int64_t>(std::max(1, sampleRate_));
 
-        const bool ok = muxer.writeAudioPacket(
-            packet_->data,
-            static_cast<size_t>(std::max(0, packet_->size)),
-            ptsUs,
-            durUs,
-            outError
-        );
+        bool ok = true;
+        if (muxer != nullptr) {
+            ok = muxer->writeAudioPacket(
+                packet_->data,
+                static_cast<size_t>(std::max(0, packet_->size)),
+                ptsUs,
+                durUs,
+                outError
+            );
+        } else if (outPackets != nullptr && packet_->data != nullptr && packet_->size > 0) {
+            NativeEncodedAudioPacket encoded;
+            encoded.data.assign(packet_->data, packet_->data + packet_->size);
+            encoded.ptsUs = ptsUs;
+            encoded.durationUs = durUs;
+            outPackets->push_back(std::move(encoded));
+        }
         av_packet_unref(packet_);
         if (!ok) return false;
     }

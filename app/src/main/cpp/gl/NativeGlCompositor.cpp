@@ -1411,6 +1411,9 @@ bool NativeGlCompositor::renderFrame(
                 if (inputs.outMainFrameRendered != nullptr) {
                     *inputs.outMainFrameRendered = directRendered;
                 }
+                if (inputs.outUsedDirectSinglePass != nullptr) {
+                    *inputs.outUsedDirectSinglePass = true;
+                }
                 fboPool_.endFrame();
                 glBindVertexArray(0);
                 glActiveTexture(GL_TEXTURE0);

@@ -56,6 +56,9 @@ public:
     /** Propagates NativePerformanceGovernor tier & active preview cap to SW preview decoders. */
     void setSwDecodeTier(NativePerformanceTier tier, int32_t activePreviewCapPx);
 
+    /** Sets callback invoked when an asynchronously retiring ANativeWindow finishes teardown. */
+    void setRetireWakeCallback(std::function<void()> callback);
+
     /** Sets callback invoked when any SW FFmpeg decoder publishes a new RGBA frame. */
     void setSwFrameReadyCallback(std::function<void()> callback);
 
@@ -149,9 +152,11 @@ private:
     void teardownWorkerLoop();
     void drainTeardownWorkerForShutdown();
     bool isWindowRetiring(ANativeWindow* window) const;
+    bool waitForWindowNotRetiring(ANativeWindow* window, int64_t timeoutMs);
     void retireActiveDecoderLocked(std::unique_ptr<NativeVideoTrackDecoder>& decoder);
     void releaseRegisteredLayerResources(RegisteredLayer& layer);
     void reconcileWindowLocked(int64_t currentTimelineUs);
+    void publishPerfStatsLocked();
     static int32_t resolveSlotForLayer(const NativeVideoLayerSpec& spec) noexcept;
 
     const NativeMasterClock& masterClock_;
@@ -166,6 +171,14 @@ private:
     std::atomic<int32_t> swTier_{static_cast<int32_t>(NativePerformanceTier::MID)};
     std::atomic<int32_t> swActivePreviewCapPx_{720};
     std::function<void()> swFrameReadyCallback_;
+    std::function<void()> retireWakeCallback_;
+
+    // Lock-free atomic snapshot read by NativeEngine::getPerfMetricsSnapshot (0 mutex contention)
+    std::atomic<int32_t> statMainHwCount_{0};
+    std::atomic<int32_t> statMainSwCount_{0};
+    std::atomic<int32_t> statPipHwCount_{0};
+    std::atomic<int32_t> statPipSwCount_{0};
+    std::atomic<int64_t> statDroppedFrames_{0};
 
     NativeSharedFdPool sharedFdPool_;
     std::unordered_map<int32_t, RegisteredLayer> registeredLayers_;
@@ -175,6 +188,7 @@ private:
     // Asynchronous decoder teardown worker (prevents blocking GL/Main threads on join/AMediaCodec_stop).
     mutable std::mutex teardownMutex_;
     std::condition_variable teardownCv_;
+    std::condition_variable teardownDoneCv_;
     std::deque<std::unique_ptr<NativeVideoTrackDecoder>> teardownQueue_;
     std::unordered_map<ANativeWindow*, int32_t> retiringWindows_;
     bool teardownStop_ = false;

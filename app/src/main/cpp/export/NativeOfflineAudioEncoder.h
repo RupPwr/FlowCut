@@ -16,6 +16,12 @@ extern "C" {
 
 namespace flowcut {
 
+struct NativeEncodedAudioPacket {
+    std::vector<uint8_t> data;
+    int64_t ptsUs = 0;
+    int64_t durationUs = 0;
+};
+
 /**
  * Deterministic Offline FFmpeg AAC Audio Encoder for Phase 4 Export.
  *
@@ -53,12 +59,39 @@ public:
     /** Flushes remaining encoder delay frames into [muxer]. */
     bool flush(NativeFfmpegMp4Muxer& muxer, std::string& outError);
 
+    /** Concurrent-export helper: encodes audio chunks up to [targetTimelineUs] into [outPackets] without touching [muxer]. */
+    bool encodeBatchBuffered(
+        int64_t targetTimelineUs,
+        int64_t totalDurationUs,
+        NativeAudioMixerPipeline& mixer,
+        std::vector<NativeEncodedAudioPacket>& outPackets,
+        std::string& outError
+    );
+
+    /** Flushes remaining encoder delay frames into [outPackets]. */
+    bool flushBuffered(
+        std::vector<NativeEncodedAudioPacket>& outPackets,
+        std::string& outError
+    );
+
     void close();
 
     [[nodiscard]] bool isOpen() const noexcept { return codecCtx_ != nullptr; }
 
 private:
-    bool drainEncodedPackets(NativeFfmpegMp4Muxer& muxer, std::string& outError);
+    bool encodeStepsUpTo(
+        int64_t targetTimelineUs,
+        int64_t totalDurationUs,
+        NativeAudioMixerPipeline& mixer,
+        NativeFfmpegMp4Muxer* muxer,
+        std::vector<NativeEncodedAudioPacket>* outPackets,
+        std::string& outError
+    );
+    bool drainEncodedPackets(
+        NativeFfmpegMp4Muxer* muxer,
+        std::vector<NativeEncodedAudioPacket>* outPackets,
+        std::string& outError
+    );
 
     AVCodecContext* codecCtx_ = nullptr;
     SwrContext* swrCtx_ = nullptr;

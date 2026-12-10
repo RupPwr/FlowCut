@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 extern "C" {
@@ -164,6 +165,9 @@ bool NativeFfmpegMp4Muxer::open(const NativeExportConfig& config, std::string& o
     videoConfigReady_ = false;
     videoPacketCount_ = 0;
     audioPacketCount_ = 0;
+    videoMuxUs_ = 0;
+    audioMuxUs_ = 0;
+    finalizeMuxUs_ = 0;
     lastVideoPtsTicks_ = -1;
     lastAudioPtsTicks_ = -1;
     return true;
@@ -679,7 +683,8 @@ bool NativeFfmpegMp4Muxer::writeVideoPacket(
         return true;
     }
 
-    return writePacketImmediate(
+    const auto muxStart = std::chrono::steady_clock::now();
+    const bool ok = writePacketImmediate(
         true,
         mp4NalScratch_.data(),
         mp4NalScratch_.size(),
@@ -688,6 +693,10 @@ bool NativeFfmpegMp4Muxer::writeVideoPacket(
         isKeyframe,
         outError
     );
+    videoMuxUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - muxStart
+    ).count();
+    return ok;
 }
 
 bool NativeFfmpegMp4Muxer::writeAudioPacket(
@@ -704,8 +713,12 @@ bool NativeFfmpegMp4Muxer::writeAudioPacket(
     }
     if (data == nullptr || size == 0) return true;
 
+    const auto muxStart = std::chrono::steady_clock::now();
     if (!headerWritten_) {
         if (!tryWriteHeader(outError)) {
+            audioMuxUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - muxStart
+            ).count();
             return false;
         }
     }
@@ -718,10 +731,13 @@ bool NativeFfmpegMp4Muxer::writeAudioPacket(
         bp.durationUs = durationUs;
         bp.isKeyframe = true;
         pendingPackets_.push_back(std::move(bp));
+        audioMuxUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - muxStart
+        ).count();
         return true;
     }
 
-    return writePacketImmediate(
+    const bool ok = writePacketImmediate(
         false,
         data,
         size,
@@ -730,6 +746,10 @@ bool NativeFfmpegMp4Muxer::writeAudioPacket(
         true,
         outError
     );
+    audioMuxUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - muxStart
+    ).count();
+    return ok;
 }
 
 bool NativeFfmpegMp4Muxer::finalize(std::string& outError) {
@@ -739,6 +759,7 @@ bool NativeFfmpegMp4Muxer::finalize(std::string& outError) {
     }
     if (finalized_) return true;
 
+    const auto finalizeStart = std::chrono::steady_clock::now();
     if (!headerWritten_) {
         if (!tryWriteHeader(outError)) {
             abortAndCleanup();
@@ -753,6 +774,9 @@ bool NativeFfmpegMp4Muxer::finalize(std::string& outError) {
 
     const int err = av_write_trailer(fmtCtx_);
     closeHandlesOnly();
+    finalizeMuxUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - finalizeStart
+    ).count();
     if (err < 0) {
         outError = "av_write_trailer failed: " + avErrToString(err);
         if (!config_.outputPath.empty()) {
