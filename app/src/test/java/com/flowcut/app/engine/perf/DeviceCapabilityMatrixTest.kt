@@ -1,9 +1,6 @@
 package com.flowcut.app.engine.perf
 
-import com.flowcut.app.engine.FrameSource
 import com.flowcut.app.engine.LoadScalingPolicy
-import com.flowcut.app.engine.OverlayTextureCache
-import com.flowcut.app.engine.PipDecodePolicy
 import com.flowcut.app.engine.export.ExportCapabilities
 import com.flowcut.app.engine.export.ExportCapabilityResolver
 import com.flowcut.app.engine.export.ExportDevicePolicy
@@ -231,35 +228,24 @@ class DeviceCapabilityMatrixTest {
     }
 
     @Test
-    fun quirksFlowThroughPreviewAdaptiveAndPipDecodePolicies() {
+    fun quirksFlowThroughPreviewAdaptivePolicy() {
         val helioMatrix = DeviceCapabilityMatrix.resolve(helioG80Profile)
         val hints = PreviewAdaptivePolicy.resolveMainCodecConfigHints(helioMatrix, clipFps = 30)
         assertTrue("Helio G80 API 31 must disable KEY_OPERATING_RATE", hints.disableOperatingRateKey)
         assertFalse(hints.useLowLatency)
-
-        val pipProfile = PipDecodePolicy.resolvePlaybackProfile(helioMatrix)
-        assertEquals(
-            "Helio G80 API 31 preferSoftwarePipDecode quirk must set HW PIP decoders to 0",
-            0,
-            pipProfile.maxHardwareStreamDecoders
-        )
+        assertTrue(helioMatrix.quirks.preferSoftwarePipDecode)
     }
 
     @Test
-    @Suppress("DEPRECATION")
-    fun deviceCapabilityStore_routesLegacyStaticGlobalsThroughSingleHolder() {
+    fun deviceCapabilityStore_propagatesUpdatesToAllActiveServices() {
         val flagshipMatrix = DeviceCapabilityStore.updateProfile(flagship4kProfile)
 
         assertEquals(flagshipMatrix, DeviceCapabilityStore.currentMatrix())
-        assertEquals(flagship4kProfile, OverlayTextureCache.defaultDeviceProfile)
-        assertEquals(flagship4kProfile, FrameSource.activeDeviceProfile)
         assertEquals(ThumbnailTier.FLAGSHIP, ThumbnailService.activeProfile.tier)
         assertEquals(2160, ExportCapabilityResolver.maxExportResolution())
 
-        // Updating via legacy setter still updates the single central store
-        OverlayTextureCache.defaultDeviceProfile = helioG80Profile
+        DeviceCapabilityStore.updateProfile(helioG80Profile)
         assertEquals(DeviceTier.LOW, DeviceCapabilityStore.currentDeviceTier())
-        assertEquals(helioG80Profile, FrameSource.activeDeviceProfile)
         assertEquals(ThumbnailTier.LOW, ThumbnailService.activeProfile.tier)
         assertEquals(1080, ExportCapabilityResolver.maxExportResolution())
     }

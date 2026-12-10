@@ -58,7 +58,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.timeline.SnapshotHolder
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.Project
 import com.flowcut.app.shared.TimeFormatters
 import com.flowcut.app.ui.EditorBottomSheet
@@ -79,8 +78,7 @@ import kotlin.math.roundToInt
 fun SpeedSheetUi(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipSpeed: (clipId: String) -> Float,
     getMaxSpeedForClip: (clipIndex: Int) -> Float,
     onSetLiveSpeed: (clipIndex: Int, speed: Float) -> Unit,
@@ -137,15 +135,13 @@ fun SpeedSheetUi(
         if (abs(clamped - currentSpeed) < 0.004f) return
         currentSpeed = clamped
         onSetLiveSpeed(clipIndex, clamped)
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     val handleClose = {
         if (!isCommitted) {
             onRevertSpeed(initialProject, initialTimeMaps)
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            onWakePreview()
         }
         onDismiss()
     }
@@ -158,8 +154,7 @@ fun SpeedSheetUi(
             } else {
                 onCommitSingleSpeed(clipIndex, currentSpeed, initialProject, initialTimeMaps)
             }
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            onWakePreview()
         }
         onDismiss()
     }
@@ -170,8 +165,7 @@ fun SpeedSheetUi(
         onDispose {
             if (!isCommitted) {
                 onRevertSpeed(initialProject, initialTimeMaps)
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                onWakePreview()
             }
         }
     }

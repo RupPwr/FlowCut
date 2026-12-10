@@ -57,4 +57,16 @@ size_t NativeHandleRegistry::activeCount() const {
     return engines_.size();
 }
 
+std::vector<std::shared_ptr<NativeEngine>> NativeHandleRegistry::snapshotAll() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::shared_ptr<NativeEngine>> out;
+    out.reserve(engines_.size());
+    for (const auto& kv : engines_) {
+        if (kv.second) {
+            out.push_back(kv.second);
+        }
+    }
+    return out;
+}
+
 } // namespace flowcut

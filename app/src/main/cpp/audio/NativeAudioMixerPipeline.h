@@ -11,6 +11,7 @@
 #include "audio/NativeAudioRingBuffer.h"
 #include "audio/NativeAudioTrackDecoder.h"
 #include "audio/NativeMasterClock.h"
+#include "core/NativeSharedFd.h"
 #include "core/NativeTimelineSnapshot.h"
 
 namespace flowcut {
@@ -100,9 +101,14 @@ public:
     }
 
 private:
+    struct StagedTrack {
+        NativeAudioTrackSpec spec;
+        std::shared_ptr<NativeSharedFd> sharedFd;
+    };
+
     struct TrackEntry {
         NativeAudioTrackSpec spec;
-        int ownedFd = -1;
+        std::shared_ptr<NativeSharedFd> sharedFd;
         std::unique_ptr<NativeAudioTrackDecoder> decoder;
         bool openFailed = false;
         int64_t expectedSourceUs = -1;
@@ -128,9 +134,11 @@ private:
     float busHeadroomGain_ = 1.0f;
     std::atomic<size_t> configuredTrackCount_{0};
 
+    NativeSharedFdPool sharedFdPool_;
+
     std::mutex controlMutex_;
     std::condition_variable controlCv_;
-    std::vector<NativeAudioTrackSpec> pendingSpecs_;
+    std::vector<StagedTrack> pendingSpecs_;
     std::vector<NativeTransitionItem> pendingTransitions_;
     bool hasPendingConfig_ = false;
     bool hasPendingTransitions_ = false;

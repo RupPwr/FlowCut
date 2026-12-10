@@ -68,6 +68,9 @@ NativeEngine::NativeEngine()
                 renderThread_->requestRender();
             }
         });
+        if (perfGovernor_) {
+            videoPool_->setSwDecodeTier(perfGovernor_->currentTier(), perfGovernor_->activePreviewCapPx());
+        }
     }
     if (imageCache_) {
         imageCache_->setTextureReadyCallback([this]() {
@@ -181,6 +184,83 @@ void NativeEngine::resumeAfterExport() {
         "NativeEngine resumed after export (restoredPlayheadUs=%lld)",
         static_cast<long long>(targetUs)
     );
+}
+
+void NativeEngine::suspendForBackground() {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (suspendedForBackground_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const int64_t currentUs = masterClock_.getCurrentTimelineUs();
+    preservedPlayheadUs_.store(currentUs, std::memory_order_release);
+
+    masterClock_.pause();
+    if (renderThread_) {
+        renderThread_->setPlaying(false);
+    }
+    if (oboeMixer_) {
+        oboeMixer_->closeStream();
+    }
+    if (videoPool_) {
+        videoPool_->suspendAll();
+    }
+    trimMemory(1);
+
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kLogTag,
+        "NativeEngine suspended for background (preservedPlayheadUs=%lld)",
+        static_cast<long long>(currentUs)
+    );
+}
+
+void NativeEngine::resumeFromBackground() {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    const bool wasSuspended = suspendedForBackground_.exchange(false, std::memory_order_acq_rel);
+    if (!wasSuspended && !suspendedForExport_.load(std::memory_order_acquire)) {
+        if (renderThread_) {
+            renderThread_->requestRender();
+        }
+        return;
+    }
+    if (suspendedForExport_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (videoPool_) {
+        videoPool_->resumeFromSuspend();
+    }
+    if (audioMixerPipeline_) {
+        audioMixerPipeline_->notifySeekOrWake();
+    }
+    if (renderThread_) {
+        renderThread_->requestRender();
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        kLogTag,
+        "NativeEngine resumed from background (playheadUs=%lld)",
+        static_cast<long long>(masterClock_.getCurrentTimelineUs())
+    );
+}
+
+void NativeEngine::trimMemory(int32_t level) {
+    if (shutdownDone_.load(std::memory_order_acquire) || !renderThread_) return;
+    const int32_t clampedLevel = std::clamp<int32_t>(level, 0, 2);
+    renderThread_->postGlTask([this, clampedLevel]() {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (glCompositor_) {
+            glCompositor_->trimMemoryOnGlThread(clampedLevel);
+        }
+        if (imageCache_) {
+            imageCache_->trimMemoryOnGlThread(clampedLevel);
+        }
+        if (overlayCache_) {
+            overlayCache_->trimMemoryOnGlThread(clampedLevel);
+        }
+    });
 }
 
 std::string NativeEngine::getFfmpegVersionInfo() {
@@ -388,6 +468,9 @@ bool NativeEngine::play() {
     if (shutdownDone_.load(std::memory_order_acquire) ||
         suspendedForExport_.load(std::memory_order_acquire)) {
         return false;
+    }
+    if (suspendedForBackground_.exchange(false, std::memory_order_acq_rel) && videoPool_) {
+        videoPool_->resumeFromSuspend();
     }
     if (videoPool_) videoPool_->setScrubbing(false);
     masterClock_.play();
@@ -640,6 +723,16 @@ NativePerfMetricsSnapshot NativeEngine::getPerfMetricsSnapshot() const {
     }
 
     return out;
+}
+
+void NativeEngine::refreshSafeModeProfile() {
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
+    if (perfGovernor_) {
+        perfGovernor_->refreshFromDeviceQuirks();
+        if (videoPool_) {
+            videoPool_->setSwDecodeTier(perfGovernor_->currentTier(), perfGovernor_->activePreviewCapPx());
+        }
+    }
 }
 
 std::string NativeEngine::buildDefaultPerfMetricsJson() {

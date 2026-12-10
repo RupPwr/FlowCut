@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.timeline.SnapshotHolder
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.features.speed.SpeedSheet as FeatureSpeedSheet
 import com.flowcut.app.model.Project
 
@@ -16,8 +15,7 @@ import com.flowcut.app.model.Project
 fun SpeedSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipSpeed: (clipId: String) -> Float,
     getMaxSpeedForClip: (clipIndex: Int) -> Float,
     onSetLiveSpeed: (clipIndex: Int, speed: Float) -> Unit,
@@ -32,8 +30,7 @@ fun SpeedSheet(
     FeatureSpeedSheet(
         clipIndex = clipIndex,
         snapshotHolder = snapshotHolder,
-        previewRenderer = previewRenderer,
-        onWakeFrameDriver = onWakeFrameDriver,
+        onWakePreview = onWakePreview,
         getClipSpeed = getClipSpeed,
         getMaxSpeedForClip = getMaxSpeedForClip,
         onSetLiveSpeed = onSetLiveSpeed,

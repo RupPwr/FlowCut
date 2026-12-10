@@ -17,21 +17,18 @@ import org.junit.Test
 class NativePhase2DIsolationAndExportGuardTest {
 
     @Test
-    fun coexistencePolicy_strictlyMutuallyExclusive() {
-        // Legacy mode (default)
-        assertEquals(
-            ActivePreviewBackend.LEGACY_KOTLIN,
-            NativeEngineCoexistencePolicy.resolveActiveBackend(useNativeEngine = false)
-        )
-        assertTrue(NativeEngineCoexistencePolicy.shouldAllocateLegacyEngine(useNativeEngine = false))
-        assertFalse(NativeEngineCoexistencePolicy.shouldAllocateNativeEngine(useNativeEngine = false))
-
-        // Native C++ mode
+    fun coexistencePolicy_unconditionallyResolvesNativeCppEngine() {
         assertEquals(
             ActivePreviewBackend.NATIVE_CPP,
             NativeEngineCoexistencePolicy.resolveActiveBackend(useNativeEngine = true)
         )
+        assertEquals(
+            ActivePreviewBackend.NATIVE_CPP,
+            NativeEngineCoexistencePolicy.resolveActiveBackend(useNativeEngine = false)
+        )
+        assertFalse(NativeEngineCoexistencePolicy.shouldAllocateLegacyEngine(useNativeEngine = false))
         assertFalse(NativeEngineCoexistencePolicy.shouldAllocateLegacyEngine(useNativeEngine = true))
+        assertTrue(NativeEngineCoexistencePolicy.shouldAllocateNativeEngine(useNativeEngine = false))
         assertTrue(NativeEngineCoexistencePolicy.shouldAllocateNativeEngine(useNativeEngine = true))
     }
 

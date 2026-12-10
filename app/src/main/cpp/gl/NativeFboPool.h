@@ -55,9 +55,16 @@ public:
     /** Releases any forgotten leases and trims long-unused mismatched-size FBOs to bound VRAM. */
     void endFrame();
 
+    /** Sets tier-scaled max pooled FBO count (LOW: 10, MID: 14, HIGH: 18). Must run on GL thread. */
+    void setMaxPoolEntries(size_t maxEntries);
+
+    /** Evicts idle pooled FBOs under memory pressure (0=SOFT, 1=AGGRESSIVE, 2=EMERGENCY). GL thread only. */
+    void trimIdle(int32_t level);
+
     /** Deletes all pooled GL framebuffers and textures (must run with GL context current). */
     void releaseAll();
 
+    [[nodiscard]] size_t maxPoolEntries() const noexcept { return maxPoolEntries_; }
     [[nodiscard]] size_t totalCreated() const noexcept { return totalCreated_; }
     [[nodiscard]] size_t totalReused() const noexcept { return totalReused_; }
     [[nodiscard]] size_t pooledCount() const noexcept { return entries_.size(); }
@@ -78,6 +85,7 @@ private:
     void evictOldestFreeEntry();
 
     std::vector<Entry> entries_;
+    size_t maxPoolEntries_ = kMaxPoolEntries;
     uint64_t frameCounter_ = 0;
     size_t totalCreated_ = 0;
     size_t totalReused_ = 0;

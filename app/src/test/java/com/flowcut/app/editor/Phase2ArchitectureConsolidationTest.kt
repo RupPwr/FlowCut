@@ -11,9 +11,7 @@ import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.RenderStateStore
-import com.flowcut.app.audio.ClipAudioContributor
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.PREVIEW_H
 import com.flowcut.app.model.PREVIEW_W
@@ -41,13 +39,13 @@ class Phase2ArchitectureConsolidationTest {
     }
 
     @Test
-    fun testPreviewDimensionConstantsMatchPreviewRenderer() {
+    fun testPreviewDimensionConstantsMatchEngineRenderModels() {
         assertEquals(com.flowcut.app.engine.PREVIEW_W, PREVIEW_W)
         assertEquals(com.flowcut.app.engine.PREVIEW_H, PREVIEW_H)
     }
 
     @Test
-    fun testRenderStateStoreDelegatesConsistentlyBetweenPreviewRendererAndAudioContributor() {
+    fun testRenderStateStoreSyncCopyAndRemoveMetadataConsistently() {
         val transform = ClipTransform(rotationDeg = 90f, isFlippedH = true, scale = 1.5f, opacity = 0.8f)
         val adjust = ClipColorAdjust(brightness = 0.2f, clarity = 0.5f, sharpPlus = 0.3f)
         val bg = ClipBackground(type = BackgroundType.BLUR, blurLevel = 0.8f)
@@ -73,31 +71,28 @@ class Phase2ArchitectureConsolidationTest {
             aspectRatioMode = AspectRatioMode.RATIO_16_9
         )
 
-        // PreviewRenderer companion reads exact same unified store
-        assertEquals(transform, PreviewRenderer.getClipTransform("c1"))
-        assertEquals(adjust, PreviewRenderer.getClipColorAdjust("c1"))
-        assertEquals(bg, PreviewRenderer.getClipBackground("c1"))
-        assertEquals(4, PreviewRenderer.getJunctionTransitionType(0))
-        assertEquals(AspectRatioMode.RATIO_16_9, PreviewRenderer.currentAspectRatioMode)
-        assertEquals(16f / 9f, PreviewRenderer.canvasAspectRatio, 0.001f)
-        assertEquals(1, PreviewRenderer.currentLayerPlan.items.size)
-
-        // ClipAudioContributor companion reads exact same unified store
-        assertEquals(0.65f, ClipAudioContributor.getClipVolume("c1"), 0.0001f)
-        assertFalse(ClipAudioContributor.isMainTrackMuted)
+        assertEquals(transform, RenderStateStore.getClipTransform("c1"))
+        assertEquals(adjust, RenderStateStore.getClipColorAdjust("c1"))
+        assertEquals(bg, RenderStateStore.getClipBackground("c1"))
+        assertEquals(4, RenderStateStore.getJunctionTransitionType(0))
+        assertEquals(AspectRatioMode.RATIO_16_9, RenderStateStore.currentAspectRatioMode)
+        assertEquals(16f / 9f, RenderStateStore.canvasAspectRatio, 0.001f)
+        assertEquals(1, RenderStateStore.currentLayerPlan.items.size)
+        assertEquals(0.65f, RenderStateStore.getClipVolume("c1"), 0.0001f)
+        assertFalse(RenderStateStore.isMainTrackMuted)
 
         // Atomic metadata copy & remove
         RenderStateStore.copyClipMetadata("c1", "c2", overrideVolume = 0f)
-        assertEquals(transform, PreviewRenderer.getClipTransform("c2"))
-        assertEquals(adjust, PreviewRenderer.getClipColorAdjust("c2"))
-        assertEquals(bg, PreviewRenderer.getClipBackground("c2"))
-        assertEquals(0f, ClipAudioContributor.getClipVolume("c2"), 0.0001f)
+        assertEquals(transform, RenderStateStore.getClipTransform("c2"))
+        assertEquals(adjust, RenderStateStore.getClipColorAdjust("c2"))
+        assertEquals(bg, RenderStateStore.getClipBackground("c2"))
+        assertEquals(0f, RenderStateStore.getClipVolume("c2"), 0.0001f)
 
         RenderStateStore.removeClipMetadata("c1")
-        assertEquals(ClipTransform.DEFAULT, PreviewRenderer.getClipTransform("c1"))
-        assertEquals(ClipColorAdjust.DEFAULT, PreviewRenderer.getClipColorAdjust("c1"))
-        assertEquals(ClipBackground.DEFAULT, PreviewRenderer.getClipBackground("c1"))
-        assertEquals(1.0f, ClipAudioContributor.getClipVolume("c1"), 0.0001f)
+        assertEquals(ClipTransform.DEFAULT, RenderStateStore.getClipTransform("c1"))
+        assertEquals(ClipColorAdjust.DEFAULT, RenderStateStore.getClipColorAdjust("c1"))
+        assertEquals(ClipBackground.DEFAULT, RenderStateStore.getClipBackground("c1"))
+        assertEquals(1.0f, RenderStateStore.getClipVolume("c1"), 0.0001f)
     }
 
     @Test

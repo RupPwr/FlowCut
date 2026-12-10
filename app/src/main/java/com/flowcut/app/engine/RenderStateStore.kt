@@ -5,7 +5,7 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Single thread-safe source of truth for real-time render and audio state shared across
- * EditorViewModel, PreviewRenderer, ExportEngine, and ClipAudioContributor.
+ * EditorViewModel, UI sheets, NativePreviewController, NativeTimelineSnapshotMapper, and NativeExportEngine.
  *
  * Centralizing these maps eliminates split-brain desynchronization between live preview,
  * audio mixing, undo/redo, draft load/reset, and offline export.
@@ -99,7 +99,6 @@ object RenderStateStore {
     fun setCanvasAspectRatio(aspect: Float) {
         if (aspect > 0f) {
             _canvasAspectRatio = aspect
-            TransitionRenderer.canvasAspect = aspect
             notifyStateChanged()
         }
     }
@@ -121,6 +120,16 @@ object RenderStateStore {
 
     fun clearOverlayTextures() {
         overlayTextures.clear()
+    }
+
+    fun getClipOpacity(clipId: String?): Float {
+        if (clipId == null) return 1.0f
+        return getClipTransform(clipId).opacity
+    }
+
+    fun setClipOpacity(clipId: String, opacity: Float) {
+        val t = getClipTransform(clipId)
+        setClipTransform(clipId, t.copy(opacity = opacity.coerceIn(0f, 1f)))
     }
 
     fun getClipTransform(clipId: String?): ClipTransform {
@@ -221,6 +230,117 @@ object RenderStateStore {
         notifyStateChanged()
     }
 
+    fun getClipFilterState(clipId: String?): ClipFilterState {
+        if (clipId == null) return ClipFilterState.DEFAULT
+        return liveFilterOverrides[clipId] ?: ClipFilterState.DEFAULT
+    }
+
+    fun setClipFilter(clipId: String, presetId: Int, intensity: Float) {
+        val existing = getClipFilterState(clipId)
+        liveFilterOverrides[clipId] = existing.copy(filterPresetId = presetId, filterIntensity = intensity)
+        notifyStateChanged()
+    }
+
+    fun setClipEffect(clipId: String, presetId: Int, intensity: Float) {
+        val existing = getClipFilterState(clipId)
+        liveFilterOverrides[clipId] = existing.copy(effectPresetId = presetId, effectIntensity = intensity)
+        notifyStateChanged()
+    }
+
+    fun resolveFilterAndEffectInto(
+        clip: com.flowcut.app.core.model.Clip?,
+        liveOverride: ClipFilterState? = null,
+        plan: CompiledLayerPlan? = null,
+        tUs: Long = 0L,
+        activeLayerSet: ActiveLayerSet? = null,
+        out: MutableFilterEffectOut
+    ) {
+        val clipId = clip?.id
+        val st = liveOverride
+            ?: (if (clipId != null && liveFilterOverrides.isNotEmpty()) liveFilterOverrides[clipId] else null)
+            ?: clip?.renderParams?.filter
+            ?: com.flowcut.app.core.model.ClipFilterParams.DEFAULT
+        var filterId = st.filterPresetId
+        var filterInt = st.filterIntensity
+        var effectId = st.effectPresetId
+        var effectInt = st.effectIntensity
+
+        if (plan != null && plan.segments.isNotEmpty() && activeLayerSet != null) {
+            val found = plan.resolveAt(tUs, activeLayerSet)
+            if (found && activeLayerSet.filterCount > 0) {
+                val safeFilterCount = activeLayerSet.filterCount.coerceAtMost(activeLayerSet.activeFilterIndices.size)
+                for (f in 0 until safeFilterCount) {
+                    val idx = activeLayerSet.activeFilterIndices[f]
+                    val item = plan.items.getOrNull(idx) ?: continue
+                    if (item.type == LayerType.FILTER) {
+                        filterId = item.filterPresetId
+                        val baseInt = if (item.filterPresetId == 0) 0f else item.filterIntensity
+                        val mult = if (item.animInType > 0 || item.animOutType > 0 || item.animLoopType > 0) {
+                            LayerAnimationEvaluator.evaluateFilterEffectIntensityMultiplier(
+                                inType = item.animInType,
+                                inDurationUs = item.animInDurationUs,
+                                outType = item.animOutType,
+                                outDurationUs = item.animOutDurationUs,
+                                loopType = item.animLoopType,
+                                loopDurationUs = item.animLoopDurationUs,
+                                localUs = (tUs - item.startUs).coerceIn(0L, item.durationUs),
+                                layerDurationUs = item.durationUs
+                            )
+                        } else 1.0f
+                        filterInt = baseInt * mult
+                    }
+                    if (item.type == LayerType.EFFECT) {
+                        effectId = item.effectPresetId
+                        val baseInt = if (item.effectPresetId == 0) 0f else item.effectIntensity
+                        val mult = if (item.animInType > 0 || item.animOutType > 0 || item.animLoopType > 0) {
+                            LayerAnimationEvaluator.evaluateFilterEffectIntensityMultiplier(
+                                inType = item.animInType,
+                                inDurationUs = item.animInDurationUs,
+                                outType = item.animOutType,
+                                outDurationUs = item.animOutDurationUs,
+                                loopType = item.animLoopType,
+                                loopDurationUs = item.animLoopDurationUs,
+                                localUs = (tUs - item.startUs).coerceIn(0L, item.durationUs),
+                                layerDurationUs = item.durationUs
+                            )
+                        } else 1.0f
+                        effectInt = baseInt * mult
+                    }
+                }
+            }
+        } else if (activeLayerSet != null) {
+            activeLayerSet.reset()
+        }
+        out.filterPresetId = filterId
+        out.filterIntensity = filterInt
+        out.effectPresetId = effectId
+        out.effectIntensity = effectInt
+    }
+
+    fun resolveFilterAndEffectState(
+        clip: com.flowcut.app.core.model.Clip?,
+        liveOverride: ClipFilterState? = null,
+        plan: CompiledLayerPlan? = null,
+        tUs: Long = 0L,
+        activeLayerSet: ActiveLayerSet? = null
+    ): ClipFilterState {
+        val out = MutableFilterEffectOut()
+        resolveFilterAndEffectInto(
+            clip = clip,
+            liveOverride = liveOverride,
+            plan = plan,
+            tUs = tUs,
+            activeLayerSet = activeLayerSet,
+            out = out
+        )
+        return com.flowcut.app.core.model.ClipFilterParams(
+            filterPresetId = out.filterPresetId,
+            filterIntensity = out.filterIntensity,
+            effectPresetId = out.effectPresetId,
+            effectIntensity = out.effectIntensity
+        )
+    }
+
     fun getJunctionTransitionType(junctionIndex: Int): Int =
         junctionTransitionTypes[junctionIndex] ?: -1
 
@@ -255,6 +375,15 @@ object RenderStateStore {
         clipVolumes.putAll(volumes)
         notifyStateChanged()
     }
+
+    fun syncAudioOverlays(overlays: List<OverlayItem>) {
+        activeAudioOverlays = overlays.filter {
+            (it.type == LayerType.AUDIO || it.type == LayerType.VIDEO) && it.mediaPath.isNotBlank()
+        }
+        notifyStateChanged()
+    }
+
+    fun hasSyncedAudioOverlays(): Boolean = activeAudioOverlays.isNotEmpty()
 
     /**
      * Atomically removes all per-clip render and audio metadata for a deleted or replaced clip.

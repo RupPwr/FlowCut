@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio/NativeAudioTrackDecoder.h"
+#include "core/NativeSharedFd.h"
 #include "core/NativeTimelineSnapshot.h"
 #include "export/NativeExportConfig.h"
 #include "gl/NativeImageTextureCache.h"
@@ -87,7 +88,7 @@ public:
 
 private:
     struct StagedFd {
-        int fd = -1;
+        std::shared_ptr<NativeSharedFd> sharedFd;
         int64_t length = -1;
     };
 
@@ -105,8 +106,10 @@ private:
 
     NativeExportConfig config_;
     std::shared_ptr<NativeTimelineSnapshot> snapshot_;
+    NativeSharedFdPool sharedFdPool_;
     std::unordered_map<std::string, StagedFd> stagedMediaFds_;
     std::vector<NativeAudioTrackSpec> stagedAudioTracks_;
+    std::vector<std::shared_ptr<NativeSharedFd>> stagedAudioFds_;
 
     NativeOverlayTextureCache overlayCache_;
     NativeImageTextureCache imageCache_;

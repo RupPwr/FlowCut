@@ -83,7 +83,6 @@ import com.flowcut.app.engine.LayerAnimationEvaluator
 import com.flowcut.app.engine.LayerAnimationPresets
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PreviewRenderer
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -622,8 +621,7 @@ fun LayerAnimationSheetHost(
     isPlaying: Boolean,
     playbackController: PlaybackController,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit,
+    onWakePreview: () -> Unit,
     onPlaybackStateChange: (Boolean) -> Unit,
     onPlayheadUpdate: (Long) -> Unit
 ) {
@@ -650,12 +648,11 @@ fun LayerAnimationSheetHost(
                     playbackController.seekTo(layerStart)
                     onPlayheadUpdate(usToMs(layerStart))
                     playbackController.play()
-                    previewRenderer?.requestRender()
-                    onWakeFrameDriver()
+                    onWakePreview()
                 } else {
                     playbackController.pause()
                     onPlaybackStateChange(false)
-                    onWakeFrameDriver()
+                    onWakePreview()
                     break
                 }
             }
@@ -667,7 +664,7 @@ fun LayerAnimationSheetHost(
         if (playbackController.playhead.mode == PlayMode.PLAYING) {
             playbackController.pause()
             onPlaybackStateChange(false)
-            onWakeFrameDriver()
+            onWakePreview()
         }
     }
 
@@ -709,8 +706,7 @@ fun LayerAnimationSheetHost(
                 )
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     fun startAnimationPreview(tab: Int) {
@@ -727,8 +723,7 @@ fun LayerAnimationSheetHost(
         onPlayheadUpdate(usToMs(seekUs))
         playbackController.play()
         onPlaybackStateChange(true)
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     fun commitAndClose() {
@@ -767,8 +762,7 @@ fun LayerAnimationSheetHost(
                 }
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
         state.dismiss()
     }
 
@@ -827,8 +821,7 @@ fun LayerAnimationSheetHost(
                 val midUs = state.layerStartUs + (state.layerDurationUs / 2L)
                 playbackController.seekTo(midUs)
                 onPlayheadUpdate(usToMs(midUs))
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                onWakePreview()
             }
         },
         onDurationChanged = { tab, durUs ->

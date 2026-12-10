@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.ClipColorAdjust
-import com.flowcut.app.engine.PreviewRenderer
 
 /**
  * Public entry point for the Filter feature.
@@ -37,8 +36,7 @@ object FilterFeature {
 fun AdjustSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipColorAdjust: (clipId: String) -> ClipColorAdjust,
     onCommitSingleAdjust: (clipIndex: Int, adjust: ClipColorAdjust) -> Unit,
     onCommitApplyAllAdjust: (adjust: ClipColorAdjust) -> Unit,
@@ -48,8 +46,7 @@ fun AdjustSheet(
     AdjustSheetUi(
         clipIndex = clipIndex,
         snapshotHolder = snapshotHolder,
-        previewRenderer = previewRenderer,
-        onWakeFrameDriver = onWakeFrameDriver,
+        onWakePreview = onWakePreview,
         getClipColorAdjust = getClipColorAdjust,
         onCommitSingleAdjust = onCommitSingleAdjust,
         onCommitApplyAllAdjust = onCommitApplyAllAdjust,

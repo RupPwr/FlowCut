@@ -16,6 +16,7 @@
 #include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
 #include "codec/NativeDeviceQuirkRegistry.h"
+#include "core/NativePerformanceGovernor.h"
 #include "export/NativeFfmpegMp4Muxer.h"
 #include "export/NativeHardwareVideoEncoder.h"
 #include "export/NativeOfflineAudioEncoder.h"
@@ -47,8 +48,8 @@ NativeLastExportMetrics gLastExportMetrics{};
 } // namespace
 
 NativeExportSession::NativeExportSession() {
-    // Allow generous overlay cache budget during full-res export (256 MB cap)
-    overlayCache_.setMaxByteBudget(256LL * 1024LL * 1024LL);
+    // Default conservative budget before runWorker() resolves exact device-tier + lowMemoryMode budget
+    overlayCache_.setMaxByteBudget(128LL * 1024LL * 1024LL);
 }
 
 NativeExportSession::~NativeExportSession() {
@@ -58,20 +59,10 @@ NativeExportSession::~NativeExportSession() {
 
 void NativeExportSession::closeStagedFds() {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    for (auto& kv : stagedMediaFds_) {
-        if (kv.second.fd >= 0) {
-            ::close(kv.second.fd);
-            kv.second.fd = -1;
-        }
-    }
     stagedMediaFds_.clear();
-    for (auto& spec : stagedAudioTracks_) {
-        if (spec.fd >= 0) {
-            ::close(spec.fd);
-            spec.fd = -1;
-        }
-    }
     stagedAudioTracks_.clear();
+    stagedAudioFds_.clear();
+    sharedFdPool_.clearWeakIndex();
 }
 
 bool NativeExportSession::applyTimelineSnapshot(const uint8_t* data, size_t size) {
@@ -89,50 +80,44 @@ bool NativeExportSession::applyTimelineSnapshot(const uint8_t* data, size_t size
 
 bool NativeExportSession::registerMediaFd(const std::string& mediaKey, int fd, int64_t length) {
     if (mediaKey.empty() || fd < 0) return false;
-    const int dupFd = ::dup(fd);
-    if (dupFd < 0) return false;
-    const int64_t resolvedLen = resolveFdSize(dupFd, length);
+    auto sharedFd = sharedFdPool_.acquire(fd, mediaKey);
+    if (!sharedFd || !sharedFd->valid()) return false;
+    const int resolvedFd = sharedFd->fd();
+    const int64_t resolvedLen = resolveFdSize(resolvedFd, length);
 
     // Also register with NativeImageTextureCache so still images / freeze frames can open via FD
-    imageCache_.registerFdSource(mediaKey, dupFd, resolvedLen);
+    imageCache_.registerFdSource(mediaKey, resolvedFd, resolvedLen);
 
     std::lock_guard<std::mutex> lock(stateMutex_);
     if (started_) {
-        ::close(dupFd);
         return false;
     }
-    auto it = stagedMediaFds_.find(mediaKey);
-    if (it != stagedMediaFds_.end() && it->second.fd >= 0) {
-        ::close(it->second.fd);
-    }
-    stagedMediaFds_[mediaKey] = StagedFd{dupFd, resolvedLen};
+    stagedMediaFds_[mediaKey] = StagedFd{std::move(sharedFd), resolvedLen};
     return true;
 }
 
 bool NativeExportSession::configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs) {
     std::vector<NativeAudioTrackSpec> duped;
+    std::vector<std::shared_ptr<NativeSharedFd>> sharedFds;
     duped.reserve(specs.size());
+    sharedFds.reserve(specs.size());
     for (const auto& s : specs) {
         if (s.fd < 0 || s.timelineEndUs <= s.timelineStartUs) continue;
-        const int dupFd = ::dup(s.fd);
-        if (dupFd < 0) continue;
+        auto sharedFd = sharedFdPool_.acquire(s.fd);
+        if (!sharedFd || !sharedFd->valid()) continue;
         NativeAudioTrackSpec copy = s;
-        copy.fd = dupFd;
-        copy.length = resolveFdSize(dupFd, s.length);
+        copy.fd = sharedFd->fd();
+        copy.length = resolveFdSize(sharedFd->fd(), s.length);
         duped.push_back(copy);
+        sharedFds.push_back(std::move(sharedFd));
     }
 
     std::lock_guard<std::mutex> lock(stateMutex_);
     if (started_) {
-        for (const auto& s : duped) {
-            if (s.fd >= 0) ::close(s.fd);
-        }
         return false;
     }
-    for (const auto& oldSpec : stagedAudioTracks_) {
-        if (oldSpec.fd >= 0) ::close(oldSpec.fd);
-    }
     stagedAudioTracks_ = std::move(duped);
+    stagedAudioFds_ = std::move(sharedFds);
     return true;
 }
 
@@ -379,6 +364,23 @@ void NativeExportSession::runWorker() {
         return;
     }
 
+    const auto& quirkReg = NativeDeviceQuirkRegistry::instance();
+    const NativePerformanceProfile exportProfile = NativePerformanceGovernor::evaluateProfile(
+        quirkReg.currentIdentity(), quirkReg.currentQuirks()
+    );
+    const NativePerformanceTier effectiveTier = cfg.lowMemoryMode
+        ? NativePerformanceTier::LOW
+        : exportProfile.tier;
+    overlayCache_.setMaxByteBudget(
+        NativePerformanceGovernor::exportOverlayCacheBudgetBytes(exportProfile.tier, cfg.lowMemoryMode)
+    );
+    imageCache_.setMaxCachedTextures(
+        NativePerformanceGovernor::imageCacheMaxTextures(effectiveTier)
+    );
+    compositor.setMaxFboPoolEntries(
+        NativePerformanceGovernor::fboPoolMaxEntries(effectiveTier)
+    );
+
     const int32_t maxRenderSide = std::max(cfg.width, cfg.height);
     if (!compositor.onSurfaceCreated(maxRenderSide)) {
         cleanupAll(true);
@@ -409,8 +411,8 @@ void NativeExportSession::runWorker() {
             std::lock_guard<std::mutex> lock(stateMutex_);
             auto it = stagedMediaFds_.find(mc.stableKey);
             if (it == stagedMediaFds_.end()) it = stagedMediaFds_.find(mc.mediaUri);
-            if (it != stagedMediaFds_.end() && it->second.fd >= 0) {
-                imageCache_.registerFdSource(cacheKey, it->second.fd, it->second.length);
+            if (it != stagedMediaFds_.end() && it->second.sharedFd && it->second.sharedFd->valid()) {
+                imageCache_.registerFdSource(cacheKey, it->second.sharedFd->fd(), it->second.length);
             }
         }
         const auto waitStart = std::chrono::steady_clock::now();
@@ -470,8 +472,8 @@ void NativeExportSession::runWorker() {
             std::lock_guard<std::mutex> lock(stateMutex_);
             auto fdIt = stagedMediaFds_.find(item.stableKey);
             if (fdIt == stagedMediaFds_.end()) fdIt = stagedMediaFds_.find(item.mediaUri);
-            if (fdIt != stagedMediaFds_.end()) {
-                fd = fdIt->second.fd;
+            if (fdIt != stagedMediaFds_.end() && fdIt->second.sharedFd && fdIt->second.sharedFd->valid()) {
+                fd = fdIt->second.sharedFd->fd();
                 fdLen = fdIt->second.length;
             }
         }

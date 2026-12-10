@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace flowcut {
 
@@ -42,6 +43,9 @@ public:
 
     /** Returns count of currently registered active sessions. */
     [[nodiscard]] size_t activeCount() const;
+
+    /** Returns a thread-safe snapshot of all currently live engine sessions. */
+    [[nodiscard]] std::vector<std::shared_ptr<NativeEngine>> snapshotAll() const;
 
 private:
     NativeHandleRegistry() = default;

@@ -14,7 +14,6 @@ import com.flowcut.app.core.edit.Command
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.timeline.SnapshotHolder
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.Project
 
 /**
@@ -58,8 +57,7 @@ object SpeedFeature {
 fun SpeedSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipSpeed: (clipId: String) -> Float,
     getMaxSpeedForClip: (clipIndex: Int) -> Float,
     onSetLiveSpeed: (clipIndex: Int, speed: Float) -> Unit,
@@ -74,8 +72,7 @@ fun SpeedSheet(
     SpeedSheetUi(
         clipIndex = clipIndex,
         snapshotHolder = snapshotHolder,
-        previewRenderer = previewRenderer,
-        onWakeFrameDriver = onWakeFrameDriver,
+        onWakePreview = onWakePreview,
         getClipSpeed = getClipSpeed,
         getMaxSpeedForClip = getMaxSpeedForClip,
         onSetLiveSpeed = onSetLiveSpeed,

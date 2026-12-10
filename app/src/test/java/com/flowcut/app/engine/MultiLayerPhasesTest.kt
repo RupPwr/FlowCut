@@ -300,12 +300,12 @@ class MultiLayerPhasesTest {
         val activeSet = ActiveLayerSet()
 
         // Outside pin range: clip's own filter/effect applies
-        val before = PreviewRenderer.resolveFilterAndEffectState(clip, null, plan, 500_000L, activeSet)
+        val before = RenderStateStore.resolveFilterAndEffectState(clip, null, plan, 500_000L, activeSet)
         assertEquals(4, before.filterPresetId)
         assertEquals(2, before.effectPresetId)
 
         // Inside "Original (0)" pin range: explicitly overrides back to 0 (None)
-        val inside = PreviewRenderer.resolveFilterAndEffectState(clip, null, plan, 2_000_000L, activeSet)
+        val inside = RenderStateStore.resolveFilterAndEffectState(clip, null, plan, 2_000_000L, activeSet)
         assertEquals(0, inside.filterPresetId)
         assertEquals(0f, inside.filterIntensity, 0.001f)
         assertEquals(0, inside.effectPresetId)

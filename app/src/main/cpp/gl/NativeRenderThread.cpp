@@ -85,6 +85,9 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
         }
         perfGovernor_.refreshFromDeviceQuirks();
         overlayCache_.setMaxByteBudget(perfGovernor_.overlayCacheBudgetBytes());
+        imageCache_.setMaxCachedTextures(perfGovernor_.imageCacheMaxTextures());
+        compositor_.setMaxFboPoolEntries(perfGovernor_.fboPoolMaxEntries());
+        decoderPool_.setSwDecodeTier(perfGovernor_.currentTier(), perfGovernor_.activePreviewCapPx());
 
         const int32_t govCap = perfGovernor_.activePreviewCapPx();
         const int32_t effectiveInitCap = (govCap > 0) ? std::min(initialShortSideCapPx, govCap) : initialShortSideCapPx;
@@ -222,7 +225,9 @@ void NativeRenderThread::renderOnce(int64_t presentationTimeNs) {
     if (playing_.load(std::memory_order_acquire)) {
         const int64_t elapsedNs = NativeMasterClock::monotonicNowNs() - tStartNs;
         const float elapsedMs = static_cast<float>(elapsedNs) / 1000000.0f;
-        perfGovernor_.recordPreviewFrameTimeMs(elapsedMs, 16.67f);
+        if (perfGovernor_.recordPreviewFrameTimeMs(elapsedMs, 16.67f)) {
+            decoderPool_.setSwDecodeTier(perfGovernor_.currentTier(), perfGovernor_.activePreviewCapPx());
+        }
     }
 }
 

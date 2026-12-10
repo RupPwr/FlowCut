@@ -1,9 +1,6 @@
 package com.flowcut.app.engine.export
 
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
-import android.os.Build
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -188,7 +185,7 @@ object ExportVerifier {
     }
 
     /**
-     * Inspects a finalized local MP4 file with [MediaExtractor] (and [MediaMetadataRetriever] fallback)
+     * Inspects a finalized local MP4 file via C++ FFmpeg [NativeEngineBridge.probeMediaMetadataFromPath]
      * to verify its real encoded dimensions, frame rate, audio track integrity, and A/V sync before
      * publishing to Gallery.
      */
@@ -219,245 +216,59 @@ object ExportVerifier {
             )
         }
 
-        // Wave 3: Route post-export verification through C++ FFmpeg NativeMetadataProbe when
-        // Native mode is active (zero MediaExtractor/MediaMetadataRetriever overhead or OEM quirks).
-        if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
-                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+        val nativeMeta = NativeEngineBridge.probeMediaMetadataFromPath(file.absolutePath)
+        if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.displayWidth > 0 && nativeMeta.displayHeight > 0) {
+            val effFps = if (nativeMeta.fps > 0.1f) nativeMeta.fps.toDouble() else 0.0
+            val vidDurMs = (if (nativeMeta.videoDurationUs > 0L) nativeMeta.videoDurationUs else nativeMeta.durationUs) / 1000L
+            val audDurMs = if (nativeMeta.hasAudio) {
+                (if (nativeMeta.audioDurationUs > 0L) nativeMeta.audioDurationUs else nativeMeta.durationUs) / 1000L
+            } else {
+                0L
+            }
+            val estVideoSamples = if (vidDurMs > 0L && effFps > 0.1) {
+                ((vidDurMs.toDouble() / 1000.0) * effFps).roundToInt().coerceAtLeast(1)
+            } else {
+                1
+            }
+            val estAudioSamples = if (nativeMeta.hasAudio && audDurMs > 0L) {
+                (audDurMs.toDouble() / 21.333).roundToInt().coerceAtLeast(1)
+            } else if (nativeMeta.hasAudio) {
+                1
+            } else {
+                0
+            }
+            return verifyMetrics(
+                requestedSpec = requestedSpec,
+                expectedWidth = expectedWidth,
+                expectedHeight = expectedHeight,
+                actualWidth = nativeMeta.displayWidth,
+                actualHeight = nativeMeta.displayHeight,
+                actualFps = effFps,
+                videoSampleCount = estVideoSamples,
+                fileSizeBytes = fileSize,
+                codecName = codecName,
+                isHardwareEncoded = isHardwareEncoded,
+                expectAudioTrack = expectAudioTrack,
+                hasAudioTrack = nativeMeta.hasAudio,
+                audioSampleCount = estAudioSamples,
+                videoDurationMs = vidDurMs,
+                audioDurationMs = audDurMs
             )
-        ) {
-            val nativeMeta = com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                .probeMediaMetadataFromPath(file.absolutePath)
-            if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.displayWidth > 0 && nativeMeta.displayHeight > 0) {
-                val effFps = if (nativeMeta.fps > 0.1f) nativeMeta.fps.toDouble() else 0.0
-                val vidDurMs = (if (nativeMeta.videoDurationUs > 0L) nativeMeta.videoDurationUs else nativeMeta.durationUs) / 1000L
-                val audDurMs = if (nativeMeta.hasAudio) {
-                    (if (nativeMeta.audioDurationUs > 0L) nativeMeta.audioDurationUs else nativeMeta.durationUs) / 1000L
-                } else {
-                    0L
-                }
-                val estVideoSamples = if (vidDurMs > 0L && effFps > 0.1) {
-                    ((vidDurMs.toDouble() / 1000.0) * effFps).roundToInt().coerceAtLeast(1)
-                } else {
-                    1
-                }
-                val estAudioSamples = if (nativeMeta.hasAudio && audDurMs > 0L) {
-                    (audDurMs.toDouble() / 21.333).roundToInt().coerceAtLeast(1)
-                } else if (nativeMeta.hasAudio) {
-                    1
-                } else {
-                    0
-                }
-                return verifyMetrics(
-                    requestedSpec = requestedSpec,
-                    expectedWidth = expectedWidth,
-                    expectedHeight = expectedHeight,
-                    actualWidth = nativeMeta.displayWidth,
-                    actualHeight = nativeMeta.displayHeight,
-                    actualFps = effFps,
-                    videoSampleCount = estVideoSamples,
-                    fileSizeBytes = fileSize,
-                    codecName = codecName,
-                    isHardwareEncoded = isHardwareEncoded,
-                    expectAudioTrack = expectAudioTrack,
-                    hasAudioTrack = nativeMeta.hasAudio,
-                    audioSampleCount = estAudioSamples,
-                    videoDurationMs = vidDurMs,
-                    audioDurationMs = audDurMs
-                )
-            }
-        }
-
-        var actualWidth = 0
-        var actualHeight = 0
-        var formatFps = 0.0
-        var measuredFps = 0.0
-        var sampleCount = 0
-        var videoDurationMs = 0L
-        var hasAudioTrack = false
-        var audioSampleCount = 0
-        var audioDurationMs = 0L
-
-        val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(file.absolutePath)
-            var videoTrack = -1
-            var videoFormat: MediaFormat? = null
-            var audioTrack = -1
-            var audioFormat: MediaFormat? = null
-            for (t in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(t)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (videoTrack < 0 && mime.startsWith("video/")) {
-                    videoTrack = t
-                    videoFormat = fmt
-                } else if (audioTrack < 0 && mime.startsWith("audio/")) {
-                    audioTrack = t
-                    audioFormat = fmt
-                }
-            }
-
-            if (videoTrack >= 0 && videoFormat != null) {
-                val rawW = if (videoFormat.containsKey(MediaFormat.KEY_WIDTH)) {
-                    videoFormat.getInteger(MediaFormat.KEY_WIDTH)
-                } else 0
-                val rawH = if (videoFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
-                    videoFormat.getInteger(MediaFormat.KEY_HEIGHT)
-                } else 0
-                val rotation = if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
-                    videoFormat.getInteger(MediaFormat.KEY_ROTATION)
-                } else 0
-                val cropLeft = if (videoFormat.containsKey("crop-left")) videoFormat.getInteger("crop-left") else null
-                val cropRight = if (videoFormat.containsKey("crop-right")) videoFormat.getInteger("crop-right") else null
-                val cropTop = if (videoFormat.containsKey("crop-top")) videoFormat.getInteger("crop-top") else null
-                val cropBottom = if (videoFormat.containsKey("crop-bottom")) videoFormat.getInteger("crop-bottom") else null
-                val (dispW, dispH) = Android16ExportCompat.resolveDisplayDimensions(
-                    rawWidth = rawW,
-                    rawHeight = rawH,
-                    rotationDegrees = rotation,
-                    cropLeft = cropLeft,
-                    cropRight = cropRight,
-                    cropTop = cropTop,
-                    cropBottom = cropBottom
-                )
-                actualWidth = dispW
-                actualHeight = dispH
-
-                formatFps = readFrameRateFromFormat(videoFormat)
-                val metaVideoDurUs = readDurationUsFromFormat(videoFormat)
-
-                extractor.selectTrack(videoTrack)
-                var firstPtsUs = -1L
-                var lastPtsUs = -1L
-                while (true) {
-                    val pts = extractor.sampleTime
-                    if (pts < 0L) break
-                    if (firstPtsUs < 0L) firstPtsUs = pts
-                    if (pts > lastPtsUs) lastPtsUs = pts
-                    sampleCount++
-                    if (!extractor.advance()) break
-                }
-                extractor.unselectTrack(videoTrack)
-
-                val spanUs = lastPtsUs - firstPtsUs
-                if (sampleCount >= 2 && spanUs > 0L) {
-                    measuredFps = ((sampleCount - 1).toDouble() * 1_000_000.0) / spanUs.toDouble()
-                    val frameStepUs = (1_000_000L / requestedSpec.fps.coerceAtLeast(1))
-                    videoDurationMs = ((spanUs + frameStepUs) / 1000L).coerceAtLeast(1L)
-                } else if (metaVideoDurUs > 0L) {
-                    videoDurationMs = metaVideoDurUs / 1000L
-                }
-            }
-
-            if (audioTrack >= 0 && audioFormat != null) {
-                hasAudioTrack = true
-                val metaAudioDurUs = readDurationUsFromFormat(audioFormat)
-                extractor.selectTrack(audioTrack)
-                extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                var firstAudioPtsUs = -1L
-                var lastAudioPtsUs = -1L
-                while (true) {
-                    val pts = extractor.sampleTime
-                    if (pts < 0L) break
-                    if (firstAudioPtsUs < 0L) firstAudioPtsUs = pts
-                    if (pts > lastAudioPtsUs) lastAudioPtsUs = pts
-                    audioSampleCount++
-                    if (!extractor.advance()) break
-                }
-                extractor.unselectTrack(audioTrack)
-
-                val audioSpanUs = lastAudioPtsUs - firstAudioPtsUs
-                audioDurationMs = when {
-                    metaAudioDurUs > 0L -> metaAudioDurUs / 1000L
-                    audioSampleCount >= 2 && audioSpanUs > 0L -> ((audioSpanUs + 21_333L) / 1000L).coerceAtLeast(1L)
-                    else -> 0L
-                }
-            }
-        } catch (_: Throwable) {
-            // Fall through to MediaMetadataRetriever fallback below
-        } finally {
-            try { extractor.release() } catch (_: Throwable) {}
-        }
-
-        // Fallback probe with MediaMetadataRetriever if needed
-        if (actualWidth <= 0 || actualHeight <= 0 || (measuredFps <= 0.0 && formatFps <= 0.0)) {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(file.absolutePath)
-                if (actualWidth <= 0 || actualHeight <= 0) {
-                    val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                    if (rot == 90 || rot == 270) {
-                        actualWidth = h
-                        actualHeight = w
-                    } else {
-                        actualWidth = w
-                        actualHeight = h
-                    }
-                }
-                if (measuredFps <= 0.0 && formatFps <= 0.0) {
-                    val capFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toDoubleOrNull() ?: 0.0
-                    if (capFps > 0.0) {
-                        formatFps = capFps
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        val frames = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toLongOrNull() ?: 0L
-                        val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                        if (frames >= 2L && durMs > 0L) {
-                            measuredFps = (frames.toDouble() * 1000.0) / durMs.toDouble()
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try { retriever.release() } catch (_: Throwable) {}
-            }
-        }
-
-        val effectiveFps = when {
-            measuredFps > 0.0 -> measuredFps
-            formatFps > 0.0 -> formatFps
-            else -> 0.0
         }
 
         return verifyMetrics(
             requestedSpec = requestedSpec,
             expectedWidth = expectedWidth,
             expectedHeight = expectedHeight,
-            actualWidth = actualWidth,
-            actualHeight = actualHeight,
-            actualFps = effectiveFps,
-            videoSampleCount = sampleCount,
+            actualWidth = 0,
+            actualHeight = 0,
+            actualFps = 0.0,
+            videoSampleCount = 0,
             fileSizeBytes = fileSize,
             codecName = codecName,
             isHardwareEncoded = isHardwareEncoded,
             expectAudioTrack = expectAudioTrack,
-            hasAudioTrack = hasAudioTrack,
-            audioSampleCount = audioSampleCount,
-            videoDurationMs = videoDurationMs,
-            audioDurationMs = audioDurationMs
+            hasAudioTrack = false
         )
-    }
-
-    private fun readFrameRateFromFormat(format: MediaFormat): Double {
-        if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return 0.0
-        return try {
-            format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
-        } catch (_: Throwable) {
-            try {
-                format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
-            } catch (_: Throwable) {
-                0.0
-            }
-        }
-    }
-
-    private fun readDurationUsFromFormat(format: MediaFormat): Long {
-        if (!format.containsKey(MediaFormat.KEY_DURATION)) return 0L
-        return try {
-            format.getLong(MediaFormat.KEY_DURATION)
-        } catch (_: Throwable) {
-            0L
-        }
     }
 }

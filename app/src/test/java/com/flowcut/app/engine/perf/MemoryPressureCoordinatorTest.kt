@@ -1,9 +1,6 @@
 package com.flowcut.app.engine.perf
 
 import android.content.ComponentCallbacks2
-import com.flowcut.app.engine.gl.GlBufferOps
-import com.flowcut.app.engine.gl.GlFrameBufferPool
-import com.flowcut.app.engine.gl.PooledFbo
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -94,39 +91,5 @@ class MemoryPressureCoordinatorTest {
             listOf(MemoryPressureLevel.AGGRESSIVE, MemoryPressureLevel.EMERGENCY),
             healthyEvents
         )
-    }
-
-    @Test
-    fun coordinatorDrivesGlFrameBufferPoolDeferredEvictionSafely() {
-        var nextId = 1
-        val deleted = mutableListOf<PooledFbo>()
-        val fakeOps = object : GlBufferOps {
-            override fun createFboAndTexture(width: Int, height: Int): PooledFbo {
-                val id = nextId++
-                return PooledFbo(id, id + 100, width, height)
-            }
-
-            override fun deleteFboAndTexture(fbo: PooledFbo) {
-                deleted.add(fbo)
-            }
-        }
-
-        val pool = GlFrameBufferPool(maxByteBudget = 160_000L, glOps = fakeOps)
-        MemoryPressureCoordinator.register(pool)
-
-        val f1 = pool.acquire(100, 100)!!
-        val f2 = pool.acquire(100, 100)!!
-        pool.release(f1)
-        pool.release(f2)
-
-        // Dispatch UI_HIDDEN -> AGGRESSIVE off GL thread: zero immediate GL deletes.
-        val level = MemoryPressureCoordinator.dispatchTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
-        assertEquals(MemoryPressureLevel.AGGRESSIVE, level)
-        assertEquals(0, deleted.size)
-
-        // Next GL thread tick drains and evicts all idle FBOs.
-        pool.drainPendingTrimOnGlThread()
-        assertEquals(2, deleted.size)
-        assertEquals(0, pool.idleCount)
     }
 }

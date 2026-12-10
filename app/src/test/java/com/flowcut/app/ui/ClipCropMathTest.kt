@@ -1,8 +1,8 @@
 package com.flowcut.app.ui
 
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.ClipRenderMath
 import com.flowcut.app.engine.ClipTransform
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
 import org.junit.Assert.assertEquals
@@ -146,14 +146,14 @@ class ClipCropMathTest {
     fun computeVideoAspect_matchesSelectedPerClipCropAspectForAllModes() {
         for (mode in AspectRatioMode.entries) {
             val transform = ClipTransform(cropAspectMode = mode)
-            val effectiveLandscape = PreviewRenderer.computeVideoAspect(1920, 1080, transform)
-            val effectivePortrait = PreviewRenderer.computeVideoAspect(1080, 1920, transform)
+            val effectiveLandscape = ClipRenderMath.computeVideoAspect(1920, 1080, transform)
+            val effectivePortrait = ClipRenderMath.computeVideoAspect(1080, 1920, transform)
 
             if (mode == AspectRatioMode.ORIGINAL) {
                 assertEquals(16f / 9f, effectiveLandscape, 0.001f)
                 assertEquals(9f / 16f, effectivePortrait, 0.001f)
             } else {
-                val expected = PreviewRenderer.resolveTargetCropAspect(mode)
+                val expected = ClipRenderMath.resolveTargetCropAspect(mode)
                 assertEquals("Landscape clip cropped to ${mode.label}", expected, effectiveLandscape, 0.002f)
                 assertEquals("Portrait clip cropped to ${mode.label}", expected, effectivePortrait, 0.002f)
             }
@@ -259,7 +259,7 @@ class ClipCropMathTest {
             cropBottom = 1.0f
         )
         // Half-width crop of 1920x1080 => 960x1080 = 8:9 aspect
-        val customAspect = PreviewRenderer.computeVideoAspect(1920, 1080, customTransform)
+        val customAspect = ClipRenderMath.computeVideoAspect(1920, 1080, customTransform)
         assertEquals(960f / 1080f, customAspect, 0.002f)
 
         assertTrue(

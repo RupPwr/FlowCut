@@ -397,6 +397,32 @@ object NativeEngineBridge {
     }
 
     /**
+     * Suspends active hardware video decoders and closes the Oboe audio stream when the host
+     * Activity enters `ON_STOP`, preserving timeline snapshot and playhead timestamp.
+     */
+    fun suspendForBackground(handle: Long) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeSuspendForBackground(handle) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Restores decoder admission and requests an immediate frame render when returning to foreground.
+     */
+    fun resumeFromBackground(handle: Long) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeResumeFromBackground(handle) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Dispatches Android memory pressure trim (`0=SOFT`, `1=AGGRESSIVE`, `2=EMERGENCY`) onto C++
+     * `NativeRenderThread` to shrink FBO, image, and overlay GPU texture caches safely.
+     */
+    fun trimMemory(handle: Long, level: Int) {
+        if (handle == 0L || !ensureLoaded()) return
+        try { nativeTrimMemory(handle, level.coerceIn(0, 2)) } catch (_: Throwable) {}
+    }
+
+    /**
      * Runs the 5-layer real-device C++ foundation self-test suite (must be called off the UI thread).
      * Returns a formatted PASS/FAIL diagnostic report.
      */
@@ -443,6 +469,18 @@ object NativeEngineBridge {
         if (handle != 0L && libraryLoaded) {
             try { nativeDestroySession(handle) } catch (_: Throwable) {}
         }
+    }
+
+    /** Enables or disables in-engine C++ Safe Mode (forces SW decode + LOW-tier conservative caps). */
+    fun setSafeMode(enabled: Boolean) {
+        if (!ensureLoaded()) return
+        try { nativeSetSafeMode(enabled) } catch (_: Throwable) {}
+    }
+
+    /** Returns true when C++ NativeDeviceQuirkRegistry Safe Mode is active. */
+    fun isSafeMode(): Boolean {
+        if (!ensureLoaded()) return false
+        return try { nativeIsSafeMode() } catch (_: Throwable) { false }
     }
 
     // =========================================================================
@@ -1497,6 +1535,11 @@ object NativeEngineBridge {
     private external fun nativeDestroySession(handle: Long)
     private external fun nativeSuspendForExport(handle: Long)
     private external fun nativeResumeAfterExport(handle: Long)
+    private external fun nativeSuspendForBackground(handle: Long)
+    private external fun nativeResumeFromBackground(handle: Long)
+    private external fun nativeTrimMemory(handle: Long, level: Int)
+    private external fun nativeSetSafeMode(enabled: Boolean)
+    private external fun nativeIsSafeMode(): Boolean
     private external fun nativeRunFoundationDiagnostics(): String?
     private external fun nativeGetCapabilities(handle: Long): NativeCapabilities?
     private external fun nativeProbeMediaMetadata(fd: Int, length: Long): NativeMediaMetadata?

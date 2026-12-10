@@ -191,68 +191,89 @@ void NativeSurfaceSlotManager::renderFrame(
     uint32_t readyMask = 0u;
     uint32_t sw2dMask = 0u;
 
+    // 2) Upload any newer SW FFmpeg RGBA8888 frames strictly on GL thread WITHOUT holding slotMutex_.
+    //    swTexIds_, swFrameGens_, swTexWidths_, swTexHeights_, stagingSwFrame_ are GL-thread-only.
+    std::array<bool, kTotalSurfaceSlots> slotUpdatedBySw{};
+    std::array<bool, kTotalSurfaceSlots> slotRetainedBySw{};
+    std::array<std::array<float, 16>, kTotalSurfaceSlots> swMatrices{};
+    for (int i = 0; i < kTotalSurfaceSlots; ++i) {
+        bool isSwMode = false;
+        const bool hasNewSwFrame = decoderPool.consumeSwFrameForSlot(
+            i, swFrameGens_[i], stagingSwFrame_, isSwMode
+        );
+        if (hasNewSwFrame && swTexIds_[i] != 0u && stagingSwFrame_.valid()) {
+            glBindTexture(GL_TEXTURE_2D, swTexIds_[i]);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            if (swTexWidths_[i] != stagingSwFrame_.width ||
+                swTexHeights_[i] != stagingSwFrame_.height) {
+                glTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA8,
+                    stagingSwFrame_.width,
+                    stagingSwFrame_.height,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    stagingSwFrame_.rgba.data()
+                );
+                swTexWidths_[i] = stagingSwFrame_.width;
+                swTexHeights_[i] = stagingSwFrame_.height;
+            } else {
+                glTexSubImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    stagingSwFrame_.width,
+                    stagingSwFrame_.height,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    stagingSwFrame_.rgba.data()
+                );
+            }
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            swFrameGens_[i] = stagingSwFrame_.generation;
+            setSwTransformMatrix(swMatrices[i], stagingSwFrame_.rotationDegrees);
+            slotUpdatedBySw[i] = true;
+
+            if ((i == video_policy::kMainSlotA || i == video_policy::kMainSlotB) &&
+                !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
+                __android_log_print(
+                    ANDROID_LOG_INFO,
+                    kDiagTag,
+                    "First Main SW GL_TEXTURE_2D frame uploaded (slot=%d timelineUs=%lld %dx%d)",
+                    i, static_cast<long long>(timelineUs),
+                    stagingSwFrame_.width, stagingSwFrame_.height
+                );
+            }
+        } else if (isSwMode) {
+            slotRetainedBySw[i] = true;
+        }
+    }
+
+    // 3) Briefly hold slotMutex_ ONLY to latch dirty OES frames and snapshot minimal slot state.
+    //    NEVER hold slotMutex_ across compositor.renderFrame() or decoderPool calls.
+    std::array<GLuint, kTotalSurfaceSlots> snapOesTex{};
+    std::array<GLuint, kTotalSurfaceSlots> snapSwTex{};
+    std::array<std::array<float, 16>, kTotalSurfaceSlots> snapMatrices{};
+    std::array<bool, kTotalSurfaceSlots> snapHasFrame{};
+    std::array<bool, kTotalSurfaceSlots> snapUsesSw2d{};
+    int32_t displayMainSlot = video_policy::kMainSlotA;
+    int32_t fallbackMainSlot = video_policy::kMainSlotA;
+
     {
         std::lock_guard<std::mutex> lock(slotMutex_);
 
-        // 2) Latch OES frames AND upload any newer SW FFmpeg RGBA8888 frames strictly on GL thread.
         for (int i = 0; i < kTotalSurfaceSlots; ++i) {
-            bool isSwMode = false;
-            const bool hasNewSwFrame = decoderPool.consumeSwFrameForSlot(
-                i, swFrameGens_[i], stagingSwFrame_, isSwMode
-            );
-
-            if (hasNewSwFrame && swTexIds_[i] != 0u && stagingSwFrame_.valid()) {
-                glBindTexture(GL_TEXTURE_2D, swTexIds_[i]);
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-                if (swTexWidths_[i] != stagingSwFrame_.width ||
-                    swTexHeights_[i] != stagingSwFrame_.height) {
-                    glTexImage2D(
-                        GL_TEXTURE_2D,
-                        0,
-                        GL_RGBA8,
-                        stagingSwFrame_.width,
-                        stagingSwFrame_.height,
-                        0,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        stagingSwFrame_.rgba.data()
-                    );
-                    swTexWidths_[i] = stagingSwFrame_.width;
-                    swTexHeights_[i] = stagingSwFrame_.height;
-                } else {
-                    glTexSubImage2D(
-                        GL_TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        stagingSwFrame_.width,
-                        stagingSwFrame_.height,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        stagingSwFrame_.rgba.data()
-                    );
-                }
-                glBindTexture(GL_TEXTURE_2D, 0);
-
-                swFrameGens_[i] = stagingSwFrame_.generation;
+            if (slotUpdatedBySw[i]) {
                 slotUsesSw2d_[i] = true;
                 slotHasFrame_[i] = true;
-                setSwTransformMatrix(stMatrices_[i], stagingSwFrame_.rotationDegrees);
-
-                if ((i == video_policy::kMainSlotA || i == video_policy::kMainSlotB) &&
-                    !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
-                    __android_log_print(
-                        ANDROID_LOG_INFO,
-                        kDiagTag,
-                        "First Main SW GL_TEXTURE_2D frame uploaded (slot=%d timelineUs=%lld %dx%d)",
-                        i, static_cast<long long>(timelineUs),
-                        stagingSwFrame_.width, stagingSwFrame_.height
-                    );
-                }
+                stMatrices_[i] = swMatrices[i];
                 continue;
             }
-
-            if (isSwMode && slotUsesSw2d_[i]) {
+            if (slotRetainedBySw[i] && slotUsesSw2d_[i]) {
                 // Keep retaining the last uploaded SW 2D frame (zero black frame while paused/scrubbing).
                 continue;
             }
@@ -282,10 +303,8 @@ void NativeSurfaceSlotManager::renderFrame(
             }
         }
 
-        // 3) Zero-black-frame Main slot selection (ping-pong Slot 0 <-> Slot 5):
-        //    If the desired Main slot already has a latched frame, switch immediately;
-        //    otherwise keep showing the last ready Main slot until the first frame arrives!
-        int32_t displayMainSlot = (desiredMainSlot == video_policy::kMainSlotB)
+        // Zero-black-frame Main slot selection (ping-pong Slot 0 <-> Slot 5):
+        displayMainSlot = (desiredMainSlot == video_policy::kMainSlotB)
             ? video_policy::kMainSlotB
             : video_policy::kMainSlotA;
         if (slotHasFrame_[displayMainSlot]) {
@@ -293,71 +312,78 @@ void NativeSurfaceSlotManager::renderFrame(
         } else if (slotHasFrame_[lastReadyMainSlot_]) {
             displayMainSlot = lastReadyMainSlot_;
         }
+        fallbackMainSlot = lastReadyMainSlot_;
 
-        // 4) Execute unified Phase 3A Multi-Pass GLES 3.0 Render Graph when a snapshot is available.
-        const auto snapshot = timelineGraph.currentSnapshot();
-        if (snapshot != nullptr && !snapshot->mainClips.empty()) {
-            NativeFrameInputs frameInputs;
-            for (int i = 0; i < kTotalSurfaceSlots; ++i) {
-                frameInputs.slots[i].oesTexId = oesTexIds_[i];
-                frameInputs.slots[i].swTexId = swTexIds_[i];
-                frameInputs.slots[i].stMatrix = stMatrices_[i];
-                frameInputs.slots[i].hasFrame = slotHasFrame_[i];
-                frameInputs.slots[i].is2D = slotUsesSw2d_[i];
-                if (slotHasFrame_[i]) readyMask |= (1u << i);
-                if (slotUsesSw2d_[i]) sw2dMask |= (1u << i);
-            }
-            frameInputs.fallbackMainSlot = lastReadyMainSlot_;
-            frameInputs.imageCache = &imageCache;
-            frameInputs.overlayCache = &overlayCache;
-            frameInputs.reducedBlurTaps = perfGovernor.reducedBlurTaps();
-            frameInputs.previewShortSideCapOverridePx = perfGovernor.activePreviewCapPx();
-            frameInputs.slotIndexForItemId = [&decoderPool](int32_t itemId) {
-                return decoderPool.slotIndexForLayer(itemId);
-            };
-            bool mainFrameRendered = false;
-            frameInputs.outMainFrameRendered = &mainFrameRendered;
+        snapOesTex = oesTexIds_;
+        snapSwTex = swTexIds_;
+        snapMatrices = stMatrices_;
+        snapHasFrame = slotHasFrame_;
+        snapUsesSw2d = slotUsesSw2d_;
+    }
 
-            compositor.renderFrame(
-                *snapshot,
-                timelineUs,
-                0u,
-                compositor.viewWidth(),
-                compositor.viewHeight(),
-                frameInputs
-            );
-
-            if (mainFrameRendered &&
-                !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
-                __android_log_print(
-                    ANDROID_LOG_INFO,
-                    kDiagTag,
-                    "First Main multi-pass frame rendered (timelineUs=%lld)",
-                    static_cast<long long>(timelineUs)
-                );
-            }
-        } else {
-            // Legacy fallback before first TimelineSnapshot arrives.
-            const std::array<int32_t, kMaxSlots> slotMap{{displayMainSlot, 1, 2, 3, 4}};
-            std::array<GLuint, kMaxSlots> compOesTex{};
-            std::array<GLuint, kMaxSlots> compSwTex{};
-            std::array<std::array<float, 16>, kMaxSlots> compStMatrices{};
-
-            for (int compIdx = 0; compIdx < kMaxSlots; ++compIdx) {
-                const int32_t srcSlot = slotMap[compIdx];
-                compOesTex[compIdx] = oesTexIds_[srcSlot];
-                compSwTex[compIdx] = swTexIds_[srcSlot];
-                compStMatrices[compIdx] = stMatrices_[srcSlot];
-                if (slotHasFrame_[srcSlot]) {
-                    readyMask |= (1u << compIdx);
-                }
-                if (slotUsesSw2d_[srcSlot]) {
-                    sw2dMask |= (1u << compIdx);
-                }
-            }
-
-            compositor.onDrawFrame(compOesTex, compSwTex, compStMatrices, readyMask, sw2dMask);
+    // 4) Execute unified Phase 3A Multi-Pass GLES 3.0 Render Graph with slotMutex_ RELEASED.
+    const auto snapshot = timelineGraph.currentSnapshot();
+    if (snapshot != nullptr && !snapshot->mainClips.empty()) {
+        NativeFrameInputs frameInputs;
+        for (int i = 0; i < kTotalSurfaceSlots; ++i) {
+            frameInputs.slots[i].oesTexId = snapOesTex[i];
+            frameInputs.slots[i].swTexId = snapSwTex[i];
+            frameInputs.slots[i].stMatrix = snapMatrices[i];
+            frameInputs.slots[i].hasFrame = snapHasFrame[i];
+            frameInputs.slots[i].is2D = snapUsesSw2d[i];
+            if (snapHasFrame[i]) readyMask |= (1u << i);
+            if (snapUsesSw2d[i]) sw2dMask |= (1u << i);
         }
+        frameInputs.fallbackMainSlot = fallbackMainSlot;
+        frameInputs.imageCache = &imageCache;
+        frameInputs.overlayCache = &overlayCache;
+        frameInputs.reducedBlurTaps = perfGovernor.reducedBlurTaps();
+        frameInputs.previewShortSideCapOverridePx = perfGovernor.activePreviewCapPx();
+        frameInputs.slotIndexForItemId = [&decoderPool](int32_t itemId) {
+            return decoderPool.slotIndexForLayer(itemId);
+        };
+        bool mainFrameRendered = false;
+        frameInputs.outMainFrameRendered = &mainFrameRendered;
+
+        compositor.renderFrame(
+            *snapshot,
+            timelineUs,
+            0u,
+            compositor.viewWidth(),
+            compositor.viewHeight(),
+            frameInputs
+        );
+
+        if (mainFrameRendered &&
+            !firstMainFrameLatched_.exchange(true, std::memory_order_acq_rel)) {
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                kDiagTag,
+                "First Main multi-pass frame rendered (timelineUs=%lld)",
+                static_cast<long long>(timelineUs)
+            );
+        }
+    } else {
+        // Legacy fallback before first TimelineSnapshot arrives.
+        const std::array<int32_t, kMaxSlots> slotMap{{displayMainSlot, 1, 2, 3, 4}};
+        std::array<GLuint, kMaxSlots> compOesTex{};
+        std::array<GLuint, kMaxSlots> compSwTex{};
+        std::array<std::array<float, 16>, kMaxSlots> compStMatrices{};
+
+        for (int compIdx = 0; compIdx < kMaxSlots; ++compIdx) {
+            const int32_t srcSlot = slotMap[compIdx];
+            compOesTex[compIdx] = snapOesTex[srcSlot];
+            compSwTex[compIdx] = snapSwTex[srcSlot];
+            compStMatrices[compIdx] = snapMatrices[srcSlot];
+            if (snapHasFrame[srcSlot]) {
+                readyMask |= (1u << compIdx);
+            }
+            if (snapUsesSw2d[srcSlot]) {
+                sw2dMask |= (1u << compIdx);
+            }
+        }
+
+        compositor.onDrawFrame(compOesTex, compSwTex, compStMatrices, readyMask, sw2dMask);
     }
 
     const int64_t drawn = framesDrawn_.fetch_add(1, std::memory_order_relaxed) + 1;

@@ -4,7 +4,7 @@ import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -235,7 +235,7 @@ class ToolbarOrderingSpecTest {
         val plan = CompiledLayerPlan.compile(layers)
         val activeSet = ActiveLayerSet()
 
-        val before = PreviewRenderer.resolveFilterAndEffectState(
+        val before = RenderStateStore.resolveFilterAndEffectState(
             clip = null,
             liveOverride = null,
             plan = plan,
@@ -245,7 +245,7 @@ class ToolbarOrderingSpecTest {
         assertEquals(0, before.filterPresetId)
         assertEquals(0, before.effectPresetId)
 
-        val mid = PreviewRenderer.resolveFilterAndEffectState(
+        val mid = RenderStateStore.resolveFilterAndEffectState(
             clip = null,
             liveOverride = null,
             plan = plan,
@@ -258,7 +258,7 @@ class ToolbarOrderingSpecTest {
         assertEquals(0.55f, mid.effectIntensity, 0.0001f)
 
         // Clamped end-of-timeline frame (totalUs - 1L) still resolves active filter & effect
-        val finalFrameClamped = PreviewRenderer.resolveFilterAndEffectState(
+        val finalFrameClamped = RenderStateStore.resolveFilterAndEffectState(
             clip = null,
             liveOverride = null,
             plan = plan,

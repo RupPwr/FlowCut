@@ -7,12 +7,15 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "core/NativeSharedFd.h"
 
 namespace flowcut {
 
@@ -71,12 +74,21 @@ public:
      */
     void evictUnusedOnGlThread(const std::unordered_set<std::string>& activeKeys);
 
+    /** Sets tier-scaled max cached GL textures (LOW: 8, MID: 12, HIGH: 16). Safe from any thread. */
+    void setMaxCachedTextures(size_t maxEntries) noexcept;
+
+    /** Evicts cached GL textures under OS memory pressure (0=SOFT, 1=AGGRESSIVE, 2=EMERGENCY). GL thread only. */
+    void trimMemoryOnGlThread(int32_t level);
+
     /** Releases all GL textures (must be called strictly on `NativeRenderThread`). */
     void releaseGl();
 
     /** Stops worker thread and frees CPU buffers & dup'd FDs (safe from any thread after releaseGl). */
     void shutdown();
 
+    [[nodiscard]] size_t maxCachedTextures() const noexcept {
+        return maxCachedTextures_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] size_t cachedTextureCount() const noexcept { return glEntries_.size(); }
 
     /** Builds a deterministic cache key for a still image or freeze-frame video item. */
@@ -114,7 +126,7 @@ private:
     };
 
     struct FdSource {
-        int fd = -1;
+        std::shared_ptr<NativeSharedFd> sharedFd;
         int64_t length = -1;
     };
 
@@ -124,7 +136,7 @@ private:
     bool decodeFcolorFile(const std::string& path, int32_t maxDimPx, DecodedRgba& out);
     bool decodeViaFfmpeg(const DecodeRequest& req, int dupFd, int64_t fdLength, DecodedRgba& out);
     void drainPendingUploadsOnGlThread();
-    void enforceLruCapOnGlThread();
+    void enforceLruCapOnGlThread(size_t targetCap);
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -132,8 +144,10 @@ private:
     std::unordered_set<std::string> inFlightKeys_;
     std::unordered_set<std::string> failedKeys_;
     std::deque<DecodedRgba> readyUploads_;
+    NativeSharedFdPool sharedFdPool_;
     std::unordered_map<std::string, FdSource> fdSources_;
     std::function<void()> onReadyCallback_;
+    std::atomic<size_t> maxCachedTextures_{kMaxCachedGlTextures};
 
     bool workerStarted_ = false;
     bool stopRequested_ = false;

@@ -38,6 +38,7 @@ void NativePerformanceGovernor::refreshFromDeviceQuirks() {
     const NativePerformanceProfile next = evaluateProfile(reg.currentIdentity(), reg.currentQuirks());
     std::lock_guard<std::mutex> lock(mutex_);
     profile_ = next;
+    tier_.store(static_cast<int32_t>(next.tier), std::memory_order_release);
     // Never raise activePreviewCapPx above the newly evaluated static cap (keep any runtime step-downs).
     const int32_t prevCap = activePreviewCapPx_.load(std::memory_order_relaxed);
     const int32_t targetCap = (stepDownCount_ > 0)
@@ -135,6 +136,71 @@ const char* NativePerformanceGovernor::tierName(NativePerformanceTier tier) noex
         case NativePerformanceTier::HIGH: return "HIGH";
         default: return "MID";
     }
+}
+
+int32_t NativePerformanceGovernor::swMainMaxShortSidePx(
+    NativePerformanceTier tier,
+    int32_t activePreviewCapPx
+) noexcept {
+    const int32_t safeCap = std::clamp<int32_t>(activePreviewCapPx, 360, 1080);
+    switch (tier) {
+        case NativePerformanceTier::LOW:  return std::min<int32_t>(safeCap, 540);
+        case NativePerformanceTier::MID:  return std::min<int32_t>(safeCap, 720);
+        case NativePerformanceTier::HIGH: return std::min<int32_t>(safeCap, 1080);
+        default:                          return std::min<int32_t>(safeCap, 720);
+    }
+}
+
+int32_t NativePerformanceGovernor::swPipMaxShortSidePx(NativePerformanceTier tier) noexcept {
+    switch (tier) {
+        case NativePerformanceTier::LOW:  return 360;
+        case NativePerformanceTier::MID:  return 540;
+        case NativePerformanceTier::HIGH: return 540;
+        default:                          return 540;
+    }
+}
+
+int32_t NativePerformanceGovernor::swThreadCount(
+    NativePerformanceTier tier,
+    bool isMain,
+    int32_t hwCores
+) noexcept {
+    const int32_t safeCores = std::max<int32_t>(2, hwCores);
+    if (tier == NativePerformanceTier::LOW) {
+        return isMain ? 2 : 1;
+    }
+    return isMain ? std::clamp<int32_t>(safeCores, 2, 4) : 2;
+}
+
+size_t NativePerformanceGovernor::fboPoolMaxEntries(NativePerformanceTier tier) noexcept {
+    switch (tier) {
+        case NativePerformanceTier::LOW:  return 10u;
+        case NativePerformanceTier::MID:  return 14u;
+        case NativePerformanceTier::HIGH: return 18u;
+        default:                          return 14u;
+    }
+}
+
+size_t NativePerformanceGovernor::imageCacheMaxTextures(NativePerformanceTier tier) noexcept {
+    switch (tier) {
+        case NativePerformanceTier::LOW:  return 8u;
+        case NativePerformanceTier::MID:  return 12u;
+        case NativePerformanceTier::HIGH: return 16u;
+        default:                          return 12u;
+    }
+}
+
+int64_t NativePerformanceGovernor::exportOverlayCacheBudgetBytes(
+    NativePerformanceTier tier,
+    bool lowMemoryMode
+) noexcept {
+    if (lowMemoryMode || tier == NativePerformanceTier::LOW) {
+        return 64LL * 1024LL * 1024LL;
+    }
+    if (tier == NativePerformanceTier::HIGH) {
+        return 256LL * 1024LL * 1024LL;
+    }
+    return 128LL * 1024LL * 1024LL;
 }
 
 void NativePerformanceGovernor::resolveRenderDimensions(

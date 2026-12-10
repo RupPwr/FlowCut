@@ -81,12 +81,15 @@ class NativeBatch1ExportAndSyncTest {
     fun nativeEngineConfig_defaultsActiveAndRespectsCircuitBreaker() {
         assertTrue(NativeEngineConfig.USE_NATIVE_ENGINE)
         assertTrue(NativeEngineConfig.isNativeEngineActive())
+        assertFalse(NativeEngineConfig.isSafeModeActive())
 
         NativeEngineCircuitBreaker.trip("export_watchdog_timeout")
-        assertFalse(NativeEngineConfig.isNativeEngineActive())
+        assertTrue(NativeEngineConfig.isNativeEngineActive())
+        assertTrue(NativeEngineConfig.isSafeModeActive())
 
         NativeEngineCircuitBreaker.reset()
         assertTrue(NativeEngineConfig.isNativeEngineActive())
+        assertFalse(NativeEngineConfig.isSafeModeActive())
     }
 
     @Test

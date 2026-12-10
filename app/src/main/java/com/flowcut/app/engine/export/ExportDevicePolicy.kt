@@ -5,6 +5,9 @@ import com.flowcut.app.engine.perf.DeviceProfile
 import com.flowcut.app.engine.perf.Tier
 import kotlin.math.roundToInt
 
+class ExportFrameTimeoutException(val frameIndex: Int) :
+    Exception("Decoder frame $frameIndex par timeout")
+
 /**
  * Pure-Kotlin device-adaptive policy for Android 11+ (API 30+) offline video exports.
  *

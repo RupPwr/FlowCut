@@ -11,7 +11,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -138,31 +137,6 @@ class TextBorderAndBottomSheetAuditTest {
             ),
             0.0001f
         )
-    }
-
-    @Test
-    fun overlayTextureCache_contentHashTracksBorderThicknessAlphaAndColor() {
-        val cache = OverlayTextureCache()
-        val base = OverlayItem(
-            id = "txt-1",
-            type = LayerType.TEXT,
-            laneIndex = 0,
-            zIndex = 10,
-            startUs = 0L,
-            endUs = 2_000_000L,
-            text = "FlowCut",
-            borderColorArgb = 0xFFFF0000.toInt(),
-            borderAlpha = 0.8f,
-            borderThickness = 0.4f
-        )
-        val thicker = base.copy(borderThickness = 0.9f)
-        val zeroAlpha = base.copy(borderAlpha = 0.0f)
-        val blueColor = base.copy(borderColorArgb = 0xFF0000FF.toInt())
-
-        val hBase = cache.computeContentHash(base)
-        assertNotEquals(hBase, cache.computeContentHash(thicker))
-        assertNotEquals(hBase, cache.computeContentHash(zeroAlpha))
-        assertNotEquals(hBase, cache.computeContentHash(blueColor))
     }
 
     @Test

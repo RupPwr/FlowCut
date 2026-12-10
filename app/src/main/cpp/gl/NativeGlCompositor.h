@@ -127,6 +127,12 @@ public:
      */
     bool runPhase3ADiagnostics(std::string& outSummary);
 
+    /** Sets tier-scaled FBO pool cap (LOW: 10, MID: 14, HIGH: 18). GL thread only. */
+    void setMaxFboPoolEntries(size_t maxEntries);
+
+    /** Evicts idle pooled FBOs under OS memory pressure (0=SOFT, 1=AGGRESSIVE, 2=EMERGENCY). GL thread only. */
+    void trimMemoryOnGlThread(int32_t level);
+
     void release();
 
     [[nodiscard]] int32_t fboWidth() const noexcept { return fboWidth_; }

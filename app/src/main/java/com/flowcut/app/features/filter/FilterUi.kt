@@ -58,7 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.ClipColorAdjust
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.ui.EditorBottomSheet
 import com.flowcut.app.ui.EditorSheetSize
 import com.flowcut.app.ui.FlowCutSlider
@@ -70,8 +70,7 @@ import kotlin.math.roundToInt
 fun AdjustSheetUi(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipColorAdjust: (clipId: String) -> ClipColorAdjust,
     onCommitSingleAdjust: (clipIndex: Int, adjust: ClipColorAdjust) -> Unit,
     onCommitApplyAllAdjust: (adjust: ClipColorAdjust) -> Unit,
@@ -98,23 +97,21 @@ fun AdjustSheetUi(
     fun applyLive(adjust: ClipColorAdjust, toAll: Boolean) {
         if (toAll) {
             for (c in snapshotHolder.current.project.clips) {
-                PreviewRenderer.setClipColorAdjust(c.id, adjust)
+                RenderStateStore.setClipColorAdjust(c.id, adjust)
             }
         } else {
             for ((id, origAdj) in originalAllAdjusts) {
-                if (id == clip.id) PreviewRenderer.setClipColorAdjust(id, adjust) else PreviewRenderer.setClipColorAdjust(id, origAdj)
+                if (id == clip.id) RenderStateStore.setClipColorAdjust(id, adjust) else RenderStateStore.setClipColorAdjust(id, origAdj)
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     fun restoreAll() {
         for ((id, origAdj) in originalAllAdjusts) {
-            PreviewRenderer.setClipColorAdjust(id, origAdj)
+            RenderStateStore.setClipColorAdjust(id, origAdj)
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     ColorAdjustBottomSheetContent(

@@ -22,7 +22,7 @@
 }
 -dontwarn kotlinx.serialization.**
 
-# Keep enum constants for serialization and name-based lookups (e.g., LayerType in OverlayStagePass)
+# Keep enum constants for serialization and name-based lookups (e.g., LayerType in RenderModels)
 -keepclassmembers enum * {
     *;
 }
@@ -34,6 +34,7 @@
 -keepclassmembers class com.flowcut.app.engine.nativeengine.NativeEngineBridge {
     native <methods>;
 }
+-keep class com.flowcut.app.engine.nativeengine.NativeEngineConfig { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeCapabilities { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeMediaMetadata { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeSnapshotDiffSummary { *; }
@@ -73,6 +74,11 @@
 -keep class com.flowcut.app.engine.nativeengine.NativeRemuxResult { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeEngineCircuitBreaker { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeExportSurfaceTexture { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeBackgroundLifecycleState { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeBackgroundLifecycleState$RestoreDirective { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeTierBudgetPolicy { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeUriFdDeduplicator { *; }
+
 
 
 

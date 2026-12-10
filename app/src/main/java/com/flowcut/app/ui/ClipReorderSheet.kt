@@ -67,7 +67,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.editor.EditorViewModel
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.Project
 import com.flowcut.app.model.Transition
@@ -373,8 +372,7 @@ internal fun ClipReorderSheetHost(
     resolvedViewModel: EditorViewModel?,
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     playbackController: com.flowcut.app.core.playback.PlaybackController,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit,
+    onWakePreview: () -> Unit,
     onSeek: (Long) -> Unit,
     onSelectClip: (Int) -> Unit
 ) {
@@ -401,9 +399,7 @@ internal fun ClipReorderSheetHost(
                 playbackController.seekTo(msToUs(result.syncedPlayheadMs))
                 onSeek(result.syncedPlayheadMs)
                 result.newSelectedClipIndex?.let { onSelectClip(it) }
-                previewRenderer?.clearTrimPreview()
-                previewRenderer?.requestAccurateSeek()
-                onWakeFrameDriver()
+                onWakePreview()
             }
             state.dismiss()
         }

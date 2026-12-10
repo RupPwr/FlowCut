@@ -1691,6 +1691,14 @@ void NativeGlCompositor::destroyGeometry() {
     }
 }
 
+void NativeGlCompositor::setMaxFboPoolEntries(size_t maxEntries) {
+    fboPool_.setMaxPoolEntries(maxEntries);
+}
+
+void NativeGlCompositor::trimMemoryOnGlThread(int32_t level) {
+    fboPool_.trimIdle(level);
+}
+
 void NativeGlCompositor::release() {
     fboPool_.releaseAll();
     shaderCache_.releaseAll();

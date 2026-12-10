@@ -1,8 +1,6 @@
 package com.flowcut.app
 
 import android.content.Intent
-import android.opengl.EGL14
-import android.opengl.EGLConfig
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -41,7 +39,8 @@ import com.flowcut.app.engine.perf.MemoryPressureCoordinator
 import com.flowcut.app.engine.perf.UiPerfMonitor
 import com.flowcut.app.editor.AppScreen
 import com.flowcut.app.editor.EditorViewModel
-import com.flowcut.app.engine.TransitionRenderer
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
+import com.flowcut.app.engine.nativeengine.NativeEngineConfig
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.storage.GalleryMode
@@ -68,6 +67,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DeviceCapabilityStore.initialize(applicationContext)
+        NativeEngineConfig.initialize(applicationContext)
         SessionGuard(this).recordCrashIfAny()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -428,63 +428,11 @@ class MainActivity : ComponentActivity() {
 
     private fun testShaderWarmup() {
         Thread {
-            var dpy = EGL14.EGL_NO_DISPLAY
-            var ctx = EGL14.EGL_NO_CONTEXT
-            var surf = EGL14.EGL_NO_SURFACE
-            var renderer: TransitionRenderer? = null
             try {
-                dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-                if (dpy == EGL14.EGL_NO_DISPLAY) return@Thread
-                val vers = IntArray(2)
-                if (!EGL14.eglInitialize(dpy, vers, 0, vers, 1)) return@Thread
-                val configAttrs = intArrayOf(
-                    EGL14.EGL_RENDERABLE_TYPE, 0x0040,
-                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-                    EGL14.EGL_NONE
-                )
-                val configs = arrayOfNulls<EGLConfig>(1)
-                val numConfigs = IntArray(1)
-                EGL14.eglChooseConfig(dpy, configAttrs, 0, configs, 0, 1, numConfigs, 0)
-                val cfg = configs[0] ?: return@Thread
-                val ctxAttrs = intArrayOf(
-                    EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                    EGL14.EGL_NONE
-                )
-                ctx = EGL14.eglCreateContext(dpy, cfg, EGL14.EGL_NO_CONTEXT, ctxAttrs, 0)
-                if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) return@Thread
-                val pbufAttrs = intArrayOf(
-                    EGL14.EGL_WIDTH, 64,
-                    EGL14.EGL_HEIGHT, 64,
-                    EGL14.EGL_NONE
-                )
-                surf = EGL14.eglCreatePbufferSurface(dpy, cfg, pbufAttrs, 0)
-                if (surf == null || surf == EGL14.EGL_NO_SURFACE) return@Thread
-                if (!EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) return@Thread
-
-                android.util.Log.d("FlowCutPerf", "Offscreen EGL initialized for shader test")
-                val rnd = TransitionRenderer(cacheDir)
-                renderer = rnd
-                val t0 = android.os.SystemClock.elapsedRealtime()
-                rnd.init()
-                val initMs = android.os.SystemClock.elapsedRealtime() - t0
-                android.util.Log.d("FlowCutPerf", "TransitionRenderer init finished in ${initMs} ms")
+                val report = NativeEngineBridge.runFoundationDiagnostics()
+                android.util.Log.d("FlowCutPerf", "Native foundation diagnostics: $report")
             } catch (e: Exception) {
                 android.util.Log.e("FlowCutPerf", "testShaderWarmup failed", e)
-            } finally {
-                try { renderer?.release() } catch (_: Exception) {}
-                if (dpy != EGL14.EGL_NO_DISPLAY) {
-                    try {
-                        EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                    } catch (_: Exception) {}
-                    if (surf != null && surf != EGL14.EGL_NO_SURFACE) {
-                        try { EGL14.eglDestroySurface(dpy, surf) } catch (_: Exception) {}
-                    }
-                    if (ctx != null && ctx != EGL14.EGL_NO_CONTEXT) {
-                        try { EGL14.eglDestroyContext(dpy, ctx) } catch (_: Exception) {}
-                    }
-                    // Never call EGL14.eglTerminate(EGL_DEFAULT_DISPLAY): it is process-shared with Preview/HWUI.
-                    try { EGL14.eglReleaseThread() } catch (_: Exception) {}
-                }
             }
         }.start()
     }

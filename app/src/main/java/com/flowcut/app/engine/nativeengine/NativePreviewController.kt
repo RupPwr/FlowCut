@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -14,6 +15,9 @@ import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.engine.perf.DeviceCapabilityStore
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
+import com.flowcut.app.engine.perf.MemoryPressureLevel
+import com.flowcut.app.engine.perf.MemoryTrimParticipant
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.Transition
 import java.io.File
@@ -40,11 +44,21 @@ class NativePreviewController(
 ) {
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val controlThread = HandlerThread("FlowCutNativeControlThread").apply { start() }
+    private val controlHandler = Handler(controlThread.looper)
+    private val frameCallbackThread = HandlerThread("FlowCutFrameCallbackThread").apply { start() }
+    private val frameCallbackHandler = Handler(frameCallbackThread.looper)
     private val slotLock = Any()
     private val syncLock = Any()
 
-    private val sessionHandle: Long = NativeEngineBridge.createSession()
+    private val sessionHandle: Long = run {
+        NativeEngineConfig.initialize(appContext)
+        NativeEngineCircuitBreaker.markNativeInitStarted(appContext)
+        NativeEngineBridge.setSafeMode(NativeEngineConfig.isSafeModeActive())
+        NativeEngineBridge.createSession()
+    }
     private val exportSuspendGuard = NativeExportSuspendGuard()
+    private val backgroundLifecycleState = NativeBackgroundLifecycleState()
     private val oesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
     private val boundOesTexIds = IntArray(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
     private val surfaceTextures = arrayOfNulls<SurfaceTexture>(NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS)
@@ -62,6 +76,7 @@ class NativePreviewController(
     private val registeredStaticKeys = HashSet<String>()
     private val overlayTextureUploader = NativeOverlayTextureUploader(appContext)
     private val renderStateSyncPending = AtomicBoolean(false)
+    private val pendingCommitForceAttachAll = AtomicBoolean(false)
 
     @Volatile private var glReady: Boolean = false
     @Volatile private var playing: Boolean = false
@@ -74,18 +89,41 @@ class NativePreviewController(
     @Volatile private var cachedTimeMaps: Map<String, TimeMap> = emptyMap()
     @Volatile private var cachedTransitions: List<Transition> = emptyList()
 
-    private val renderStateSyncRunnable = Runnable {
+    private val controlSyncRunnable = Runnable {
         renderStateSyncPending.set(false)
-        if (!released && sessionHandle != 0L && cachedClips.isNotEmpty()) {
-            commitSnapshotAndIncrementalMedia(forceAttachAll = false)
+        val forceAttach = pendingCommitForceAttachAll.getAndSet(false)
+        if (!released && sessionHandle != 0L && (cachedClips.isNotEmpty() || forceAttach)) {
+            commitSnapshotAndIncrementalMedia(forceAttachAll = forceAttach)
+        }
+    }
+
+    private fun scheduleCommitOnControlThread(forceAttachAll: Boolean = false) {
+        if (released || sessionHandle == 0L) return
+        if (forceAttachAll) {
+            pendingCommitForceAttachAll.set(true)
+        }
+        if (renderStateSyncPending.compareAndSet(false, true)) {
+            controlHandler.post(controlSyncRunnable)
         }
     }
 
     private val renderStateChangeListener: () -> Unit = {
-        if (!released && sessionHandle != 0L && cachedClips.isNotEmpty() &&
-            renderStateSyncPending.compareAndSet(false, true)
-        ) {
-            mainHandler.post(renderStateSyncRunnable)
+        if (!released && sessionHandle != 0L && cachedClips.isNotEmpty()) {
+            scheduleCommitOnControlThread(forceAttachAll = false)
+        }
+    }
+
+    private val memoryTrimParticipant = MemoryTrimParticipant { level ->
+        if (released || sessionHandle == 0L) return@MemoryTrimParticipant
+        val nativeLevel = NativeTierBudgetPolicy.mapMemoryPressureToNativeTrimLevel(level)
+        controlHandler.post {
+            if (released || sessionHandle == 0L) return@post
+            NativeEngineBridge.trimMemory(sessionHandle, nativeLevel)
+            if (level != MemoryPressureLevel.SOFT) {
+                synchronized(syncLock) {
+                    overlayTextureUploader.reset()
+                }
+            }
         }
     }
 
@@ -133,6 +171,8 @@ class NativePreviewController(
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
+            glReady = false
+            backgroundLifecycleState.onSurfaceDestroyed()
             if (sessionHandle == 0L) return
             NativeEngineBridge.detachDisplaySurface(sessionHandle)
         }
@@ -146,6 +186,7 @@ class NativePreviewController(
         if (sessionHandle != 0L) {
             activeControllers.add(this)
             RenderStateStore.addStateChangeListener(renderStateChangeListener)
+            MemoryPressureCoordinator.register(memoryTrimParticipant)
         }
     }
 
@@ -170,7 +211,7 @@ class NativePreviewController(
         cachedTimeMaps = clipTimeMaps
         cachedTransitions = transitions
         currentAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0.05f) aspectRatio else 16f / 9f
-        commitSnapshotAndIncrementalMedia(forceAttachAll = false)
+        scheduleCommitOnControlThread(forceAttachAll = false)
     }
 
     fun setPlaying(isPlayingNow: Boolean) {
@@ -208,6 +249,10 @@ class NativePreviewController(
             exportSuspendGuard.updatePreservedPlayheadIfSuspended(clampedMs)
             return
         }
+        if (backgroundLifecycleState.isSuspendedForBackground) {
+            backgroundLifecycleState.updatePreservedPlayheadIfSuspended(clampedMs)
+            return
+        }
         val targetUs = clampedMs * 1000L
         NativeEngineBridge.seekTo(sessionHandle, targetUs)
         NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
@@ -215,8 +260,64 @@ class NativePreviewController(
         firstFrameCheckRunnable.schedule(checks = 8)
     }
 
+    /** Triggers a coalesced snapshot commit (if state changed) and immediate C++ GLES re-render. */
+    fun requestRender() {
+        if (released || sessionHandle == 0L) return
+        if (cachedClips.isNotEmpty()) {
+            scheduleCommitOnControlThread(forceAttachAll = false)
+        }
+        NativeEngineBridge.requestRender(sessionHandle)
+    }
+
+    /**
+     * Samples the RGB color at normalized preview coordinates (`normX`, `normY` in `[0, 1]`)
+     * directly from the active [SurfaceView] via `PixelCopy` (API 30+), invoking [onSampled]
+     * on the Main thread.
+     */
+    fun samplePreviewPixel(
+        normX: Float,
+        normY: Float,
+        onSampled: (Int) -> Unit
+    ) {
+        if (released) return
+        val sv = surfaceView
+        val surface = sv.holder?.surface ?: return
+        if (!surface.isValid || sv.width <= 0 || sv.height <= 0) return
+        val sampleW = 160
+        val sampleH = 160
+        val bmp = try {
+            android.graphics.Bitmap.createBitmap(sampleW, sampleH, android.graphics.Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            return
+        }
+        val clampedX = normX.coerceIn(0f, 1f)
+        val clampedY = normY.coerceIn(0f, 1f)
+        try {
+            android.view.PixelCopy.request(
+                sv,
+                bmp,
+                { copyResult ->
+                    try {
+                        if (copyResult == android.view.PixelCopy.SUCCESS) {
+                            val px = (clampedX * (sampleW - 1)).toInt().coerceIn(0, sampleW - 1)
+                            val py = (clampedY * (sampleH - 1)).toInt().coerceIn(0, sampleH - 1)
+                            val argb = bmp.getPixel(px, py) or (0xFF shl 24)
+                            mainHandler.post { onSampled(argb) }
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                },
+                frameCallbackHandler
+            )
+        } catch (_: Throwable) {
+            bmp.recycle()
+        }
+    }
+
     fun currentMasterClockMs(): Long {
         if (exportSuspendGuard.isSuspended) return exportSuspendGuard.preservedPlayheadMs
+        if (backgroundLifecycleState.isSuspendedForBackground) return backgroundLifecycleState.lastPreservedPlayheadMs
         return if (sessionHandle == 0L) 0L else NativeEngineBridge.getMasterClockUs(sessionHandle) / 1000L
     }
 
@@ -264,20 +365,23 @@ class NativePreviewController(
         if (released || sessionHandle == 0L) return
         val restoredPlayheadMs = exportSuspendGuard.onResume() ?: return
 
-        NativeEngineBridge.resumeAfterExport(sessionHandle)
-        if (glReady && oesTexIds[0] != 0) {
-            val slotsRebuilt = ensureSurfaceSlotsLocked()
-            commitSnapshotAndIncrementalMedia(forceAttachAll = true || slotsRebuilt)
-            val targetUs = restoredPlayheadMs.coerceAtLeast(0L) * 1000L
-            NativeEngineBridge.seekTo(sessionHandle, targetUs)
-            NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
-            NativeEngineBridge.requestRender(sessionHandle)
-            firstFrameCheckRunnable.schedule(checks = 12)
+        controlHandler.post {
+            if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended) return@post
+            NativeEngineBridge.resumeAfterExport(sessionHandle)
+            if (glReady && oesTexIds[0] != 0) {
+                val slotsRebuilt = ensureSurfaceSlotsLocked()
+                commitSnapshotAndIncrementalMedia(forceAttachAll = true || slotsRebuilt)
+                val targetUs = restoredPlayheadMs.coerceAtLeast(0L) * 1000L
+                NativeEngineBridge.seekTo(sessionHandle, targetUs)
+                NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
+                NativeEngineBridge.requestRender(sessionHandle)
+                firstFrameCheckRunnable.schedule(checks = 12)
+            }
+            Log.d(
+                DIAG_TAG,
+                "NativePreviewController resumed after export (handle=$sessionHandle restoredPlayheadMs=$restoredPlayheadMs glReady=$glReady)"
+            )
         }
-        Log.d(
-            DIAG_TAG,
-            "NativePreviewController resumed after export (handle=$sessionHandle restoredPlayheadMs=$restoredPlayheadMs glReady=$glReady)"
-        )
     }
 
     val isSuspendedForExport: Boolean
@@ -288,9 +392,62 @@ class NativePreviewController(
         setPlaying(false)
     }
 
+    /**
+     * Called on Android `ON_STOP`: cleanly suspends active hardware video decoders, closes the
+     * Oboe audio stream, trims GPU caches, and preserves the exact playhead for foreground restore.
+     */
+    fun onHostStop() {
+        if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended) return
+        val currentPlayheadMs = currentMasterClockMs()
+        if (!backgroundLifecycleState.onStop(currentPlayheadMs)) return
+
+        playing = false
+        scrubbing = false
+        firstFrameReported = false
+        mainHandler.removeCallbacks(firstFrameCheckRunnable)
+
+        controlHandler.post {
+            if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended) return@post
+            NativeEngineBridge.suspendForBackground(sessionHandle)
+            synchronized(syncLock) {
+                overlayTextureUploader.reset()
+            }
+            Log.d(
+                DIAG_TAG,
+                "NativePreviewController suspended on ON_STOP (handle=$sessionHandle playheadMs=$currentPlayheadMs)"
+            )
+        }
+    }
+
     fun onHostResume() {
         if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended) return
-        NativeEngineBridge.requestRender(sessionHandle)
+        val restoreDirective = backgroundLifecycleState.onResume()
+        if (restoreDirective != null) {
+            dispatchBackgroundRestore(restoreDirective, slotsRebuilt = false)
+        } else if (glReady) {
+            NativeEngineBridge.requestRender(sessionHandle)
+        }
+    }
+
+    private fun dispatchBackgroundRestore(
+        directive: NativeBackgroundLifecycleState.RestoreDirective,
+        slotsRebuilt: Boolean
+    ) {
+        controlHandler.post {
+            if (released || sessionHandle == 0L || exportSuspendGuard.isSuspended || !glReady) return@post
+            val rebuiltNow = slotsRebuilt || ensureSurfaceSlotsLocked()
+            NativeEngineBridge.resumeFromBackground(sessionHandle)
+            commitSnapshotAndIncrementalMedia(forceAttachAll = directive.forceReattachLayers || rebuiltNow)
+            val targetUs = directive.playheadMs.coerceAtLeast(0L) * 1000L
+            NativeEngineBridge.seekTo(sessionHandle, targetUs)
+            NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
+            NativeEngineBridge.requestRender(sessionHandle)
+            firstFrameCheckRunnable.schedule(checks = 12)
+            Log.d(
+                DIAG_TAG,
+                "NativePreviewController restored from background (handle=$sessionHandle playheadMs=${directive.playheadMs} forceReattach=${directive.forceReattachLayers || rebuiltNow})"
+            )
+        }
     }
 
     fun release() {
@@ -298,10 +455,14 @@ class NativePreviewController(
         released = true
         activeControllers.remove(this)
         RenderStateStore.removeStateChangeListener(renderStateChangeListener)
+        MemoryPressureCoordinator.unregister(memoryTrimParticipant)
         playing = false
         scrubbing = false
         renderStateSyncPending.set(false)
-        mainHandler.removeCallbacks(renderStateSyncRunnable)
+        pendingCommitForceAttachAll.set(false)
+        backgroundLifecycleState.reset()
+        controlHandler.removeCallbacksAndMessages(null)
+        frameCallbackHandler.removeCallbacksAndMessages(null)
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
         try { surfaceView.holder.removeCallback(surfaceCallback) } catch (_: Throwable) {}
         if (sessionHandle != 0L) {
@@ -322,11 +483,15 @@ class NativePreviewController(
             reusableSnapshotBuffer = null
         }
         glReady = false
+        try { controlThread.quitSafely() } catch (_: Throwable) {}
+        try { frameCallbackThread.quitSafely() } catch (_: Throwable) {}
         Log.d(DIAG_TAG, "NativePreviewController released (handle=$sessionHandle)")
     }
 
-    private fun resolveShortSideCap(): Int =
-        NativePreviewLayoutMath.resolvePreviewShortSideCap(DeviceCapabilityStore.currentMatrix())
+    private fun resolveShortSideCap(): Int {
+        val baseCap = NativePreviewLayoutMath.resolvePreviewShortSideCap(DeviceCapabilityStore.currentMatrix())
+        return if (NativeEngineConfig.isSafeModeActive()) minOf(baseCap, 540) else baseCap
+    }
 
     private fun attachNativeWindow(surface: Surface, width: Int, height: Int) {
         val cap = resolveShortSideCap()
@@ -345,14 +510,20 @@ class NativePreviewController(
         if (!ok || oesTexIds[0] == 0) return
 
         glReady = true
+        NativeEngineCircuitBreaker.markNativeInitSucceeded(appContext)
+        val restoreDirective = backgroundLifecycleState.onSurfaceCreated()
         if (exportSuspendGuard.isSuspended) {
             Log.d(DIAG_TAG, "Display surface re-attached while export suspended; deferring slot/decoder allocation")
             return
         }
         val slotsRebuilt = ensureSurfaceSlotsLocked()
-        commitSnapshotAndIncrementalMedia(forceAttachAll = slotsRebuilt)
-        NativeEngineBridge.requestRender(sessionHandle)
-        firstFrameCheckRunnable.schedule(checks = 12)
+        if (restoreDirective != null) {
+            dispatchBackgroundRestore(restoreDirective, slotsRebuilt = slotsRebuilt)
+        } else if (!backgroundLifecycleState.isSuspendedForBackground) {
+            scheduleCommitOnControlThread(forceAttachAll = slotsRebuilt)
+            NativeEngineBridge.requestRender(sessionHandle)
+            firstFrameCheckRunnable.schedule(checks = 12)
+        }
     }
 
     private fun ensureSurfaceSlotsLocked(): Boolean {
@@ -376,7 +547,7 @@ class NativePreviewController(
                                 firstFrameCheckRunnable.schedule(checks = 4)
                             }
                         }
-                    }, mainHandler)
+                    }, frameCallbackHandler)
                 }
                 surfaceTextures[slot] = st
                 surfaces[slot] = Surface(st)
@@ -453,108 +624,105 @@ class NativePreviewController(
 
             val videoDiff = NativeTimelineSnapshotMapper.computeIncrementalVideoDiff(prevSnapshot, nextSnapshot)
             val audioChanged = forceAttachAll || lastAudioItems != nextSnapshot.audioItems
-            val tempPfds = ArrayList<ParcelFileDescriptor>()
-            try {
-                // 0. Register FDs for any new still-image / .fcolor / freeze-frame clips (0 HW decoder slots).
-                val currentStaticKeys = HashSet<String>()
+
+            // 0. Register FDs for any new still-image / .fcolor / freeze-frame clips (0 HW decoder slots).
+            //    C++ synchronously ::dup()s every FD, so close each ParcelFileDescriptor immediately.
+            val currentStaticKeys = HashSet<String>()
+            for (mainClip in nextSnapshot.mainClips) {
+                if (!mainClip.usesStaticTextureCache || mainClip.mediaUri.isBlank()) continue
+                val cacheKey = staticCacheKey(mainClip)
+                currentStaticKeys.add(cacheKey)
+                if (registeredStaticKeys.add(cacheKey)) {
+                    openReadOnlyPfd(mainClip.mediaUri)?.use { pfd ->
+                        NativeEngineBridge.registerStaticMediaFd(
+                            handle = sessionHandle,
+                            cacheKey = cacheKey,
+                            fd = pfd.fd,
+                            length = pfd.statSize
+                        )
+                    }
+                }
+            }
+            registeredStaticKeys.retainAll(currentStaticKeys)
+
+            // 1. Incremental video detach/attach ONLY for Removed, MediaChanged, Added, or Main-slot swap.
+            synchronized(slotLock) {
+                for (entry in videoDiff) {
+                    when (entry.kind) {
+                        IncrementalVideoDiffKind.REMOVED -> {
+                            NativeEngineBridge.detachVideoLayer(sessionHandle, entry.itemId)
+                            attachedItemIds.remove(entry.itemId)
+                            mainSlotByItemId.remove(entry.itemId)
+                            pipSlotByItemId.remove(entry.itemId)
+                        }
+                        IncrementalVideoDiffKind.MEDIA_CHANGED -> {
+                            NativeEngineBridge.detachVideoLayer(sessionHandle, entry.itemId)
+                            attachedItemIds.remove(entry.itemId)
+                        }
+                        IncrementalVideoDiffKind.ADDED,
+                        IncrementalVideoDiffKind.TRANSFORM_OR_PARAMS_ONLY -> Unit
+                    }
+                }
+
+                // If a reorder/insertion flipped a main clip's alternating slot parity, re-attach it cleanly.
+                val itemsToAttach = ArrayList<Pair<NativeSnapshotVideoItem, String>>()
+                for (entry in videoDiff) {
+                    if (entry.kind == IncrementalVideoDiffKind.ADDED ||
+                        entry.kind == IncrementalVideoDiffKind.MEDIA_CHANGED
+                    ) {
+                        entry.item?.let { itemsToAttach.add(it to entry.kind.name) }
+                    }
+                }
                 for (mainClip in nextSnapshot.mainClips) {
-                    if (!mainClip.usesStaticTextureCache || mainClip.mediaUri.isBlank()) continue
-                    val cacheKey = staticCacheKey(mainClip)
-                    currentStaticKeys.add(cacheKey)
-                    if (registeredStaticKeys.add(cacheKey)) {
-                        val pfd = openReadOnlyPfd(mainClip.mediaUri)
-                        if (pfd != null) {
-                            tempPfds.add(pfd)
-                            NativeEngineBridge.registerStaticMediaFd(
-                                handle = sessionHandle,
-                                cacheKey = cacheKey,
-                                fd = pfd.fd,
-                                length = pfd.statSize
-                            )
+                    if (mainClip.usesStaticTextureCache) continue
+                    val desiredSlot = desiredMainSlotById[mainClip.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
+                    val currentSlot = mainSlotByItemId[mainClip.itemId]
+                    if (currentSlot != null && currentSlot != desiredSlot &&
+                        attachedItemIds.contains(mainClip.itemId)
+                    ) {
+                        NativeEngineBridge.detachVideoLayer(sessionHandle, mainClip.itemId)
+                        attachedItemIds.remove(mainClip.itemId)
+                        mainSlotByItemId.remove(mainClip.itemId)
+                        if (itemsToAttach.none { it.first.itemId == mainClip.itemId }) {
+                            itemsToAttach.add(mainClip to "SLOT_PARITY_REBIND")
                         }
                     }
                 }
-                registeredStaticKeys.retainAll(currentStaticKeys)
 
-                // 1. Incremental video detach/attach ONLY for Removed, MediaChanged, Added, or Main-slot swap.
-                synchronized(slotLock) {
-                    for (entry in videoDiff) {
-                        when (entry.kind) {
-                            IncrementalVideoDiffKind.REMOVED -> {
-                                NativeEngineBridge.detachVideoLayer(sessionHandle, entry.itemId)
-                                attachedItemIds.remove(entry.itemId)
-                                mainSlotByItemId.remove(entry.itemId)
-                                pipSlotByItemId.remove(entry.itemId)
-                            }
-                            IncrementalVideoDiffKind.MEDIA_CHANGED -> {
-                                NativeEngineBridge.detachVideoLayer(sessionHandle, entry.itemId)
-                                attachedItemIds.remove(entry.itemId)
-                            }
-                            IncrementalVideoDiffKind.ADDED,
-                            IncrementalVideoDiffKind.TRANSFORM_OR_PARAMS_ONLY -> Unit
+                for (pipClip in nextSnapshot.overlayClips) {
+                    if (pipClip.usesStaticTextureCache) continue
+                    val desiredSlot = desiredPipSlotById[pipClip.itemId] ?: continue
+                    val currentSlot = pipSlotByItemId[pipClip.itemId]
+                    if (currentSlot != null && currentSlot != desiredSlot &&
+                        attachedItemIds.contains(pipClip.itemId)
+                    ) {
+                        NativeEngineBridge.detachVideoLayer(sessionHandle, pipClip.itemId)
+                        attachedItemIds.remove(pipClip.itemId)
+                        pipSlotByItemId.remove(pipClip.itemId)
+                        if (itemsToAttach.none { it.first.itemId == pipClip.itemId }) {
+                            itemsToAttach.add(pipClip to "PIP_SLOT_REBIND")
                         }
+                    } else if (!attachedItemIds.contains(pipClip.itemId) &&
+                        itemsToAttach.none { it.first.itemId == pipClip.itemId }
+                    ) {
+                        itemsToAttach.add(pipClip to "PIP_DYNAMIC_ATTACH")
                     }
+                }
 
-                    // If a reorder/insertion flipped a main clip's alternating slot parity, re-attach it cleanly.
-                    val itemsToAttach = ArrayList<Pair<NativeSnapshotVideoItem, String>>()
-                    for (entry in videoDiff) {
-                        if (entry.kind == IncrementalVideoDiffKind.ADDED ||
-                            entry.kind == IncrementalVideoDiffKind.MEDIA_CHANGED
-                        ) {
-                            entry.item?.let { itemsToAttach.add(it to entry.kind.name) }
-                        }
+                for ((item, reason) in itemsToAttach) {
+                    if (item.usesStaticTextureCache || item.mediaUri.isBlank()) continue
+                    val resolvedSlot = if (item.isMain) {
+                        desiredMainSlotById[item.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
+                    } else {
+                        desiredPipSlotById[item.itemId] ?: -1
                     }
-                    for (mainClip in nextSnapshot.mainClips) {
-                        if (mainClip.usesStaticTextureCache) continue
-                        val desiredSlot = desiredMainSlotById[mainClip.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
-                        val currentSlot = mainSlotByItemId[mainClip.itemId]
-                        if (currentSlot != null && currentSlot != desiredSlot &&
-                            attachedItemIds.contains(mainClip.itemId)
-                        ) {
-                            NativeEngineBridge.detachVideoLayer(sessionHandle, mainClip.itemId)
-                            attachedItemIds.remove(mainClip.itemId)
-                            mainSlotByItemId.remove(mainClip.itemId)
-                            if (itemsToAttach.none { it.first.itemId == mainClip.itemId }) {
-                                itemsToAttach.add(mainClip to "SLOT_PARITY_REBIND")
-                            }
-                        }
-                    }
+                    val targetSurface = if (resolvedSlot in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
+                        surfaces[resolvedSlot]
+                    } else {
+                        null
+                    } ?: continue
 
-                    for (pipClip in nextSnapshot.overlayClips) {
-                        if (pipClip.usesStaticTextureCache) continue
-                        val desiredSlot = desiredPipSlotById[pipClip.itemId] ?: continue
-                        val currentSlot = pipSlotByItemId[pipClip.itemId]
-                        if (currentSlot != null && currentSlot != desiredSlot &&
-                            attachedItemIds.contains(pipClip.itemId)
-                        ) {
-                            NativeEngineBridge.detachVideoLayer(sessionHandle, pipClip.itemId)
-                            attachedItemIds.remove(pipClip.itemId)
-                            pipSlotByItemId.remove(pipClip.itemId)
-                            if (itemsToAttach.none { it.first.itemId == pipClip.itemId }) {
-                                itemsToAttach.add(pipClip to "PIP_SLOT_REBIND")
-                            }
-                        } else if (!attachedItemIds.contains(pipClip.itemId) &&
-                            itemsToAttach.none { it.first.itemId == pipClip.itemId }
-                        ) {
-                            itemsToAttach.add(pipClip to "PIP_DYNAMIC_ATTACH")
-                        }
-                    }
-
-                    for ((item, reason) in itemsToAttach) {
-                        if (item.usesStaticTextureCache || item.mediaUri.isBlank()) continue
-                        val resolvedSlot = if (item.isMain) {
-                            desiredMainSlotById[item.itemId] ?: NativeVideoLayerSpec.MAIN_SLOT_A
-                        } else {
-                            desiredPipSlotById[item.itemId] ?: -1
-                        }
-                        val targetSurface = if (resolvedSlot in 0 until NativeVideoLayerSpec.TOTAL_SURFACE_SLOTS) {
-                            surfaces[resolvedSlot]
-                        } else {
-                            null
-                        } ?: continue
-
-                        val pfd = openReadOnlyPfd(item.mediaUri) ?: continue
-                        tempPfds.add(pfd)
+                    openReadOnlyPfd(item.mediaUri)?.use { pfd ->
                         val attached = NativeEngineBridge.attachVideoLayer(
                             handle = sessionHandle,
                             spec = NativeVideoLayerSpec(
@@ -596,14 +764,16 @@ class NativePreviewController(
                         )
                     }
                 }
+            }
 
-                // 2. Reconfigure unlimited FFmpeg libswresample audio tracks (Main + PiP + LayerType.AUDIO).
-                if (audioChanged) {
+            // 2. Reconfigure unlimited FFmpeg libswresample audio tracks (Main + PiP + LayerType.AUDIO).
+            //    Deduplicate Kotlin PFDs by canonical URI so 50+ split clips from 3 files open only 3 PFDs.
+            if (audioChanged) {
+                NativeUriFdDeduplicator<ParcelFileDescriptor> { uri -> openReadOnlyPfd(uri) }.use { fdPool ->
                     val audioSpecs = ArrayList<NativeAudioTrackSpec>(nextSnapshot.audioItems.size)
                     for (audio in nextSnapshot.audioItems) {
                         if (audio.mediaUri.isBlank() || audio.isFreeze) continue
-                        val pfd = openReadOnlyPfd(audio.mediaUri) ?: continue
-                        tempPfds.add(pfd)
+                        val pfd = fdPool.acquire(audio.mediaUri) ?: continue
                         audioSpecs.add(
                             NativeAudioTrackSpec(
                                 fd = pfd.fd,
@@ -620,23 +790,21 @@ class NativePreviewController(
                             )
                         )
                     }
-                    // C++ synchronously ::dup()s every FD inside configureAudioTracks().
+                    // C++ deduplicates and retains via NativeSharedFdPool synchronously inside configureAudioTracks().
                     NativeEngineBridge.configureAudioTracks(sessionHandle, audioSpecs)
                 }
-
-                // 3. Zero-GC Text, Caption, Sticker & Static Image GPU texture sync (rasterize once on edit).
-                val govInfo = NativeEngineBridge.getPerformanceGovernorInfo(sessionHandle)
-                overlayTextureUploader.syncOverlays(
-                    sessionHandle = sessionHandle,
-                    overlays = cachedOverlays,
-                    maxBitmapDimPx = govInfo.maxOverlayBitmapDimPx
-                )
-
-                lastAttachedSnapshot = nextSnapshot
-                lastAudioItems = nextSnapshot.audioItems
-            } finally {
-                tempPfds.forEach { try { it.close() } catch (_: Throwable) {} }
             }
+
+            // 3. Zero-GC Text, Caption, Sticker & Static Image GPU texture sync (rasterize once on edit).
+            val govInfo = NativeEngineBridge.getPerformanceGovernorInfo(sessionHandle)
+            overlayTextureUploader.syncOverlays(
+                sessionHandle = sessionHandle,
+                overlays = cachedOverlays,
+                maxBitmapDimPx = govInfo.maxOverlayBitmapDimPx
+            )
+
+            lastAttachedSnapshot = nextSnapshot
+            lastAudioItems = nextSnapshot.audioItems
 
             if (diffSummary.applied) {
                 NativeEngineBridge.requestRender(sessionHandle)

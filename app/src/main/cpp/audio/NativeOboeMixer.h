@@ -41,6 +41,8 @@ public:
 
     bool startPlayback();
     void pausePlayback();
+    /** Closes the Oboe audio stream on background (`ON_STOP`); next `startPlayback()` reopens cleanly. */
+    void closeStream();
     void onSeek();
     void release();
 
@@ -72,6 +74,7 @@ private:
     mutable std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
     std::atomic<bool> shuttingDown_{false};
+    std::atomic<bool> suspended_{false};
     std::atomic<bool> streamOpened_{false};
     std::atomic<uint64_t> fadeTriggerGeneration_{0};
     std::atomic<int64_t> callbackCount_{0};

@@ -35,7 +35,9 @@ public:
         ANativeWindow* window,
         const NativeMasterClock& masterClock,
         bool forceSoftware,
-        std::function<void()> onSwFrameReady = nullptr
+        std::function<void()> onSwFrameReady = nullptr,
+        int32_t swMaxShortSidePx = 540,
+        int32_t swThreadCount = 0
     );
     ~NativeVideoTrackDecoder();
 
@@ -43,12 +45,15 @@ public:
     NativeVideoTrackDecoder& operator=(const NativeVideoTrackDecoder&) = delete;
 
     bool start();
+    /** Non-blocking stop signal for asynchronous teardown (never joins worker thread). */
+    void requestStopAsync() noexcept;
     void stopAndRelease();
 
     void notifyWake();
     void notifySeek();
     void setPrewarmMode(bool prewarm);
     void setScrubbing(bool scrubbing);
+    void setSwDecodeBudget(int32_t maxShortSidePx, int32_t threadCount) noexcept;
     void updateTimingSpec(
         int64_t timelineStartUs,
         int64_t timelineEndUs,
@@ -56,7 +61,8 @@ public:
     );
 
     /**
-     * Copies the latest SW RGBA frame if its generation is strictly greater than [lastGeneration].
+     * Exchanges the latest SW RGBA frame into [outFrame] via 2-buffer ping-pong swap if its
+     * generation is strictly greater than [lastGeneration].
      * Called strictly from `NativeRenderThread` inside `NativeSurfaceSlotManager::renderFrame`.
      */
     bool copyLatestSwFrameIfNewer(uint64_t lastGeneration, NativeSwRgbaFrame& outFrame) const;
@@ -69,6 +75,7 @@ public:
     }
     int32_t layerId() const noexcept { return spec_.layerId; }
     int32_t slotIndex() const noexcept { return spec_.slotIndex; }
+    ANativeWindow* targetWindow() const noexcept { return window_; }
 
 private:
     struct FfmpegSwContext;
@@ -91,9 +98,8 @@ private:
     bool stepMediaCodec(int64_t targetSourceUs, bool playing, bool forceExactFrame, bool fastKeyframeSnap);
     bool stepFfmpegSw(int64_t targetSourceUs, bool playing, bool forceExactFrame, bool fastKeyframeSnap);
     bool shouldPaceFrame(int64_t nowMs) const noexcept;
-    void publishSwRgbaFrame(
-        const uint8_t* rgbaData,
-        int32_t linesize,
+    void publishSwRgbaFrameSwap(
+        std::vector<uint8_t>& backBuffer,
         int32_t width,
         int32_t height,
         int64_t ptsUs,
@@ -108,6 +114,8 @@ private:
     const NativeMasterClock& masterClock_;
     bool forceSoftware_ = false;
     std::function<void()> onSwFrameReady_;
+    std::atomic<int32_t> swMaxShortSidePx_{540};
+    std::atomic<int32_t> swThreadCount_{2};
 
     int dupFd_ = -1;
     int64_t resolvedLength_ = -1;
@@ -128,9 +136,10 @@ private:
     std::condition_variable wakeCv_;
     std::thread workerThread_;
 
-    // Thread-safe SW RGBA frame mailbox (written by worker thread, read by NativeRenderThread)
+    // Thread-safe SW RGBA frame mailbox using 2-buffer ping-pong swap (written by worker, consumed by GL thread)
     mutable std::mutex swFrameMutex_;
-    NativeSwRgbaFrame swFrameMailbox_;
+    mutable NativeSwRgbaFrame swFrameMailbox_;
+    mutable bool swFrameConsumed_ = true;
     uint64_t swFrameCounter_ = 0;
 
     // Worker-thread only state

@@ -174,38 +174,6 @@ class ExportOptimizationModulesTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. FrameGate: instant cancel wakeup without waiting full decoder timeout
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun frameGate_cancelUnblocksAwaitImmediately() {
-        val gate = FrameGate()
-        gate.arm()
-        val awaitResult = AtomicBoolean(true)
-        val done = CountDownLatch(1)
-        val t0 = System.nanoTime()
-
-        val waiter = Thread {
-            awaitResult.set(gate.await(15_000L))
-            done.countDown()
-        }
-        waiter.start()
-
-        // Cancel shortly after waiter begins
-        Thread {
-            // Give waiter a moment to enter lock without using Thread.sleep in prod code
-            val waitLatch = CountDownLatch(1)
-            waitLatch.await(40, TimeUnit.MILLISECONDS)
-            gate.cancel()
-        }.start()
-
-        assertTrue("FrameGate.cancel() must unblock await immediately", done.await(2, TimeUnit.SECONDS))
-        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
-        assertFalse("Cancelled await must return false", awaitResult.get())
-        assertTrue("Expected fast wakeup (< 1000ms), got ${elapsedMs}ms", elapsedMs < 1_000L)
-    }
-
-    // -------------------------------------------------------------------------
     // 4. ExportCapabilityResolver: bitrate->Quality & honest capability tiers
     // -------------------------------------------------------------------------
 

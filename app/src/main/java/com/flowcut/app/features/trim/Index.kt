@@ -13,9 +13,8 @@ import androidx.compose.ui.Modifier
 import com.flowcut.app.core.edit.Command
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.time.TimeMap
+import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.core.timeline.SnapshotHolder
-import com.flowcut.app.engine.FrameDriver
-import com.flowcut.app.engine.PreviewRenderer
 
 /**
  * Public entry point for the Trim feature.
@@ -53,8 +52,8 @@ object TrimFeature {
 fun TrimSheet(
     clipIndex: Int = -1,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    frameDriver: FrameDriver?,
+    onPreviewTrimSeek: (timeUs: Long, mode: PlayMode, accurate: Boolean) -> Unit = { _, _, _ -> },
+    onClearTrimPreview: () -> Unit = {},
     getClipNaturalDurationUs: (Int) -> Long = { 0L },
     onCommitTrim: (clipIndex: Int, newInUs: Long, newOutUs: Long) -> Unit = { _, _, _ -> },
     onCommitGlobalTrim: (globalStartUs: Long, globalEndUs: Long) -> Unit = { _, _ -> },
@@ -64,8 +63,8 @@ fun TrimSheet(
     TrimSheetUi(
         clipIndex = clipIndex,
         snapshotHolder = snapshotHolder,
-        previewRenderer = previewRenderer,
-        frameDriver = frameDriver,
+        onPreviewTrimSeek = onPreviewTrimSeek,
+        onClearTrimPreview = onClearTrimPreview,
         getClipNaturalDurationUs = getClipNaturalDurationUs,
         onCommitTrim = onCommitTrim,
         onCommitGlobalTrim = onCommitGlobalTrim,

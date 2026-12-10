@@ -7,7 +7,7 @@ import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.ProgramTimeline
 import com.flowcut.app.model.Project
@@ -26,12 +26,12 @@ class ClipFilterMigrationTest {
 
     @Before
     fun setUp() {
-        PreviewRenderer.clearLiveFilterOverride()
+        RenderStateStore.clearLiveFilterOverride()
     }
 
     @After
     fun tearDown() {
-        PreviewRenderer.clearLiveFilterOverride()
+        RenderStateStore.clearLiveFilterOverride()
     }
 
     @Test
@@ -150,8 +150,8 @@ class ClipFilterMigrationTest {
         assertEquals("c2", updated.clips[0].id)
         assertFalse(updated.clips.any { it.id == "c1" })
 
-        // PreviewRenderer fallback for deleted clip returns DEFAULT
-        assertEquals(ClipFilterParams.DEFAULT, PreviewRenderer.getClipFilterState("c1"))
+        // RenderStateStore fallback for deleted clip returns DEFAULT
+        assertEquals(ClipFilterParams.DEFAULT, RenderStateStore.getClipFilterState("c1"))
     }
 
     @Test
@@ -258,19 +258,19 @@ class ClipFilterMigrationTest {
         )
 
         // Baseline: resolved from clip.renderParams.filter
-        val initial = PreviewRenderer.resolveFilterAndEffectState(coreClip)
+        val initial = RenderStateStore.resolveFilterAndEffectState(coreClip)
         assertEquals(1, initial.filterPresetId)
         assertEquals(0.5f, initial.filterIntensity, 0.001f)
 
         // Dragging slider: live override applied
-        PreviewRenderer.setClipFilter("c_live", presetId = 4, intensity = 0.95f)
-        val overridden = PreviewRenderer.resolveFilterAndEffectState(coreClip)
+        RenderStateStore.setClipFilter("c_live", presetId = 4, intensity = 0.95f)
+        val overridden = RenderStateStore.resolveFilterAndEffectState(coreClip)
         assertEquals(4, overridden.filterPresetId)
         assertEquals(0.95f, overridden.filterIntensity, 0.001f)
 
         // Dismiss / Done: clear live override
-        PreviewRenderer.clearLiveFilterOverride("c_live")
-        val restored = PreviewRenderer.resolveFilterAndEffectState(coreClip)
+        RenderStateStore.clearLiveFilterOverride("c_live")
+        val restored = RenderStateStore.resolveFilterAndEffectState(coreClip)
         assertEquals(1, restored.filterPresetId)
         assertEquals(0.5f, restored.filterIntensity, 0.001f)
     }
@@ -304,17 +304,17 @@ class ClipFilterMigrationTest {
         val activeLayerSet = ActiveLayerSet()
 
         // At tUs = 500_000L (before overlay): clip's filter is active
-        val before = PreviewRenderer.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 500_000L, activeLayerSet = activeLayerSet)
+        val before = RenderStateStore.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 500_000L, activeLayerSet = activeLayerSet)
         assertEquals(2, before.filterPresetId)
         assertEquals(0.7f, before.filterIntensity, 0.001f)
 
         // At tUs = 2_000_000L (inside overlay): overlay filter wins!
-        val during = PreviewRenderer.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 2_000_000L, activeLayerSet = activeLayerSet)
+        val during = RenderStateStore.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 2_000_000L, activeLayerSet = activeLayerSet)
         assertEquals(8, during.filterPresetId)
         assertEquals(0.35f, during.filterIntensity, 0.001f)
 
         // At tUs = 4_000_000L (after overlay): back to clip filter
-        val after = PreviewRenderer.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 4_000_000L, activeLayerSet = activeLayerSet)
+        val after = RenderStateStore.resolveFilterAndEffectState(coreClip, plan = plan, tUs = 4_000_000L, activeLayerSet = activeLayerSet)
         assertEquals(2, after.filterPresetId)
         assertEquals(0.7f, after.filterIntensity, 0.001f)
     }

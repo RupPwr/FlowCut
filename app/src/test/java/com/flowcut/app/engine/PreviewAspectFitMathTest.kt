@@ -58,22 +58,22 @@ class PreviewAspectFitMathTest {
     }
 
     @Test
-    fun previewRenderer_matchingAndPaddedClipsCoverCanvasWithNoAutoBlurOrScissorClip() {
+    fun clipRenderMath_matchingAndPaddedClipsCoverCanvasWithNoAutoBlurOrScissorClip() {
         val paddedPortraitTransform = ClipTransform.DEFAULT
         val canvasAspect = 9f / 16f
-        val videoAspect = PreviewRenderer.computeVideoAspect(1080, 1904, paddedPortraitTransform)
+        val videoAspect = ClipRenderMath.computeVideoAspect(1080, 1904, paddedPortraitTransform)
 
         assertFalse(
             "Padded 1080x1904 clip on 9:16 canvas should NOT trigger auto-blur bars",
-            PreviewRenderer.shouldUseAutoBlurBackground(0, paddedPortraitTransform, videoAspect, canvasAspect)
+            ClipRenderMath.shouldUseAutoBlurBackground(0, paddedPortraitTransform, videoAspect, canvasAspect)
         )
         assertTrue(
             "Padded 1080x1904 clip on 9:16 canvas should cover full canvas",
-            PreviewRenderer.isForegroundCoveringCanvas(paddedPortraitTransform, 1080, 1904, canvasAspect)
+            ClipRenderMath.isForegroundCoveringCanvas(paddedPortraitTransform, 1080, 1904, canvasAspect)
         )
 
         val scissor = IntArray(4)
-        val needsScissor = PreviewRenderer.computeScissorRect(
+        val needsScissor = ClipRenderMath.computeScissorRect(
             width = 720,
             height = 1280,
             transform = paddedPortraitTransform,
@@ -86,20 +86,20 @@ class PreviewAspectFitMathTest {
     }
 
     @Test
-    fun previewRenderer_distinctAspectRatioStillEnablesAutoBlurAndCentersCleanly() {
+    fun clipRenderMath_distinctAspectRatioStillEnablesAutoBlurAndCentersCleanly() {
         val landscapeOnPortrait = ClipTransform.DEFAULT
         val canvasAspect = 9f / 16f
-        val videoAspect = PreviewRenderer.computeVideoAspect(1920, 1080, landscapeOnPortrait)
+        val videoAspect = ClipRenderMath.computeVideoAspect(1920, 1080, landscapeOnPortrait)
 
         assertTrue(
-            PreviewRenderer.shouldUseAutoBlurBackground(0, landscapeOnPortrait, videoAspect, canvasAspect)
+            ClipRenderMath.shouldUseAutoBlurBackground(0, landscapeOnPortrait, videoAspect, canvasAspect)
         )
         assertFalse(
-            PreviewRenderer.isForegroundCoveringCanvas(landscapeOnPortrait, 1920, 1080, canvasAspect)
+            ClipRenderMath.isForegroundCoveringCanvas(landscapeOnPortrait, 1920, 1080, canvasAspect)
         )
 
         val scissor = IntArray(4)
-        val needsScissor = PreviewRenderer.computeScissorRect(
+        val needsScissor = ClipRenderMath.computeScissorRect(
             width = 720,
             height = 1280,
             transform = landscapeOnPortrait,

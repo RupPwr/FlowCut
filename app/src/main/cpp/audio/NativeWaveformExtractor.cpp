@@ -99,10 +99,28 @@ std::vector<float> extractFromOpenedDemuxer(
         ? std::max<int64_t>(count, (durationUs * kAnalysisSampleRate) / 1000000LL)
         : 0;
 
+    constexpr size_t kMaxFallbackBlocks = 65536; // <= 256 KB peak ceiling even on multi-hour unknown-duration audio
     std::vector<float> peaks(static_cast<size_t>(count), 0.0f);
     std::vector<float> fallbackAllPeaks;
+    int32_t fallbackBlockStride = 64;
+    int32_t fallbackBlockFill = 0;
+    float fallbackBlockMax = 0.0f;
     std::vector<float> monoBuf;
     int64_t totalProcessedSamples = 0;
+
+    auto pushFallbackBlock = [&](float blockVal) {
+        if (fallbackAllPeaks.size() >= kMaxFallbackBlocks) {
+            const size_t half = fallbackAllPeaks.size() / 2;
+            for (size_t k = 0; k < half; ++k) {
+                fallbackAllPeaks[k] = std::max(fallbackAllPeaks[k * 2], fallbackAllPeaks[k * 2 + 1]);
+            }
+            fallbackAllPeaks.resize(half);
+            if (fallbackBlockStride < (1 << 20)) {
+                fallbackBlockStride *= 2;
+            }
+        }
+        fallbackAllPeaks.push_back(blockVal);
+    };
 
     auto accumulateMono = [&](const float* data, int32_t numSamples) {
         if (numSamples <= 0) return;
@@ -120,14 +138,14 @@ std::vector<float> extractFromOpenedDemuxer(
                 }
             }
         } else {
-            // Unknown duration fallback: store coarse 64-sample block peaks then downsample.
-            for (int32_t i = 0; i < numSamples; i += 64) {
-                float blockMax = 0.0f;
-                const int32_t end = std::min(numSamples, i + 64);
-                for (int32_t j = i; j < end; ++j) {
-                    blockMax = std::max(blockMax, std::abs(data[j]));
+            // Unknown duration fallback: accumulate bounded adaptive-stride block peaks
+            for (int32_t i = 0; i < numSamples; ++i) {
+                fallbackBlockMax = std::max(fallbackBlockMax, std::abs(data[i]));
+                if (++fallbackBlockFill >= fallbackBlockStride) {
+                    pushFallbackBlock(fallbackBlockMax);
+                    fallbackBlockMax = 0.0f;
+                    fallbackBlockFill = 0;
                 }
-                fallbackAllPeaks.push_back(blockMax);
             }
         }
         totalProcessedSamples += numSamples;
@@ -177,6 +195,12 @@ std::vector<float> extractFromOpenedDemuxer(
     av_frame_free(&frame);
     swr_free(&swr);
     avcodec_free_context(&codecCtx);
+
+    if (estimatedTotalSamples <= 0 && fallbackBlockFill > 0) {
+        pushFallbackBlock(fallbackBlockMax);
+        fallbackBlockFill = 0;
+        fallbackBlockMax = 0.0f;
+    }
 
     if (estimatedTotalSamples <= 0 && !fallbackAllPeaks.empty()) {
         const size_t totalBlocks = fallbackAllPeaks.size();

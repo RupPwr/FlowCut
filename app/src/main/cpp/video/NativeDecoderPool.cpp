@@ -35,6 +35,75 @@ NativeDecoderPool::NativeDecoderPool(const NativeMasterClock& masterClock)
 
 NativeDecoderPool::~NativeDecoderPool() {
     releaseAll();
+    drainTeardownWorkerForShutdown();
+}
+
+void NativeDecoderPool::ensureTeardownWorkerStarted() {
+    std::lock_guard<std::mutex> lock(teardownMutex_);
+    if (teardownWorkerStarted_ || teardownStop_) return;
+    teardownWorkerStarted_ = true;
+    teardownThread_ = std::thread(&NativeDecoderPool::teardownWorkerLoop, this);
+}
+
+void NativeDecoderPool::teardownWorkerLoop() {
+    while (true) {
+        std::unique_ptr<NativeVideoTrackDecoder> victim;
+        ANativeWindow* victimWindow = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(teardownMutex_);
+            teardownCv_.wait(lock, [this]() {
+                return teardownStop_ || !teardownQueue_.empty();
+            });
+            if (teardownQueue_.empty()) {
+                if (teardownStop_) break;
+                continue;
+            }
+            victim = std::move(teardownQueue_.front());
+            teardownQueue_.pop_front();
+            victimWindow = victim ? victim->targetWindow() : nullptr;
+        }
+
+        if (victim) {
+            victim->stopAndRelease();
+            victim.reset();
+        }
+
+        if (victimWindow != nullptr) {
+            std::lock_guard<std::mutex> lock(teardownMutex_);
+            auto it = retiringWindows_.find(victimWindow);
+            if (it != retiringWindows_.end()) {
+                if (--it->second <= 0) {
+                    retiringWindows_.erase(it);
+                }
+            }
+        }
+    }
+}
+
+void NativeDecoderPool::drainTeardownWorkerForShutdown() {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(teardownMutex_);
+        teardownStop_ = true;
+        if (teardownThread_.joinable()) {
+            toJoin = std::move(teardownThread_);
+        }
+        teardownWorkerStarted_ = false;
+    }
+    teardownCv_.notify_all();
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+    std::lock_guard<std::mutex> lock(teardownMutex_);
+    teardownQueue_.clear();
+    retiringWindows_.clear();
+}
+
+bool NativeDecoderPool::isWindowRetiring(ANativeWindow* window) const {
+    if (window == nullptr) return false;
+    std::lock_guard<std::mutex> lock(teardownMutex_);
+    auto it = retiringWindows_.find(window);
+    return it != retiringWindows_.end() && it->second > 0;
 }
 
 int32_t NativeDecoderPool::resolveSlotForLayer(const NativeVideoLayerSpec& spec) noexcept {
@@ -48,6 +117,24 @@ void NativeDecoderPool::configure(int32_t maxHardwareDecoders) {
     std::lock_guard<std::mutex> lock(poolMutex_);
     maxHardwareDecoders_ = std::max<int32_t>(0, maxHardwareDecoders);
     reconcileWindowLocked(lastWindowTimelineUs_);
+}
+
+void NativeDecoderPool::setSwDecodeTier(NativePerformanceTier tier, int32_t activePreviewCapPx) {
+    swTier_.store(static_cast<int32_t>(tier), std::memory_order_release);
+    swActivePreviewCapPx_.store(std::clamp<int32_t>(activePreviewCapPx, 360, 1080), std::memory_order_release);
+    const int32_t hwCores = std::max<int32_t>(2, static_cast<int32_t>(std::thread::hardware_concurrency()));
+    const int32_t mainCap = NativePerformanceGovernor::swMainMaxShortSidePx(tier, activePreviewCapPx);
+    const int32_t pipCap = NativePerformanceGovernor::swPipMaxShortSidePx(tier);
+    const int32_t mainThreads = NativePerformanceGovernor::swThreadCount(tier, true, hwCores);
+    const int32_t pipThreads = NativePerformanceGovernor::swThreadCount(tier, false, hwCores);
+
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    for (auto& kv : activeDecoders_) {
+        if (!kv.second) continue;
+        const auto regIt = registeredLayers_.find(kv.first);
+        const bool isMain = (regIt != registeredLayers_.end() && regIt->second.spec.isMain);
+        kv.second->setSwDecodeBudget(isMain ? mainCap : pipCap, isMain ? mainThreads : pipThreads);
+    }
 }
 
 void NativeDecoderPool::setSwFrameReadyCallback(std::function<void()> callback) {
@@ -64,11 +151,11 @@ bool NativeDecoderPool::attachLayer(
         return false;
     }
 
-    const int dupFd = ::dup(spec.fd);
-    if (dupFd < 0) {
+    auto sharedFd = sharedFdPool_.acquire(spec.fd);
+    if (!sharedFd || !sharedFd->valid()) {
         __android_log_print(
             ANDROID_LOG_WARN, kLogTag,
-            "dup(fd) failed while attaching layerId=%d", spec.layerId
+            "sharedFdPool.acquire(fd) failed while attaching layerId=%d", spec.layerId
         );
         return false;
     }
@@ -90,19 +177,21 @@ bool NativeDecoderPool::attachLayer(
 
     RegisteredLayer entry;
     entry.spec = spec;
-    entry.spec.fd = dupFd;
+    entry.spec.fd = sharedFd->fd();
     entry.spec.slotIndex = resolveSlotForLayer(spec);
     if (initialTimeMap != nullptr && !initialTimeMap->empty()) {
         entry.timeMap = *initialTimeMap;
         entry.hasTimeMap = true;
     }
-    entry.ownedFd = dupFd;
+    entry.sharedFd = std::move(sharedFd);
     entry.window = window;
     registeredLayers_.emplace(spec.layerId, std::move(entry));
 
     const int64_t currentUs = masterClock_.getCurrentTimelineUs();
     lastWindowTimelineUs_ = currentUs;
-    reconcileWindowLocked(currentUs);
+    if (!suspended_.load(std::memory_order_acquire)) {
+        reconcileWindowLocked(currentUs);
+    }
     return true;
 }
 
@@ -278,7 +367,44 @@ std::string NativeDecoderPool::formatHeartbeatSummary() const {
 void NativeDecoderPool::retireActiveDecoderLocked(std::unique_ptr<NativeVideoTrackDecoder>& decoder) {
     if (!decoder) return;
     retiredDroppedFrames_ += std::max<int64_t>(0, decoder->getStats().droppedFrames);
-    decoder->stopAndRelease();
+    decoder->requestStopAsync();
+    ANativeWindow* win = decoder->targetWindow();
+    ensureTeardownWorkerStarted();
+    {
+        std::unique_lock<std::mutex> lock(teardownMutex_);
+        if (teardownStop_) {
+            lock.unlock();
+            decoder->stopAndRelease();
+            decoder.reset();
+            return;
+        }
+        if (win != nullptr) {
+            retiringWindows_[win] += 1;
+        }
+        teardownQueue_.push_back(std::move(decoder));
+    }
+    teardownCv_.notify_one();
+}
+
+void NativeDecoderPool::suspendAll() {
+    suspended_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    for (auto& kv : activeDecoders_) {
+        retireActiveDecoderLocked(kv.second);
+    }
+    activeDecoders_.clear();
+    slotToLayerId_.fill(-1);
+}
+
+void NativeDecoderPool::resumeFromSuspend() {
+    suspended_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    const int64_t currentUs = masterClock_.getCurrentTimelineUs();
+    lastWindowTimelineUs_ = currentUs;
+    reconcileWindowLocked(currentUs);
+    for (auto& kv : activeDecoders_) {
+        if (kv.second) kv.second->notifySeek();
+    }
 }
 
 void NativeDecoderPool::releaseAll() {
@@ -293,6 +419,7 @@ void NativeDecoderPool::releaseAll() {
         releaseRegisteredLayerResources(kv.second);
     }
     registeredLayers_.clear();
+    sharedFdPool_.clearWeakIndex();
     retiredDroppedFrames_ = 0;
     activeMainSlotIndex_.store(video_policy::kMainSlotA, std::memory_order_release);
 }
@@ -302,14 +429,14 @@ void NativeDecoderPool::releaseRegisteredLayerResources(RegisteredLayer& layer) 
         ANativeWindow_release(layer.window);
         layer.window = nullptr;
     }
-    if (layer.ownedFd >= 0) {
-        ::close(layer.ownedFd);
-        layer.ownedFd = -1;
-    }
+    layer.sharedFd.reset();
     layer.spec.fd = -1;
 }
 
 void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
+    if (suspended_.load(std::memory_order_acquire)) {
+        return;
+    }
     const int64_t windowStartUs = std::max<int64_t>(0, currentTimelineUs - video_policy::kWindowBehindUs);
     const int64_t windowEndUs = currentTimelineUs + video_policy::kWindowAheadUs;
     const int64_t prewarmEndUs = currentTimelineUs + video_policy::kMainPrewarmAheadUs;
@@ -520,18 +647,30 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
         }
 
         const bool isMainLayer = req.layer->spec.isMain;
+        const bool windowBusyRetiring = isWindowRetiring(req.layer->window);
         const bool wantHw =
             !req.layer->spec.preferSoftwareDecode &&
+            !windowBusyRetiring &&
             (hwSlotsUsed < effectiveHwCap) &&
             (isMainLayer || !routePipToSw);
         const bool forceSoftware = !wantHw;
+
+        const auto tier = static_cast<NativePerformanceTier>(swTier_.load(std::memory_order_acquire));
+        const int32_t previewCap = swActivePreviewCapPx_.load(std::memory_order_acquire);
+        const int32_t hwCores = std::max<int32_t>(2, static_cast<int32_t>(std::thread::hardware_concurrency()));
+        const int32_t swMaxShortSide = isMainLayer
+            ? NativePerformanceGovernor::swMainMaxShortSidePx(tier, previewCap)
+            : NativePerformanceGovernor::swPipMaxShortSidePx(tier);
+        const int32_t swThreads = NativePerformanceGovernor::swThreadCount(tier, isMainLayer, hwCores);
 
         auto decoder = std::make_unique<NativeVideoTrackDecoder>(
             req.layer->spec,
             req.layer->window,
             masterClock_,
             forceSoftware,
-            swFrameReadyCallback_
+            swFrameReadyCallback_,
+            swMaxShortSide,
+            swThreads
         );
         if (req.layer->hasTimeMap) {
             decoder->updateTimingSpec(

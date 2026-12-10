@@ -84,6 +84,27 @@ AMediaFormat* buildHardwareMediaFormat(
     return fmt;
 }
 
+void computeBoundedSwPreviewSize(
+    int32_t srcW,
+    int32_t srcH,
+    int32_t maxShortSidePx,
+    int32_t& outW,
+    int32_t& outH
+) noexcept {
+    const int32_t safeW = std::max<int32_t>(2, srcW);
+    const int32_t safeH = std::max<int32_t>(2, srcH);
+    const int32_t safeCap = std::clamp<int32_t>(maxShortSidePx, 240, 1080);
+    const int32_t shortSide = std::min(safeW, safeH);
+    if (shortSide <= safeCap) {
+        outW = std::max<int32_t>(2, safeW & ~1);
+        outH = std::max<int32_t>(2, safeH & ~1);
+        return;
+    }
+    const double scale = static_cast<double>(safeCap) / static_cast<double>(shortSide);
+    outW = std::max<int32_t>(2, static_cast<int32_t>(std::llround(safeW * scale)) & ~1);
+    outH = std::max<int32_t>(2, static_cast<int32_t>(std::llround(safeH * scale)) & ~1);
+}
+
 } // namespace
 
 struct NativeVideoTrackDecoder::FfmpegSwContext {
@@ -92,15 +113,16 @@ struct NativeVideoTrackDecoder::FfmpegSwContext {
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
     AVFrame* rgbaFrame = nullptr;
-    uint8_t* rgbaBuffer = nullptr;
-    int swsWidth = 0;
-    int swsHeight = 0;
+    std::vector<uint8_t> swBackBuffer;
+    int swsSrcWidth = 0;
+    int swsSrcHeight = 0;
+    int swsDstWidth = 0;
+    int swsDstHeight = 0;
     AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
     bool hasPendingPacket = false;
 
     ~FfmpegSwContext() {
         if (swsCtx) sws_freeContext(swsCtx);
-        if (rgbaBuffer) av_free(rgbaBuffer);
         if (rgbaFrame) av_frame_free(&rgbaFrame);
         if (frame) av_frame_free(&frame);
         if (packet) av_packet_free(&packet);
@@ -113,13 +135,26 @@ NativeVideoTrackDecoder::NativeVideoTrackDecoder(
     ANativeWindow* window,
     const NativeMasterClock& masterClock,
     bool forceSoftware,
-    std::function<void()> onSwFrameReady
+    std::function<void()> onSwFrameReady,
+    int32_t swMaxShortSidePx,
+    int32_t swThreadCount
 ) : spec_(spec),
     liveTimelineStartUs_(spec.timelineStartUs),
     liveTimelineEndUs_(spec.timelineEndUs),
     masterClock_(masterClock),
     forceSoftware_(forceSoftware || spec.preferSoftwareDecode),
     onSwFrameReady_(std::move(onSwFrameReady)) {
+    const int32_t defaultShortSide = spec.isMain ? 720 : 540;
+    swMaxShortSidePx_.store(
+        std::clamp<int32_t>(swMaxShortSidePx > 0 ? swMaxShortSidePx : defaultShortSide, 240, 1080),
+        std::memory_order_release
+    );
+    const int32_t hwCores = std::max<int32_t>(2, static_cast<int32_t>(std::thread::hardware_concurrency()));
+    const int32_t defaultThreads = spec.isMain ? std::clamp<int32_t>(hwCores, 2, 4) : 2;
+    swThreadCount_.store(
+        std::clamp<int32_t>(swThreadCount > 0 ? swThreadCount : defaultThreads, 1, 4),
+        std::memory_order_release
+    );
     const int64_t timelineDurUs = std::max<int64_t>(0, spec.timelineEndUs - spec.timelineStartUs);
     const int32_t rateScaled = (spec.playbackRate > 0.001f)
         ? std::max<int32_t>(1, static_cast<int32_t>(std::llround(static_cast<double>(spec.playbackRate) * 1000.0)))
@@ -161,13 +196,17 @@ bool NativeVideoTrackDecoder::start() {
     return true;
 }
 
-void NativeVideoTrackDecoder::stopAndRelease() {
+void NativeVideoTrackDecoder::requestStopAsync() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(wakeMutex_);
         localWakeToken_.fetch_add(1, std::memory_order_release);
     }
     wakeCv_.notify_all();
+}
+
+void NativeVideoTrackDecoder::stopAndRelease() {
+    requestStopAsync();
     if (workerThread_.joinable()) {
         workerThread_.join();
     }
@@ -217,18 +256,34 @@ void NativeVideoTrackDecoder::setScrubbing(bool scrubbing) {
     }
 }
 
+void NativeVideoTrackDecoder::setSwDecodeBudget(int32_t maxShortSidePx, int32_t threadCount) noexcept {
+    if (maxShortSidePx > 0) {
+        swMaxShortSidePx_.store(std::clamp<int32_t>(maxShortSidePx, 240, 1080), std::memory_order_release);
+    }
+    if (threadCount > 0) {
+        swThreadCount_.store(std::clamp<int32_t>(threadCount, 1, 4), std::memory_order_release);
+    }
+}
+
 bool NativeVideoTrackDecoder::copyLatestSwFrameIfNewer(
     uint64_t lastGeneration,
     NativeSwRgbaFrame& outFrame
 ) const {
     std::lock_guard<std::mutex> lock(swFrameMutex_);
-    if (swFrameMailbox_.generation == 0 || swFrameMailbox_.generation <= lastGeneration) {
+    if (swFrameConsumed_ || swFrameMailbox_.generation == 0 || swFrameMailbox_.generation <= lastGeneration) {
         return false;
     }
     if (!swFrameMailbox_.valid()) {
         return false;
     }
-    outFrame = swFrameMailbox_;
+    // Recycled 2-buffer ping-pong exchange: zero heap allocation / zero memcpy.
+    outFrame.width = swFrameMailbox_.width;
+    outFrame.height = swFrameMailbox_.height;
+    outFrame.ptsUs = swFrameMailbox_.ptsUs;
+    outFrame.rotationDegrees = swFrameMailbox_.rotationDegrees;
+    outFrame.generation = swFrameMailbox_.generation;
+    outFrame.rgba.swap(swFrameMailbox_.rgba);
+    swFrameConsumed_ = true;
     return true;
 }
 
@@ -525,8 +580,10 @@ bool NativeVideoTrackDecoder::openFfmpegSwBackend() {
         return false;
     }
 
-    // Use moderate thread count for responsive SW fallback without saturating all cores.
-    sw->codecCtx->thread_count = spec_.isMain ? 4 : 2;
+    // Cap SW FFmpeg thread count per device tier (LOW: 2/1; MID/HIGH: clamp(cores,2,4)/2).
+    sw->codecCtx->thread_count = std::clamp<int32_t>(
+        swThreadCount_.load(std::memory_order_acquire), 1, 4
+    );
     sw->codecCtx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
 
     if (avcodec_open2(sw->codecCtx, decoder, nullptr) < 0) {
@@ -596,39 +653,26 @@ void NativeVideoTrackDecoder::seekActiveBackend(int64_t targetSourceUs) {
     }
 }
 
-void NativeVideoTrackDecoder::publishSwRgbaFrame(
-    const uint8_t* rgbaData,
-    int32_t linesize,
+void NativeVideoTrackDecoder::publishSwRgbaFrameSwap(
+    std::vector<uint8_t>& backBuffer,
     int32_t width,
     int32_t height,
     int64_t ptsUs,
     int32_t rotationDegrees
 ) {
-    if (rgbaData == nullptr || width <= 0 || height <= 0) return;
-
-    const size_t rowBytes = static_cast<size_t>(width) * 4u;
-    const size_t totalBytes = rowBytes * static_cast<size_t>(height);
+    if (width <= 0 || height <= 0) return;
+    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (backBuffer.size() < expectedBytes) return;
 
     {
         std::lock_guard<std::mutex> lock(swFrameMutex_);
-        swFrameMailbox_.rgba.resize(totalBytes);
-        if (linesize == static_cast<int32_t>(rowBytes)) {
-            std::memcpy(swFrameMailbox_.rgba.data(), rgbaData, totalBytes);
-        } else {
-            uint8_t* dst = swFrameMailbox_.rgba.data();
-            for (int32_t y = 0; y < height; ++y) {
-                std::memcpy(
-                    dst + static_cast<size_t>(y) * rowBytes,
-                    rgbaData + static_cast<size_t>(y) * static_cast<size_t>(linesize),
-                    rowBytes
-                );
-            }
-        }
+        swFrameMailbox_.rgba.swap(backBuffer);
         swFrameMailbox_.width = width;
         swFrameMailbox_.height = height;
         swFrameMailbox_.ptsUs = ptsUs;
         swFrameMailbox_.rotationDegrees = rotationDegrees;
         swFrameMailbox_.generation = ++swFrameCounter_;
+        swFrameConsumed_ = false;
     }
 
     if (onSwFrameReady_) {
@@ -883,56 +927,57 @@ bool NativeVideoTrackDecoder::stepFfmpegSw(
             ? ffmpegSw_->frame->color_trc
             : static_cast<AVColorTransferCharacteristic>(demuxer_.streamInfo().colorTransfer);
 
-        if (!ffmpegSw_->swsCtx || ffmpegSw_->swsWidth != w || ffmpegSw_->swsHeight != h ||
+        const int32_t maxShortSide = swMaxShortSidePx_.load(std::memory_order_acquire);
+        int32_t dstW = w;
+        int32_t dstH = h;
+        computeBoundedSwPreviewSize(w, h, maxShortSide, dstW, dstH);
+
+        if (!ffmpegSw_->swsCtx ||
+            ffmpegSw_->swsSrcWidth != w || ffmpegSw_->swsSrcHeight != h ||
+            ffmpegSw_->swsDstWidth != dstW || ffmpegSw_->swsDstHeight != dstH ||
             ffmpegSw_->swsSrcFmt != srcFmt) {
             if (ffmpegSw_->swsCtx) sws_freeContext(ffmpegSw_->swsCtx);
-            if (ffmpegSw_->rgbaBuffer) av_free(ffmpegSw_->rgbaBuffer);
             ffmpegSw_->swsCtx = color_conv::createRgbaSwsContext(
-                w, h, srcFmt, w, h, frameCs, frameRange, frameTrc
+                w, h, srcFmt, dstW, dstH, frameCs, frameRange, frameTrc
             );
-            const int numBytes = av_image_get_buffer_size(AV_PIX_FMT_RGBA, w, h, 1);
-            ffmpegSw_->rgbaBuffer = static_cast<uint8_t*>(av_malloc(static_cast<size_t>(std::max(1, numBytes))));
-            if (ffmpegSw_->rgbaBuffer != nullptr) {
-                av_image_fill_arrays(
-                    ffmpegSw_->rgbaFrame->data,
-                    ffmpegSw_->rgbaFrame->linesize,
-                    ffmpegSw_->rgbaBuffer,
-                    AV_PIX_FMT_RGBA,
-                    w,
-                    h,
-                    1
-                );
-            }
-            ffmpegSw_->swsWidth = w;
-            ffmpegSw_->swsHeight = h;
+            ffmpegSw_->swsSrcWidth = w;
+            ffmpegSw_->swsSrcHeight = h;
+            ffmpegSw_->swsDstWidth = dstW;
+            ffmpegSw_->swsDstHeight = dstH;
             ffmpegSw_->swsSrcFmt = srcFmt;
         }
 
-        if (ffmpegSw_->swsCtx && ffmpegSw_->rgbaBuffer) {
+        if (ffmpegSw_->swsCtx) {
+            const size_t requiredBytes = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u;
+            if (ffmpegSw_->swBackBuffer.size() != requiredBytes) {
+                ffmpegSw_->swBackBuffer.resize(requiredBytes);
+            }
+            uint8_t* dstPlanes[4] = { ffmpegSw_->swBackBuffer.data(), nullptr, nullptr, nullptr };
+            int dstLinesizes[4] = { dstW * 4, 0, 0, 0 };
+
             sws_scale(
                 ffmpegSw_->swsCtx,
                 ffmpegSw_->frame->data,
                 ffmpegSw_->frame->linesize,
                 0,
                 h,
-                ffmpegSw_->rgbaFrame->data,
-                ffmpegSw_->rgbaFrame->linesize
+                dstPlanes,
+                dstLinesizes
             );
             color_conv::applyHdrToneMapInPlace(
-                ffmpegSw_->rgbaFrame->data[0],
-                ffmpegSw_->rgbaFrame->linesize[0],
-                w,
-                h,
+                dstPlanes[0],
+                dstLinesizes[0],
+                dstW,
+                dstH,
                 frameTrc
             );
 
-            // Publish RGBA8888 into CPU mailbox for NativeRenderThread GL_TEXTURE_2D upload
-            // (zero ANativeWindow_lock calls).
-            publishSwRgbaFrame(
-                ffmpegSw_->rgbaFrame->data[0],
-                ffmpegSw_->rgbaFrame->linesize[0],
-                w,
-                h,
+            // Publish downscaled RGBA8888 via recycled 2-buffer ping-pong swap (zero memcpy,
+            // zero per-frame reallocations, zero ANativeWindow_lock calls).
+            publishSwRgbaFrameSwap(
+                ffmpegSw_->swBackBuffer,
+                dstW,
+                dstH,
                 ptsUs,
                 videoRotationDegrees_
             );

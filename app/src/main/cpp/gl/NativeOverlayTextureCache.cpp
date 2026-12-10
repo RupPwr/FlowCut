@@ -246,6 +246,43 @@ void NativeOverlayTextureCache::evictToBudgetLockedOnGlThread(const std::string&
     }
 }
 
+void NativeOverlayTextureCache::trimMemoryOnGlThread(int32_t level) {
+    if (level >= 2) {
+        releaseGl();
+        return;
+    }
+
+    int64_t budgetBytes = 128LL * 1024LL * 1024LL;
+    {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        budgetBytes = maxBudgetBytes_;
+    }
+    const int64_t targetBytes = (level == 1)
+        ? std::max<int64_t>(8LL * 1024LL * 1024LL, budgetBytes / 4LL)
+        : std::max<int64_t>(16LL * 1024LL * 1024LL, budgetBytes / 2LL);
+
+    while (totalResidentBytes_ > targetBytes && !glEntries_.empty()) {
+        auto victimIt = glEntries_.end();
+        uint64_t oldestTick = UINT64_MAX;
+        for (auto it = glEntries_.begin(); it != glEntries_.end(); ++it) {
+            if (it->second.lastUsedTick < oldestTick) {
+                oldestTick = it->second.lastUsedTick;
+                victimIt = it;
+            }
+        }
+        if (victimIt == glEntries_.end()) break;
+        if (victimIt->second.textureId != 0) {
+            glDeleteTextures(1, &victimIt->second.textureId);
+        }
+        totalResidentBytes_ = std::max<int64_t>(0, totalResidentBytes_ - victimIt->second.byteSize);
+        const std::string evictedId = victimIt->first;
+        glEntries_.erase(victimIt);
+
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        knownHashes_.erase(evictedId);
+    }
+}
+
 void NativeOverlayTextureCache::releaseGl() {
     for (auto& kv : glEntries_) {
         if (kv.second.textureId != 0) {

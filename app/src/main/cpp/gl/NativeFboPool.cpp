@@ -32,7 +32,7 @@ NativeFboTarget NativeFboPool::acquire(int32_t width, int32_t height) {
         }
     }
 
-    if (entries_.size() >= kMaxPoolEntries) {
+    if (entries_.size() >= maxPoolEntries_) {
         evictOldestFreeEntry();
     }
 
@@ -65,15 +65,34 @@ void NativeFboPool::endFrame() {
         e.inUse = false;
     }
 
-    if (entries_.size() > 8 && frameCounter_ > kUnusedTrimFrames) {
+    const size_t idleKeepFloor = std::min<size_t>(8u, maxPoolEntries_ / 2u);
+    if (entries_.size() > idleKeepFloor && frameCounter_ > kUnusedTrimFrames) {
         for (size_t i = entries_.size(); i > 0; --i) {
             Entry& e = entries_[i - 1];
             if (!e.inUse && (frameCounter_ - e.lastUsedFrame) > kUnusedTrimFrames) {
                 destroyEntry(e);
                 entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(i - 1));
-                if (entries_.size() <= 8) break;
+                if (entries_.size() <= idleKeepFloor) break;
             }
         }
+    }
+}
+
+void NativeFboPool::setMaxPoolEntries(size_t maxEntries) {
+    maxPoolEntries_ = std::clamp<size_t>(maxEntries, 4u, kMaxPoolEntries);
+    while (entries_.size() > maxPoolEntries_) {
+        const size_t before = entries_.size();
+        evictOldestFreeEntry();
+        if (entries_.size() == before) break;
+    }
+}
+
+void NativeFboPool::trimIdle(int32_t level) {
+    const size_t targetKeep = (level >= 2) ? 0u : ((level == 1) ? 2u : 4u);
+    while (entries_.size() > targetKeep) {
+        const size_t before = entries_.size();
+        evictOldestFreeEntry();
+        if (entries_.size() == before) break;
     }
 }
 

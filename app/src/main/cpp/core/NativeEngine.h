@@ -83,9 +83,29 @@ public:
     [[nodiscard]] bool isSuspendedForExport() const noexcept {
         return suspendedForExport_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool isSuspendedForBackground() const noexcept {
+        return suspendedForBackground_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] int64_t preservedPlayheadUs() const noexcept {
         return preservedPlayheadUs_.load(std::memory_order_acquire);
     }
+
+    /**
+     * Suspends active hardware decoders and closes the Oboe audio stream on Android `ON_STOP`
+     * while preserving timeline snapshot, registered media layers, and current playhead.
+     */
+    void suspendForBackground();
+
+    /**
+     * Restores decoder admission and requests an immediate preview frame render on `ON_RESUME`.
+     */
+    void resumeFromBackground();
+
+    /**
+     * Trims GPU texture and FBO caches strictly on `NativeRenderThread`.
+     * level: 0 = SOFT, 1 = AGGRESSIVE, 2 = EMERGENCY.
+     */
+    void trimMemory(int32_t level);
 
     bool hasFfmpeg() const noexcept;
     bool oboeAvailable() const noexcept;
@@ -155,6 +175,7 @@ public:
     // Phase 3B Universal Cross-Device Performance Governor
     NativeGovernorSnapshot getPerformanceGovernorSnapshot() const;
     int32_t maxOverlayBitmapDimPx() const noexcept;
+    void refreshSafeModeProfile();
 
     // Phase 5A Opt-In Live Native Perf HUD Snapshot (polled at ~2Hz off hot paths)
     NativePerfMetricsSnapshot getPerfMetricsSnapshot() const;
@@ -174,6 +195,7 @@ private:
 
     std::atomic<bool> shutdownDone_{false};
     std::atomic<bool> suspendedForExport_{false};
+    std::atomic<bool> suspendedForBackground_{false};
     std::atomic<int64_t> preservedPlayheadUs_{0};
 
     mutable std::mutex perfSampleMutex_;

@@ -6,10 +6,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.flowcut.app.core.timeline.TimelineSnapshot
-import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
-import com.flowcut.app.engine.OverlayTextureCache
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.nativeengine.NativeEngineConfig
 import com.flowcut.app.engine.nativeengine.NativeExportEngine
 import com.flowcut.app.engine.nativeengine.NativePreviewController
@@ -101,7 +98,6 @@ object ExportCoordinator {
     private val isExportInProgress = AtomicBoolean(false)
     private val pendingRequest = AtomicReference<ExportRequest?>()
     private val queuedRestart = AtomicReference<Pair<Context, ExportRequest>?>()
-    private val activeEngine = AtomicReference<ExportEngine?>()
     private val activeNativeEngine = AtomicReference<NativeExportEngine?>()
     private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -185,7 +181,6 @@ object ExportCoordinator {
     fun pause() {
         if (!isExportInProgress.get() || isCancelRequested) return
         if (!isPauseRequested.compareAndSet(false, true)) return
-        activeEngine.get()?.pause()
         activeNativeEngine.get()?.pause()
         val currentProgress = when (val st = _state.value) {
             is ExportState.Exporting -> st.progress
@@ -205,7 +200,6 @@ object ExportCoordinator {
     fun resume() {
         if (!isExportInProgress.get() || isCancelRequested) return
         if (!isPauseRequested.compareAndSet(true, false)) return
-        activeEngine.get()?.resume()
         activeNativeEngine.get()?.resume()
         val currentProgress = when (val st = _state.value) {
             is ExportState.Paused -> st.progress
@@ -226,11 +220,9 @@ object ExportCoordinator {
         isPauseRequested.set(false)
         queuedRestart.set(null)
         val hadPending = pendingRequest.getAndSet(null) != null
-        val engine = activeEngine.get()
         val nativeEngine = activeNativeEngine.get()
-        engine?.cancel()
         nativeEngine?.cancel()
-        if (engine == null && nativeEngine == null && hadPending) {
+        if (nativeEngine == null && hadPending) {
             isExportInProgress.set(false)
             NativePreviewController.resumeActiveAfterExport()
         }
@@ -246,7 +238,7 @@ object ExportCoordinator {
 
     fun fail(message: String) {
         pendingRequest.set(null)
-        if (activeEngine.get() == null && activeNativeEngine.get() == null) {
+        if (activeNativeEngine.get() == null) {
             isExportInProgress.set(false)
             NativePreviewController.resumeActiveAfterExport()
         }
@@ -381,22 +373,15 @@ object ExportCoordinator {
         }
         val attempts = buildAttemptPlan(requestedSpec)
 
-        PreviewRenderer.releaseActiveDecoders()
         NativePreviewController.suspendActiveForExport()
-        try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
 
         NativeEngineConfig.initialize(context)
-        val useNativeExport = NativeEngineConfig.isNativeEngineActive()
-        val legacyEngine = if (!useNativeExport) ExportEngine(context) else null
-        val nativeEngine = if (useNativeExport) NativeExportEngine(context) else null
-        activeEngine.set(legacyEngine)
+        val nativeEngine = NativeExportEngine(context)
         activeNativeEngine.set(nativeEngine)
         if (isCancelRequested) {
-            legacyEngine?.cancel()
-            nativeEngine?.cancel()
+            nativeEngine.cancel()
         } else if (isPauseRequested.get()) {
-            legacyEngine?.pause()
-            nativeEngine?.pause()
+            nativeEngine.pause()
         }
 
         var lastError: Throwable? = null
@@ -433,9 +418,7 @@ object ExportCoordinator {
                     var verifiedResult: ExportVerificationResult? = null
                     val onSnapshotCallback: (ExportProgressSnapshot) -> Unit = { snap ->
                         if (!isCancelRequested) {
-                            val currentlyPaused = isPauseRequested.get() ||
-                                (legacyEngine?.isPaused() == true) ||
-                                (nativeEngine?.isPaused() == true)
+                            val currentlyPaused = isPauseRequested.get() || nativeEngine.isPaused()
                             if (!currentlyPaused || snap.isPaused) {
                                 _progressSnapshot.value = snap
                                 if (snap.isPaused) {
@@ -446,9 +429,7 @@ object ExportCoordinator {
                     }
                     val onProgressCallback: (Float) -> Unit = { progress ->
                         if (!isCancelRequested) {
-                            val currentlyPaused = isPauseRequested.get() ||
-                                (legacyEngine?.isPaused() == true) ||
-                                (nativeEngine?.isPaused() == true)
+                            val currentlyPaused = isPauseRequested.get() || nativeEngine.isPaused()
                             if (!currentlyPaused) {
                                 _state.value = ExportState.Exporting(progress)
                             }
@@ -459,49 +440,26 @@ object ExportCoordinator {
                             }
                         }
                     }
-                    val uri = if (nativeEngine != null) {
-                        nativeEngine.export(
-                            snapshot = request.snapshot,
-                            spec = candidateSpec,
-                            explicitBitrateBps = if (candidateSpec == requestedSpec && !attempt.lowMemoryMode) request.explicitBitrateBps else null,
-                            allowSoftware = attempt.allowSoftware,
-                            softwareOnly = attempt.softwareOnly,
-                            excludedCodecNames = if (attempt.lowMemoryMode) emptySet() else failedCodecNames.toSet(),
-                            lowMemoryMode = attempt.lowMemoryMode,
-                            renderState = request.renderState,
-                            deviceProfile = deviceProfile,
-                            onEncoderSelected = { choice ->
-                                selectedCodecName = choice.codecName
-                                fallbackNotice = null
-                            },
-                            onVerified = { verification ->
-                                verifiedResult = verification
-                            },
-                            onProgressSnapshot = onSnapshotCallback,
-                            onProgress = onProgressCallback
-                        )
-                    } else {
-                        legacyEngine!!.export(
-                            snapshot = request.snapshot,
-                            spec = candidateSpec,
-                            explicitBitrateBps = if (candidateSpec == requestedSpec && !attempt.lowMemoryMode) request.explicitBitrateBps else null,
-                            allowSoftware = attempt.allowSoftware,
-                            softwareOnly = attempt.softwareOnly,
-                            excludedCodecNames = if (attempt.lowMemoryMode) emptySet() else failedCodecNames.toSet(),
-                            lowMemoryMode = attempt.lowMemoryMode,
-                            renderState = request.renderState,
-                            deviceProfile = deviceProfile,
-                            onEncoderSelected = { choice ->
-                                selectedCodecName = choice.codecName
-                                fallbackNotice = null
-                            },
-                            onVerified = { verification ->
-                                verifiedResult = verification
-                            },
-                            onProgressSnapshot = onSnapshotCallback,
-                            onProgress = onProgressCallback
-                        )
-                    }
+                    val uri = nativeEngine.export(
+                        snapshot = request.snapshot,
+                        spec = candidateSpec,
+                        explicitBitrateBps = if (candidateSpec == requestedSpec && !attempt.lowMemoryMode) request.explicitBitrateBps else null,
+                        allowSoftware = attempt.allowSoftware,
+                        softwareOnly = attempt.softwareOnly,
+                        excludedCodecNames = if (attempt.lowMemoryMode) emptySet() else failedCodecNames.toSet(),
+                        lowMemoryMode = attempt.lowMemoryMode,
+                        renderState = request.renderState,
+                        deviceProfile = deviceProfile,
+                        onEncoderSelected = { choice ->
+                            selectedCodecName = choice.codecName
+                            fallbackNotice = null
+                        },
+                        onVerified = { verification ->
+                            verifiedResult = verification
+                        },
+                        onProgressSnapshot = onSnapshotCallback,
+                        onProgress = onProgressCallback
+                    )
                     guard.markExportEnd()
                     // Only clear SessionGuard failure counts after a verified hardware export succeeds.
                     if (hwAttempt && verifiedResult?.passed == true) {
@@ -552,7 +510,6 @@ object ExportCoordinator {
                                 "EXPORT",
                                 "Attempt $attemptIndex (${candidateSpec.key()}) hit OutOfMemoryError; reclaiming memory and retrying same resolution/FPS in low-memory mode"
                             )
-                            try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
                             try { System.gc() } catch (_: Throwable) {}
                         }
                         FailureRecoveryAction.TRY_NEXT_CANDIDATE -> {
@@ -561,7 +518,6 @@ object ExportCoordinator {
                                 "EXPORT",
                                 "Attempt $attemptIndex (${candidateSpec.key()}, codec=$selectedCodecName, allowSoftware=${attempt.allowSoftware}, softwareOnly=${attempt.softwareOnly}, lowMemory=${attempt.lowMemoryMode}) failed: ${e.message}. Trying next encoder at same resolution & FPS."
                             )
-                            try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
                         }
                     }
                     lastError = e
@@ -584,14 +540,12 @@ object ExportCoordinator {
             throw e
         } finally {
             isPauseRequested.set(false)
-            activeEngine.set(null)
             activeNativeEngine.set(null)
             isExportInProgress.set(false)
             val next = queuedRestart.getAndSet(null)
             if (next != null) {
                 start(next.first, next.second)
             } else {
-                PreviewRenderer.resumeActiveDecoders()
                 NativePreviewController.resumeActiveAfterExport()
             }
         }

@@ -41,6 +41,203 @@ class NativeOverlayTextureUploader(
     private val typefaceCache = HashMap<String, Typeface>()
 
     /**
+     * Deterministic text layout metrics matching [bakeText] 1:1, used for live preview sizing
+     * and real-time Right-Mid Circular Button width/word-wrapping drags.
+     */
+    data class TextLayoutMetrics(
+        val textW: Int,
+        val textH: Int,
+        val padX: Int,
+        val padY: Int,
+        val bmpW: Int,
+        val bmpH: Int,
+        val effScale: Float,
+        val minWrapWidthPx: Int,
+        val maxWrapWidthPx: Int,
+        val effectiveWrapWidthPx: Int,
+        val lineCount: Int
+    ) {
+        val aspectRatio: Float get() = if (bmpH > 0) bmpW.toFloat() / bmpH.toFloat() else 1f
+    }
+
+    private data class BakedDims(
+        val width: Int,
+        val height: Int,
+        val contentHash: Long
+    )
+
+    companion object {
+        private val bakedDimensions = java.util.concurrent.ConcurrentHashMap<String, BakedDims>()
+        private val sharedTypefaceCache = HashMap<String, Typeface>()
+        private val sharedTypefaceLock = Any()
+
+        /**
+         * Thread-safe query returning the exact aspect ratio (width / height) of the currently uploaded
+         * GPU texture for [item], or null if not yet uploaded for the item's current content hash.
+         */
+        fun getBakedAspectRatio(item: OverlayItem): Float? {
+            val dims = bakedDimensions[item.id] ?: return null
+            if (dims.width <= 0 || dims.height <= 0) return null
+            if (dims.contentHash != NativeTimelineSnapshotMapper.computeOverlayContentHash(item)) return null
+            return dims.width.toFloat() / dims.height.toFloat()
+        }
+
+        private fun resolveSharedTypeface(
+            fontName: String,
+            customFontPath: String,
+            isBold: Boolean,
+            isItalic: Boolean
+        ): Typeface {
+            val style = when {
+                isBold && isItalic -> Typeface.BOLD_ITALIC
+                isBold -> Typeface.BOLD
+                isItalic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            val cacheKey = "$fontName|$customFontPath|$style"
+            synchronized(sharedTypefaceLock) {
+                sharedTypefaceCache[cacheKey]?.let { return it }
+            }
+            val resolved: Typeface = run {
+                if (customFontPath.isNotEmpty()) {
+                    val file = File(customFontPath)
+                    if (file.exists()) {
+                        try {
+                            val tf = Typeface.createFromFile(file)
+                            return@run Typeface.create(tf, style)
+                        } catch (_: Throwable) {}
+                    }
+                }
+                val boldStyle = if (isItalic) Typeface.BOLD_ITALIC else Typeface.BOLD
+                val italicStyle = if (isBold) Typeface.BOLD_ITALIC else Typeface.ITALIC
+                when (fontName.lowercase()) {
+                    "permanentmarker", "marker", "casual" -> Typeface.create("casual", style)
+                    "bebas", "bebas-bold" -> Typeface.create("sans-serif-condensed", boldStyle)
+                    "condensed" -> Typeface.create("sans-serif-condensed", style)
+                    "condensed-light" -> Typeface.create("sans-serif-condensed-light", style)
+                    "aileron" -> Typeface.create("sans-serif", style)
+                    "roboto-thin", "thin" -> Typeface.create("sans-serif-thin", style)
+                    "roboto-light", "light" -> Typeface.create("sans-serif-light", style)
+                    "roboto-black", "heavy" -> Typeface.create("sans-serif-black", style)
+                    "roboto-italic", "slant" -> Typeface.create("sans-serif", italicStyle)
+                    "serif-bold" -> Typeface.create(Typeface.SERIF, boldStyle)
+                    "serif-classic", "serif" -> Typeface.create(Typeface.SERIF, style)
+                    "serif-italic", "editorial" -> Typeface.create(Typeface.SERIF, italicStyle)
+                    "monospace", "mono" -> Typeface.create(Typeface.MONOSPACE, style)
+                    "mono-bold" -> Typeface.create(Typeface.MONOSPACE, boldStyle)
+                    "slab-mono", "typewriter" -> Typeface.create("serif-monospace", style)
+                    "cursive", "script" -> Typeface.create("cursive", style)
+                    "smallcaps", "caps" -> Typeface.create("sans-serif-smallcaps", style)
+                    else -> Typeface.create("sans-serif-medium", style)
+                }
+            }
+            synchronized(sharedTypefaceLock) {
+                if (sharedTypefaceCache.size >= 64) sharedTypefaceCache.clear()
+                sharedTypefaceCache[cacheKey] = resolved
+            }
+            return resolved
+        }
+
+        private fun measureWidestWord(rawText: String, paint: TextPaint): Int {
+            var maxWordW = 0f
+            var i = 0
+            val len = rawText.length
+            while (i < len) {
+                while (i < len && rawText[i].isWhitespace()) i++
+                if (i >= len) break
+                val start = i
+                while (i < len && !rawText[i].isWhitespace()) i++
+                val w = StaticLayout.getDesiredWidth(rawText, start, i, paint)
+                if (w > maxWordW) maxWordW = w
+            }
+            return ceil(maxWordW).toInt()
+        }
+
+        /**
+         * Measures exact text layout dimensions, wrapping bounds, and line count for [item],
+         * matching [bakeText] 1:1. Safe to call on the UI thread during interactive width-wrapping drags.
+         */
+        fun measureTextLayoutMetrics(
+            item: OverlayItem,
+            overrideWrapWidthPx: Int? = null,
+            maxBitmapDimPx: Int = 2048
+        ): TextLayoutMetrics? {
+            if (item.type != LayerType.TEXT) return null
+            val displayText = if (item.text.isBlank()) "Your Text" else item.text
+            val rawText = if (item.isUppercase) displayText.uppercase() else displayText
+            if (rawText.isEmpty()) return null
+
+            val typeface = resolveSharedTypeface(item.fontName, item.customFontPath, item.isBold, item.isItalic)
+            val alignment = when (item.textAlign) {
+                0 -> Layout.Alignment.ALIGN_NORMAL
+                2 -> Layout.Alignment.ALIGN_OPPOSITE
+                else -> Layout.Alignment.ALIGN_CENTER
+            }
+            val lineSpacingMultiplier = item.lineSpacing.coerceIn(0.55f, 2.80f)
+            val hasLabel = item.labelAlpha > 0.01f || item.bgStyle in 1..2
+            val textPaintFlags = Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
+            val effScale = 1.0f
+            val textPaint = TextPaint(textPaintFlags).apply {
+                color = 0xFFFFFFFF.toInt()
+                textSize = 68f * effScale
+                this.typeface = typeface
+                letterSpacing = item.letterSpacing.coerceIn(-0.08f, 1.40f)
+                isUnderlineText = item.isUnderline
+                isFakeBoldText = item.isBold
+            }
+
+            val desiredWidth = ceil(StaticLayout.getDesiredWidth(rawText, textPaint)).toInt().coerceAtLeast(1)
+            val maxTextW = minOf(1920, maxBitmapDimPx).coerceAtLeast(512)
+            val maxWrapW = desiredWidth.coerceIn(1, maxTextW)
+            val widestWordW = measureWidestWord(rawText, textPaint)
+            val minCharW = ceil(textPaint.textSize * 1.15f).toInt().coerceAtLeast(1)
+            val minWrapW = widestWordW
+                .coerceAtMost(480.coerceAtLeast(minCharW))
+                .coerceAtLeast(minCharW)
+                .coerceAtMost(maxWrapW)
+
+            val requestedWrapPx = overrideWrapWidthPx ?: item.intrinsicWidth
+            val textW = if (requestedWrapPx > 0) {
+                requestedWrapPx.coerceIn(minWrapW, maxWrapW)
+            } else {
+                maxWrapW
+            }
+
+            val layout = StaticLayout.Builder.obtain(rawText, 0, rawText.length, textPaint, textW)
+                .setAlignment(alignment)
+                .setLineSpacing(0f, lineSpacingMultiplier)
+                .setIncludePad(true)
+                .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
+                .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+                .build()
+
+            val textH = layout.height.coerceAtLeast(1)
+            val strokeOffset = TextBorderMath.resolveBorderPaddingPx(item.borderThickness, item.borderAlpha) * effScale
+            val padX = if (hasLabel) (64f * effScale).toInt() else (40f * effScale + strokeOffset).toInt()
+            val padY = if (hasLabel) (44f * effScale).toInt() else (28f * effScale + strokeOffset).toInt()
+            val bmpW = (textW + padX * 2).coerceIn(1, maxBitmapDimPx)
+            val bmpH = (textH + padY * 2).coerceIn(1, maxBitmapDimPx)
+
+            return TextLayoutMetrics(
+                textW = textW,
+                textH = textH,
+                padX = padX,
+                padY = padY,
+                bmpW = bmpW,
+                bmpH = bmpH,
+                effScale = effScale,
+                minWrapWidthPx = minWrapW,
+                maxWrapWidthPx = maxWrapW,
+                effectiveWrapWidthPx = textW.coerceIn(minWrapW, maxWrapW),
+                lineCount = layout.lineCount.coerceAtLeast(1)
+            )
+        }
+
+        fun measureTextAspectRatio(item: OverlayItem): Float? =
+            measureTextLayoutMetrics(item)?.aspectRatio
+    }
+
+    /**
      * Synchronizes active graphic overlays (`TEXT`, `STICKER`, `IMAGE`) with C++
      * `NativeOverlayTextureCache`, evicting removed items and uploading only newly added or
      * content-modified overlays.
@@ -86,11 +283,14 @@ class NativeOverlayTextureUploader(
         }
 
         if (needsEvict) {
+            bakedDimensions.keys.retainAll(activeIds)
             NativeEngineBridge.evictUnusedOverlayTextures(sessionHandle, activeIds.toTypedArray())
         }
 
         for ((item, hash) in toUpload) {
             val bmp = rasterizeOverlay(item, safeMaxDim) ?: continue
+            val bmpW = bmp.width
+            val bmpH = bmp.height
             val uploaded = try {
                 NativeEngineBridge.uploadOverlayTexture(sessionHandle, item.id, hash, bmp)
             } finally {
@@ -99,6 +299,7 @@ class NativeOverlayTextureUploader(
                 }
             }
             if (uploaded) {
+                bakedDimensions[item.id] = BakedDims(bmpW, bmpH, hash)
                 synchronized(lock) {
                     uploadedHashes[item.id] = hash
                 }

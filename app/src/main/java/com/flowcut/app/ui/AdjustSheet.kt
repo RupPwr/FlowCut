@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.ClipColorAdjust
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.features.filter.AdjustSheet as FeatureAdjustSheet
 import com.flowcut.app.features.filter.AdjustTool as FeatureAdjustTool
 
@@ -19,8 +18,7 @@ typealias AdjustTool = FeatureAdjustTool
 fun AdjustSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipColorAdjust: (clipId: String) -> ClipColorAdjust,
     onCommitSingleAdjust: (clipIndex: Int, adjust: ClipColorAdjust) -> Unit,
     onCommitApplyAllAdjust: (adjust: ClipColorAdjust) -> Unit,
@@ -30,8 +28,7 @@ fun AdjustSheet(
     FeatureAdjustSheet(
         clipIndex = clipIndex,
         snapshotHolder = snapshotHolder,
-        previewRenderer = previewRenderer,
-        onWakeFrameDriver = onWakeFrameDriver,
+        onWakePreview = onWakePreview,
         getClipColorAdjust = getClipColorAdjust,
         onCommitSingleAdjust = onCommitSingleAdjust,
         onCommitApplyAllAdjust = onCommitApplyAllAdjust,

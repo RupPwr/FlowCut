@@ -7,11 +7,8 @@ import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PipDecodePolicy
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.RenderStateStore
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -65,65 +62,6 @@ class Phase3Step2FeatureStabilityTest {
     }
 
     @Test
-    fun pipDecodePolicy_preservesExportAccuracyAndAdaptsOnSlowOrScrubbingPreview() {
-        // Export always uses exact frame decoding
-        assertFalse(
-            PipDecodePolicy.shouldUseKeyframeFastPath(
-                isSynchronousExport = true,
-                hasReadyProxy = false,
-                lastBucket = 0L,
-                targetBucket = 50L,
-                lastDecodeDurationMs = 200L
-            )
-        )
-        // Ready proxy always uses exact frame decoding
-        assertFalse(
-            PipDecodePolicy.shouldUseKeyframeFastPath(
-                isSynchronousExport = false,
-                hasReadyProxy = true,
-                lastBucket = 0L,
-                targetBucket = 50L,
-                lastDecodeDurationMs = 200L
-            )
-        )
-        // Normal playback on fast unproxied media uses exact decoding
-        assertFalse(
-            PipDecodePolicy.shouldUseKeyframeFastPath(
-                isSynchronousExport = false,
-                hasReadyProxy = false,
-                lastBucket = 10L,
-                targetBucket = 11L,
-                lastDecodeDurationMs = 18L
-            )
-        )
-        // Fast scrub jump (> 2 buckets) switches to keyframe fast path
-        assertTrue(
-            PipDecodePolicy.shouldUseKeyframeFastPath(
-                isSynchronousExport = false,
-                hasReadyProxy = false,
-                lastBucket = 10L,
-                targetBucket = 15L,
-                lastDecodeDurationMs = 15L
-            )
-        )
-        // Slow unproxied decode (>= 55ms) switches to keyframe fast path
-        assertTrue(
-            PipDecodePolicy.shouldUseKeyframeFastPath(
-                isSynchronousExport = false,
-                hasReadyProxy = false,
-                lastBucket = 10L,
-                targetBucket = 11L,
-                lastDecodeDurationMs = 80L
-            )
-        )
-
-        // Failure retry cooldown prevents 60fps spin on corrupt frames
-        assertTrue(PipDecodePolicy.shouldSkipFailedBucket(failedBucket = 5L, targetBucket = 5L, lastFailedAtMs = 1000L, nowMs = 1200L))
-        assertFalse(PipDecodePolicy.shouldSkipFailedBucket(failedBucket = 5L, targetBucket = 5L, lastFailedAtMs = 1000L, nowMs = 1600L))
-        assertFalse(PipDecodePolicy.shouldSkipFailedBucket(failedBucket = 5L, targetBucket = 6L, lastFailedAtMs = 1000L, nowMs = 1200L))
-    }
-
-    @Test
     fun shiftJunctionModes_staysAlignedAcrossSplitDuplicateAndDelete() {
         // 4 clips -> junctions 0, 1, 2
         val initial = mapOf(0 to 2, 1 to 4, 2 to 6)
@@ -163,10 +101,10 @@ class Phase3Step2FeatureStabilityTest {
             )
 
             // Live override takes priority over static clip renderParams
-            PreviewRenderer.setClipFilter("c1", presetId = 5, intensity = 0.85f)
-            val resolvedOverride = PreviewRenderer.resolveFilterAndEffectState(
+            RenderStateStore.setClipFilter("c1", presetId = 5, intensity = 0.85f)
+            val resolvedOverride = RenderStateStore.resolveFilterAndEffectState(
                 clip = clip,
-                liveOverride = PreviewRenderer.liveFilterOverrides[clip.id]
+                liveOverride = RenderStateStore.liveFilterOverrides[clip.id]
             )
             assertEquals(5, resolvedOverride.filterPresetId)
             assertEquals(0.85f, resolvedOverride.filterIntensity, 0.0001f)
@@ -185,9 +123,9 @@ class Phase3Step2FeatureStabilityTest {
             val plan = CompiledLayerPlan.compile(listOf(pinFilter))
             val activeSet = ActiveLayerSet()
 
-            val insidePin = PreviewRenderer.resolveFilterAndEffectState(
+            val insidePin = RenderStateStore.resolveFilterAndEffectState(
                 clip = clip,
-                liveOverride = PreviewRenderer.liveFilterOverrides[clip.id],
+                liveOverride = RenderStateStore.liveFilterOverrides[clip.id],
                 plan = plan,
                 tUs = 2_000_000L,
                 activeLayerSet = activeSet

@@ -41,7 +41,7 @@ class NativeWave3MediaToolsInstrumentedTest {
         val trimmedMp4 = File(context.cacheDir, "wave3_trim_$ts.mp4")
         val extractedM4a = File(context.cacheDir, "wave3_audio_$ts.m4a")
 
-        val prevNativeEnabled = NativeEngineConfig.isNativeEngineEnabled(context)
+        NativeEngineConfig.initialize(context)
         try {
             // 0. Generate a real 1.0s 720x1280 @ 30fps H.264 + 440Hz AAC synthetic MP4
             val smokeSummary = NativeEngineBridge.runExportSmokeTest(srcMp4.absolutePath)
@@ -141,8 +141,7 @@ class NativeWave3MediaToolsInstrumentedTest {
             assertFalse("Extracted .m4a must NOT contain video track", audioMeta.hasVideo)
             assertEquals(48_000, audioMeta.audioSampleRate)
 
-            // 5. ExportVerifier via NativeMetadataProbe in Native mode
-            NativeEngineConfig.setNativeEngineEnabled(context, true)
+            // 5. ExportVerifier via NativeMetadataProbe (always active in single C++20 engine)
             val verifyRes = ExportVerifier.verifyFile(
                 file = srcMp4,
                 requestedSpec = OutputSpec(
@@ -166,7 +165,6 @@ class NativeWave3MediaToolsInstrumentedTest {
             assertEquals(1280, verifyRes.actualHeight)
             assertTrue(verifyRes.hasAudioTrack)
         } finally {
-            NativeEngineConfig.setNativeEngineEnabled(context, prevNativeEnabled)
             try { srcMp4.delete() } catch (_: Throwable) {}
             try { trimmedMp4.delete() } catch (_: Throwable) {}
             try { extractedM4a.delete() } catch (_: Throwable) {}

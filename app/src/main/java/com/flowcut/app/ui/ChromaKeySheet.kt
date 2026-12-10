@@ -58,7 +58,6 @@ import com.flowcut.app.engine.ChromaKeyMath
 import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.PreviewAspectFitMath
-import com.flowcut.app.engine.PreviewRenderer
 import kotlin.math.roundToInt
 
 enum class ChromaKeyTargetType {
@@ -172,8 +171,7 @@ class ChromaKeySessionState {
 fun ChromaKeySheetHost(
     state: ChromaKeySessionState,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit
+    onWakePreview: () -> Unit
 ) {
     if (!state.isVisible) return
 
@@ -202,8 +200,7 @@ fun ChromaKeySheetHost(
                 )
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     fun commitAndClose() {
@@ -235,8 +232,7 @@ fun ChromaKeySheetHost(
                 }
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
         state.dismiss()
     }
 
@@ -288,8 +284,8 @@ fun PreviewChromaColorPickerHost(
     state: ChromaKeySessionState,
     targetCanvasAspect: Float,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit,
+    onSamplePreviewColor: (normX: Float, normY: Float, includeOverlays: Boolean, onSampled: (Int) -> Unit) -> Unit,
+    onWakePreview: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (!hasClips || !state.isVisible || !state.isColorPickerActive) return
@@ -303,12 +299,8 @@ fun PreviewChromaColorPickerHost(
             state.pickerNormX = nx
             state.pickerNormY = ny
             val includeOverlays = state.targetType == ChromaKeyTargetType.PIP_OVERLAY
-            previewRenderer?.requestPreviewColorSample(
-                normX = nx,
-                normY = ny,
-                includeOverlays = includeOverlays
-            ) { sampledArgb ->
-                if (!state.isVisible) return@requestPreviewColorSample
+            onSamplePreviewColor(nx, ny, includeOverlays) { sampledArgb ->
+                if (!state.isVisible) return@onSamplePreviewColor
                 state.applySampledColor(sampledArgb)
                 when (state.targetType) {
                     ChromaKeyTargetType.MAIN_CLIP -> {
@@ -338,8 +330,7 @@ fun PreviewChromaColorPickerHost(
                         }
                     }
                 }
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                onWakePreview()
             }
         },
         modifier = modifier

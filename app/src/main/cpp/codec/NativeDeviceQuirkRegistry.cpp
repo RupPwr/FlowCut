@@ -137,6 +137,18 @@ void NativeDeviceQuirkRegistry::setGlRenderer(const std::string& glRenderer) {
     );
 }
 
+void NativeDeviceQuirkRegistry::setSafeMode(bool enabled) noexcept {
+    const bool previous = safeMode_.exchange(enabled, std::memory_order_acq_rel);
+    if (previous != enabled) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            kLogTag,
+            "Native Safe Mode %s (forcing SW decode/encode + LOW-tier GPU/RAM ceilings)",
+            enabled ? "ENABLED" : "DISABLED"
+        );
+    }
+}
+
 NativeDeviceIdentity NativeDeviceQuirkRegistry::currentIdentity() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return identity_;
@@ -145,6 +157,17 @@ NativeDeviceIdentity NativeDeviceQuirkRegistry::currentIdentity() const {
 NativeDeviceQuirks NativeDeviceQuirkRegistry::currentQuirks() const {
     std::lock_guard<std::mutex> lock(mutex_);
     NativeDeviceQuirks q = quirks_;
+    if (safeMode_.load(std::memory_order_acquire)) {
+        q.isSingleVpuChipset = true;
+        q.disableOperatingRateKey = true;
+        q.preferSoftwareMainDecode = true;
+        q.preferSoftwarePipDecode = true;
+        q.maxConcurrentHwDecoders = 0;
+        if (q.maxSafeExportHeight == 0 || q.maxSafeExportHeight > 1080) {
+            q.maxSafeExportHeight = 1080;
+        }
+        return q;
+    }
     if (totalMainHwFailures_ >= kRuntimeStallForceSwThreshold) {
         q.preferSoftwareMainDecode = true;
     }
@@ -372,6 +395,11 @@ NativeDecodeRouteDecision NativeDeviceQuirkRegistry::decideDecodeRoute(
     bool isMainLayer,
     int32_t layerId
 ) const {
+    // 0. Native Safe Mode unconditionally routes all decoding to FFmpeg SW to avoid vendor VPU bugs.
+    if (safeMode_.load(std::memory_order_acquire)) {
+        return NativeDecodeRouteDecision::ForceSoftwareDeviceQuirk;
+    }
+
     // 1. Upfront HDR / 10-bit protection: avoid OEM green/washed frames by routing to FFmpeg SW + swscale.
     if (isHdrOrTenBitStream(streamInfo)) {
         return NativeDecodeRouteDecision::ForceSoftwareHdrOr10Bit;
@@ -473,6 +501,9 @@ void NativeDeviceQuirkRegistry::resetRuntimeLearned() {
 }
 
 int32_t NativeDeviceQuirkRegistry::resolveEffectiveHwDecoderCap(int32_t requestedCap) const {
+    if (safeMode_.load(std::memory_order_acquire)) {
+        return 0;
+    }
     const NativeDeviceQuirks q = currentQuirks();
     const int32_t quirkCap = std::max<int32_t>(0, q.maxConcurrentHwDecoders);
     if (requestedCap <= 0) return quirkCap;

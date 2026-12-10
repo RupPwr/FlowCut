@@ -53,7 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.engine.BackgroundType
 import com.flowcut.app.engine.ClipBackground
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import kotlin.math.roundToInt
 
 data class CuratedColor(val name: String, val argb: Int)
@@ -97,8 +97,7 @@ enum class BackgroundTab(val title: String) {
 fun BackgroundSheet(
     clipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipBackground: (clipId: String) -> ClipBackground,
     onCommitSingleBackground: (clipIndex: Int, background: ClipBackground) -> Unit,
     onCommitApplyAllBackground: (background: ClipBackground) -> Unit,
@@ -138,28 +137,26 @@ fun BackgroundSheet(
     fun applyLive(background: ClipBackground, toAll: Boolean) {
         if (toAll) {
             for (c in snapshotHolder.current.project.clips) {
-                PreviewRenderer.setClipBackground(c.id, background)
+                RenderStateStore.setClipBackground(c.id, background)
             }
         } else {
             for ((id, origBg) in originalAllBackgrounds) {
                 if (id == clip.id) {
-                    PreviewRenderer.setClipBackground(id, background)
+                    RenderStateStore.setClipBackground(id, background)
                 } else {
-                    PreviewRenderer.setClipBackground(id, origBg)
+                    RenderStateStore.setClipBackground(id, origBg)
                 }
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     val handleClose = {
         if (!isCommitted) {
             for ((id, origBg) in originalAllBackgrounds) {
-                PreviewRenderer.setClipBackground(id, origBg)
+                RenderStateStore.setClipBackground(id, origBg)
             }
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            onWakePreview()
         }
         onDismiss()
     }
@@ -171,8 +168,7 @@ fun BackgroundSheet(
         } else {
             onCommitSingleBackground(clipIndex, currentBackground)
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
         onDismiss()
     }
 
@@ -184,10 +180,9 @@ fun BackgroundSheet(
         onDispose {
             if (!isCommitted) {
                 for ((id, origBg) in originalAllBackgrounds) {
-                    PreviewRenderer.setClipBackground(id, origBg)
+                    RenderStateStore.setClipBackground(id, origBg)
                 }
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                onWakePreview()
             }
         }
     }

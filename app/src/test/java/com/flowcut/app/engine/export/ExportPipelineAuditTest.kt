@@ -3,25 +3,16 @@ package com.flowcut.app.engine.export
 import com.flowcut.app.core.model.Clip
 import com.flowcut.app.core.model.ClipFilterParams
 import com.flowcut.app.core.model.ClipRenderParams
-import com.flowcut.app.core.model.Project
-import com.flowcut.app.core.model.Transition
-import com.flowcut.app.core.model.TransitionType as CoreTransitionType
-import com.flowcut.app.core.time.TimeMap
-import com.flowcut.app.core.timeline.ActiveSet
-import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.BackgroundType
 import com.flowcut.app.engine.ClipBackground
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.ExportDecodePolicy
-import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.RenderStateStore
-import com.flowcut.app.model.TransitionType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -241,68 +232,6 @@ class ExportPipelineAuditTest {
     }
 
     @Test
-    fun resolveExportFrameMaintainsExactSyncAcrossTrimSpeedFreezeAndTransitions() {
-        val clipTrimmed2x = Clip(
-            id = "c1",
-            path = "/tmp/1.mp4",
-            durationMs = 2000L, // timeline duration: 2s
-            width = 1920,
-            height = 1080,
-            rotation = 0,
-            frameRate = 30,
-            timeMap = TimeMap(inUs = 3_000_000L, outUs = 7_000_000L, speedNum = 2, speedDen = 1)
-        )
-        val clipFreeze = Clip(
-            id = "c2",
-            path = "/tmp/2.mp4",
-            durationMs = 1500L,
-            width = 1920,
-            height = 1080,
-            rotation = 0,
-            frameRate = 30,
-            timeMap = TimeMap(inUs = 1_500_000L, outUs = 1_500_000L, speedNum = 0, speedDen = 1)
-        )
-        val snapshot = TimelineSnapshot(
-            version = 1L,
-            project = Project(
-                clips = listOf(clipTrimmed2x, clipFreeze),
-                transitions = listOf(Transition(CoreTransitionType.FADE, durationMs = 500L))
-            )
-        )
-
-        val activeSet = ActiveSet(snapshot.lanes.size)
-
-        // Frame 0 at 60fps: tUs = 0 -> clip 0 at source inUs = 3_000_000
-        val f0 = ExportEngine.resolveExportFrame(snapshot, frameIndex = 0, fps = 60, activeSet = activeSet)
-        assertEquals(0, f0.clipAIndex)
-        assertEquals(3_000_000L, f0.sourceUsA)
-        assertFalse(f0.isTransition)
-
-        // Frame 30 at 60fps: tUs = 500_000 -> at 2x speed, sourceUsA = 3_000_000 + 1_000_000 = 4_000_000
-        val f30 = ExportEngine.resolveExportFrame(snapshot, frameIndex = 30, fps = 60, activeSet = activeSet)
-        assertEquals(0, f30.clipAIndex)
-        assertEquals(4_000_000L, f30.sourceUsA)
-        assertFalse(f30.isTransition)
-
-        // Mid-transition at 1750ms -> frame 105 at 60fps (transition window is [1500ms, 2000ms])
-        val fTrans = ExportEngine.resolveExportFrame(snapshot, frameIndex = 105, fps = 60, activeSet = activeSet)
-        assertTrue(fTrans.isTransition)
-        assertEquals(0, fTrans.clipAIndex)
-        assertEquals(1, fTrans.clipBIndex)
-        assertEquals(TransitionType.FADE, fTrans.transitionType)
-        assertTrue(fTrans.linearP in 0.45f..0.55f)
-        assertTrue(fTrans.easedP in 0.45f..0.55f)
-        // Clip B is frozen at 1_500_000us
-        assertEquals(1_500_000L, fTrans.sourceUsB)
-
-        // Post-transition at 2200ms -> frame 132 at 60fps -> clip 1 only, frozen at 1_500_000us
-        val fPost = ExportEngine.resolveExportFrame(snapshot, frameIndex = 132, fps = 60, activeSet = activeSet)
-        assertFalse(fPost.isTransition)
-        assertEquals(1, fPost.clipAIndex)
-        assertEquals(1_500_000L, fPost.sourceUsA)
-    }
-
-    @Test
     fun exportFilterAndEffectResolutionMatchesPreviewParity() {
         val clip = Clip(
             id = "c1",
@@ -351,7 +280,7 @@ class ExportPipelineAuditTest {
         val activeLayerSet = ActiveLayerSet()
 
         // Before overlay range: clip-level filter applies
-        val at500ms = PreviewRenderer.resolveFilterAndEffectState(
+        val at500ms = RenderStateStore.resolveFilterAndEffectState(
             clip = clip,
             liveOverride = renderState.getLiveFilterOverride(clip.id),
             plan = renderState.layerPlan,
@@ -363,7 +292,7 @@ class ExportPipelineAuditTest {
         assertEquals(0, at500ms.effectPresetId)
 
         // Inside both filter + effect layer ranges: both override accurately
-        val at2000ms = PreviewRenderer.resolveFilterAndEffectState(
+        val at2000ms = RenderStateStore.resolveFilterAndEffectState(
             clip = clip,
             liveOverride = renderState.getLiveFilterOverride(clip.id),
             plan = renderState.layerPlan,

@@ -135,39 +135,44 @@ object NativeExportPolicy {
         lowMemoryMode: Boolean,
         deviceProfile: DeviceProfile?,
         hasPipLayers: Boolean = false,
-        isThermallyThrottled: Boolean = false
+        isThermallyThrottled: Boolean = false,
+        safeMode: Boolean = NativeEngineConfig.isSafeModeActive()
     ): NativeExportPassConfig {
-        val tier = if (deviceProfile != null) {
+        val tier = if (safeMode) {
+            Tier.LOW
+        } else if (deviceProfile != null) {
             ExportDevicePolicy.resolveEffectiveTier(deviceProfile)
         } else {
             Tier.MID
         }
-        val isConstrainedDevice = tier == Tier.LOW ||
+        val isConstrainedDevice = safeMode || tier == Tier.LOW ||
             (deviceProfile != null && (deviceProfile.isLowRam || !deviceProfile.is64Bit || deviceProfile.isSingleVpuConstrained()))
+        val effectiveLowMem = lowMemoryMode || safeMode
 
         val retryPass = when {
-            lowMemoryMode -> 2
+            effectiveLowMem -> 2
             softwareOnly || !choice.hardware -> 1
             else -> 0
         }
 
         val forceSwDecode = when {
+            safeMode -> true
             retryPass >= 1 -> true
             isConstrainedDevice && hasPipLayers -> true
             deviceProfile != null && deviceProfile.totalRamMb in 1L..2559L -> true
             else -> false
         }
 
-        val forceSwEncode = softwareOnly || !choice.hardware || retryPass >= 2
+        val forceSwEncode = safeMode || softwareOnly || !choice.hardware || retryPass >= 2
 
         val baseEffectiveBps = ExportCapabilities.effectiveBitrateBps(spec, choice, requestedBitrateBps)
-        val finalVideoBps = if (lowMemoryMode || retryPass >= 2) {
+        val finalVideoBps = if (effectiveLowMem || retryPass >= 2) {
             ExportCapabilities.clampBitrate(((baseEffectiveBps.toLong() * 2L) / 3L).toInt(), choice.minBps, choice.maxBps)
         } else {
             baseEffectiveBps
         }
 
-        val audioBitrateBps = if (lowMemoryMode || isConstrainedDevice) 128_000 else 192_000
+        val audioBitrateBps = if (effectiveLowMem || isConstrainedDevice) 128_000 else 192_000
 
         // Pass 0 runs at full unthrottled hardware speed by default; only apply gentle thermal pacing
         // on Pass 0 when Android reports THERMAL_STATUS_SEVERE+, or on retry Pass 1/2.
@@ -179,7 +184,7 @@ object NativeExportPolicy {
         }
 
         val overlayMaxDim = when {
-            lowMemoryMode -> 1024
+            effectiveLowMem -> 1024
             isConstrainedDevice -> 1536
             else -> 2048
         }
@@ -529,14 +534,13 @@ class NativeExportEngine(private val context: Context) {
             }
 
             // 5. Configure unlimited offline audio tracks (Main + PiP + LayerType.AUDIO)
+            //    Deduplicate Kotlin PFDs by canonical URI so 50+ split clips from 3 files open only 3 PFDs.
             if (hasAudioTracks) {
-                val openedAudioPfds = ArrayList<ParcelFileDescriptor>(nativeSnapshot.audioItems.size)
-                try {
+                NativeUriFdDeduplicator<ParcelFileDescriptor> { uri -> openReadOnlyFd(uri) }.use { fdPool ->
                     val audioSpecs = ArrayList<NativeAudioTrackSpec>(nativeSnapshot.audioItems.size)
                     for (item in nativeSnapshot.audioItems) {
                         if (item.muted || item.volume <= 0.0001f || item.mediaUri.isBlank()) continue
-                        val pfd = openReadOnlyFd(item.mediaUri) ?: continue
-                        openedAudioPfds.add(pfd)
+                        val pfd = fdPool.acquire(item.mediaUri) ?: continue
                         val len = pfd.statSize.takeIf { it > 0L } ?: -1L
                         audioSpecs.add(
                             NativeAudioTrackSpec(
@@ -556,10 +560,6 @@ class NativeExportEngine(private val context: Context) {
                     }
                     if (audioSpecs.isNotEmpty()) {
                         NativeEngineBridge.exportConfigureAudioTracks(exportHandle, audioSpecs)
-                    }
-                } finally {
-                    for (pfd in openedAudioPfds) {
-                        try { pfd.close() } catch (_: Throwable) {}
                     }
                 }
             }

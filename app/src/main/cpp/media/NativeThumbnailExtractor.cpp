@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -57,9 +58,23 @@ public:
     ScopedExtractorPermit& operator=(const ScopedExtractorPermit&) = delete;
 };
 
-// Active batch-strip cancellation registry
+// Active batch-strip cancellation registry (strictly bounded to prevent unbounded map growth)
+constexpr size_t kMaxTrackedCancelFlags = 64;
 std::mutex gCancelMutex;
 std::unordered_map<int64_t, std::shared_ptr<std::atomic<bool>>> gCancelFlags;
+std::deque<int64_t> gCancelOrder;
+
+void evictOldestCancelFlagsLocked() {
+    while (gCancelFlags.size() >= kMaxTrackedCancelFlags && !gCancelOrder.empty()) {
+        const int64_t oldest = gCancelOrder.front();
+        gCancelOrder.pop_front();
+        gCancelFlags.erase(oldest);
+    }
+    if (gCancelFlags.size() >= kMaxTrackedCancelFlags) {
+        gCancelFlags.clear();
+        gCancelOrder.clear();
+    }
+}
 
 inline uint16_t packRgb565(uint8_t r, uint8_t g, uint8_t b) noexcept {
     return static_cast<uint16_t>(
@@ -513,17 +528,24 @@ int32_t runStripLoop(
 std::shared_ptr<std::atomic<bool>> NativeThumbnailExtractor::acquireCancelFlag(int64_t cancelToken) {
     if (cancelToken == 0) return nullptr;
     std::lock_guard<std::mutex> lock(gCancelMutex);
-    auto& entry = gCancelFlags[cancelToken];
-    if (!entry) {
-        entry = std::make_shared<std::atomic<bool>>(false);
+    auto it = gCancelFlags.find(cancelToken);
+    if (it != gCancelFlags.end() && it->second) {
+        return it->second;
     }
-    return entry;
+    evictOldestCancelFlagsLocked();
+    auto flag = std::make_shared<std::atomic<bool>>(false);
+    gCancelFlags[cancelToken] = flag;
+    gCancelOrder.push_back(cancelToken);
+    return flag;
 }
 
 void NativeThumbnailExtractor::releaseCancelFlag(int64_t cancelToken) {
     if (cancelToken == 0) return;
     std::lock_guard<std::mutex> lock(gCancelMutex);
     gCancelFlags.erase(cancelToken);
+    if (gCancelFlags.empty()) {
+        gCancelOrder.clear();
+    }
 }
 
 void NativeThumbnailExtractor::cancelStrip(int64_t cancelToken) {
@@ -534,7 +556,9 @@ void NativeThumbnailExtractor::cancelStrip(int64_t cancelToken) {
         it->second->store(true, std::memory_order_release);
     } else {
         // Pre-mark cancelled in case cancel arrives just before worker enters strip loop
+        evictOldestCancelFlagsLocked();
         gCancelFlags[cancelToken] = std::make_shared<std::atomic<bool>>(true);
+        gCancelOrder.push_back(cancelToken);
     }
 }
 

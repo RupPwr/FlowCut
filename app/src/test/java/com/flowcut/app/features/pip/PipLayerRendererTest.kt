@@ -1,30 +1,20 @@
 package com.flowcut.app.features.pip
 
-import com.flowcut.app.core.feature.LayerItem
-import com.flowcut.app.core.feature.LayerRenderer
 import com.flowcut.app.core.feature.PassCtx
 import com.flowcut.app.core.feature.SimpleBaseFrameInfo
 import com.flowcut.app.core.feature.SimplePassCtx
 import com.flowcut.app.core.timeline.ActiveSet
 import com.flowcut.app.core.timeline.TimelineSnapshot
-import com.flowcut.app.engine.ActiveLayerSet
 import com.flowcut.app.engine.ClipTransform
-import com.flowcut.app.engine.CompiledLayerPlan
 import com.flowcut.app.engine.DefaultRenderServices
 import com.flowcut.app.engine.LayerTexture
 import com.flowcut.app.engine.LayerType
-import com.flowcut.app.engine.OverlayHost
 import com.flowcut.app.engine.OverlayItem
-import com.flowcut.app.engine.OverlayStagePass
 import com.flowcut.app.engine.PipTextureProvider
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.QuadDrawer
 import com.flowcut.app.engine.RenderServices
-import com.flowcut.app.engine.Segment
 import com.flowcut.app.engine.TextureProvider
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -141,27 +131,6 @@ class PipLayerRendererTest {
             lastAdjustUhd = adjustUhd
             lastAdjustContrast = adjustContrast
             lastAdjustSaturation = adjustSaturation
-        }
-    }
-
-    private class MockHost : OverlayHost {
-        override val activeLayerSet: ActiveLayerSet = ActiveLayerSet()
-        override var selectedOverlayIdForPreview: String? = null
-    }
-
-    private class MockVisualLayerRenderer(
-        override val id: String,
-        override val kinds: Set<String>
-    ) : LayerRenderer {
-        val drawnItems = mutableListOf<String>()
-        val selectedStates = mutableListOf<Boolean>()
-
-        override fun onGlCreated() {}
-        override fun onGlDestroyed() {}
-
-        override fun draw(layer: LayerItem, ctx: PassCtx, selected: Boolean) {
-            drawnItems.add(layer.id)
-            selectedStates.add(selected)
         }
     }
 
@@ -283,225 +252,5 @@ class PipLayerRendererTest {
         )
         renderer.draw(normalVideo, createDummyCtx(), selected = false)
         assertEquals(0, mockQuadDrawer.drawCallCount)
-    }
-
-    @Test
-    fun testKindRoutingInOverlayStagePass() {
-        val host = MockHost()
-        val stagePass = OverlayStagePass(host, null, services)
-        stagePass.passScopeRunner = { _, _, _, action -> action() }
-
-        stagePass.registerLayerRenderer(renderer)
-
-        val videoItem = OverlayItem(
-            id = "routed_pip_video",
-            type = LayerType.VIDEO,
-            laneIndex = 0,
-            zIndex = 0,
-            startUs = 0L,
-            endUs = 2_000_000L,
-            mediaPath = "/path/pip.mp4"
-        )
-
-        val plan = CompiledLayerPlan(
-            items = listOf(videoItem),
-            segments = arrayOf(
-                Segment(
-                    startUs = 0L,
-                    endUs = 2_000_000L,
-                    activeVisualIndices = intArrayOf(0),
-                    activeFilterIndices = intArrayOf()
-                )
-            )
-        )
-        PreviewRenderer.setLayerPlan(plan)
-        val ctx = createDummyCtx()
-
-        stagePass.draw(ctx)
-
-        // VIDEO routed to PipLayerRenderer
-        assertEquals(listOf("routed_pip_video"), mockPipTextureProvider.requestedItems)
-        assertEquals(1, mockQuadDrawer.drawCallCount)
-    }
-
-    @Test
-    fun testUnknownKindsSkippedSafelyWithoutCrashing() {
-        val host = MockHost()
-        // OverlayStagePass without any legacy renderer
-        val stagePass = OverlayStagePass(host, null, services)
-        stagePass.passScopeRunner = { _, _, _, action -> action() }
-
-        // Register PipLayerRenderer (handles VIDEO only)
-        stagePass.registerLayerRenderer(renderer)
-
-        // Overlay plan has an unregistered kind (e.g. STICKER)
-        val stickerItem = OverlayItem(
-            id = "unregistered_kind_item",
-            type = LayerType.STICKER,
-            laneIndex = 0,
-            zIndex = 0,
-            startUs = 0L,
-            endUs = 2_000_000L
-        )
-
-        val plan = CompiledLayerPlan(
-            items = listOf(stickerItem),
-            segments = arrayOf(
-                Segment(
-                    startUs = 0L,
-                    endUs = 2_000_000L,
-                    activeVisualIndices = intArrayOf(0),
-                    activeFilterIndices = intArrayOf()
-                )
-            )
-        )
-        PreviewRenderer.setLayerPlan(plan)
-
-        // Must execute cleanly, safely skipping the unhandled layer
-        stagePass.draw(createDummyCtx())
-        assertEquals(0, mockQuadDrawer.drawCallCount)
-    }
-
-    @Test
-    fun testFailureIsolationBetweenPipAndOtherPlugins() {
-        val host = MockHost()
-        val stagePass = OverlayStagePass(host, null, services)
-        stagePass.passScopeRunner = { _, _, _, action -> action() }
-
-        // Register working visual layer renderer (e.g. TEXT)
-        val textRenderer = MockVisualLayerRenderer("text_plugin", setOf("TEXT"))
-        stagePass.registerLayerRenderer(textRenderer)
-
-        // Register failing PiP renderer
-        var shouldCrash = true
-        val failingPipRenderer = object : LayerRenderer {
-            override val id: String = "failing_pip"
-            override val kinds: Set<String> = setOf("VIDEO")
-            var calls = 0
-            override fun onGlCreated() {}
-            override fun onGlDestroyed() {}
-            override fun draw(layer: LayerItem, ctx: PassCtx, selected: Boolean) {
-                calls++
-                if (shouldCrash) throw RuntimeException("Simulated PiP decode failure")
-            }
-        }
-        stagePass.registerLayerRenderer(failingPipRenderer)
-
-        val videoItem = OverlayItem(
-            id = "crashing_pip",
-            type = LayerType.VIDEO,
-            laneIndex = 0,
-            zIndex = 0,
-            startUs = 0L,
-            endUs = 2_000_000L
-        )
-        val textItem = OverlayItem(
-            id = "working_text",
-            type = LayerType.TEXT,
-            laneIndex = 1,
-            zIndex = 1,
-            startUs = 0L,
-            endUs = 2_000_000L
-        )
-
-        val plan = CompiledLayerPlan(
-            items = listOf(videoItem, textItem),
-            segments = arrayOf(
-                Segment(
-                    startUs = 0L,
-                    endUs = 2_000_000L,
-                    activeVisualIndices = intArrayOf(0, 1),
-                    activeFilterIndices = intArrayOf()
-                )
-            )
-        )
-        PreviewRenderer.setLayerPlan(plan)
-        val ctx = createDummyCtx()
-
-        // 3 consecutive crashes on PiP
-        stagePass.draw(ctx)
-        stagePass.draw(ctx)
-        stagePass.draw(ctx)
-        assertTrue(stagePass.isRendererDisabled("failing_pip"))
-        assertFalse(stagePass.isRendererDisabled("text_plugin"))
-
-        // Frame 4: failing PiP is disabled for session; text continues drawing smoothly
-        textRenderer.drawnItems.clear()
-        stagePass.draw(ctx)
-
-        assertEquals(listOf("working_text"), textRenderer.drawnItems)
-    }
-
-    @Test
-    fun testPipOrderingAndSelectedOnTop() {
-        val host = MockHost()
-        val recordedDrawOrder = mutableListOf<String>()
-
-        val pipPlugin = object : LayerRenderer {
-            override val id: String = "pip_recorder"
-            override val kinds: Set<String> = setOf("VIDEO")
-            override fun onGlCreated() {}
-            override fun onGlDestroyed() {}
-            override fun draw(layer: LayerItem, ctx: PassCtx, selected: Boolean) {
-                recordedDrawOrder.add("${layer.id}:selected=$selected")
-            }
-        }
-
-        val textPlugin = object : LayerRenderer {
-            override val id: String = "text_recorder"
-            override val kinds: Set<String> = setOf("TEXT")
-            override fun onGlCreated() {}
-            override fun onGlDestroyed() {}
-            override fun draw(layer: LayerItem, ctx: PassCtx, selected: Boolean) {
-                recordedDrawOrder.add("${layer.id}:selected=$selected")
-            }
-        }
-
-        val stagePass = OverlayStagePass(host, null, services)
-        stagePass.passScopeRunner = { _, _, _, action -> action() }
-        stagePass.registerLayerRenderer(pipPlugin)
-        stagePass.registerLayerRenderer(textPlugin)
-
-        val pipItem = OverlayItem(
-            id = "pip_bottom",
-            type = LayerType.VIDEO,
-            laneIndex = 0,
-            zIndex = 0,
-            startUs = 0L,
-            endUs = 2_000_000L
-        )
-        val textItem = OverlayItem(
-            id = "text_top",
-            type = LayerType.TEXT,
-            laneIndex = 1,
-            zIndex = 1,
-            startUs = 0L,
-            endUs = 2_000_000L
-        )
-
-        val plan = CompiledLayerPlan(
-            items = listOf(pipItem, textItem),
-            segments = arrayOf(
-                Segment(
-                    startUs = 0L,
-                    endUs = 2_000_000L,
-                    activeVisualIndices = intArrayOf(0, 1),
-                    activeFilterIndices = intArrayOf()
-                )
-            )
-        )
-        PreviewRenderer.setLayerPlan(plan)
-        val ctx = createDummyCtx()
-
-        // 1. Unselected: normal z-order (pip_bottom first, text_top second)
-        recordedDrawOrder.clear()
-        stagePass.draw(ctx)
-        assertEquals(listOf("pip_bottom:selected=false", "text_top:selected=false"), recordedDrawOrder)
-
-        // 2. Selected on top: when pip_bottom is selected, text_top is drawn first (pass 1), pip_bottom drawn last (pass 2)
-        host.selectedOverlayIdForPreview = "pip_bottom"
-        recordedDrawOrder.clear()
-        stagePass.draw(ctx)
-        assertEquals(listOf("text_top:selected=false", "pip_bottom:selected=true"), recordedDrawOrder)
     }
 }

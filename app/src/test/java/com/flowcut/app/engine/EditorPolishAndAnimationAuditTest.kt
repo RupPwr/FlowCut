@@ -405,16 +405,16 @@ class EditorPolishAndAnimationAuditTest {
         val plan = CompiledLayerPlan.compile(listOf(filterItem))
         val activeSet = ActiveLayerSet()
 
-        val atStart = PreviewRenderer.resolveFilterAndEffectState(null, null, plan, 0L, activeSet)
+        val atStart = RenderStateStore.resolveFilterAndEffectState(null, null, plan, 0L, activeSet)
         assertEquals(0.0f, atStart.filterIntensity, 1e-4f)
 
-        val atHalfIn = PreviewRenderer.resolveFilterAndEffectState(null, null, plan, 500_000L, activeSet)
+        val atHalfIn = RenderStateStore.resolveFilterAndEffectState(null, null, plan, 500_000L, activeSet)
         assertEquals(0.5f, atHalfIn.filterIntensity, 0.02f)
 
-        val atMiddle = PreviewRenderer.resolveFilterAndEffectState(null, null, plan, 2_000_000L, activeSet)
+        val atMiddle = RenderStateStore.resolveFilterAndEffectState(null, null, plan, 2_000_000L, activeSet)
         assertEquals(1.0f, atMiddle.filterIntensity, 1e-4f)
 
-        val atHalfOut = PreviewRenderer.resolveFilterAndEffectState(null, null, plan, 3_500_000L, activeSet)
+        val atHalfOut = RenderStateStore.resolveFilterAndEffectState(null, null, plan, 3_500_000L, activeSet)
         assertEquals(0.5f, atHalfOut.filterIntensity, 0.02f)
     }
 

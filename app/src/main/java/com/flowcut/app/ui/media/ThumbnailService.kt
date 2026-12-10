@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
-import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
@@ -231,13 +230,6 @@ class ThumbnailService(
         }
     }
 
-    private class RetrieverSlot(
-        var path: String,
-        val retriever: MediaMetadataRetriever,
-        var lastUsedMs: Long,
-        var inUse: Boolean = false
-    )
-
     @Volatile
     private var profile: ThumbnailProfile = activeProfile
 
@@ -306,9 +298,6 @@ class ThumbnailService(
         return if (isPaused()) ThrottleMode.DISK_ONLY else ThrottleMode.FULL
     }
 
-    private val retrieverPoolLock = Any()
-    private val retrieverPool = ArrayList<RetrieverSlot>(MAX_RETRIEVER_SLOTS)
-
     @Volatile
     private var poolCleared = false
     private val diskWritesSincePrune = AtomicInteger(0)
@@ -354,13 +343,7 @@ class ThumbnailService(
         maxMemBytes = minOf(newProfile.maxMemBytes, newProfile.maxGpuTextureBytes)
         maxDiskBytes = newProfile.maxDiskBytes
 
-        if (newProfile.governorLevel != Level.FULL) {
-            trimMemory(newProfile.maxMemEntries)
-            releaseUnusedRetrievers()
-        } else {
-            trimMemory(newProfile.maxMemEntries)
-            trimRetrieversToLimit(newProfile.maxRetrieverSlots)
-        }
+        trimMemory(newProfile.maxMemEntries)
     }
 
     /**
@@ -441,152 +424,8 @@ class ThumbnailService(
     }
 
     private fun scheduleIdleRelease(customDelayMs: Long? = null) {
-        val delayMs = (customDelayMs ?: profile.idleRetrieverReleaseMs).coerceIn(300L, 6_000L)
-        synchronized(idleReleaseLock) {
-            if (customDelayMs == null && idleReleaseJob?.isActive == true) {
-                return
-            }
-            idleReleaseJob?.cancel()
-            idleReleaseJob = scope.launch(Dispatchers.IO) {
-                delay(delayMs)
-                val idleOrDeferred = synchronized(queueLock) {
-                    (pendingQueue.isEmpty() && activeKeys.isEmpty()) ||
-                        currentThrottleMode() == ThrottleMode.DISK_ONLY
-                }
-                if (idleOrDeferred) {
-                    releaseUnusedRetrievers()
-                }
-            }
-        }
-    }
-
-    private fun releaseUnusedRetrievers() {
-        val toRelease = ArrayList<MediaMetadataRetriever>()
-        synchronized(retrieverPoolLock) {
-            val iter = retrieverPool.iterator()
-            while (iter.hasNext()) {
-                val slot = iter.next()
-                if (!slot.inUse) {
-                    toRelease.add(slot.retriever)
-                    iter.remove()
-                }
-            }
-        }
-        for (r in toRelease) {
-            try { r.release() } catch (_: Throwable) {}
-        }
-    }
-
-    private fun trimRetrieversToLimit(maxSlots: Int) {
-        val toRelease = ArrayList<MediaMetadataRetriever>()
-        synchronized(retrieverPoolLock) {
-            while (retrieverPool.size > maxSlots) {
-                val victim = retrieverPool.filter { !it.inUse }.minByOrNull { it.lastUsedMs } ?: break
-                retrieverPool.remove(victim)
-                toRelease.add(victim.retriever)
-            }
-        }
-        for (r in toRelease) {
-            try { r.release() } catch (_: Throwable) {}
-        }
-    }
-
-    private fun findWarmIdleRetrieverPath(): String? {
-        synchronized(retrieverPoolLock) {
-            for (i in retrieverPool.indices) {
-                val slot = retrieverPool[i]
-                if (!slot.inUse) return slot.path
-            }
-        }
-        return null
-    }
-
-    /**
-     * Checks out an exclusive pooled [RetrieverSlot] for [path], reusing open decoders across
-     * consecutive 10-second segments to eliminate unnecessary MediaMetadataRetriever creation.
-     */
-    private fun checkoutRetrieverSlot(path: String): RetrieverSlot? {
-        if (poolCleared || path.isEmpty()) return null
-        val now = System.currentTimeMillis()
-        var recycled: RetrieverSlot? = null
-        var shouldCreateNew = false
-
-        val maxSlots = minOf(
-            profile.maxRetrieverSlots,
-            defaultMaxDecodeWorkers
-        ).coerceIn(1, MAX_RETRIEVER_SLOTS)
-
-        synchronized(retrieverPoolLock) {
-            if (poolCleared) return null
-            val exact = retrieverPool.firstOrNull { !it.inUse && it.path == path }
-            if (exact != null) {
-                exact.inUse = true
-                exact.lastUsedMs = now
-                return exact
-            }
-            if (retrieverPool.size < maxSlots) {
-                shouldCreateNew = true
-            } else {
-                val lru = retrieverPool.filter { !it.inUse }.minByOrNull { it.lastUsedMs }
-                if (lru != null) {
-                    lru.inUse = true
-                    lru.lastUsedMs = now
-                    recycled = lru
-                }
-            }
-        }
-
-        if (shouldCreateNew) {
-            val r = MediaMetadataRetriever()
-            return try {
-                r.setDataSource(path)
-                val slot = RetrieverSlot(path, r, now, inUse = true)
-                var accepted = false
-                synchronized(retrieverPoolLock) {
-                    if (!poolCleared) {
-                        retrieverPool.add(slot)
-                        accepted = true
-                    }
-                }
-                if (accepted) {
-                    slot
-                } else {
-                    try { r.release() } catch (_: Throwable) {}
-                    null
-                }
-            } catch (_: Throwable) {
-                try { r.release() } catch (_: Throwable) {}
-                null
-            }
-        }
-
-        val slot = recycled ?: return null
-        return try {
-            slot.retriever.setDataSource(path)
-            slot.path = path
-            slot.lastUsedMs = System.currentTimeMillis()
-            slot
-        } catch (_: Throwable) {
-            returnRetrieverSlot(slot, broken = true)
-            null
-        }
-    }
-
-    private fun returnRetrieverSlot(slot: RetrieverSlot, broken: Boolean) {
-        var releaseNow = false
-        val maxSlots = minOf(profile.maxRetrieverSlots, defaultMaxDecodeWorkers).coerceIn(1, MAX_RETRIEVER_SLOTS)
-        synchronized(retrieverPoolLock) {
-            if (broken || poolCleared || retrieverPool.size > maxSlots) {
-                retrieverPool.remove(slot)
-                releaseNow = true
-            } else {
-                slot.inUse = false
-                slot.lastUsedMs = System.currentTimeMillis()
-            }
-        }
-        if (releaseNow) {
-            try { slot.retriever.release() } catch (_: Throwable) {}
-        }
+        // Native C++ FFmpeg extractors close immediately per strip/frame; no persistent retriever pool.
+        val _ignored = customDelayMs
     }
 
     private fun buildPathTableLocked(targetPath: String): LongBitmapTable? {
@@ -1400,16 +1239,6 @@ class ThumbnailService(
         failureCounts.clear()
         latencyTracker.clear()
         fileFingerprintCache.clear()
-        val toRelease = ArrayList<MediaMetadataRetriever>()
-        synchronized(retrieverPoolLock) {
-            for (slot in retrieverPool) {
-                toRelease.add(slot.retriever)
-            }
-            retrieverPool.clear()
-        }
-        for (r in toRelease) {
-            try { r.release() } catch (_: Throwable) {}
-        }
         synchronized(cacheLock) {
             memLru.clear()
             readyTileAccuracy.clear()
@@ -1444,7 +1273,6 @@ class ThumbnailService(
      */
     fun trimMemory(maxKeepEntries: Int) {
         val target = maxKeepEntries.coerceAtLeast(0)
-        releaseUnusedRetrievers()
         synchronized(cacheLock) {
             if (memLru.size <= target) return
             if (target == 0) {
@@ -1836,7 +1664,7 @@ class ThumbnailService(
                 try { Process.setThreadPriority(desiredPrio) } catch (_: Throwable) {}
             }
 
-            val warmPath = if (lastPath == null) findWarmIdleRetrieverPath() else null
+            val warmPath: String? = null
 
             val task: PendingTask? = synchronized(queueLock) {
                 val diskWorkerActive = diskWorkerJob?.isActive == true
@@ -1978,11 +1806,8 @@ class ThumbnailService(
 
                 // Wave 3: When Native C++ FFmpeg media tools are active, coalesce up to 8 queued
                 // tiles from the same video clip into ONE single-demuxer C++ batch strip pass.
-                val useNativeStrip = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
-                    .shouldUseNativeFfmpegMediaTools(
-                        nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                        nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                    ) && !isStaticImagePath(task.path) && File(task.path).let { it.exists() && it.isFile }
+                val useNativeStrip = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded &&
+                    !isStaticImagePath(task.path) && File(task.path).let { it.exists() && it.isFile }
 
                 val coalescedTasks: List<PendingTask> = if (useNativeStrip) {
                     val extras = synchronized(queueLock) {
@@ -2343,13 +2168,8 @@ class ThumbnailService(
             return img?.let { DecodedFrame(it, isAccurate = true) }
         }
 
-        // Wave 3: Fast C++ FFmpeg thumbnail extractor (-ljnigraphics, bounded <= 384px, HDR/10-bit safe).
-        // Zero MediaMetadataRetriever allocation when Native mode is active.
-        if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
-                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-            )
-        ) {
+        // Unconditional C++ FFmpeg thumbnail extractor (-ljnigraphics, bounded <= 384px, HDR/10-bit safe).
+        if (com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded) {
             coroutineContext.ensureActive()
             val targetUs = bucketUs.coerceAtLeast(0L)
             val isStartKeyframe = targetUs == 0L
@@ -2392,135 +2212,9 @@ class ThumbnailService(
             }
         }
 
-        val slot = checkoutRetrieverSlot(path)
-        if (slot == null) {
-            // Safe fallback for extensionless or non-standard image files imported into PIP layers
-            val fallbackImg = decodeStaticImageTile(path, maxDim, maxDim)
-            return fallbackImg?.let { DecodedFrame(it, isAccurate = true) }
-        }
-        var broken = false
-
-        return try {
-            coroutineContext.ensureActive()
-            val targetUs = bucketUs.coerceAtLeast(0L)
-            val isStartKeyframe = targetUs == 0L
-            // Use exact frame-accurate seeks by default; adaptively fall back to fast keyframe
-            // seeks on heavy/4K/HEVC clips when latencyTracker detects sustained slow decodes.
-            val useAccurate = !isStartKeyframe &&
-                preferAccurate &&
-                latencyTracker.shouldUseAccurateSeek(path, currentProfile)
-            var frameIsAccurate = false
-
-            val rawBmp: Bitmap? = if (useAccurate) {
-                val t0Ns = System.nanoTime()
-                var accurateBmp = retrieveScaledRgb565Frame(
-                    retriever = slot.retriever,
-                    timeUs = targetUs,
-                    option = MediaMetadataRetriever.OPTION_CLOSEST,
-                    dstWidth = maxDim,
-                    dstHeight = maxDim
-                )
-                // Near-EOF guard: retry slightly earlier with OPTION_CLOSEST before falling back
-                if (accurateBmp == null && targetUs > 66_666L) {
-                    accurateBmp = retrieveScaledRgb565Frame(
-                        retriever = slot.retriever,
-                        timeUs = (targetUs - 66_666L).coerceAtLeast(0L),
-                        option = MediaMetadataRetriever.OPTION_CLOSEST,
-                        dstWidth = maxDim,
-                        dstHeight = maxDim
-                    )
-                }
-                if (accurateBmp == null && targetUs > 150_000L) {
-                    accurateBmp = retrieveScaledRgb565Frame(
-                        retriever = slot.retriever,
-                        timeUs = (targetUs - 150_000L).coerceAtLeast(0L),
-                        option = MediaMetadataRetriever.OPTION_CLOSEST,
-                        dstWidth = maxDim,
-                        dstHeight = maxDim
-                    )
-                }
-                val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
-                latencyTracker.recordAccurateDecode(
-                    path = path,
-                    elapsedMs = elapsedMs,
-                    succeeded = accurateBmp != null,
-                    profile = currentProfile
-                )
-                if (accurateBmp != null) {
-                    frameIsAccurate = true
-                    accurateBmp
-                } else {
-                    retrieveScaledRgb565Frame(
-                        retriever = slot.retriever,
-                        timeUs = targetUs,
-                        option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        dstWidth = maxDim,
-                        dstHeight = maxDim
-                    )
-                }
-            } else {
-                val syncBmp = retrieveScaledRgb565Frame(
-                    retriever = slot.retriever,
-                    timeUs = targetUs,
-                    option = MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    dstWidth = maxDim,
-                    dstHeight = maxDim
-                )
-                if (syncBmp != null) {
-                    if (isStartKeyframe) frameIsAccurate = true
-                    syncBmp
-                } else {
-                    val fallbackBmp = retrieveScaledRgb565Frame(
-                        retriever = slot.retriever,
-                        timeUs = targetUs,
-                        option = MediaMetadataRetriever.OPTION_CLOSEST,
-                        dstWidth = maxDim,
-                        dstHeight = maxDim
-                    )
-                    if (fallbackBmp != null) frameIsAccurate = true
-                    fallbackBmp
-                }
-            }
-
-            val normalized = normalizeVideoTileBitmap(rawBmp, maxDim, maxDim)
-            normalized?.let { DecodedFrame(it, isAccurate = frameIsAccurate) }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            broken = true
-            null
-        } finally {
-            returnRetrieverSlot(slot, broken = broken)
-        }
-    }
-
-    /**
-     * Android 11+ (API 30+) zero-copy RGB_565 scaled frame extraction using
-     * `MediaMetadataRetriever.BitmapParams`, falling back cleanly on any vendor quirk.
-     */
-    private fun retrieveScaledRgb565Frame(
-        retriever: MediaMetadataRetriever,
-        timeUs: Long,
-        option: Int,
-        dstWidth: Int,
-        dstHeight: Int
-    ): Bitmap? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val params = MediaMetadataRetriever.BitmapParams().apply {
-                    preferredConfig = Bitmap.Config.RGB_565
-                }
-                val bmp = retriever.getScaledFrameAtTime(timeUs, option, dstWidth, dstHeight, params)
-                if (bmp != null) return bmp
-            } catch (_: Throwable) {
-                // Fall through to standard getScaledFrameAtTime
-            }
-        }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            retriever.getScaledFrameAtTime(timeUs, option, dstWidth, dstHeight)
-        } else {
-            retriever.getFrameAtTime(timeUs, option)
-        }
+        // Safe fallback for extensionless or non-standard image files imported into PIP layers
+        val fallbackImg = decodeStaticImageTile(path, maxDim, maxDim)
+        return fallbackImg?.let { DecodedFrame(it, isAccurate = true) }
     }
 
     private fun normalizeVideoTileBitmap(raw: Bitmap?, maxW: Int, maxH: Int): Bitmap? {

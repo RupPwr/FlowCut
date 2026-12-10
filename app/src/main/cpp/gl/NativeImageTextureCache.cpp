@@ -175,19 +175,20 @@ void NativeImageTextureCache::setTextureReadyCallback(std::function<void()> call
     onReadyCallback_ = std::move(callback);
 }
 
+void NativeImageTextureCache::setMaxCachedTextures(size_t maxEntries) noexcept {
+    maxCachedTextures_.store(
+        std::clamp<size_t>(maxEntries, 2u, kMaxCachedGlTextures),
+        std::memory_order_release
+    );
+}
+
 void NativeImageTextureCache::registerFdSource(const std::string& cacheKey, int fd, int64_t length) {
     if (cacheKey.empty() || fd < 0) return;
-    const int dupFd = ::dup(fd);
-    if (dupFd < 0) return;
+    auto sharedFd = sharedFdPool_.acquire(fd, cacheKey);
+    if (!sharedFd || !sharedFd->valid()) return;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = fdSources_.find(cacheKey);
-    if (it != fdSources_.end()) {
-        if (it->second.fd >= 0) ::close(it->second.fd);
-        it->second = FdSource{dupFd, length};
-    } else {
-        fdSources_.emplace(cacheKey, FdSource{dupFd, length});
-    }
+    fdSources_[cacheKey] = FdSource{std::move(sharedFd), length};
     // Allow re-attempt if an earlier attempt failed before FD was registered.
     failedKeys_.erase(cacheKey);
 }
@@ -304,11 +305,11 @@ void NativeImageTextureCache::drainPendingUploadsOnGlThread() {
         );
     }
 
-    enforceLruCapOnGlThread();
+    enforceLruCapOnGlThread(maxCachedTextures_.load(std::memory_order_acquire));
 }
 
-void NativeImageTextureCache::enforceLruCapOnGlThread() {
-    while (glEntries_.size() > kMaxCachedGlTextures) {
+void NativeImageTextureCache::enforceLruCapOnGlThread(size_t targetCap) {
+    while (glEntries_.size() > targetCap) {
         auto oldest = glEntries_.end();
         uint64_t minTick = UINT64_MAX;
         for (auto it = glEntries_.begin(); it != glEntries_.end(); ++it) {
@@ -322,6 +323,16 @@ void NativeImageTextureCache::enforceLruCapOnGlThread() {
             glDeleteTextures(1, &oldest->second.texId);
         }
         glEntries_.erase(oldest);
+    }
+}
+
+void NativeImageTextureCache::trimMemoryOnGlThread(int32_t level) {
+    const size_t cap = maxCachedTextures_.load(std::memory_order_acquire);
+    const size_t targetKeep = (level >= 2) ? 0u : ((level == 1) ? 2u : std::max<size_t>(2u, cap / 2u));
+    enforceLruCapOnGlThread(targetKeep);
+    if (level >= 2) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        readyUploads_.clear();
     }
 }
 
@@ -340,7 +351,6 @@ void NativeImageTextureCache::evictUnusedOnGlThread(const std::unordered_set<std
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = fdSources_.begin(); it != fdSources_.end();) {
         if (activeKeys.find(it->first) == activeKeys.end()) {
-            if (it->second.fd >= 0) ::close(it->second.fd);
             it = fdSources_.erase(it);
         } else {
             ++it;
@@ -382,10 +392,8 @@ void NativeImageTextureCache::shutdown() {
 
     std::lock_guard<std::mutex> lock(mutex_);
     workerStarted_ = false;
-    for (auto& kv : fdSources_) {
-        if (kv.second.fd >= 0) ::close(kv.second.fd);
-    }
     fdSources_.clear();
+    sharedFdPool_.clearWeakIndex();
 }
 
 void NativeImageTextureCache::workerLoop() {
@@ -403,8 +411,8 @@ void NativeImageTextureCache::workerLoop() {
             requestQueue_.pop_front();
 
             auto fdIt = fdSources_.find(req.cacheKey);
-            if (fdIt != fdSources_.end() && fdIt->second.fd >= 0) {
-                dupFd = ::dup(fdIt->second.fd);
+            if (fdIt != fdSources_.end() && fdIt->second.sharedFd && fdIt->second.sharedFd->valid()) {
+                dupFd = ::dup(fdIt->second.sharedFd->fd());
                 fdLength = fdIt->second.length;
             }
         }

@@ -32,67 +32,43 @@ class NativeWave3LegacyReplacementTest {
     }
 
     @Test
-    fun circuitBreaker_tripsAndDisablesNativeModeCleanly() {
+    fun circuitBreaker_tripsIntoSafeModeWhileKeepingNativeEngineActive() {
         assertTrue(NativeEngineConfig.isNativeEngineActive())
-
-        NativeEngineConfig.setNativeEngineEnabledForTesting(false)
-        assertFalse(NativeEngineConfig.isNativeEngineActive())
-
-        NativeEngineConfig.setNativeEngineEnabledForTesting(true)
-        assertTrue(NativeEngineConfig.isNativeEngineActive())
+        assertFalse(NativeEngineConfig.isSafeModeActive())
         assertFalse(NativeEngineCircuitBreaker.isTripped())
 
         NativeEngineCircuitBreaker.trip("codec_init_crash")
         assertTrue(NativeEngineCircuitBreaker.isTripped())
         assertEquals("codec_init_crash", NativeEngineCircuitBreaker.tripReason)
-        assertFalse(NativeEngineConfig.isNativeEngineActive())
+        assertTrue(NativeEngineConfig.isSafeModeActive())
+        assertTrue("Native C++20 engine stays active in Safe Mode (zero legacy fallback)", NativeEngineConfig.isNativeEngineActive())
 
         NativeEngineCircuitBreaker.reset()
         assertFalse(NativeEngineCircuitBreaker.isTripped())
         assertEquals("", NativeEngineCircuitBreaker.tripReason)
+        assertFalse(NativeEngineConfig.isSafeModeActive())
         assertTrue(NativeEngineConfig.isNativeEngineActive())
     }
 
     @Test
-    fun pipProxyPolicy_disabledWhenNativeActive_reenabledOnDisableOrCircuitBreak() {
-        // Legacy mode -> schedule legacy PipProxyGenerator
-        NativeEngineConfig.setNativeEngineEnabledForTesting(false)
-        assertTrue(
-            NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
-                NativeEngineConfig.isNativeEngineActive()
-            )
-        )
+    fun pipProxyPolicy_alwaysDisabledInConsolidatedNativeArchitecture() {
+        assertFalse(NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(true))
+        assertFalse(NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(false))
 
-        // Native active -> skip legacy PipProxyGenerator completely
-        NativeEngineConfig.setNativeEngineEnabledForTesting(true)
+        NativeEngineCircuitBreaker.trip("surface_error")
         assertFalse(
             NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
                 NativeEngineConfig.isNativeEngineActive()
             )
         )
-
-        // Circuit breaker tripped -> seamlessly re-enable legacy PipProxyGenerator
-        NativeEngineCircuitBreaker.trip("surface_error")
-        assertTrue(
-            NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
-                NativeEngineConfig.isNativeEngineActive()
-            )
-        )
     }
 
     @Test
-    fun hdrAndCodecPolicy_unlocks10BitAndExtendedCodecsInNativeModeOnly() {
-        assertFalse(NativeEngineCoexistencePolicy.shouldBypassLegacyHdrRejection(false))
+    fun hdrAndCodecPolicy_unlocks10BitAndExtendedCodecsUnconditionally() {
         assertTrue(NativeEngineCoexistencePolicy.shouldBypassLegacyHdrRejection(true))
+        assertTrue(NativeEngineCoexistencePolicy.shouldBypassLegacyHdrRejection(false))
 
-        // Legacy mode: strictly AVC/HEVC, rejects Dolby Vision / VP9 / AV1
-        assertTrue(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("video/avc", false))
-        assertTrue(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("video/hevc", false))
-        assertFalse(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("video/dolby-vision", false))
-        assertFalse(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("video/x-vnd.on2.vp9", false))
-        assertFalse(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("av1", false))
-
-        // Native mode: unlocks HEVC/AVC 10-bit/HDR, Dolby Vision base layer, VP9, AV1, MPEG-4
+        // Native FFmpeg/C++20 engine unlocks HEVC/AVC 10-bit/HDR, Dolby Vision base layer, VP9, AV1, MPEG-4
         assertTrue(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("h264", true))
         assertTrue(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("hevc", true))
         assertTrue(NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport("vp9", true))

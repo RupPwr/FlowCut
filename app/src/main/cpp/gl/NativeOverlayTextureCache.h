@@ -68,6 +68,9 @@ public:
         NativeOverlayTextureHandle& outHandle
     );
 
+    /** GL-thread: evicts LRU overlay textures under OS memory pressure (0=SOFT, 1=AGGRESSIVE, 2=EMERGENCY). */
+    void trimMemoryOnGlThread(int32_t level);
+
     /** GL-thread: deletes all resident GL textures and clears staged state. */
     void releaseGl();
 

@@ -1,6 +1,5 @@
 package com.flowcut.app.engine.perf
 
-import com.flowcut.app.engine.FrameSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -155,18 +154,5 @@ class CodecWatchdogTest {
         } finally {
             scheduler.shutdownNow()
         }
-    }
-
-    @Test
-    fun frameSourceSoftwarePromotionHelpersClassifyCorrectly() {
-        val stall = CodecStallException(stage = "FrameSource.frameAtExport", stalledMs = 5000L)
-        assertTrue(FrameSource.shouldPromoteToSoftwareForException(stall))
-        assertFalse(FrameSource.shouldPromoteToSoftwareForException(IllegalArgumentException("non-codec")))
-        assertFalse(FrameSource.shouldPromoteToSoftwareForException(null))
-
-        assertTrue(FrameSource.isSoftwareCodecName("c2.android.avc.decoder"))
-        assertTrue(FrameSource.isSoftwareCodecName("OMX.google.h264.decoder"))
-        assertFalse(FrameSource.isSoftwareCodecName("c2.qti.avc.decoder"))
-        assertFalse(FrameSource.isSoftwareCodecName("c2.mtk.hevc.decoder"))
     }
 }

@@ -1,57 +1,39 @@
 package com.flowcut.app.engine.nativeengine
 
 /**
- * Strictly mutually exclusive preview backend selection.
- * Guarantees Legacy Kotlin (`PreviewRenderer`/`AudioEngine`/`FrameDriver`) and
- * Native C++ (`NativePreviewController`/`NativeEngine`) NEVER allocate or hold
- * hardware decoders or audio focus concurrently.
+ * Active preview backend identifier.
+ * FlowCut is consolidated unconditionally onto [NATIVE_CPP] (C++20 + NDK + FFmpeg + Oboe + GLES 3.0).
  */
 enum class ActivePreviewBackend {
-    LEGACY_KOTLIN,
     NATIVE_CPP
 }
 
 object NativeEngineCoexistencePolicy {
 
-    /**
-     * Resolves which single preview backend is active for the current setting.
-     * When [useNativeEngine] is true, Legacy Kotlin engines MUST NOT be instantiated.
-     * When [useNativeEngine] is false, Native C++ sessions MUST NOT be allocated.
-     */
-    fun resolveActiveBackend(useNativeEngine: Boolean): ActivePreviewBackend =
-        if (useNativeEngine) ActivePreviewBackend.NATIVE_CPP else ActivePreviewBackend.LEGACY_KOTLIN
+    /** Unconditionally resolves to [ActivePreviewBackend.NATIVE_CPP]. */
+    fun resolveActiveBackend(useNativeEngine: Boolean = true): ActivePreviewBackend =
+        ActivePreviewBackend.NATIVE_CPP
 
-    fun shouldAllocateLegacyEngine(useNativeEngine: Boolean): Boolean = !useNativeEngine
+    /** Legacy Kotlin media engines have been removed in Batch 3. */
+    fun shouldAllocateLegacyEngine(useNativeEngine: Boolean = true): Boolean = false
 
-    fun shouldAllocateNativeEngine(useNativeEngine: Boolean): Boolean = useNativeEngine
+    /** Native C++20 engine is always allocated unconditionally. */
+    fun shouldAllocateNativeEngine(useNativeEngine: Boolean = true): Boolean = true
 
-    /**
-     * Legacy [com.flowcut.app.engine.proxy.PipProxyGenerator] background MediaCodec/MediaMuxer
-     * transcoding is completely skipped when the C++ Native Engine is active (C++ decodes source
-     * PiP clips directly via HW MediaCodec + FFmpeg SW fallback) and re-enabled if Native mode is
-     * disabled or circuit-broken.
-     */
-    fun shouldScheduleLegacyPipProxy(nativeEngineActive: Boolean): Boolean = !nativeEngineActive
+    /** Legacy Kotlin PiP proxy transcoding has been removed; C++ decodes source PiP directly. */
+    fun shouldScheduleLegacyPipProxy(nativeEngineActive: Boolean = true): Boolean = false
+
+    /** 10-bit / HLG / PQ / HDR clips are handled natively via FFmpeg SW tone-mapping. */
+    fun shouldBypassLegacyHdrRejection(nativeEngineActive: Boolean = true): Boolean = true
 
     /**
-     * When Native C++ mode is active, 10-bit / HLG / PQ / HDR clips MUST NOT be rejected upfront
-     * by legacy `ColorInfoCheck`; `NativeMetadataProbe` + `NativeDeviceQuirkRegistry` route them
-     * cleanly through FFmpeg SW decode + SDR tone-mapped RGBA conversion.
+     * Evaluates whether a probed video codec/MIME is accepted during import by FlowCut's
+     * C++20 + FFmpeg pipeline (supports AVC, HEVC including 10-bit/HDR, VP8, VP9, AV1,
+     * MPEG-4, MJPEG, and Dolby Vision base-layer streams).
      */
-    fun shouldBypassLegacyHdrRejection(nativeEngineActive: Boolean): Boolean = nativeEngineActive
-
-    /**
-     * Evaluates whether a probed video codec/MIME is accepted during import.
-     * Legacy mode restricts to 8-bit AVC/HEVC; Native FFmpeg mode unlocks 10-bit/HDR HEVC/AVC,
-     * VP8, VP9, AV1, MPEG-4, and Dolby Vision base-layer streams.
-     */
-    fun isVideoCodecAllowedForImport(codecOrMime: String, nativeEngineActive: Boolean): Boolean {
+    fun isVideoCodecAllowedForImport(codecOrMime: String, nativeEngineActive: Boolean = true): Boolean {
         val lower = codecOrMime.trim().lowercase()
         if (lower.isEmpty()) return false
-        if (!nativeEngineActive) {
-            if (lower.contains("dolby-vision") || lower.contains("dovi")) return false
-            return lower == "video/avc" || lower == "video/hevc" || lower == "h264" || lower == "hevc"
-        }
         return lower.startsWith("video/") ||
             lower == "h264" || lower == "hevc" || lower == "h265" ||
             lower == "vp8" || lower == "vp9" || lower == "av1" ||
@@ -60,8 +42,8 @@ object NativeEngineCoexistencePolicy {
     }
 
     /** Routes metadata probing, thumbnails, lossless remux/audio-extract, and ExportVerifier to C++ FFmpeg. */
-    fun shouldUseNativeFfmpegMediaTools(nativeEngineActive: Boolean, nativeLibLoaded: Boolean): Boolean =
-        nativeEngineActive && nativeLibLoaded
+    fun shouldUseNativeFfmpegMediaTools(nativeEngineActive: Boolean = true, nativeLibLoaded: Boolean = true): Boolean =
+        nativeLibLoaded
 }
 
 /**

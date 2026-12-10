@@ -119,7 +119,7 @@ import com.flowcut.app.engine.AspectRatioMode
 import com.flowcut.app.engine.BackgroundType
 import com.flowcut.app.engine.ClipBackground
 import com.flowcut.app.engine.ClipFilterState
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import kotlin.math.roundToInt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -1624,8 +1624,7 @@ val EFFECT_PRESETS = listOf(
 fun FilterSheet(
     targetClipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipFilterState: (clipId: String) -> ClipFilterState,
     onCommitSingleFilter: (clipIndex: Int, presetId: Int, intensity: Float) -> Unit,
     onCommitApplyAllFilter: (presetId: Int, intensity: Float) -> Unit,
@@ -1655,27 +1654,25 @@ fun FilterSheet(
     fun applyLive(presetId: Int, intensity: Float) {
         for ((id, orig) in originalAllStates) {
             if (id == clip.id) {
-                PreviewRenderer.setClipFilter(id, presetId, intensity)
+                RenderStateStore.setClipFilter(id, presetId, intensity)
             } else {
-                PreviewRenderer.setClipFilter(id, orig.filterPresetId, orig.filterIntensity)
+                RenderStateStore.setClipFilter(id, orig.filterPresetId, orig.filterIntensity)
             }
         }
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        onWakePreview()
     }
 
     val handleClose = {
         if (!isCommitted) {
-            PreviewRenderer.clearLiveFilterOverride()
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            RenderStateStore.clearLiveFilterOverride()
+            onWakePreview()
         }
         onDismiss()
     }
 
     val handleDone = {
         isCommitted = true
-        PreviewRenderer.clearLiveFilterOverride()
+        RenderStateStore.clearLiveFilterOverride()
         onCommitSingleFilter(targetClipIndex, selectedPresetId, currentIntensity)
         onDismiss()
     }
@@ -1685,9 +1682,8 @@ fun FilterSheet(
     DisposableEffect(Unit) {
         onDispose {
             if (!isCommitted) {
-                PreviewRenderer.clearLiveFilterOverride()
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                RenderStateStore.clearLiveFilterOverride()
+                onWakePreview()
             }
         }
     }
@@ -1713,8 +1709,7 @@ fun FilterSheet(
 fun EffectSheet(
     targetClipIndex: Int,
     snapshotHolder: SnapshotHolder,
-    previewRenderer: PreviewRenderer?,
-    onWakeFrameDriver: () -> Unit = {},
+    onWakePreview: () -> Unit = {},
     getClipFilterState: (clipId: String) -> ClipFilterState,
     onCommitSingleEffect: (clipIndex: Int, presetId: Int, intensity: Float) -> Unit,
     onDismiss: () -> Unit,
@@ -1737,23 +1732,21 @@ fun EffectSheet(
     var isCommitted by remember { mutableStateOf(false) }
 
     fun applyLive(presetId: Int, intensity: Float) {
-        PreviewRenderer.setClipEffect(clip.id, presetId, intensity)
-        previewRenderer?.requestRender()
-        onWakeFrameDriver()
+        RenderStateStore.setClipEffect(clip.id, presetId, intensity)
+        onWakePreview()
     }
 
     val handleClose = {
         if (!isCommitted) {
-            PreviewRenderer.clearLiveFilterOverride(clip.id)
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            RenderStateStore.clearLiveFilterOverride(clip.id)
+            onWakePreview()
         }
         onDismiss()
     }
 
     val handleDone = {
         isCommitted = true
-        PreviewRenderer.clearLiveFilterOverride(clip.id)
+        RenderStateStore.clearLiveFilterOverride(clip.id)
         onCommitSingleEffect(targetClipIndex, selectedPresetId, currentIntensity)
         onDismiss()
     }
@@ -1763,9 +1756,8 @@ fun EffectSheet(
     DisposableEffect(Unit) {
         onDispose {
             if (!isCommitted) {
-                PreviewRenderer.clearLiveFilterOverride(clip.id)
-                previewRenderer?.requestRender()
-                onWakeFrameDriver()
+                RenderStateStore.clearLiveFilterOverride(clip.id)
+                onWakePreview()
             }
         }
     }

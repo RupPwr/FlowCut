@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "audio/NativeWaveformExtractor.h"
+#include "codec/NativeDeviceQuirkRegistry.h"
 #include "core/NativeEngine.h"
 #include "core/NativeFoundationDiagnostics.h"
 #include "core/NativeHandleRegistry.h"
@@ -312,6 +313,40 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeResumeAfterExp
     auto engine = lookupEngine(handle);
     if (!engine) return;
     engine->resumeAfterExport();
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSuspendForBackground(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->suspendForBackground();
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeResumeFromBackground(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->resumeFromBackground();
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeTrimMemory(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong handle,
+    jint level
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return;
+    engine->trimMemory(static_cast<int32_t>(level));
 }
 
 JNIEXPORT jstring JNICALL
@@ -1763,6 +1798,33 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExtractAudioSt
     );
     writeRemuxMetrics(env, outMetrics, res);
     return res.success ? JNI_TRUE : JNI_FALSE;
+}
+
+// =========================================================================
+// Batch 3: In-Engine C++ Safe Mode Control (SW Decode/Encode + LOW Tier)
+// =========================================================================
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSetSafeMode(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jboolean enabled
+) {
+    flowcut::NativeDeviceQuirkRegistry::instance().setSafeMode(enabled == JNI_TRUE);
+    const auto engines = flowcut::NativeHandleRegistry::instance().snapshotAll();
+    for (const auto& engine : engines) {
+        if (engine) {
+            engine->refreshSafeModeProfile();
+        }
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeIsSafeMode(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    return flowcut::NativeDeviceQuirkRegistry::instance().isSafeMode() ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

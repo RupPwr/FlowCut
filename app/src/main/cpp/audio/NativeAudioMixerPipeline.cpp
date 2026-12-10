@@ -47,19 +47,19 @@ NativeAudioMixerPipeline::~NativeAudioMixerPipeline() {
 }
 
 bool NativeAudioMixerPipeline::configureTracks(const std::vector<NativeAudioTrackSpec>& specs) {
-    std::vector<NativeAudioTrackSpec> duplicated;
+    std::vector<StagedTrack> duplicated;
     duplicated.reserve(specs.size());
 
     for (const auto& s : specs) {
         if (s.fd < 0 || s.timelineEndUs <= s.timelineStartUs) continue;
-        const int dupFd = ::dup(s.fd);
-        if (dupFd < 0) {
+        auto sharedFd = sharedFdPool_.acquire(s.fd);
+        if (!sharedFd || !sharedFd->valid()) {
             __android_log_print(ANDROID_LOG_WARN, kLogTag, "dup(fd) failed while staging audio track");
             continue;
         }
         NativeAudioTrackSpec copy = s;
-        copy.fd = dupFd;
-        copy.length = resolveFileLength(dupFd, s.length);
+        copy.fd = sharedFd->fd();
+        copy.length = resolveFileLength(sharedFd->fd(), s.length);
         copy.timelineStartUs = std::max<int64_t>(0, s.timelineStartUs);
         copy.timelineEndUs = std::max<int64_t>(copy.timelineStartUs + 1, s.timelineEndUs);
         copy.sourceInUs = std::max<int64_t>(0, s.sourceInUs);
@@ -69,14 +69,11 @@ bool NativeAudioMixerPipeline::configureTracks(const std::vector<NativeAudioTrac
         copy.speed = (std::isfinite(s.speed) && s.speed > 0.01f)
             ? std::clamp(s.speed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
             : 1.0f;
-        duplicated.push_back(copy);
+        duplicated.push_back(StagedTrack{std::move(copy), std::move(sharedFd)});
     }
 
     {
         std::lock_guard<std::mutex> lock(controlMutex_);
-        for (const auto& oldSpec : pendingSpecs_) {
-            if (oldSpec.fd >= 0) ::close(oldSpec.fd);
-        }
         pendingSpecs_ = std::move(duplicated);
         configuredTrackCount_.store(pendingSpecs_.size(), std::memory_order_relaxed);
         hasPendingConfig_ = true;
@@ -113,9 +110,6 @@ void NativeAudioMixerPipeline::releaseAll() {
     {
         std::lock_guard<std::mutex> lock(controlMutex_);
         stopRequested_ = true;
-        for (const auto& oldSpec : pendingSpecs_) {
-            if (oldSpec.fd >= 0) ::close(oldSpec.fd);
-        }
         pendingSpecs_.clear();
         pendingTransitions_.clear();
         hasPendingConfig_ = false;
@@ -132,6 +126,7 @@ void NativeAudioMixerPipeline::releaseAll() {
         workerStarted_ = false;
     }
     closeAllTrackEntries();
+    sharedFdPool_.clearWeakIndex();
     masterMixBuffer_.clearWhenStopped();
     configuredTrackCount_.store(0, std::memory_order_relaxed);
 }
@@ -142,33 +137,32 @@ void NativeAudioMixerPipeline::closeAllTrackEntries() {
             entry.decoder->close();
             entry.decoder.reset();
         }
-        if (entry.ownedFd >= 0) {
-            ::close(entry.ownedFd);
-            entry.ownedFd = -1;
-        }
+        entry.sharedFd.reset();
         entry.spec.fd = -1;
     }
     tracks_.clear();
 }
 
 void NativeAudioMixerPipeline::applyPendingTracksLocked() {
-    std::vector<NativeAudioTrackSpec> incoming = std::move(pendingSpecs_);
+    std::vector<StagedTrack> incoming = std::move(pendingSpecs_);
     pendingSpecs_.clear();
     hasPendingConfig_ = false;
 
     closeAllTrackEntries();
     tracks_.reserve(incoming.size());
-    for (const auto& s : incoming) {
+    for (auto& staged : incoming) {
         TrackEntry entry;
-        entry.spec = s;
-        entry.ownedFd = s.fd;
+        entry.spec = std::move(staged.spec);
+        entry.sharedFd = std::move(staged.sharedFd);
+        entry.spec.fd = (entry.sharedFd && entry.sharedFd->valid()) ? entry.sharedFd->fd() : -1;
         tracks_.push_back(std::move(entry));
     }
     configuredTrackCount_.store(tracks_.size(), std::memory_order_relaxed);
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
-        "Configured %zu unlimited FFmpeg audio track(s) (48kHz stereo float32)",
-        tracks_.size()
+        "Configured %zu unlimited FFmpeg audio track(s) (48kHz stereo float32, sharedFds=%zu)",
+        tracks_.size(),
+        sharedFdPool_.liveCount()
     );
 }
 
@@ -224,15 +218,15 @@ bool NativeAudioMixerPipeline::configureTracksOffline(
     tracks_.reserve(specs.size());
     for (const auto& s : specs) {
         if (s.fd < 0 || s.timelineEndUs <= s.timelineStartUs) continue;
-        const int dupFd = ::dup(s.fd);
-        if (dupFd < 0) {
+        auto sharedFd = sharedFdPool_.acquire(s.fd);
+        if (!sharedFd || !sharedFd->valid()) {
             __android_log_print(ANDROID_LOG_WARN, kLogTag, "dup(fd) failed while staging offline audio track");
             continue;
         }
         TrackEntry entry;
         entry.spec = s;
-        entry.spec.fd = dupFd;
-        entry.spec.length = resolveFileLength(dupFd, s.length);
+        entry.spec.fd = sharedFd->fd();
+        entry.spec.length = resolveFileLength(sharedFd->fd(), s.length);
         entry.spec.timelineStartUs = std::max<int64_t>(0, s.timelineStartUs);
         entry.spec.timelineEndUs = std::max<int64_t>(entry.spec.timelineStartUs + 1, s.timelineEndUs);
         entry.spec.sourceInUs = std::max<int64_t>(0, s.sourceInUs);
@@ -242,7 +236,7 @@ bool NativeAudioMixerPipeline::configureTracksOffline(
         entry.spec.speed = (std::isfinite(s.speed) && s.speed > 0.01f)
             ? std::clamp(s.speed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
             : 1.0f;
-        entry.ownedFd = dupFd;
+        entry.sharedFd = std::move(sharedFd);
         tracks_.push_back(std::move(entry));
     }
     configuredTrackCount_.store(tracks_.size(), std::memory_order_relaxed);
@@ -310,8 +304,9 @@ void NativeAudioMixerPipeline::mixWindowIntoBuffer(
 
         // Lazily open FFmpeg decoder for tracks entering lookahead window.
         if (!entry.decoder && !entry.openFailed) {
+            const int trackFd = (entry.sharedFd && entry.sharedFd->valid()) ? entry.sharedFd->fd() : -1;
             auto dec = std::make_unique<NativeAudioTrackDecoder>();
-            if (dec->open(entry.ownedFd, s.length)) {
+            if (trackFd >= 0 && dec->open(trackFd, s.length)) {
                 entry.decoder = std::move(dec);
                 entry.expectedSourceUs = -1;
             } else {

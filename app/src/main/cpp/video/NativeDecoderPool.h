@@ -4,14 +4,19 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "audio/NativeMasterClock.h"
+#include "core/NativePerformanceGovernor.h"
+#include "core/NativeSharedFd.h"
 #include "core/NativeTimeMap.h"
 #include "video/NativeVideoTrackDecoder.h"
 #include "video/NativeVideoTypes.h"
@@ -47,6 +52,9 @@ public:
     NativeDecoderPool& operator=(const NativeDecoderPool&) = delete;
 
     void configure(int32_t maxHardwareDecoders);
+
+    /** Propagates NativePerformanceGovernor tier & active preview cap to SW preview decoders. */
+    void setSwDecodeTier(NativePerformanceTier tier, int32_t activePreviewCapPx);
 
     /** Sets callback invoked when any SW FFmpeg decoder publishes a new RGBA frame. */
     void setSwFrameReadyCallback(std::function<void()> callback);
@@ -112,6 +120,20 @@ public:
     NativeLayerStats getLayerStats(int32_t layerId) const;
     NativeDecoderPoolPerfStats getPerfStats() const;
     std::string formatHeartbeatSummary() const;
+
+    /**
+     * Releases all active HW/SW decoders asynchronously while preserving registered layers so
+     * backgrounding (`ON_STOP`) frees MediaCodec VPU instances cleanly without losing timeline state.
+     */
+    void suspendAll();
+
+    /** Re-enables decoder admission after `suspendAll()` and reconciles at current clock. */
+    void resumeFromSuspend();
+
+    [[nodiscard]] bool isSuspended() const noexcept {
+        return suspended_.load(std::memory_order_acquire);
+    }
+
     void releaseAll();
 
 private:
@@ -119,10 +141,14 @@ private:
         NativeVideoLayerSpec spec;
         NativeTimeMap timeMap;
         bool hasTimeMap = false;
-        int ownedFd = -1;
+        std::shared_ptr<NativeSharedFd> sharedFd;
         ANativeWindow* window = nullptr;
     };
 
+    void ensureTeardownWorkerStarted();
+    void teardownWorkerLoop();
+    void drainTeardownWorkerForShutdown();
+    bool isWindowRetiring(ANativeWindow* window) const;
     void retireActiveDecoderLocked(std::unique_ptr<NativeVideoTrackDecoder>& decoder);
     void releaseRegisteredLayerResources(RegisteredLayer& layer);
     void reconcileWindowLocked(int64_t currentTimelineUs);
@@ -135,12 +161,25 @@ private:
     int64_t lastWindowTimelineUs_ = 0;
     int64_t retiredDroppedFrames_ = 0;
     std::atomic<bool> scrubbing_{false};
+    std::atomic<bool> suspended_{false};
     std::atomic<int32_t> activeMainSlotIndex_{video_policy::kMainSlotA};
+    std::atomic<int32_t> swTier_{static_cast<int32_t>(NativePerformanceTier::MID)};
+    std::atomic<int32_t> swActivePreviewCapPx_{720};
     std::function<void()> swFrameReadyCallback_;
 
+    NativeSharedFdPool sharedFdPool_;
     std::unordered_map<int32_t, RegisteredLayer> registeredLayers_;
     std::unordered_map<int32_t, std::unique_ptr<NativeVideoTrackDecoder>> activeDecoders_;
     std::array<int32_t, video_policy::kTotalSurfaceSlots> slotToLayerId_{{-1, -1, -1, -1, -1, -1}};
+
+    // Asynchronous decoder teardown worker (prevents blocking GL/Main threads on join/AMediaCodec_stop).
+    mutable std::mutex teardownMutex_;
+    std::condition_variable teardownCv_;
+    std::deque<std::unique_ptr<NativeVideoTrackDecoder>> teardownQueue_;
+    std::unordered_map<ANativeWindow*, int32_t> retiringWindows_;
+    bool teardownStop_ = false;
+    bool teardownWorkerStarted_ = false;
+    std::thread teardownThread_;
 };
 
 } // namespace flowcut

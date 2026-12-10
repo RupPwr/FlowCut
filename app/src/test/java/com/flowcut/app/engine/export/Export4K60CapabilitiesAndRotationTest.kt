@@ -191,19 +191,37 @@ class Export4K60CapabilitiesAndRotationTest {
     }
 
     @Test
-    fun exportRotationMath_maps90DegreeHintCornersCorrectlyWithoutMirroring() {
-        // Orientation hint = 90° CW playback rotation -> pre-rotate scene 90° CCW in encoder buffer
-        // Landscape top-left (0,1) -> Portrait top-right (1,1)
-        assertEquals(Pair(1.0f, 1.0f), ExportRotationMath.mapDestinationUvToSourceUv(0.0f, 1.0f, 90))
-        // Landscape top-right (1,1) -> Portrait bottom-right (1,0)
-        assertEquals(Pair(1.0f, 0.0f), ExportRotationMath.mapDestinationUvToSourceUv(1.0f, 1.0f, 90))
-        // Landscape bottom-left (0,0) -> Portrait top-left (0,1)
-        assertEquals(Pair(0.0f, 1.0f), ExportRotationMath.mapDestinationUvToSourceUv(0.0f, 0.0f, 90))
-        // Landscape bottom-right (1,0) -> Portrait bottom-left (0,0)
-        assertEquals(Pair(0.0f, 0.0f), ExportRotationMath.mapDestinationUvToSourceUv(1.0f, 0.0f, 90))
-
-        // 0° identity
-        assertEquals(Pair(0.25f, 0.75f), ExportRotationMath.mapDestinationUvToSourceUv(0.25f, 0.75f, 0))
+    fun nativeExportPolicy_resolves90DegreeRotationHintForLandscapeEncodedPortrait() {
+        assertEquals(
+            90,
+            com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveRotationMatrixHint(
+                requestedWidth = 2160,
+                requestedHeight = 3840,
+                encodeWidth = 3840,
+                encodeHeight = 2160,
+                choiceRotationDegrees = 90
+            )
+        )
+        assertEquals(
+            90,
+            com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveRotationMatrixHint(
+                requestedWidth = 2160,
+                requestedHeight = 3840,
+                encodeWidth = 3840,
+                encodeHeight = 2160,
+                choiceRotationDegrees = 0
+            )
+        )
+        assertEquals(
+            0,
+            com.flowcut.app.engine.nativeengine.NativeExportPolicy.resolveRotationMatrixHint(
+                requestedWidth = 1920,
+                requestedHeight = 1080,
+                encodeWidth = 1920,
+                encodeHeight = 1080,
+                choiceRotationDegrees = 0
+            )
+        )
     }
 
     @Test

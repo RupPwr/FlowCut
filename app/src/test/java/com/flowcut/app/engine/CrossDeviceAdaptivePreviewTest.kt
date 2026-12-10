@@ -135,46 +135,12 @@ class CrossDeviceAdaptivePreviewTest {
     }
 
     @Test
-    fun redmi9PrimeSingleVpu_blocksRaw1080pHwPipStarvationButAdmitsLightweightProxy() {
+    fun redmi9PrimeSingleVpu_constrainsVpuBudgetAndAdaptsPreviewSurfaceForPips() {
         val tier = TierPolicy.tier(redmi9PrimeAndroid12)
-        val budget = PipDecodePolicy.resolveActiveMultiLayerBudget(
-            device = redmi9PrimeAndroid12,
-            tier = tier,
-            activePipCount = 2
-        )
         val vpuBudget = PreviewAdaptivePolicy.computeEffectivePipVpuBudgetPps(redmi9PrimeAndroid12, tier)
 
-        // Single-VPU Helio G80 allows at most 1 HW PIP slot and keeps VPU headroom bounded (~39M pps).
-        assertEquals(1, budget.maxHardwareStreamDecoders)
+        // Single-VPU Helio G80 keeps VPU headroom bounded (~39M pps).
         assertTrue("Expected constrained VPU budget <= 45M pps, got $vpuBudget", vpuBudget <= 45_000_000L)
-
-        // Raw 1080p30 PIP (~62M pps) must NOT starve Helio G80's shared VPU alongside Main Clip.
-        val raw1080pAdmitted = PipDecodePolicy.canAdmitHardwarePipDecoder(
-            activeHwPipCount = 0,
-            maxHardwareStreamDecoders = budget.maxHardwareStreamDecoders,
-            activeHwPixelsPerSec = 0L,
-            candidateWidth = 1920,
-            candidateHeight = 1080,
-            candidateFps = 30,
-            isUsingProxy = false,
-            tier = tier,
-            vpuBudgetPpsOverride = vpuBudget
-        )
-        assertFalse("Raw 1080p PIP should not over-subscribe Helio G80 single-core VPU", raw1080pAdmitted)
-
-        // Lightweight 640x360 proxy (~6.9M pps) fits cleanly into the remaining VPU headroom!
-        val proxyAdmitted = PipDecodePolicy.canAdmitHardwarePipDecoder(
-            activeHwPipCount = 0,
-            maxHardwareStreamDecoders = budget.maxHardwareStreamDecoders,
-            activeHwPixelsPerSec = 0L,
-            candidateWidth = 640,
-            candidateHeight = 360,
-            candidateFps = 30,
-            isUsingProxy = true,
-            tier = tier,
-            vpuBudgetPpsOverride = vpuBudget
-        )
-        assertTrue("Proxy PIP must be hardware-accelerated on Redmi 9 Prime", proxyAdmitted)
 
         // Preview surface adapts to 540p when PIPs are active (reducing Mali-G52 fill-rate by ~44%).
         assertEquals(
@@ -202,20 +168,7 @@ class CrossDeviceAdaptivePreviewTest {
         assertTrue(noteHints.useLowLatency)
 
         val noteVpu = PreviewAdaptivePolicy.computeEffectivePipVpuBudgetPps(xiaomiNote11t5gAndroid13)
-        assertTrue(
-            "Xiaomi Note 11T 5G should admit raw 1080p30 HW PIP",
-            PipDecodePolicy.canAdmitHardwarePipDecoder(
-                activeHwPipCount = 0,
-                maxHardwareStreamDecoders = 2,
-                activeHwPixelsPerSec = 0L,
-                candidateWidth = 1920,
-                candidateHeight = 1080,
-                candidateFps = 30,
-                isUsingProxy = false,
-                tier = Tier.MID,
-                vpuBudgetPpsOverride = noteVpu
-            )
-        )
+        assertTrue("Xiaomi Note 11T 5G should provide >= 1080p30 VPU headroom, got $noteVpu", noteVpu >= 62_208_000L)
         assertEquals(
             720,
             PreviewAdaptivePolicy.resolvePreviewSurfaceShortSidePx(
@@ -224,13 +177,7 @@ class CrossDeviceAdaptivePreviewTest {
             )
         )
 
-        // Flagship Android 16: full 4 HW PIP slots + 720p preview + 4K60 VPU headroom
-        val flagshipBudget = PipDecodePolicy.resolveActiveMultiLayerBudget(
-            device = flagshipAndroid16,
-            activePipCount = 4
-        )
-        assertEquals(4, flagshipBudget.maxActiveStreamDecoders)
-        assertEquals(4, flagshipBudget.maxHardwareStreamDecoders)
+        // Flagship Android 16: full 720p preview + 4K60 VPU headroom
         assertEquals(
             720,
             PreviewAdaptivePolicy.resolvePreviewSurfaceShortSidePx(
@@ -289,30 +236,7 @@ class CrossDeviceAdaptivePreviewTest {
     }
 
     @Test
-    fun allDevicesSupportUpToFourActivePipsWithoutEvictionAndAllowBoundedStreamRecovery() {
-        val allDevices = listOf(
-            motoE40Android11,
-            redmi9PrimeAndroid12,
-            xiaomiNote11t5gAndroid13,
-            oppoK14x5gAndroid16,
-            flagshipAndroid16
-        )
-        for (device in allDevices) {
-            for (pipCount in 1..4) {
-                val budget = PipDecodePolicy.resolveActiveMultiLayerBudget(
-                    device = device,
-                    activePipCount = pipCount,
-                    governorLevel = Level.FULL
-                )
-                assertTrue(
-                    "Device sdk=${device.sdk} must keep all $pipCount active PIPs alive (got ${budget.maxActiveStreamDecoders})",
-                    budget.maxActiveStreamDecoders >= pipCount
-                )
-                assertTrue(budget.previewMaxDim >= 320)
-                assertTrue(budget.targetStreamFps >= 12)
-            }
-        }
-
+    fun streamRecoveryRetry_enforcesCooldownAndBoundedRetryCount() {
         // Moto E40 Android 11 transient stream failure recovery:
         assertFalse(
             PreviewAdaptivePolicy.shouldAllowStreamRecoveryRetry(

@@ -129,22 +129,6 @@ class Phase3AudioAndTimelinePerfTest {
     }
 
     @Test
-    fun equalPowerCrossfade_maintainsConstantPowerWithoutMidpointDip() {
-        assertEquals(1f, ClipAudioContributor.equalPowerGainA(0f), 1e-4f)
-        assertEquals(0f, ClipAudioContributor.equalPowerGainB(0f), 1e-4f)
-        assertEquals(0f, ClipAudioContributor.equalPowerGainA(1f), 1e-4f)
-        assertEquals(1f, ClipAudioContributor.equalPowerGainB(1f), 1e-4f)
-
-        for (step in 0..10) {
-            val p = step / 10f
-            val a = ClipAudioContributor.equalPowerGainA(p)
-            val b = ClipAudioContributor.equalPowerGainB(p)
-            val power = a * a + b * b
-            assertTrue("Expected equal power (~1.0) at p=$p, got $power", abs(power - 1f) < 1e-4f)
-        }
-    }
-
-    @Test
     fun boundedTextCache_hitsWithoutRecomputingAndEnforcesLruCap() {
         val cache = BoundedTextCache<String, String>(maxEntriesPerBucket = 3, maxBuckets = 2)
         var computeCount = 0

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -97,6 +98,14 @@ public:
     /** Updates detected GL renderer string from `glGetString(GL_RENDERER)` once EGL initializes. */
     void setGlRenderer(const std::string& glRenderer);
 
+    /** Enables or disables in-engine C++ Safe Mode (forces SW decode + LOW-tier conservative caps). */
+    void setSafeMode(bool enabled) noexcept;
+
+    /** Returns true when in-engine C++ Safe Mode is active. */
+    [[nodiscard]] bool isSafeMode() const noexcept {
+        return safeMode_.load(std::memory_order_acquire);
+    }
+
     /** Returns current hardware identity snapshot (thread-safe). */
     NativeDeviceIdentity currentIdentity() const;
 
@@ -186,6 +195,7 @@ private:
     static int32_t resolutionBucket(int32_t width, int32_t height) noexcept;
 
     mutable std::mutex mutex_;
+    std::atomic<bool> safeMode_{false};
     NativeDeviceIdentity identity_;
     NativeDeviceQuirks quirks_;
 

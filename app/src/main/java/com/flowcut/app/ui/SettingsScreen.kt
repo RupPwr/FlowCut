@@ -366,7 +366,8 @@ fun SettingsScreen(
                     showResetAdaptiveProfileDialog = false
                     com.flowcut.app.engine.perf.DeviceCapabilityStore.resetLearnedQuirks()
                     com.flowcut.app.engine.export.ExportCoordinator.resetSessionGuard(context)
-                    onShowMessage("Adaptive device profile reset")
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.resetSafeMode(context)
+                    onShowMessage("Adaptive device profile & Safe Mode reset")
                 }
             ),
             dismissAction = FlowCutDialogAction(
@@ -727,9 +728,9 @@ private fun VideoSettingsSubScreen(
 
             val settingsContext = LocalContext.current
             val diagnosticsScope = rememberCoroutineScope()
-            var nativeEngineEnabled by remember {
+            var nativeSafeModeEnabled by remember {
                 mutableStateOf(
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineEnabled(settingsContext)
+                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.isSafeModeActive()
                 )
             }
             var nativePerfHudEnabled by remember {
@@ -741,21 +742,30 @@ private fun VideoSettingsSubScreen(
             var diagnosticsReport by remember { mutableStateOf<String?>(null) }
 
             SettingsSwitchRow(
-                title = "Native C++ Preview Engine (Beta)",
-                subtitle = "Single-pass GLES 3.0 5-OES compositor & Oboe audio (for field A/B testing)",
-                checked = nativeEngineEnabled,
+                title = "Native Safe Mode (SW Fallback)",
+                subtitle = if (nativeSafeModeEnabled) {
+                    "Active: forcing FFmpeg SW decode/encode & LOW-tier RAM/GPU ceilings. Toggle off to reset."
+                } else {
+                    "Force software decode/encode and conservative GPU/RAM caps if a device driver misbehaves"
+                },
+                checked = nativeSafeModeEnabled,
                 onCheckedChange = { enabled ->
-                    nativeEngineEnabled = enabled
-                    com.flowcut.app.engine.nativeengine.NativeEngineConfig.setNativeEngineEnabled(
-                        settingsContext,
-                        enabled
-                    )
+                    nativeSafeModeEnabled = enabled
+                    if (enabled) {
+                        com.flowcut.app.engine.nativeengine.NativeEngineConfig.setSafeModeEnabled(
+                            settingsContext,
+                            true,
+                            "Enabled by user in Settings"
+                        )
+                    } else {
+                        com.flowcut.app.engine.nativeengine.NativeEngineConfig.resetSafeMode(settingsContext)
+                    }
                 }
             )
 
             SettingsSwitchRow(
                 title = "Show Native Perf HUD",
-                subtitle = "Overlay live preview FPS, governor tier, HW/SW decoders & export stats in Native C++ mode",
+                subtitle = "Overlay live preview FPS, governor tier, HW/SW decoders & export stats",
                 checked = nativePerfHudEnabled,
                 onCheckedChange = { enabled ->
                     nativePerfHudEnabled = enabled

@@ -52,11 +52,11 @@ class FilterLogicTest {
         assertEquals(0.0f, clampedNegUhd.sharpPlus, 0.001f)
         org.junit.Assert.assertTrue(clampedNegUhd.isIdentity)
 
-        // PreviewRenderer.packAdjust packs clarity into adj2[2] and UHD into adj2[3]
+        // ClipRenderMath.packAdjust packs clarity into adj2[2] and UHD into adj2[3]
         val adj0 = FloatArray(4)
         val adj1 = FloatArray(4)
         val adj2 = FloatArray(4)
-        com.flowcut.app.engine.PreviewRenderer.packAdjust(
+        com.flowcut.app.engine.ClipRenderMath.packAdjust(
             ClipColorAdjust(clarity = -0.35f, sharpPlus = 0.72f),
             adj0,
             adj1,

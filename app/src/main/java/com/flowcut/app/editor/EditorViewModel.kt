@@ -23,7 +23,6 @@ import com.flowcut.app.engine.perf.UiPerfMonitor
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.flowcut.app.audio.ClipAudioContributor
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
@@ -39,7 +38,6 @@ import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.CompiledLayerPlan
-import com.flowcut.app.engine.ExportEngine
 import com.flowcut.app.engine.ExportRenderState
 import com.flowcut.app.engine.export.Aspect
 import com.flowcut.app.engine.export.ExportCapabilitiesCache
@@ -53,23 +51,16 @@ import com.flowcut.app.engine.LayerTrackGroup
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.OverlayKeyframe
-import com.flowcut.app.engine.PreviewEngine
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.engine.canAddLayer
 import com.flowcut.app.engine.canAddLayerItem
 import com.flowcut.app.engine.getLayerCap
 import com.flowcut.app.engine.clampItemTrimBoundsOnRow
 import com.flowcut.app.engine.findAvailableRowOrClamp
-import com.flowcut.app.engine.media.ColorInfoCheck
 import com.flowcut.app.engine.trackGroup
 import com.flowcut.app.ui.timeline.TimelineFocusState
 import com.flowcut.app.model.AUTO_PLAY_MARGIN_MS
 import com.flowcut.app.model.Clip
-import com.flowcut.app.engine.OverlayTextureCache
-import com.flowcut.app.engine.PipDecodePolicy
-import com.flowcut.app.engine.proxy.PipProxyGenerator
-import com.flowcut.app.engine.proxy.ProxyStore
 import com.flowcut.app.model.MAX_4K_LONG_SIDE
 import com.flowcut.app.model.MAX_4K_SHORT_SIDE
 import com.flowcut.app.model.MAX_CLIPS
@@ -242,21 +233,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     private val isMemoryPressureActive = AtomicBoolean(false)
-    private var lastLateFrames: Long = 0L
-    private var lastRenderedFrames: Long = 0L
-
     private val projectStore = ProjectStore(application)
     private val settingsStore = AppSettingsStore(application)
-    private val proxyStore = ProxyStore(application)
-    @Volatile
-    private var pipProxyGeneratorCreated: Boolean = false
-    private val pipProxyGenerator: PipProxyGenerator by lazy {
-        pipProxyGeneratorCreated = true
-        PipProxyGenerator(application, proxyStore, viewModelScope)
-    }
     private val clipImporter = ClipImporter(application)
     private val stillClipGenerator = StillClipGenerator(application)
-    private val exportEngine = ExportEngine(application)
     private val undoHistory = EditorUndoHistory()
     private val animEvaluator = AnimatedTransformEvaluator()
 
@@ -293,8 +273,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             cachedTimelineEntry = proj to built
             return built
         }
-
-    var previewEngine: PreviewEngine? = null
 
     private var autoSaveJob: Job? = null
     @Volatile
@@ -437,15 +415,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun clearTemporaryStickerPreview() {
         val hadPreview = temporaryPreviewStickers.isNotEmpty() || temporaryPreviewReplaceTargetId != null
-        val prevIds = temporaryPreviewStickers.map { it.id }
-        val prevReplaceId = temporaryPreviewReplaceTargetId
         temporaryPreviewStickers = emptyList()
         temporaryPreviewReplaceTargetId = null
-        for (id in prevIds) {
-            if (id != prevReplaceId) {
-                OverlayTextureCache.requestRemoveFromDefaultCache(id)
-            }
-        }
         if (hadPreview) {
             syncLayerPlan(audioChanged = false, scheduleSave = false)
         }
@@ -461,15 +432,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         playheadUs: Long = 0L,
         durationUs: Long = 3_000_000L
     ): Boolean {
-        val prevIds = temporaryPreviewStickers.map { it.id }
-        val prevReplaceId = temporaryPreviewReplaceTargetId
         temporaryPreviewStickers = emptyList()
         temporaryPreviewReplaceTargetId = null
-        for (id in prevIds) {
-            if (id != prevReplaceId) {
-                OverlayTextureCache.requestRemoveFromDefaultCache(id)
-            }
-        }
         return if (isReplaceMode) {
             replaceSelectedSticker(newTextOrEmoji = stickerGlyph, newMediaPath = mediaPath)
         } else if (mediaPath.isNotBlank()) {
@@ -490,10 +454,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             replaceTargetId = temporaryPreviewReplaceTargetId
         )
         val plan = CompiledLayerPlan.compile(previewItems)
-        PreviewRenderer.setLayerPlan(plan)
+        RenderStateStore.setLayerPlan(plan)
         if (audioChanged) {
             val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
-            ClipAudioContributor.syncAudioOverlays(audioOverlays)
+            RenderStateStore.syncAudioOverlays(audioOverlays)
         }
         if (scheduleSave) {
             scheduleAutoSave()
@@ -585,12 +549,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pendingOverlayUndoSnapshot = null
         clearOverlayDragAnchors()
         if (pre != null) {
-            val preIds = pre.layerItems.mapTo(HashSet()) { it.id }
-            for (cur in _layerItems) {
-                if (cur.id !in preIds) {
-                    OverlayTextureCache.requestRemoveFromDefaultCache(cur.id)
-                }
-            }
             _layerItems.clear()
             _layerItems.addAll(pre.layerItems)
             syncLayerPlan(audioChanged = true, scheduleSave = false)
@@ -607,14 +565,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pendingOverlayUndoSnapshot = null
     }
 
-    private fun releaseLayerItemResources(removed: OverlayItem) {
-        OverlayTextureCache.requestRemoveFromDefaultCache(removed.id)
-        if (removed.type == LayerType.VIDEO && removed.mediaPath.isNotEmpty()) {
-            val stillUsed = _layerItems.any { it.type == LayerType.VIDEO && it.mediaPath == removed.mediaPath }
-            if (!stillUsed) {
-                proxyStore.deleteProxyFor(removed.mediaPath)
-            }
-        }
+    private fun releaseLayerItemResources(@Suppress("UNUSED_PARAMETER") removed: OverlayItem) {
+        // C++ NativeOverlayTextureCache evicts unused textures automatically on the next snapshot sync.
     }
 
     private fun shiftKeyframesForTrim(
@@ -833,7 +785,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         clipBackgrounds[clip.id] = background
-        PreviewRenderer.setClipBackground(clip.id, background)
+        RenderStateStore.setClipBackground(clip.id, background)
 
         val bgMode = if (background.gradientIndex in 0..5) 3 else when (background.type) {
             BackgroundType.NONE -> 0
@@ -858,7 +810,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             pendingBackgroundUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
         }
         clipBackgrounds[clip.id] = background
-        PreviewRenderer.setClipBackground(clip.id, background)
+        RenderStateStore.setClipBackground(clip.id, background)
         val bgMode = if (background.gradientIndex in 0..5) 3 else when (background.type) {
             BackgroundType.NONE -> 0
             BackgroundType.COLOR -> 1
@@ -888,7 +840,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         for (c in currentProject.clips) {
             clipBackgrounds[c.id] = background
-            PreviewRenderer.setClipBackground(c.id, background)
+            RenderStateStore.setClipBackground(c.id, background)
         }
 
         val bgMode = if (background.gradientIndex in 0..5) 3 else when (background.type) {
@@ -915,7 +867,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         for (c in currentProject.clips) {
             clipBackgrounds[c.id] = background
-            PreviewRenderer.setClipBackground(c.id, background)
+            RenderStateStore.setClipBackground(c.id, background)
         }
         val bgMode = if (background.gradientIndex in 0..5) 3 else when (background.type) {
             BackgroundType.NONE -> 0
@@ -942,7 +894,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             pendingColorAdjustUndoSnapshot = captureCurrentSnapshot().defensiveCopy()
         }
         clipColorAdjusts[clip.id] = adjust
-        PreviewRenderer.setClipColorAdjust(clip.id, adjust)
+        RenderStateStore.setClipColorAdjust(clip.id, adjust)
     }
 
     fun setApplyColorAdjustToAllLive(adjust: ClipColorAdjust) {
@@ -952,7 +904,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
         for (c in currentProject.clips) {
             clipColorAdjusts[c.id] = adjust
-            PreviewRenderer.setClipColorAdjust(c.id, adjust)
+            RenderStateStore.setClipColorAdjust(c.id, adjust)
         }
     }
 
@@ -973,7 +925,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         clipColorAdjusts[clip.id] = adjust
-        PreviewRenderer.setClipColorAdjust(clip.id, adjust)
+        RenderStateStore.setClipColorAdjust(clip.id, adjust)
 
         updateProject(currentProject, recordUndo = false)
     }
@@ -992,7 +944,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         for (c in currentProject.clips) {
             clipColorAdjusts[c.id] = adjust
-            PreviewRenderer.setClipColorAdjust(c.id, adjust)
+            RenderStateStore.setClipColorAdjust(c.id, adjust)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -1006,7 +958,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         val clip = currentProject.clips.getOrNull(clipIndex) ?: return
 
-        PreviewRenderer.clearLiveFilterOverride(clip.id)
+        RenderStateStore.clearLiveFilterOverride(clip.id)
         val existing = clip.renderParams.filter
         val updated = existing.copy(filterPresetId = presetId, filterIntensity = intensity)
         val updatedClip = clip.copy(renderParams = clip.renderParams.copy(filter = updated))
@@ -1022,7 +974,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         if (currentProject.clips.isEmpty()) return
 
-        PreviewRenderer.clearLiveFilterOverride()
+        RenderStateStore.clearLiveFilterOverride()
         val updatedClips = currentProject.clips.map { c ->
             val existing = c.renderParams.filter
             val updated = existing.copy(filterPresetId = presetId, filterIntensity = intensity)
@@ -1036,7 +988,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         val clip = currentProject.clips.getOrNull(clipIndex) ?: return
 
-        PreviewRenderer.clearLiveFilterOverride(clip.id)
+        RenderStateStore.clearLiveFilterOverride(clip.id)
         val existing = clip.renderParams.filter
         val updated = existing.copy(effectPresetId = presetId, effectIntensity = intensity)
         val updatedClip = clip.copy(renderParams = clip.renderParams.copy(filter = updated))
@@ -1305,7 +1257,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = currentProject)
 
         clipTransforms[clip.id] = newTransform
-        PreviewRenderer.setClipTransform(clip.id, newTransform)
+        RenderStateStore.setClipTransform(clip.id, newTransform)
 
         updateProject(currentProject, recordUndo = false)
         return newTransform
@@ -1321,7 +1273,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = currentProject)
 
         clipTransforms[clip.id] = newTransform
-        PreviewRenderer.setClipTransform(clip.id, newTransform)
+        RenderStateStore.setClipTransform(clip.id, newTransform)
 
         updateProject(currentProject, recordUndo = false)
         return newTransform
@@ -1334,7 +1286,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = currentProject)
 
         clipTransforms[clip.id] = transform
-        PreviewRenderer.setClipTransform(clip.id, transform)
+        RenderStateStore.setClipTransform(clip.id, transform)
 
         updateProject(currentProject, recordUndo = false)
     }
@@ -1344,14 +1296,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setClipTransformLive(clipId: String, transform: ClipTransform) {
         clipTransforms[clipId] = transform
-        PreviewRenderer.setClipTransform(clipId, transform)
+        RenderStateStore.setClipTransform(clipId, transform)
     }
 
     fun setClipOpacityLive(clipId: String, opacity: Float) {
         val current = getClipTransform(clipId)
         val updated = current.copy(opacity = opacity.coerceIn(0f, 1f))
         clipTransforms[clipId] = updated
-        PreviewRenderer.setClipTransform(clipId, updated)
+        RenderStateStore.setClipTransform(clipId, updated)
     }
 
     fun commitClipOpacity(clipIndex: Int, opacity: Float) {
@@ -1373,7 +1325,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val current = clipTransforms[c.id] ?: ClipTransform.DEFAULT
             val newTransform = current.copy(opacity = clamped)
             clipTransforms[c.id] = newTransform
-            PreviewRenderer.setClipTransform(c.id, newTransform)
+            RenderStateStore.setClipTransform(c.id, newTransform)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -1659,8 +1611,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         isAspectRatioUserLocked = true
         _uiState.update { it.copy(aspectRatioMode = mode) }
         val effective = resolveEffectiveAspect(mode)
-        PreviewRenderer.setAspectRatioMode(mode, _uiState.value.project.clips.firstOrNull())
-        PreviewRenderer.setCanvasAspectRatio(effective)
+        RenderStateStore.setAspectRatioMode(mode, _uiState.value.project.clips.firstOrNull())
+        RenderStateStore.setCanvasAspectRatio(effective)
     }
 
     fun setAspectRatioLive(modeIndex: Int) {
@@ -1689,8 +1641,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         val effective = resolveEffectiveAspect(finalMode)
-        PreviewRenderer.setAspectRatioMode(finalMode, _uiState.value.project.clips.firstOrNull())
-        PreviewRenderer.setCanvasAspectRatio(effective)
+        RenderStateStore.setAspectRatioMode(finalMode, _uiState.value.project.clips.firstOrNull())
+        RenderStateStore.setCanvasAspectRatio(effective)
         scheduleAutoSave()
     }
 
@@ -1698,8 +1650,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         isAspectRatioUserLocked = preSheetUserLocked
         _uiState.update { it.copy(aspectRatioMode = preSheetAspectRatioMode) }
         val effective = resolveEffectiveAspect(preSheetAspectRatioMode)
-        PreviewRenderer.setAspectRatioMode(preSheetAspectRatioMode, _uiState.value.project.clips.firstOrNull())
-        PreviewRenderer.setCanvasAspectRatio(effective)
+        RenderStateStore.setAspectRatioMode(preSheetAspectRatioMode, _uiState.value.project.clips.firstOrNull())
+        RenderStateStore.setCanvasAspectRatio(effective)
     }
 
     /**
@@ -1753,11 +1705,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 cropBottom = if (effectiveCustom) safeBottom else 1.0f
             )
             clipTransforms[clip.id] = updatedTransform
-            PreviewRenderer.setClipTransform(clip.id, updatedTransform)
+            RenderStateStore.setClipTransform(clip.id, updatedTransform)
             updateProject(currentProject, recordUndo = false)
             return true
         } else {
-            PreviewRenderer.setClipTransform(clip.id, originalTransform)
+            RenderStateStore.setClipTransform(clip.id, originalTransform)
             return false
         }
     }
@@ -1890,8 +1842,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         var retrRot = 0
 
         if (nativeMeta != null && nativeMeta.hasVideo && nativeMeta.width > 0 && nativeMeta.height > 0 && nativeMeta.durationUs > 0L) {
-            // Native C++ FFmpeg probe succeeded: bypass MediaExtractor, MediaMetadataRetriever, and legacy
-            // ColorInfoCheck HDR/10-bit upfront rejection (C++ NativeDeviceQuirkRegistry routes HDR/10-bit to SW+tone-map).
+            // Native C++ FFmpeg probe succeeded (C++ NativeDeviceQuirkRegistry handles HDR/10-bit via SW + tone-map).
             if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.isVideoCodecAllowedForImport(
                     nativeMeta.videoCodec,
                     nativeEngineActive = true
@@ -1906,7 +1857,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             retrH = nativeMeta.height
             retrRot = nativeMeta.rotation
         } else {
-            // Legacy Kotlin fallback (or when Native mode is inactive / circuit-broken)
             val extractor = MediaExtractor()
             var videoTrackFormat: MediaFormat? = null
             try {
@@ -1928,31 +1878,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 showToast("Unsupported video format")
                 try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
                 return null
-            }
-
-            val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
-            val bypassHdrReject = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
-                .shouldBypassLegacyHdrRejection(nativeActive)
-            if (!bypassHdrReject) {
-                val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
-                val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-                val isDolbyVision = videoMime.contains("dolby-vision", ignoreCase = true)
-                if (isDolbyVision) {
-                    showToast("HDR / 10-bit videos abhi support nahi hain.")
-                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                    return null
-                }
-                if (!isAvc && !isHevc) {
-                    showToast("Unsupported video format")
-                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                    return null
-                }
-                val verdict = ColorInfoCheck.check(videoTrackFormat)
-                if (verdict != ColorInfoCheck.Verdict.OK) {
-                    showToast("HDR / 10-bit videos abhi support nahi hain.")
-                    try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                    return null
-                }
             }
 
             formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
@@ -2033,16 +1958,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             intrinsicHeight = intrinsicHeight,
             naturalDurationUs = if (naturalDurUs > 0L) naturalDurUs else durationUs
         )
-        val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
-        if (added != null) {
-            schedulePipProxyForAddedVideoLayer(added)
-        }
-        return added
+        return if (addLayerItem(item)) _layerItems.lastOrNull() else null
     }
 
     /**
-     * Suspending version of [addVideoOverlay] that runs MediaExtractor + MediaMetadataRetriever
-     * probing strictly on [Dispatchers.IO] and commits the resulting overlay on the caller thread.
+     * Suspending version of [addVideoOverlay] that runs native FFmpeg probing strictly on [Dispatchers.IO]
+     * and commits the resulting overlay on the caller thread.
      */
     suspend fun addVideoOverlayAsync(
         mediaPath: String,
@@ -2065,13 +1986,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         val outcome = withContext(Dispatchers.IO) {
-            val nativeActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
-            val nativeMeta = if (
-                com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
-                    nativeEngineActive = nativeActive,
-                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                )
-            ) {
+            val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded) {
                 com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadataFromPath(mediaPath)
             } else {
                 null
@@ -2119,26 +2034,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (videoTrackFormat == null) {
                     try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
                     return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-                }
-
-                val videoMime = videoTrackFormat.getString(MediaFormat.KEY_MIME).orEmpty()
-                val bypassHdrReject = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
-                    .shouldBypassLegacyHdrRejection(nativeActive)
-                if (!bypassHdrReject) {
-                    val isAvc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
-                    val isHevc = videoMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-                    if (videoMime.contains("dolby-vision", ignoreCase = true)) {
-                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                        return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
-                    }
-                    if (!isAvc && !isHevc) {
-                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                        return@withContext ProbeOutcome(errorToast = "Unsupported video format")
-                    }
-                    if (ColorInfoCheck.check(videoTrackFormat) != ColorInfoCheck.Verdict.OK) {
-                        try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
-                        return@withContext ProbeOutcome(errorToast = "HDR / 10-bit videos abhi support nahi hain.")
-                    }
                 }
 
                 formatW = if (videoTrackFormat.containsKey(MediaFormat.KEY_WIDTH)) videoTrackFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
@@ -2210,55 +2105,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             intrinsicHeight = outcome.displayH,
             naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
         )
-        val added = if (addLayerItem(item)) _layerItems.lastOrNull() else null
-        if (added != null) {
-            schedulePipProxyForAddedVideoLayer(added)
-        }
-        return added
-    }
-
-    private fun schedulePipProxyForAddedVideoLayer(added: OverlayItem) {
-        if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
-                com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
-            )
-        ) {
-            // Native C++ engine decodes original PiP media directly (HW + FFmpeg SW fallback) with zero proxy transcoding.
-            return
-        }
-        val mediaPath = added.mediaPath
-        if (mediaPath.isEmpty()) return
-        // Always warm ProxyStore's lock-free in-memory lookup off Main/GL thread.
-        pipProxyGenerator.warmReadyProxyCache(mediaPath)
-        val videoLayers = _layerItems.filter { it.type == LayerType.VIDEO && it.mediaPath.isNotEmpty() }
-        val totalVideoPips = videoLayers.size
-        val hwExhausted = OverlayTextureCache.liveHardwareBudgetCap.get() <
-            OverlayTextureCache.defaultPlaybackProfile.maxHardwareStreamDecoders
-        val needsProxy = qualityBudget.autoProxy ||
-            qualityGovernor.currentLevel != Level.FULL ||
-            PipDecodePolicy.shouldAutoGenerateProxy(
-                tier = qualityBudget.tier,
-                totalVideoPipCount = totalVideoPips,
-                intrinsicWidth = added.intrinsicWidth,
-                intrinsicHeight = added.intrinsicHeight,
-                hwExhausted = hwExhausted
-            )
-        if (needsProxy) {
-            // If stacking a 2nd+ PIP crossed the multi-layer proxy threshold on HIGH tier,
-            // also enqueue idle-gated proxies for previously added PIP layers.
-            if (totalVideoPips >= 2) {
-                for (layer in videoLayers) {
-                    pipProxyGenerator.getOrGenerateProxy(layer.mediaPath).invokeOnCompletion {
-                        PreviewRenderer.activeInstance?.requestRender()
-                        previewEngine?.requestRender()
-                    }
-                }
-            } else {
-                pipProxyGenerator.getOrGenerateProxy(mediaPath).invokeOnCompletion {
-                    PreviewRenderer.activeInstance?.requestRender()
-                    previewEngine?.requestRender()
-                }
-            }
-        }
+        return if (addLayerItem(item)) _layerItems.lastOrNull() else null
     }
 
     fun updateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int? = null): Boolean {
@@ -3358,7 +3205,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for (i in _layerItems.indices) {
             previewItems.add(if (i == idx) previewItem else _layerItems[i])
         }
-        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
+        RenderStateStore.setLayerPlan(CompiledLayerPlan.compile(previewItems))
         return true
     }
 
@@ -3370,7 +3217,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         lastLiveTrimEndUs = Long.MIN_VALUE
         pendingOverlayUndoSnapshot = null
         if (hadActiveTrim) {
-            PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(_layerItems.toList()))
+            RenderStateStore.setLayerPlan(CompiledLayerPlan.compile(_layerItems.toList()))
         }
     }
 
@@ -3582,7 +3429,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for (i in _layerItems.indices) {
             previewItems.add(if (i == idx) previewItem else _layerItems[i])
         }
-        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
+        RenderStateStore.setLayerPlan(CompiledLayerPlan.compile(previewItems))
     }
 
     fun commitOverlayMove(itemId: String, newLaneIndex: Int, newStartUs: Long, newEndUs: Long) {
@@ -3821,7 +3668,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         for (i in _layerItems.indices) {
             previewItems.add(if (i == idx) previewItem else _layerItems[i])
         }
-        PreviewRenderer.setLayerPlan(CompiledLayerPlan.compile(previewItems))
+        RenderStateStore.setLayerPlan(CompiledLayerPlan.compile(previewItems))
     }
 
     fun commitMoveKeyframe(itemId: String, keyframeIndex: Int, newOffsetUs: Long) {
@@ -4019,7 +3866,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 cropBottom = sourceTransform.cropBottom
             )
             clipTransforms[c.id] = newTransform
-            PreviewRenderer.setClipTransform(c.id, newTransform)
+            RenderStateStore.setClipTransform(c.id, newTransform)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4038,7 +3885,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (c.id == sourceClipId) continue
             val restored = (previousTransforms[c.id] ?: ClipTransform.DEFAULT).copy()
             clipTransforms[c.id] = restored
-            PreviewRenderer.setClipTransform(c.id, restored)
+            RenderStateStore.setClipTransform(c.id, restored)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4065,7 +3912,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 cropBottom = sourceTransform.cropBottom
             )
             clipTransforms[c.id] = updated
-            PreviewRenderer.setClipTransform(c.id, updated)
+            RenderStateStore.setClipTransform(c.id, updated)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4090,7 +3937,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val restoredOpacity = (previousOpacities[c.id] ?: ClipTransform.DEFAULT.opacity).coerceIn(0f, 1f)
             val restored = current.copy(opacity = restoredOpacity)
             clipTransforms[c.id] = restored
-            PreviewRenderer.setClipTransform(c.id, restored)
+            RenderStateStore.setClipTransform(c.id, restored)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4113,14 +3960,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (c.id == sourceClipId) continue
             val restoredVol = (previousVolumes[c.id] ?: 1.0f).coerceIn(0.0f, 2.0f)
             clipVolumes[c.id] = restoredVol
-            ClipAudioContributor.setClipVolume(c.id, restoredVol)
+            RenderStateStore.setClipVolume(c.id, restoredVol)
             if (restoredVol > 0.0001f) {
                 savedPreMuteVolumes[c.id] = restoredVol
             }
         }
 
         val isAllMuted = isAllClipsMuted()
-        ClipAudioContributor.isMainTrackMuted = isAllMuted
+        RenderStateStore.isMainTrackMuted = isAllMuted
         _uiState.update { it.copy(isMainTrackMuted = isAllMuted) }
 
         updateProject(currentProject, recordUndo = false)
@@ -4183,7 +4030,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (c.id == sourceClipId) continue
             val restored = (previousAdjusts[c.id] ?: ClipColorAdjust.DEFAULT).copy()
             clipColorAdjusts[c.id] = restored
-            PreviewRenderer.setClipColorAdjust(c.id, restored)
+            RenderStateStore.setClipColorAdjust(c.id, restored)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4209,7 +4056,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (c.id == sourceClipId) continue
             val restored = (previousBackgrounds[c.id] ?: ClipBackground.DEFAULT).copy()
             clipBackgrounds[c.id] = restored
-            PreviewRenderer.setClipBackground(c.id, restored)
+            RenderStateStore.setClipBackground(c.id, restored)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4329,7 +4176,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val currentProject = _uiState.value.project
         if (currentProject.clips.isEmpty()) return
 
-        PreviewRenderer.clearLiveFilterOverride()
+        RenderStateStore.clearLiveFilterOverride()
         val updatedClips = currentProject.clips.map { c ->
             if (c.id == sourceClipId) {
                 c
@@ -4379,10 +4226,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             val prevMode = previousModes[j] ?: 0
             if (prevMode > 0) {
                 junctionTransitionModes[j] = prevMode
-                PreviewRenderer.setJunctionTransitionType(j, prevMode)
+                RenderStateStore.setJunctionTransitionType(j, prevMode)
             } else {
                 junctionTransitionModes.remove(j)
-                PreviewRenderer.setJunctionTransitionType(j, 0)
+                RenderStateStore.setJunctionTransitionType(j, 0)
             }
         }
 
@@ -4413,7 +4260,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = currentProject)
 
         clipTransforms[clip.id] = newTransform
-        PreviewRenderer.setClipTransform(clip.id, newTransform)
+        RenderStateStore.setClipTransform(clip.id, newTransform)
 
         updateProject(currentProject, recordUndo = false)
     }
@@ -4436,7 +4283,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 panY = clampedPanY
             )
             clipTransforms[c.id] = newTransform
-            PreviewRenderer.setClipTransform(c.id, newTransform)
+            RenderStateStore.setClipTransform(c.id, newTransform)
         }
 
         updateProject(currentProject, recordUndo = false)
@@ -4473,18 +4320,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     savedPreMuteVolumes[c.id] = currentVol
                 }
                 clipVolumes[c.id] = 0.0f
-                ClipAudioContributor.setClipVolume(c.id, 0.0f)
+                RenderStateStore.setClipVolume(c.id, 0.0f)
             }
-            ClipAudioContributor.isMainTrackMuted = true
+            RenderStateStore.isMainTrackMuted = true
             _uiState.update { it.copy(isMainTrackMuted = true) }
         } else {
             // Unmute everything: restore saved pre-mute volumes or default to 1.0f
             for (c in clips) {
                 val restored = savedPreMuteVolumes[c.id]?.takeIf { it > 0.0001f } ?: 1.0f
                 clipVolumes[c.id] = restored
-                ClipAudioContributor.setClipVolume(c.id, restored)
+                RenderStateStore.setClipVolume(c.id, restored)
             }
-            ClipAudioContributor.isMainTrackMuted = false
+            RenderStateStore.isMainTrackMuted = false
             _uiState.update { it.copy(isMainTrackMuted = false) }
         }
 
@@ -4509,13 +4356,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         pushUndoState(projectSnapshot = currentProject)
 
         clipVolumes[clip.id] = clampedVol
-        ClipAudioContributor.setClipVolume(clip.id, clampedVol)
+        RenderStateStore.setClipVolume(clip.id, clampedVol)
         if (clampedVol > 0.0001f) {
             savedPreMuteVolumes[clip.id] = clampedVol
         }
 
         val isAllMuted = isAllClipsMuted()
-        ClipAudioContributor.isMainTrackMuted = isAllMuted
+        RenderStateStore.isMainTrackMuted = isAllMuted
         _uiState.update { it.copy(isMainTrackMuted = isAllMuted) }
 
         updateProject(currentProject, recordUndo = false)
@@ -4529,14 +4376,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         for (c in currentProject.clips) {
             clipVolumes[c.id] = clampedVol
-            ClipAudioContributor.setClipVolume(c.id, clampedVol)
+            RenderStateStore.setClipVolume(c.id, clampedVol)
             if (clampedVol > 0.0001f) {
                 savedPreMuteVolumes[c.id] = clampedVol
             }
         }
 
         val isAllMuted = clampedVol <= 0.0001f
-        ClipAudioContributor.isMainTrackMuted = isAllMuted
+        RenderStateStore.isMainTrackMuted = isAllMuted
         _uiState.update { it.copy(isMainTrackMuted = isAllMuted) }
 
         updateProject(currentProject, recordUndo = false)
@@ -4833,11 +4680,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
         junctionTransitionModes.clear()
         junctionTransitionModes.putAll(remappedModes)
-        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
 
         val isAllMuted = newClips.isNotEmpty() && newClips.all { (clipVolumes[it.id] ?: 1.0f) <= 0.0001f }
         RenderStateStore.isMainTrackMuted = isAllMuted
-        ClipAudioContributor.isMainTrackMuted = isAllMuted
 
         val prevCurrentMs = _uiState.value.currentMs
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
@@ -4846,7 +4692,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val newTotalMs = ProgramTimeline(newProject).total
         val shiftedCurrentMs = (prevCurrentMs - usToMs(plan.effectiveShiftStartUs)).coerceIn(0L, maxOf(0L, newTotalMs))
-        previewEngine?.seekTo(shiftedCurrentMs)
         _uiState.update {
             it.copy(
                 currentMs = shiftedCurrentMs,
@@ -5155,7 +5000,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val shiftedModes = shiftJunctionModesOnInsert(junctionTransitionModes, targetK)
         junctionTransitionModes.clear()
         junctionTransitionModes.putAll(shiftedModes)
-        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
 
         // Register natural duration and timeMaps for both halves
         val naturalDur = if (oldClip.isStill) {
@@ -5249,7 +5094,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val shiftedModes = shiftJunctionModesOnInsert(junctionTransitionModes, clipIndex)
         junctionTransitionModes.clear()
         junctionTransitionModes.putAll(shiftedModes)
-        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
 
         // Copy ALL per-clip metadata from oldClip.id to newId
         clipTimeMaps[newId] = newMap
@@ -5315,7 +5160,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
         junctionTransitionModes.clear()
         junctionTransitionModes.putAll(remappedModes)
-        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
 
         val newProject = currentProject.copy(clips = newClips, transitions = newTransitions)
         reconcileLayerItemsToProject(newProject)
@@ -5329,7 +5174,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
         val focusIdx = focusClipId?.let { id -> newClips.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
 
-        previewEngine?.seekTo(syncedPlayheadMs)
         _uiState.update {
             it.copy(
                 currentMs = syncedPlayheadMs,
@@ -5642,12 +5486,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-        OverlayTextureCache.defaultProxyStore = proxyStore
-        OverlayTextureCache.defaultMaxByteBudget = qualityBudget.overlayTexBudgetMb * 1024L * 1024L
-        OverlayTextureCache.defaultPipUpdateFps = qualityBudget.pipUpdateFps
-        OverlayTextureCache.defaultExportPipMaxDim = qualityBudget.exportPipMaxDim
-        OverlayTextureCache.configureAdaptivePipProfile(deviceProfile, qualityBudget)
-        ClipAudioContributor.maxOverlayDecoders = qualityBudget.maxAudioOverlayDecoders
         val initialThumbProfile = ThumbnailCapabilityPolicy.resolve(capabilityMatrix)
         ThumbnailService.applyGlobalProfile(initialThumbProfile)
         ThumbnailService.getOrCreateShared(application, viewModelScope)
@@ -5683,41 +5521,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         perfExecutor.scheduleWithFixedDelay({
             try {
                 val nowMs = SystemClock.uptimeMillis()
-                val currentLate = PreviewRenderer.activeLateFrames()
-                val currentRendered = PreviewRenderer.activeRenderedFrames()
-                val dLate = (currentLate - lastLateFrames).coerceAtLeast(0L)
-                val dRendered = (currentRendered - lastRenderedFrames).coerceAtLeast(0L)
-                lastLateFrames = currentLate
-                lastRenderedFrames = currentRendered
-
-                val glLatePct = if (dRendered >= 12L) (dLate.toFloat() / dRendered.toFloat()) * 100f else 0f
-                val budgetTracker = PreviewRenderer.activeFrameBudgetTracker()
-                val trackerLatePct = if (budgetTracker != null && budgetTracker.sampleCount >= 12) {
-                    budgetTracker.overBudgetPct
-                } else {
-                    0f
-                }
-                val budgetPressure = budgetTracker?.pressureState
-                    ?: com.flowcut.app.engine.perf.FrameBudgetPressure.CALM
                 val uiJankPct = UiPerfMonitor.sampleWindowJankPct()
-                val latePct = maxOf(glLatePct, trackerLatePct, uiJankPct)
                 val level = qualityGovernor.update(
                     nowMs = nowMs,
                     moderate = thermalMonitor.isModerate,
                     severe = thermalMonitor.isSevere,
                     headroom = thermalMonitor.headroom,
-                    lateFramePct = latePct,
+                    lateFramePct = uiJankPct,
                     memLow = isMemoryPressureActive.get(),
-                    budgetPressure = budgetPressure
+                    budgetPressure = com.flowcut.app.engine.perf.FrameBudgetPressure.CALM
                 )
-
-                val targetFps = com.flowcut.app.engine.perf.PreviewAdaptivePolicy.resolveGovernorPipUpdateFps(
-                    tier = qualityBudget.tier,
-                    baseBudgetFps = qualityBudget.pipUpdateFps,
-                    governorLevel = level
-                )
-                OverlayTextureCache.defaultPipUpdateFps = targetFps
-                OverlayTextureCache.updateGovernorLevel(level)
 
                 val liveThumbProfile = ThumbnailCapabilityPolicy.resolve(
                     matrix = DeviceCapabilityStore.currentMatrix(),
@@ -5730,7 +5543,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 if (level != Level.FULL) {
-                    OverlayTextureCache.pruneDefaultCache()
                     ThumbnailService.trimActiveMemory(liveThumbProfile.maxMemEntries)
                     PipThumbLoader.trimActiveMemory(liveThumbProfile.pipThumbMaxEntries / 2)
                 }
@@ -5742,7 +5554,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             ExportCoordinator.state.collect { state ->
                 when (state) {
                     is ExportState.Exporting -> {
-                        OverlayTextureCache.suspendDefaultVideoDecoders()
                         ThumbnailService.pauseActiveProcessing("export")
                         _uiState.update {
                             it.copy(
@@ -5809,11 +5620,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-    }
-
-    fun initPreviewEngine(engine: PreviewEngine) {
-        previewEngine = engine
-        engine.timeline = timeline
     }
 
     fun buildFullProjectDraft(): FullProjectDraft {
@@ -6085,7 +5891,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             animations = clipAnimations
         )
         val audioOverlays = items.filter { it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f) }
-        ClipAudioContributor.syncAudioOverlays(audioOverlays)
+        RenderStateStore.syncAudioOverlays(audioOverlays)
     }
 
     private fun applyLoadedDraft(
@@ -6173,7 +5979,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             aspectRatioMode = restoredAspectMode,
             mainTrackMuted = draft.isMainTrackMuted
         )
-        warmProxiesForVideoLayers()
 
         val resolvedDraftId = draft.draftId.takeIf { it.isNotBlank() }
         val resolvedTitle = draft.title.trim().ifEmpty {
@@ -6203,10 +6008,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canvasColorArgb = draft.canvasColorArgb,
                 canvasGradientId = draft.canvasGradientId
             )
-        }
-        previewEngine?.let { engine ->
-            engine.timeline = ProgramTimeline(sanitizedLoaded)
-            engine.seekTo(0L)
         }
         if (sanitizedLoaded.clips.isNotEmpty()) {
             val activePaths = sanitizedLoaded.clips.mapTo(HashSet(sanitizedLoaded.clips.size)) { it.path }
@@ -6270,7 +6071,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             junctionModes = junctionTransitionModes
         )
         if (modesBefore != junctionTransitionModes) {
-            PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+            RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
         }
         return if (changed) project.copy(transitions = sanitizedTransitions) else project
     }
@@ -6301,11 +6102,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        previewEngine?.let { engine ->
-            engine.timeline = newTimeline
-            engine.seekTo(clampedMs)
-        }
-
         if (scheduleSave) {
             // Debounced 500ms auto-save
             scheduleAutoSave()
@@ -6321,62 +6117,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun playPause() {
-        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
-        if (engine != null) {
-            if (engine.isPlaying) {
-                engine.pause()
-            } else {
-                engine.play()
-            }
-        } else {
-            _uiState.update { it.copy(isPlaying = !it.isPlaying) }
-        }
+        _uiState.update { it.copy(isPlaying = !it.isPlaying) }
     }
 
     fun pause() {
-        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
-        if (engine != null) {
-            if (engine.isPlaying) {
-                engine.pause()
-            }
-        } else {
-            _uiState.update { it.copy(isPlaying = false) }
-        }
+        _uiState.update { it.copy(isPlaying = false) }
     }
 
-    private var preciseSeekJob: Job? = null
-
     fun scrubTo(ms: Long) {
-        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
-        if (engine != null) {
-            if (engine.isPlaying) {
-                engine.pause()
-            }
-            _uiState.update { it.copy(currentMs = ms) }
-            engine.seekTo(ms, fastScrub = true)
-
-            // Debounce precise seek by 120ms (Section 19.8)
-            preciseSeekJob?.cancel()
-            preciseSeekJob = viewModelScope.launch {
-                delay(120L)
-                engine.seekTo(ms, fastScrub = false)
-            }
-        } else {
-            _uiState.update { it.copy(currentMs = ms, isPlaying = false) }
-        }
+        _uiState.update { it.copy(currentMs = ms, isPlaying = false) }
     }
 
     fun seekTo(ms: Long) {
-        val engine = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.USE_NATIVE_ENGINE) null else previewEngine
-        if (engine != null) {
-            if (engine.isPlaying) {
-                engine.pause()
-            }
-            engine.seekTo(ms)
-            _uiState.update { it.copy(currentMs = ms) }
-        } else {
-            _uiState.update { it.copy(currentMs = ms, isPlaying = false) }
-        }
+        _uiState.update { it.copy(currentMs = ms, isPlaying = false) }
     }
 
     fun selectClip(index: Int) {
@@ -6421,7 +6174,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val shiftedModes = shiftJunctionModesOnDeleteClip(junctionTransitionModes, index, currentProject.clips.size)
         junctionTransitionModes.clear()
         junctionTransitionModes.putAll(shiftedModes)
-        PreviewRenderer.syncJunctionTransitions(junctionTransitionModes)
+        RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
         val isAllMuted = newProject.clips.isNotEmpty() && newProject.clips.all { (clipVolumes[it.id] ?: 1.0f) <= 0.0001f }
         RenderStateStore.isMainTrackMuted = isAllMuted
         reconcileLayerItemsToProject(newProject)
@@ -6596,52 +6349,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             aspectRatioMode = state.aspectRatioMode,
             mainTrackMuted = state.isMainTrackMuted
         )
-        warmProxiesForVideoLayers()
         _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
-        previewEngine?.seekTo(state.currentMs)
-    }
-
-    private fun warmProxiesForVideoLayers() {
-        if (!com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldScheduleLegacyPipProxy(
-                com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()
-            )
-        ) {
-            return
-        }
-        val videoLayers = _layerItems.filter { it.type == LayerType.VIDEO && it.mediaPath.isNotEmpty() }
-        if (videoLayers.isEmpty()) return
-        val totalVideoPips = videoLayers.size
-        val hwExhausted = OverlayTextureCache.liveHardwareBudgetCap.get() <
-            OverlayTextureCache.defaultPlaybackProfile.maxHardwareStreamDecoders
-        for (item in videoLayers) {
-            // Non-blocking off-thread lookup keeps Main Thread free of disk I/O and SHA-256 hashing.
-            pipProxyGenerator.warmReadyProxyCache(item.mediaPath)
-            val shouldGenerate = qualityBudget.autoProxy ||
-                qualityGovernor.currentLevel != Level.FULL ||
-                PipDecodePolicy.shouldAutoGenerateProxy(
-                    tier = qualityBudget.tier,
-                    totalVideoPipCount = totalVideoPips,
-                    intrinsicWidth = item.intrinsicWidth,
-                    intrinsicHeight = item.intrinsicHeight,
-                    hwExhausted = hwExhausted
-                )
-            if (shouldGenerate) {
-                pipProxyGenerator.getOrGenerateProxy(item.mediaPath).invokeOnCompletion {
-                    PreviewRenderer.activeInstance?.requestRender()
-                    previewEngine?.requestRender()
-                }
-            }
-        }
     }
 
     fun resetProject(onComplete: () -> Unit = {}) {
         isNewerProjectBlocked = false
         viewModelScope.launch {
             projectStore.clearAll()
-            proxyStore.clearAll()
-            if (pipProxyGeneratorCreated) {
-                pipProxyGenerator.cancelAll()
-            }
             undoHistory.clear()
             clipTimeMaps.clear()
             clipNaturalDurations.clear()
@@ -6661,7 +6375,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             preSheetTransitions = null
             preSheetJunctionModes = null
             RenderStateStore.resetAll()
-            ClipAudioContributor.releaseSharedOverlayDecoders()
             com.flowcut.app.ui.DraftThumbnailCache.clear()
             syncLayerPlan()
             _uiState.update {
@@ -6686,10 +6399,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     canUndo = false,
                     canRedo = false
                 )
-            }
-            previewEngine?.let { engine ->
-                engine.timeline = ProgramTimeline(Project())
-                engine.seekTo(0L)
             }
             onComplete()
         }
@@ -6821,8 +6530,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         preSheetAspectRatioMode = autoMode
         val effective = resolveEffectiveAspect(autoMode)
-        PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-        PreviewRenderer.setCanvasAspectRatio(effective)
+        RenderStateStore.setAspectRatioMode(autoMode, firstClip)
+        RenderStateStore.setCanvasAspectRatio(effective)
         updateProject(newProject, recordUndo = false)
         val activePaths = clampedClips.mapTo(HashSet(clampedClips.size)) { it.path }
         ThumbnailService.activeInstance?.prunePendingForPathsNotIn(activePaths)
@@ -6853,8 +6562,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canvasGradientId = -1
             )
         }
-        previewEngine?.seekTo(0L)
-        previewEngine?.requestRender()
         // Persist draft asynchronously off the blocking import dialog path
         viewModelScope.launch {
             try {
@@ -7113,9 +6820,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             preSheetAspectRatioMode = autoMode
                             val effective = resolveEffectiveAspect(autoMode)
-                            PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                            PreviewRenderer.setCanvasAspectRatio(effective)
-                            previewEngine?.requestRender()
+                            RenderStateStore.setAspectRatioMode(autoMode, firstClip)
+                            RenderStateStore.setCanvasAspectRatio(effective)
                         } else if (_uiState.value.currentScreen == AppScreen.GALLERY) {
                             _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
                         }
@@ -7378,9 +7084,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             }
                             preSheetAspectRatioMode = autoMode
                             val effective = resolveEffectiveAspect(autoMode)
-                            PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                            PreviewRenderer.setCanvasAspectRatio(effective)
-                            previewEngine?.requestRender()
+                            RenderStateStore.setAspectRatioMode(autoMode, firstClip)
+                            RenderStateStore.setCanvasAspectRatio(effective)
                         } else {
                             _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
                         }
@@ -7603,8 +7308,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                 val autoMode = findMatchingAspectRatioMode(firstClip.displayWidth, firstClip.displayHeight)
                                 preSheetAspectRatioMode = autoMode
                                 val effective = resolveEffectiveAspect(autoMode)
-                                PreviewRenderer.setAspectRatioMode(autoMode, firstClip)
-                                PreviewRenderer.setCanvasAspectRatio(effective)
+                                RenderStateStore.setAspectRatioMode(autoMode, firstClip)
+                                RenderStateStore.setCanvasAspectRatio(effective)
                                 _uiState.update {
                                     it.copy(
                                         aspectRatioMode = autoMode,
@@ -7615,7 +7320,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                                         importProgressFraction = null
                                     )
                                 }
-                                previewEngine?.requestRender()
                             } else {
                                 _uiState.update {
                                     it.copy(
@@ -7694,11 +7398,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val effectiveMode = if (eligible) mode else 0
         if (effectiveMode <= 0) {
             junctionTransitionModes.remove(junctionIndex)
-            PreviewRenderer.setJunctionTransitionType(junctionIndex, 0)
+            RenderStateStore.setJunctionTransitionType(junctionIndex, 0)
             newTransitions[junctionIndex] = Transition(TransitionType.NONE, 0L)
         } else {
             junctionTransitionModes[junctionIndex] = effectiveMode
-            PreviewRenderer.setJunctionTransitionType(junctionIndex, effectiveMode)
+            RenderStateStore.setJunctionTransitionType(junctionIndex, effectiveMode)
             val maxDur = getMaxTransitionDuration(junctionIndex)
             val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
             val effectiveDur = if (durationMs <= 0L) defaultDur else durationMs
@@ -7758,7 +7462,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (mode > 0 && !eligible) skippedIneligibleCount++
                 newTransitions[j] = Transition(TransitionType.NONE, 0L)
                 junctionTransitionModes.remove(j)
-                PreviewRenderer.setJunctionTransitionType(j, 0)
+                RenderStateStore.setJunctionTransitionType(j, 0)
             } else {
                 val maxDur = getMaxTransitionDuration(j)
                 val defaultDur = (maxDur / 2L).coerceAtLeast(100L)
@@ -7766,7 +7470,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 val clampedDur = effectiveDur.coerceIn(100L, maxDur)
                 newTransitions[j] = Transition(modelType, clampedDur)
                 junctionTransitionModes[j] = mode
-                PreviewRenderer.setJunctionTransitionType(j, mode)
+                RenderStateStore.setJunctionTransitionType(j, mode)
             }
         }
         val newProject = currentProject.copy(transitions = newTransitions)
@@ -7786,7 +7490,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             if (preModes != null) {
                 junctionTransitionModes.clear()
                 junctionTransitionModes.putAll(preModes)
-                PreviewRenderer.syncJunctionTransitions(preModes)
+                RenderStateStore.syncJunctionTransitions(preModes)
             }
             updateProject(restoredProject, recordUndo = false)
             preSheetTransitions = null
@@ -7837,7 +7541,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val playEnd = minOf(tl.total, overlapEnd + AUTO_PLAY_MARGIN_MS)
 
         seekTo(playStart)
-        previewEngine?.play()
+        _uiState.update { it.copy(isPlaying = true) }
 
         autoPlayJob?.cancel()
         autoPlayJob = viewModelScope.launch {
@@ -7845,7 +7549,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 delay(16L)
                 val cur = _uiState.value.currentMs
                 if (cur >= playEnd || !_uiState.value.isPlaying) {
-                    previewEngine?.pause()
+                    _uiState.update { it.copy(isPlaying = false) }
                     break
                 }
             }
@@ -8060,9 +7764,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val safeResolution = ExportCapabilityResolver.clampExportResolution(resolution, capabilityMatrix)
         pause()
-        // Reclaim UI thumbnail & overlay cache memory before export so low-RAM devices have maximum headroom
+        // Reclaim UI thumbnail cache memory before export so low-RAM devices have maximum headroom
         try { ThumbnailService.trimActiveMemory(0) } catch (_: Throwable) {}
-        try { OverlayTextureCache.pruneDefaultCache() } catch (_: Throwable) {}
         _uiState.update {
             it.copy(
                 exportResolution = safeResolution,
@@ -8189,7 +7892,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         // Only resume preview decoders immediately if export is no longer active;
         // otherwise ExportCoordinator.run()'s finally block resumes them once codecs finish releasing.
         if (!ExportCoordinator.isRunning()) {
-            PreviewRenderer.resumeActiveDecoders()
             com.flowcut.app.engine.nativeengine.NativePreviewController.resumeActiveAfterExport()
         }
         _uiState.update {
@@ -8227,7 +7929,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onAppBackground() {
         flushAutoSaveNow()
-        previewEngine?.onPause()
     }
 
     fun onAppStop() {
@@ -8236,7 +7937,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onAppResume() {
         isMemoryPressureActive.set(false)
-        previewEngine?.onResume()
     }
 
     fun setProcessingEdit(processing: Boolean) {
@@ -8274,11 +7974,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val isUiHiddenOrBg = level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
                 level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
 
-        // OverlayTextureCache, ThumbnailService, and GlFrameBufferPool cache trimming are
+        // Native preview texture caches and ThumbnailService trimming are
         // coordinated centrally via MemoryPressureCoordinator from MainActivity.onTrimMemory.
         if (isSeverePressure) {
             isMemoryPressureActive.set(true)
-            val updatedLevel = qualityGovernor.update(
+            qualityGovernor.update(
                 nowMs = SystemClock.uptimeMillis(),
                 moderate = thermalMonitor.isModerate,
                 severe = thermalMonitor.isSevere,
@@ -8286,7 +7986,6 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 lateFramePct = 0f,
                 memLow = true
             )
-            OverlayTextureCache.updateGovernorLevel(updatedLevel)
             val emergencyProfile = ThumbnailCapabilityPolicy.resolve(
                 device = deviceProfile,
                 governorLevel = Level.MINIMAL,
@@ -8314,17 +8013,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             clipImporter.release()
         } catch (_: Throwable) {}
         try {
-            ClipAudioContributor.releaseSharedOverlayDecoders()
-        } catch (_: Throwable) {}
-        try {
             ThumbnailService.activeInstance?.clearMemory()
             GalleryThumbnailCache.clear()
             com.flowcut.app.ui.DraftThumbnailCache.clear()
         } catch (_: Throwable) {}
-        if (pipProxyGeneratorCreated) {
-            pipProxyGenerator.release()
-        }
-        previewEngine?.release()
     }
 }
 

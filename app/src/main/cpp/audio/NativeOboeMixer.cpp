@@ -20,6 +20,7 @@ NativeOboeMixer::~NativeOboeMixer() {
 
 bool NativeOboeMixer::startPlayback() {
     shuttingDown_.store(false, std::memory_order_release);
+    suspended_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(streamMutex_);
     if (!stream_ && !openStreamLocked()) {
         clock_.setAudioStreamHealthy(false);
@@ -50,12 +51,21 @@ void NativeOboeMixer::pausePlayback() {
     }
 }
 
+void NativeOboeMixer::closeStream() {
+    suspended_.store(true, std::memory_order_release);
+    fadeTriggerGeneration_.fetch_add(1, std::memory_order_release);
+    clock_.setAudioStreamHealthy(false);
+    std::lock_guard<std::mutex> lock(streamMutex_);
+    closeStreamLocked();
+}
+
 void NativeOboeMixer::onSeek() {
     fadeTriggerGeneration_.fetch_add(1, std::memory_order_release);
 }
 
 void NativeOboeMixer::release() {
     shuttingDown_.store(true, std::memory_order_release);
+    suspended_.store(true, std::memory_order_release);
     clock_.setAudioStreamHealthy(false);
     std::lock_guard<std::mutex> lock(streamMutex_);
     closeStreamLocked();
@@ -185,7 +195,10 @@ oboe::DataCallbackResult NativeOboeMixer::onAudioReady(
 
 void NativeOboeMixer::onErrorAfterClose(oboe::AudioStream* /* audioStream */, oboe::Result error) {
     clock_.setAudioStreamHealthy(false);
-    if (shuttingDown_.load(std::memory_order_acquire)) return;
+    if (shuttingDown_.load(std::memory_order_acquire) ||
+        suspended_.load(std::memory_order_acquire)) {
+        return;
+    }
 
     __android_log_print(
         ANDROID_LOG_WARN, kLogTag,
@@ -194,7 +207,10 @@ void NativeOboeMixer::onErrorAfterClose(oboe::AudioStream* /* audioStream */, ob
     );
 
     std::lock_guard<std::mutex> lock(streamMutex_);
-    if (shuttingDown_.load(std::memory_order_acquire)) return;
+    if (shuttingDown_.load(std::memory_order_acquire) ||
+        suspended_.load(std::memory_order_acquire)) {
+        return;
+    }
     if (!openStreamLocked()) return;
 
     if (clock_.isPlaying()) {

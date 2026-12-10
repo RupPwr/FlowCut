@@ -1,11 +1,8 @@
 package com.flowcut.app
 
 import android.media.ExifInterface
-import com.flowcut.app.audio.ClipAudioContributor
 import com.flowcut.app.audio.WaveformData
 import com.flowcut.app.audio.WaveformService
-import com.flowcut.app.core.timeline.SnapshotHolder
-import com.flowcut.app.core.timeline.TimelineSnapshot
 import com.flowcut.app.editor.CaptionParser
 import com.flowcut.app.editor.EditorUndoHistory
 import com.flowcut.app.editor.EditorUndoSnapshot
@@ -17,7 +14,6 @@ import com.flowcut.app.engine.export.ExportCoordinator
 import com.flowcut.app.engine.export.OutCodec
 import com.flowcut.app.engine.export.OutputSpec
 import com.flowcut.app.engine.export.Quality
-import com.flowcut.app.engine.proxy.ProxyStore
 import com.flowcut.app.model.Clip
 import com.flowcut.app.model.Project
 import com.flowcut.app.storage.DraftLibraryUtils
@@ -182,38 +178,6 @@ class StabilityAuditRegressionTest {
     }
 
     @Test
-    fun clipAudioContributor_releaseIsIdempotentAndLimiterCrossfadeMathHolds() {
-        val holder = SnapshotHolder(TimelineSnapshot.EMPTY)
-        val contributor = ClipAudioContributor(holder)
-
-        // Zero-frame and silent render must not throw
-        val out = FloatArray(960)
-        contributor.render(0L, 480, out)
-        for (sample in out) {
-            assertEquals(0f, sample, 1e-6f)
-        }
-
-        // Release multiple times + clear shared decoders must be completely safe
-        contributor.release()
-        contributor.release()
-        ClipAudioContributor.releaseSharedOverlayDecoders()
-        assertTrue(ClipAudioContributor.sharedOverlayDecoders.isEmpty())
-
-        // Soft limiter never clips beyond +-1.0 even at extreme overdrive
-        assertEquals(0.5f, ClipAudioContributor.softLimit(0.5f), 1e-6f)
-        assertTrue(ClipAudioContributor.softLimit(100f) in 0.6f..0.995f)
-        assertTrue(ClipAudioContributor.softLimit(-100f) in -0.995f..-0.6f)
-
-        // Equal-power crossfade maintains constant energy: gainA^2 + gainB^2 == 1.0
-        for (step in 0..100) {
-            val p = step / 100f
-            val a = ClipAudioContributor.equalPowerGainA(p)
-            val b = ClipAudioContributor.equalPowerGainB(p)
-            assertEquals(1.0f, a * a + b * b, 1e-4f)
-        }
-    }
-
-    @Test
     fun exportCoordinator_attemptPlanStrictlyPreservesResolutionAndFpsAcrossAllFallbacks() {
         val specs = listOf(
             OutputSpec(Aspect(9, 16), 720, 30, Quality.HIGH, OutCodec.AVC),
@@ -290,32 +254,6 @@ class StabilityAuditRegressionTest {
 
         val transverse = StillClipGenerator.resolveExifTransform(ExifInterface.ORIENTATION_TRANSVERSE)
         assertTrue(transverse.flipHorizontal && transverse.rotationDegrees == 270)
-    }
-
-    @Test
-    fun proxyStore_recreatesDeletedDirectoryAfterClearCache() {
-        val tempRoot = Files.createTempDirectory("flowcut_proxy_test").toFile()
-        try {
-            val proxyDir = File(tempRoot, "pip_proxies")
-            val store = ProxyStore(proxyDir = proxyDir, maxBytes = 10L * 1024L * 1024L)
-            assertTrue(proxyDir.exists())
-
-            // Simulate user clearing app cache/proxy directory externally while app is alive
-            assertTrue(proxyDir.deleteRecursively())
-            assertFalse(proxyDir.exists())
-
-            val key = ProxyStore.computeCacheKey("/media/pip.mp4", 4096L, 123456L)
-            val tmpFile = store.getTempProxyFile(key)
-            assertTrue("getTempProxyFile must recreate missing proxyDir", proxyDir.exists())
-            tmpFile.writeBytes(ByteArray(2048) { 1 })
-
-            val committed = store.commitProxy(key)
-            assertNotNull("commitProxy must succeed cleanly", committed)
-            assertTrue(committed!!.exists() && committed.length() == 2048L)
-            assertEquals(committed.absolutePath, store.getReadyProxyPathForKey(key))
-        } finally {
-            tempRoot.deleteRecursively()
-        }
     }
 
     @Test

@@ -101,13 +101,13 @@ fun VolumeSheetUi(
             for (c in snapshotHolder.current.project.clips) {
                 onSetLiveVolume(c.id, vol)
             }
-            com.flowcut.app.audio.ClipAudioContributor.isMainTrackMuted = (vol <= 0.0001f)
+            com.flowcut.app.engine.RenderStateStore.isMainTrackMuted = (vol <= 0.0001f)
         } else {
             for ((id, origVol) in originalAllVolumes) {
                 if (id == clip.id) onSetLiveVolume(id, vol) else onSetLiveVolume(id, origVol)
             }
             val anyUnmuted = vol > 0.0001f || originalAllVolumes.any { it.key != clip.id && it.value > 0.0001f }
-            com.flowcut.app.audio.ClipAudioContributor.isMainTrackMuted = !anyUnmuted
+            com.flowcut.app.engine.RenderStateStore.isMainTrackMuted = !anyUnmuted
         }
     }
 
@@ -117,7 +117,7 @@ fun VolumeSheetUi(
                 onSetLiveVolume(id, origVol)
             }
             val origAllMuted = originalAllVolumes.isNotEmpty() && originalAllVolumes.values.all { it <= 0.0001f }
-            com.flowcut.app.audio.ClipAudioContributor.isMainTrackMuted = origAllMuted
+            com.flowcut.app.engine.RenderStateStore.isMainTrackMuted = origAllMuted
         }
         onDismiss()
     }
@@ -137,7 +137,7 @@ fun VolumeSheetUi(
                     onSetLiveVolume(id, origVol)
                 }
                 val origAllMuted = originalAllVolumes.isNotEmpty() && originalAllVolumes.values.all { it <= 0.0001f }
-                com.flowcut.app.audio.ClipAudioContributor.isMainTrackMuted = origAllMuted
+                com.flowcut.app.engine.RenderStateStore.isMainTrackMuted = origAllMuted
             }
         }
     }

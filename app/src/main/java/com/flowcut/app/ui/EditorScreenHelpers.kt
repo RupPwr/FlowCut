@@ -22,8 +22,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.flowcut.app.audio.AudioEngine
-import com.flowcut.app.core.playback.PlayMode
 import com.flowcut.app.core.playback.PlaybackController
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
@@ -31,20 +29,15 @@ import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.editor.LoadingSources
 import com.flowcut.app.editor.LoadingStateManager
-import com.flowcut.app.engine.FrameDriver
-import com.flowcut.app.engine.PreviewLoadingCoordinator
-import com.flowcut.app.engine.PreviewRenderer
 import com.flowcut.app.engine.USE_NEW_CORE
-import com.flowcut.app.engine.export.ExportCoordinator
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
+import com.flowcut.app.engine.nativeengine.NativePreviewController
 import com.flowcut.app.model.Clip
 import com.flowcut.app.shared.BackgroundWorkGate
-import com.flowcut.app.shared.ExportState
 import com.flowcut.app.storage.StillClipMediaDecoder
 import com.flowcut.app.ui.timeline.TimelineFocusState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -116,141 +109,51 @@ internal fun resolveLifecycleRestorePlayheadUs(
 }
 
 /**
- * Manages Activity/App foreground-background transitions cleanly:
+ * Manages Activity/App foreground-background transitions cleanly for the C++20 native preview engine:
  * - Saves exact playhead position across Recent Apps & process/config transitions
- * - Suspends playback, audio, prefetch, GL rendering, video decoders, and BackgroundWorkGate in background
- * - Restores the exact last preview frame on resume without jumping back to an older keyframe or Clip 0
+ * - Suspends native playback, Oboe audio, GL rendering, and BackgroundWorkGate in background
+ * - Restores the exact last preview frame on resume via [NativePreviewController]
  */
 @Composable
 internal fun EditorLifecycleEffect(
     playbackController: PlaybackController,
-    audioEngine: AudioEngine?,
-    frameDriver: FrameDriver?,
-    previewRenderer: PreviewRenderer?,
-    previewLoadingCoordinator: PreviewLoadingCoordinator,
-    snapshotHolder: SnapshotHolder,
+    nativePreviewController: NativePreviewController?,
     displayedMs: androidx.compose.runtime.MutableLongState,
-    vmPlayheadMs: Long,
-    coroutineScope: CoroutineScope,
     onPlaybackStateChangeState: State<(Boolean) -> Unit>,
-    onPlayheadUpdateState: State<(Long) -> Unit>,
-    onCancelPlayPrep: () -> Unit = {},
-    useNativePreviewEngine: Boolean = false,
-    nativePreviewController: com.flowcut.app.engine.nativeengine.NativePreviewController? = null
+    onPlayheadUpdateState: State<(Long) -> Unit>
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var savedLifecyclePlayheadUs by rememberSaveable { mutableLongStateOf(-1L) }
-    var suspendedByLifecycle by remember { mutableStateOf(false) }
-    var glPausedByLifecycle by remember { mutableStateOf(false) }
-    val currentVmPlayheadMs by rememberUpdatedState(vmPlayheadMs)
-    val currentOnCancelPlayPrep by rememberUpdatedState(onCancelPlayPrep)
-    val currentUseNative by rememberUpdatedState(useNativePreviewEngine)
     val currentNativeController by rememberUpdatedState(nativePreviewController)
 
-    DisposableEffect(lifecycleOwner, playbackController, audioEngine, frameDriver, previewRenderer, nativePreviewController) {
+    DisposableEffect(lifecycleOwner, playbackController, nativePreviewController) {
         val observer = LifecycleEventObserver { _, event ->
-            if (currentUseNative) {
-                when (event) {
-                    Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                        currentNativeController?.onHostPause()
-                        val savedMs = currentNativeController?.currentMasterClockMs()
-                            ?: usToMs(playbackController.playhead.timeUs)
-                        savedLifecyclePlayheadUs = msToUs(savedMs)
-                        displayedMs.longValue = savedMs
-                        onPlayheadUpdateState.value.invoke(savedMs)
-                        onPlaybackStateChangeState.value.invoke(false)
-                        audioEngine?.clock?.stop()
-                        frameDriver?.stop()
-                        BackgroundWorkGate.setInteractiveActive(false)
-                        BackgroundWorkGate.setAppBackgrounded(true)
-                    }
-                    Lifecycle.Event.ON_RESUME -> {
-                        BackgroundWorkGate.setAppBackgrounded(false)
-                        currentNativeController?.onHostResume()
-                    }
-                    else -> Unit
-                }
-                return@LifecycleEventObserver
-            }
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
-                    currentOnCancelPlayPrep()
-                    val savedUs = playbackController.playhead.timeUs
-                    savedLifecyclePlayheadUs = savedUs
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        previewRenderer?.onPausedFromPlayback()
-                        onPlaybackStateChangeState.value.invoke(false)
-                    }
-                    audioEngine?.clock?.stop()
-                    val savedMs = usToMs(savedUs)
+                    currentNativeController?.onHostPause()
+                    val savedMs = currentNativeController?.currentMasterClockMs()
+                        ?: usToMs(playbackController.playhead.timeUs)
+                    savedLifecyclePlayheadUs = msToUs(savedMs)
                     displayedMs.longValue = savedMs
                     onPlayheadUpdateState.value.invoke(savedMs)
+                    onPlaybackStateChangeState.value.invoke(false)
                     BackgroundWorkGate.setInteractiveActive(false)
                     BackgroundWorkGate.setAppBackgrounded(true)
-                    frameDriver?.stop()
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    val savedUs = playbackController.playhead.timeUs
-                    if (savedUs >= 0L) {
-                        savedLifecyclePlayheadUs = savedUs
-                        val savedMs = usToMs(savedUs)
-                        displayedMs.longValue = savedMs
-                        onPlayheadUpdateState.value.invoke(savedMs)
-                    }
-                    if (playbackController.playhead.mode == PlayMode.PLAYING) {
-                        playbackController.pause()
-                        onPlaybackStateChangeState.value.invoke(false)
-                    }
-                    audioEngine?.clock?.stop()
+                    val savedMs = currentNativeController?.currentMasterClockMs()
+                        ?: usToMs(playbackController.playhead.timeUs)
+                    savedLifecyclePlayheadUs = msToUs(savedMs)
+                    displayedMs.longValue = savedMs
+                    onPlayheadUpdateState.value.invoke(savedMs)
+                    onPlaybackStateChangeState.value.invoke(false)
                     BackgroundWorkGate.setInteractiveActive(false)
                     BackgroundWorkGate.setAppBackgrounded(true)
-                    frameDriver?.stop()
-                    val exportStateNow = ExportCoordinator.state.value
-                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
-                    if (!isExportingNow && !suspendedByLifecycle) {
-                        previewRenderer?.suspendForLifecycle()
-                        suspendedByLifecycle = true
-                    }
-                    if (!glPausedByLifecycle) {
-                        previewRenderer?.glSurfaceView?.onPause()
-                        glPausedByLifecycle = true
-                    }
+                    currentNativeController?.onHostStop()
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     BackgroundWorkGate.setAppBackgrounded(false)
-                    if (glPausedByLifecycle) {
-                        previewRenderer?.glSurfaceView?.onResume()
-                        glPausedByLifecycle = false
-                    }
-                    val restoreUs = resolveLifecycleRestorePlayheadUs(
-                        savedPlayheadUs = savedLifecyclePlayheadUs,
-                        currentPlayheadUs = playbackController.playhead.timeUs,
-                        vmPlayheadMs = currentVmPlayheadMs,
-                        totalDurationMs = snapshotHolder.current.totalMs
-                    )
-                    playbackController.seekTo(restoreUs)
-                    val restoreMs = usToMs(restoreUs)
-                    displayedMs.longValue = restoreMs
-                    onPlayheadUpdateState.value.invoke(restoreMs)
-
-                    val exportStateNow = ExportCoordinator.state.value
-                    val isExportingNow = exportStateNow is ExportState.Exporting || exportStateNow is ExportState.Paused
-                    if (suspendedByLifecycle && !isExportingNow) {
-                        suspendedByLifecycle = false
-                        previewRenderer?.startPrefetch(coroutineScope)
-                        previewRenderer?.resumeFromLifecycle()
-                    } else if (!isExportingNow) {
-                        previewRenderer?.requestAccurateSeek()
-                        previewRenderer?.requestRender()
-                    }
-                    if (!isExportingNow) {
-                        previewLoadingCoordinator.onExplicitSeekRequested(
-                            targetTimeUs = restoreUs,
-                            clearSettledUnconditionally = true
-                        )
-                        frameDriver?.wake()
-                    }
+                    currentNativeController?.onHostResume()
                 }
                 else -> Unit
             }
@@ -270,10 +173,9 @@ internal fun rememberEditorMediaLaunchers(
     activeTextOverlayId: String?,
     resolvedViewModel: EditorViewModel?,
     playbackController: PlaybackController,
-    previewRenderer: PreviewRenderer?,
-    frameDriver: FrameDriver?,
     snapshotHolder: SnapshotHolder,
     coroutineScope: CoroutineScope,
+    onWakePreview: () -> Unit,
     onCustomFontsLoaded: (List<String>) -> Unit,
     onCustomFontAdded: (String) -> Unit,
     onCoverDialogDismissed: () -> Unit
@@ -299,7 +201,6 @@ internal fun rememberEditorMediaLaunchers(
         val clipIdx = currentSelectedClipIndex
         if (clipIdx != null) {
             resolvedViewModel?.replaceSelectedClipUri(clipIdx, uri) {
-                previewRenderer?.clearTrimPreview()
                 if (USE_NEW_CORE) {
                     resolvedViewModel.let { vm ->
                         snapshotHolder.current = vm.getSnapshot()
@@ -308,9 +209,7 @@ internal fun rememberEditorMediaLaunchers(
                 val maxTimelineUs = msToUs(snapshotHolder.current.totalMs).coerceAtLeast(0L)
                 val clampedPlayheadUs = playbackController.playhead.timeUs.coerceIn(0L, maxTimelineUs)
                 playbackController.seekTo(clampedPlayheadUs)
-                previewRenderer?.invalidateDecoders()
-                previewRenderer?.requestAccurateSeek()
-                frameDriver?.wake()
+                onWakePreview()
             }
         }
     }
@@ -355,8 +254,7 @@ internal fun rememberEditorMediaLaunchers(
                                 vm.addImageOverlay(cachePath, playheadUs, 3_000_000L)
                             }
                             if (addedItem != null) {
-                                previewRenderer?.requestRender()
-                                frameDriver?.wake()
+                                onWakePreview()
                             }
                         } else {
                             Toast.makeText(context, "Failed to import overlay media", Toast.LENGTH_SHORT).show()
@@ -404,8 +302,7 @@ internal fun rememberEditorMediaLaunchers(
                         onCustomFontAdded(fontFile.absolutePath)
                         if (targetId != null) {
                             resolvedViewModel?.updateTextFont(targetId, "Custom", fontFile.absolutePath)
-                            previewRenderer?.requestRender()
-                            frameDriver?.wake()
+                            onWakePreview()
                         }
                         Toast.makeText(context, "Imported font: ${fontFile.nameWithoutExtension}", Toast.LENGTH_SHORT).show()
                     }
@@ -428,24 +325,11 @@ internal fun rememberEditorMediaLaunchers(
                 try {
                     val result = withContext(Dispatchers.IO) {
                         val cachePath = copyUriToCacheFile(context, uri, "audio_local_") ?: return@withContext null
-                        var durMs = 5000L
-                        val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()) {
-                            com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                                .probeMediaMetadataFromPathOrUri(context, cachePath)
+                        val nativeMeta = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, cachePath)
+                        val durMs = if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                            (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
                         } else {
-                            null
-                        }
-                        if (nativeMeta != null && nativeMeta.durationUs > 0L) {
-                            durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
-                        } else {
-                            val retriever = android.media.MediaMetadataRetriever()
-                            try {
-                                retriever.setDataSource(cachePath)
-                                durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                            } catch (_: Exception) {
-                            } finally {
-                                try { retriever.release() } catch (_: Exception) {}
-                            }
+                            5000L
                         }
                         cachePath to durMs
                     }
@@ -466,8 +350,7 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                         }
-                        previewRenderer?.requestRender()
-                        frameDriver?.wake()
+                        onWakePreview()
                     } else {
                         Toast.makeText(context, "Failed to import audio file", Toast.LENGTH_SHORT).show()
                     }
@@ -487,27 +370,19 @@ internal fun rememberEditorMediaLaunchers(
                 vm.setProcessingEdit(true)
                 try {
                     val extractOutcome = withContext(Dispatchers.IO) {
-                        val useNativeExtract = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
-                            .shouldUseNativeFfmpegMediaTools(
-                                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                            )
                         var extractedPath: String? = null
                         var extractedDurUs = 0L
-                        if (useNativeExtract) {
-                            val uniqueSuffix = java.util.UUID.randomUUID().toString().substring(0, 8)
-                            val outFile = File(
-                                persistentMediaDir(context),
-                                "audio_extract_${System.currentTimeMillis()}_${uniqueSuffix}.m4a"
-                            )
-                            val res = com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                                .extractAudioStreamFromUri(context, uri, outFile.absolutePath)
-                            if (res.success && outFile.exists() && outFile.length() > 0L) {
-                                extractedPath = outFile.absolutePath
-                                extractedDurUs = res.muxedDurationUs
-                            } else {
-                                try { outFile.delete() } catch (_: Throwable) {}
-                            }
+                        val uniqueSuffix = java.util.UUID.randomUUID().toString().substring(0, 8)
+                        val outFile = File(
+                            persistentMediaDir(context),
+                            "audio_extract_${System.currentTimeMillis()}_${uniqueSuffix}.m4a"
+                        )
+                        val res = NativeEngineBridge.extractAudioStreamFromUri(context, uri, outFile.absolutePath)
+                        if (res.success && outFile.exists() && outFile.length() > 0L) {
+                            extractedPath = outFile.absolutePath
+                            extractedDurUs = res.muxedDurationUs
+                        } else {
+                            try { outFile.delete() } catch (_: Throwable) {}
                         }
                         val finalPath = extractedPath ?: copyUriToCacheFile(context, uri, "audio_extract_")
                         if (finalPath == null) {
@@ -515,24 +390,11 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             var durMs = if (extractedDurUs > 0L) (extractedDurUs / 1000L).coerceAtLeast(100L) else 0L
                             if (durMs <= 0L) {
-                                val nativeMeta = if (com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive()) {
-                                    com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                                        .probeMediaMetadataFromPathOrUri(context, finalPath)
+                                val nativeMeta = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, finalPath)
+                                durMs = if (nativeMeta != null && nativeMeta.durationUs > 0L) {
+                                    (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
                                 } else {
-                                    null
-                                }
-                                if (nativeMeta != null && nativeMeta.durationUs > 0L) {
-                                    durMs = (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
-                                } else {
-                                    val retriever = android.media.MediaMetadataRetriever()
-                                    try {
-                                        retriever.setDataSource(finalPath)
-                                        durMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
-                                    } catch (_: Exception) {
-                                        durMs = 5000L
-                                    } finally {
-                                        try { retriever.release() } catch (_: Exception) {}
-                                    }
+                                    5000L
                                 }
                             }
                             finalPath to durMs.coerceAtLeast(100L)
@@ -556,8 +418,7 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                         }
-                        previewRenderer?.requestRender()
-                        frameDriver?.wake()
+                        onWakePreview()
                     }
                 } finally {
                     vm.setProcessingEdit(false)
@@ -663,13 +524,7 @@ internal fun rememberEditorMediaLaunchers(
 @Composable
 internal fun EditorSeekAndCoverEffects(
     isTimelineScrolling: Boolean,
-    isTimelineScrollingState: State<Boolean>,
-    previewLoadingCoordinator: PreviewLoadingCoordinator,
-    previewRenderer: PreviewRenderer?,
     localLoadingManager: LoadingStateManager,
-    coroutineScope: CoroutineScope,
-    playbackController: PlaybackController,
-    currentFocus: TimelineFocusState,
     coverPath: String?,
     coverTimeUs: Long,
     clips: List<Clip>,
@@ -678,109 +533,9 @@ internal fun EditorSeekAndCoverEffects(
     onCoverBitmapDecoded: (ImageBitmap?) -> Unit
 ) {
     // 1. Timeline scrolling / scrubbing must NEVER block interaction with a global Processing overlay.
-    LaunchedEffect(isTimelineScrolling, previewRenderer) {
-        previewLoadingCoordinator.onTimelineScrollingChanged(isTimelineScrolling)
+    LaunchedEffect(isTimelineScrolling) {
         if (isTimelineScrolling) {
-            previewRenderer?.isWaitingForFrame = false
             localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-        }
-    }
-
-    // 2. Seeking / Frame catchup: thread-safe single-owner coordination across GLThread,
-    // SurfaceTexture callback thread, and Main thread with monotonic request-generation guards.
-    DisposableEffect(previewRenderer, coroutineScope, previewLoadingCoordinator, localLoadingManager) {
-        val renderer = previewRenderer
-        if (renderer == null) {
-            previewLoadingCoordinator.reset()
-            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-            return@DisposableEffect onDispose {}
-        }
-        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        var seekLoaderGuardJob: Job? = null
-
-        fun runOnMain(block: () -> Unit) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                block()
-            } else {
-                mainHandler.post(block)
-            }
-        }
-
-        renderer.onSeekRequested = {
-            val targetUs = playbackController.playhead.timeUs
-            previewLoadingCoordinator.onExplicitSeekRequested(
-                targetTimeUs = targetUs,
-                clearSettledUnconditionally = true
-            )
-            runOnMain {
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-            }
-        }
-
-        renderer.onWaitingForFrameChanged = { waiting ->
-            val modeNow = playbackController.playhead.mode
-            val scrollingNow = isTimelineScrollingState.value
-            val targetUsNow = playbackController.playhead.timeUs
-            val firstLatchedNow = renderer.isFirstFrameLatched
-            val decision = previewLoadingCoordinator.onRendererWaitingChanged(
-                waiting = waiting,
-                playMode = modeNow,
-                isTimelineScrolling = scrollingNow,
-                targetTimeUs = targetUsNow,
-                isFirstFrameLatched = firstLatchedNow
-            )
-            runOnMain {
-                if (decision.guardGeneration != previewLoadingCoordinator.currentGeneration()) {
-                    return@runOnMain
-                }
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-                localLoadingManager.setLoading(
-                    LoadingSources.SEEKING,
-                    decision.showSeekLoader,
-                    "Processing..."
-                )
-                if (decision.showSeekLoader && decision.shouldStartGuardTimer) {
-                    val armedGeneration = decision.guardGeneration
-                    seekLoaderGuardJob = coroutineScope.launch {
-                        delay(1200L)
-                        val action = previewLoadingCoordinator.onGuardTimeout(
-                            firedGeneration = armedGeneration,
-                            currentTargetTimeUs = playbackController.playhead.timeUs
-                        )
-                        if (action.shouldSettleRenderer) {
-                            renderer.markPausedFrameSettled()
-                            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-                        }
-                    }
-                }
-            }
-        }
-        onDispose {
-            runOnMain {
-                seekLoaderGuardJob?.cancel()
-                seekLoaderGuardJob = null
-            }
-            renderer.onSeekRequested = null
-            renderer.onWaitingForFrameChanged = null
-            previewLoadingCoordinator.reset()
-            localLoadingManager.setLoading(LoadingSources.SEEKING, false)
-        }
-    }
-
-    LaunchedEffect(currentFocus, previewRenderer) {
-        val renderer = previewRenderer ?: return@LaunchedEffect
-        val selId = when (currentFocus) {
-            is TimelineFocusState.S2_PIP_ITEM -> currentFocus.itemId
-            is TimelineFocusState.S3_STICKER_ITEM -> currentFocus.itemId
-            is TimelineFocusState.S4_TEXT_ITEM -> currentFocus.itemId
-            is TimelineFocusState.S7_FILTER_EFFECT_ITEM -> currentFocus.itemId
-            else -> null
-        }
-        if (renderer.selectedOverlayIdForPreview != selId) {
-            renderer.selectedOverlayIdForPreview = selId
-            renderer.requestRender()
         }
     }
 
@@ -872,59 +627,19 @@ internal fun EditorSeekAndCoverEffects(
                         val frameOffsetUs = (coverTimeUs - clipStartUs).coerceAtLeast(0L)
                         val sourceTimeUs = (inUs + (frameOffsetUs * speedFactor).toLong()).coerceAtLeast(0L)
 
-                        val nativeRaw = if (com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy
-                                .shouldUseNativeFfmpegMediaTools(
-                                    nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                                )
-                        ) {
-                            com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
-                                filePath = targetClip.path,
-                                timeUs = sourceTimeUs,
-                                maxEdgePx = 128,
-                                fastKeyframe = true,
-                                preferredConfig = android.graphics.Bitmap.Config.ARGB_8888
-                            )
-                        } else {
-                            null
-                        }
-
+                        val nativeRaw = NativeEngineBridge.extractScaledThumbnailBitmap(
+                            filePath = targetClip.path,
+                            timeUs = sourceTimeUs,
+                            maxEdgePx = 128,
+                            fastKeyframe = true,
+                            preferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                        )
                         if (nativeRaw != null) {
                             val scaled = android.graphics.Bitmap.createScaledBitmap(nativeRaw, 76, 84, true)
                             if (scaled != nativeRaw && !nativeRaw.isRecycled) nativeRaw.recycle()
                             scaled.asImageBitmap()
                         } else {
-                            val retriever = android.media.MediaMetadataRetriever()
-                            try {
-                                retriever.setDataSource(targetClip.path)
-                                val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-                                    retriever.getScaledFrameAtTime(
-                                        sourceTimeUs,
-                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                                        128,
-                                        128
-                                    ) ?: retriever.getFrameAtTime(
-                                        sourceTimeUs,
-                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                    )
-                                } else {
-                                    retriever.getFrameAtTime(
-                                        sourceTimeUs,
-                                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                                    )
-                                }
-                                if (raw != null) {
-                                    val scaled = android.graphics.Bitmap.createScaledBitmap(raw, 76, 84, true)
-                                    if (scaled != raw) raw.recycle()
-                                    scaled.asImageBitmap()
-                                } else {
-                                    null
-                                }
-                            } catch (_: Exception) {
-                                null
-                            } finally {
-                                try { retriever.release() } catch (_: Exception) {}
-                            }
+                            null
                         }
                     } else {
                         null

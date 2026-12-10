@@ -76,7 +76,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.model.Project
 import com.flowcut.app.storage.DraftLibraryUtils
 import com.flowcut.app.storage.ProjectDraftSummary
@@ -164,7 +164,7 @@ fun HomeScreen(
                     updatedAtMs = System.currentTimeMillis(),
                     clipCount = currentProject.clips.size,
                     totalDurationMs = currentProject.clips.sumOf { it.durationMs },
-                    aspectRatioLabel = PreviewRenderer.currentAspectRatioMode.label,
+                    aspectRatioLabel = RenderStateStore.currentAspectRatioMode.label,
                     coverPath = currentProject.clips.firstOrNull()?.path,
                     coverTimeUs = 0L
                 )

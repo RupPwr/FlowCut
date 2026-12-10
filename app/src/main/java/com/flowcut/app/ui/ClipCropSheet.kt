@@ -75,9 +75,10 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.editor.EditorViewModel
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.ClipRenderMath
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.PreviewAspectFitMath
-import com.flowcut.app.engine.PreviewRenderer
+import com.flowcut.app.engine.RenderStateStore
 import com.flowcut.app.model.ProgramTimeline
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -225,7 +226,7 @@ object ClipCropMath {
         mode: AspectRatioMode
     ): Pair<Float, Float> {
         val out = FloatArray(2)
-        PreviewRenderer.computeCenteredCropUvFraction(displayWidth, displayHeight, mode, out)
+        ClipRenderMath.computeCenteredCropUvFraction(displayWidth, displayHeight, mode, out)
         return out[0] to out[1]
     }
 
@@ -1708,7 +1709,7 @@ class ClipCropSheetState {
 }
 
 /**
- * Host composable that connects [ClipCropSheet] to [EditorViewModel], [PreviewRenderer],
+ * Host composable that connects [ClipCropSheet] to [EditorViewModel], [RenderStateStore],
  * [PreviewCustomCropOverlay], and [SnapshotHolder].
  * Adjusts ONLY the selected clip's crop area & rotation without modifying the project canvas aspect ratio.
  */
@@ -1718,10 +1719,9 @@ fun ClipCropSheetHost(
     selectedClipIndex: Int?,
     timeline: ProgramTimeline,
     resolvedViewModel: EditorViewModel?,
-    previewRenderer: PreviewRenderer?,
     snapshotHolder: SnapshotHolder,
     useNewCore: Boolean,
-    onWakeFrameDriver: () -> Unit,
+    onWakePreview: () -> Unit,
     onCropCommitted: () -> Unit = {}
 ) {
     if (!state.isVisible) return
@@ -1736,7 +1736,7 @@ fun ClipCropSheetHost(
 
     val originalTransform = remember(targetClip.id) {
         (resolvedViewModel?.getClipTransform(targetClip.id)
-            ?: PreviewRenderer.getClipTransform(targetClip.id)).copy()
+            ?: RenderStateStore.getClipTransform(targetClip.id)).copy()
     }
 
     val clipDisplayW = if (targetClip.rotation == 90 || targetClip.rotation == 270) targetClip.height else targetClip.width
@@ -1792,9 +1792,8 @@ fun ClipCropSheetHost(
                     cropBottom = 1.0f
                 )
             }
-            PreviewRenderer.setClipTransform(targetClip.id, liveTransform)
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            RenderStateStore.setClipTransform(targetClip.id, liveTransform)
+            onWakePreview()
         },
         onDone = { mode, deg, customEnabled, customRect ->
             val changed = resolvedViewModel?.commitClipCropAndRotation(
@@ -1812,17 +1811,15 @@ fun ClipCropSheetHost(
                     snapshotHolder.current = vm.getSnapshot()
                 }
             }
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            onWakePreview()
             state.dismiss()
             if (changed) {
                 onCropCommitted()
             }
         },
         onCancel = {
-            PreviewRenderer.setClipTransform(targetClip.id, originalTransform)
-            previewRenderer?.requestRender()
-            onWakeFrameDriver()
+            RenderStateStore.setClipTransform(targetClip.id, originalTransform)
+            onWakePreview()
             state.dismiss()
         }
     )

@@ -1,6 +1,5 @@
 package com.flowcut.app.engine.nativeengine
 
-import com.flowcut.app.audio.ClipAudioContributor
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.LayerAnimationEvaluator
@@ -282,13 +281,14 @@ class NativeWave2ParityAndAudioDspTest {
     }
 
     @Test
-    fun quadraticPerceptualGainHeadroomAndUnifiedSoftLimiter_matchClipAudioContributorExactly() {
+    fun quadraticPerceptualGainHeadroomAndUnifiedSoftLimiter_matchDspSpecExactly() {
         // 1. Quadratic perceptual gain parity (0.0 .. 2.0 slider -> 0.0 .. 4.0 gain)
         val sliders = floatArrayOf(0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
         for (v in sliders) {
-            val kotlinGain = ClipAudioContributor.computeEffectiveGain(v)
+            val clamped = v.coerceIn(0f, 2f)
+            val expectedGain = if (clamped <= 1.0f) clamped * clamped else 1.0f + (clamped - 1.0f) * 3.0f
             val nativeMirrorGain = NativeAudioTrackSpec.computePerceptualGain(v)
-            assertEquals("Perceptual gain mismatch at slider=$v", kotlinGain, nativeMirrorGain, 1e-6f)
+            assertEquals("Perceptual gain mismatch at slider=$v", expectedGain, nativeMirrorGain, 1e-6f)
         }
         assertEquals(0.25f, NativeAudioTrackSpec.computePerceptualGain(0.5f), 1e-6f)
         assertEquals(4.0f, NativeAudioTrackSpec.computePerceptualGain(2.0f), 1e-6f)
@@ -297,21 +297,22 @@ class NativeWave2ParityAndAudioDspTest {
 
         // 2. Multi-stream equal-power headroom 1/sqrt(N) parity
         for (n in 0..8) {
-            val kotlinHeadroom = ClipAudioContributor.computeMultiStreamHeadroomGain(n)
+            val expectedHeadroom = if (n <= 1) 1.0f else (1.0 / kotlin.math.sqrt(n.toDouble())).toFloat()
             val nativeMirrorHeadroom = NativeAudioTrackSpec.computeMultiStreamHeadroomGain(n)
-            assertEquals("Headroom mismatch at activeStreams=$n", kotlinHeadroom, nativeMirrorHeadroom, 1e-6f)
+            assertEquals("Headroom mismatch at activeStreams=$n", expectedHeadroom, nativeMirrorHeadroom, 1e-6f)
         }
         assertEquals(1.0f, NativeAudioTrackSpec.computeMultiStreamHeadroomGain(1), 1e-6f)
         assertEquals(0.70710677f, NativeAudioTrackSpec.computeMultiStreamHeadroomGain(2), 1e-5f)
         assertEquals(0.5f, NativeAudioTrackSpec.computeMultiStreamHeadroomGain(4), 1e-5f)
 
-        // 3. Unified soft limiter parity (Preview NativeOboeMixer == Export NativeAudioMixerPipeline == Kotlin)
+        // 3. Unified soft limiter parity (Preview NativeOboeMixer == Export NativeAudioMixerPipeline)
         val samples = floatArrayOf(-5.0f, -2.0f, -1.0f, -0.6f, -0.3f, 0.0f, 0.3f, 0.6f, 0.8f, 1.2f, 2.5f, 10.0f)
         for (x in samples) {
-            val kotlinLimited = ClipAudioContributor.softLimit(x)
             val nativeLimited = NativeAudioTrackSpec.softLimit(x)
-            assertEquals("softLimit mismatch at x=$x", kotlinLimited, nativeLimited, 1e-6f)
             assertTrue("softLimit must stay strictly inside (-0.99, +0.99)", kotlin.math.abs(nativeLimited) < 0.99f)
+            if (kotlin.math.abs(x) <= 0.6f) {
+                assertEquals("Linear region must be transparent at x=$x", x, nativeLimited, 1e-6f)
+            }
         }
         // Linear transparent region |x| <= 0.6f
         assertEquals(0.42f, NativeAudioTrackSpec.softLimit(0.42f), 1e-7f)
@@ -369,7 +370,7 @@ class NativeWave2ParityAndAudioDspTest {
                 localUs = sampleUs,
                 layerDurationUs = durUs
             )
-            val expectedTotal = ClipAudioContributor.computeEffectiveGain(1.5f) * expectedAnimGain
+            val expectedTotal = NativeAudioTrackSpec.computePerceptualGain(1.5f) * expectedAnimGain
             val actualTotal = NativeAudioTrackSpec.computeEnvelopeGain(
                 localUs = sampleUs,
                 clipDurationUs = durUs,
