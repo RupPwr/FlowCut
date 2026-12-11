@@ -180,11 +180,12 @@ internal object ExportMediaStoreWriter {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
             if (copied == 0L) {
                 copyStreamWithProgress(sourceFile, out, buffer, totalBytes, isCancelled, onBytesCopied)
             } else {
-                throw IllegalStateException("MediaStore channel copy failed after $copied bytes")
+                val detail = e.message?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                throw IllegalStateException("MediaStore channel copy failed after $copied bytes$detail", e)
             }
         }
     }

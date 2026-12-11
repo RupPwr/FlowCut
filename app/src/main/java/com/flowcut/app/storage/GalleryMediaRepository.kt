@@ -58,7 +58,7 @@ object GalleryMediaRepository {
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val dur = cursor.getLong(durCol).coerceAtLeast(0L)
-                    if (dur < 500L) continue
+                    if (dur < com.flowcut.app.model.MIN_CLIP_MS) continue
                     val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
                     items.add(
                         GalleryMediaItem(

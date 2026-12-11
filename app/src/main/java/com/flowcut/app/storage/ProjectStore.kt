@@ -910,7 +910,11 @@ class ProjectStore(private val context: Context) {
                 try {
                     val existing = decodeFullDraft(file.readText())
                     val updated = existing.copy(title = cleanTitle)
-                    atomicWriteText(file, projectJson.encodeToString(updated))
+                    val encoded = projectJson.encodeToString(updated)
+                    atomicWriteText(file, encoded)
+                    if (index.activeDraftId == draftId) {
+                        atomicWriteText(projectFile, encoded)
+                    }
                 } catch (_: Exception) {}
             }
             val updatedList = index.drafts.map { s ->
@@ -970,8 +974,21 @@ class ProjectStore(private val context: Context) {
                 index.activeDraftId
             }
             writeIndexSync(ProjectDraftIndex(activeDraftId = nextActive, drafts = remaining))
-            if (remaining.isEmpty() && projectFile.exists()) {
-                projectFile.delete()
+            if (remaining.isEmpty()) {
+                if (projectFile.exists()) {
+                    projectFile.delete()
+                }
+            } else if (index.activeDraftId in idsToDelete) {
+                val nextFile = nextActive?.let { draftFileFor(it) }
+                if (nextFile != null && nextFile.exists()) {
+                    try {
+                        atomicWriteText(projectFile, nextFile.readText())
+                    } catch (_: Exception) {
+                        if (projectFile.exists()) projectFile.delete()
+                    }
+                } else if (projectFile.exists()) {
+                    projectFile.delete()
+                }
             }
             cleanupOrphanClipsLocked(extraActiveProject = null)
             remaining

@@ -144,6 +144,9 @@ class StillClipGenerator(private val context: Context) {
         } catch (ce: CancellationException) {
             try { destFile?.delete() } catch (_: Throwable) {}
             throw ce
+        } catch (_: Throwable) {
+            try { destFile?.delete() } catch (_: Throwable) {}
+            return null
         }
     }
 
@@ -326,7 +329,12 @@ class StillClipGenerator(private val context: Context) {
                 if (exifTransform.flipVertical) postScale(1f, -1f)
                 if (exifTransform.rotationDegrees != 0) postRotate(exifTransform.rotationDegrees.toFloat())
             }
-            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            val rotated = try {
+                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            } catch (_: Throwable) {
+                if (!raw.isRecycled) raw.recycle()
+                return null
+            }
             if (rotated !== raw && !raw.isRecycled) raw.recycle()
             rotated
         } else {
@@ -343,7 +351,12 @@ class StillClipGenerator(private val context: Context) {
         if (targetW == oriented.width && targetH == oriented.height) {
             return oriented
         }
-        val scaled = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val scaled = try {
+            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            if (!oriented.isRecycled) oriented.recycle()
+            return null
+        }
         val canvas = Canvas(scaled)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(oriented, null, Rect(0, 0, targetW, targetH), paint)

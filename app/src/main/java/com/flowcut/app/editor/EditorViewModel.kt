@@ -58,10 +58,10 @@ import com.flowcut.app.engine.trackGroup
 import com.flowcut.app.ui.timeline.TimelineFocusState
 import com.flowcut.app.model.AUTO_PLAY_MARGIN_MS
 import com.flowcut.app.model.Clip
-import com.flowcut.app.model.MAX_4K_LONG_SIDE
-import com.flowcut.app.model.MAX_4K_SHORT_SIDE
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.model.MAX_TOTAL_MS
+import com.flowcut.app.model.formatVideoImportResolutionError
+import com.flowcut.app.model.isVideoImportResolutionAllowed
 import com.flowcut.app.model.ProgramTimeline
 import com.flowcut.app.model.Project
 import com.flowcut.app.model.TRANSITION_DEFAULT_MS
@@ -1851,12 +1851,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val canonicalRot = if (nativeMeta.rotation in listOf(0, 90, 180, 270)) nativeMeta.rotation else 0
         val displayW = if (canonicalRot == 90 || canonicalRot == 270) nativeMeta.height else nativeMeta.width
         val displayH = if (canonicalRot == 90 || canonicalRot == 270) nativeMeta.width else nativeMeta.height
-        val shortSide = minOf(displayW, displayH)
-        val longSide = maxOf(displayW, displayH)
-        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+        if (!isVideoImportResolutionAllowed(nativeMeta.width, nativeMeta.height) ||
+            !isVideoImportResolutionAllowed(displayW, displayH)
+        ) {
             try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
             return ValidatedVideoOverlayMeta(
-                errorToast = "Video resolution (${displayW}x${displayH}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+                errorToast = formatVideoImportResolutionError(displayW, displayH)
             )
         }
         return ValidatedVideoOverlayMeta(
@@ -1895,19 +1895,26 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
+        val effectiveNaturalDurUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
+        val effectiveDurUs = minOf(durationUs, effectiveNaturalDurUs).coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val item = OverlayItem(
             id = UUID.randomUUID().toString(),
             type = LayerType.VIDEO,
             laneIndex = -1,
             zIndex = 0,
             startUs = startUs,
-            endUs = startUs + durationUs,
+            endUs = startUs + effectiveDurUs,
             mediaPath = mediaPath,
             intrinsicWidth = outcome.displayW,
             intrinsicHeight = outcome.displayH,
-            naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
+            naturalDurationUs = effectiveNaturalDurUs
         )
-        return if (addLayerItem(item)) _layerItems.lastOrNull() else null
+        return if (addLayerItem(item)) {
+            _layerItems.lastOrNull()
+        } else {
+            try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            null
+        }
     }
 
     /**
@@ -1941,19 +1948,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
 
+        val effectiveNaturalDurUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
+        val effectiveDurUs = minOf(durationUs, effectiveNaturalDurUs).coerceAtLeast(OverlayItem.MIN_DURATION_US)
         val item = OverlayItem(
             id = UUID.randomUUID().toString(),
             type = LayerType.VIDEO,
             laneIndex = -1,
             zIndex = 0,
             startUs = startUs,
-            endUs = startUs + durationUs,
+            endUs = startUs + effectiveDurUs,
             mediaPath = mediaPath,
             intrinsicWidth = outcome.displayW,
             intrinsicHeight = outcome.displayH,
-            naturalDurationUs = if (outcome.naturalDurUs > 0L) outcome.naturalDurUs else durationUs
+            naturalDurationUs = effectiveNaturalDurUs
         )
-        return if (addLayerItem(item)) _layerItems.lastOrNull() else null
+        return if (addLayerItem(item)) {
+            _layerItems.lastOrNull()
+        } else {
+            withContext(Dispatchers.IO) {
+                try { java.io.File(mediaPath).delete() } catch (_: Throwable) {}
+            }
+            null
+        }
     }
 
     fun updateTextOverlay(itemId: String, text: String, textColorArgb: Int, bgStyle: Int, fontIndex: Int? = null): Boolean {
@@ -4746,10 +4762,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             TimeMap(0L, msToUs(oldClip.durationMs))
         }
 
-        val leftDurMs = usToMs(localCutUs)
+        val leftDurMs = usToMs(localCutUs).coerceIn(200L, (oldClip.durationMs - 200L).coerceAtLeast(200L))
         val alignedLocalCutUs = msToUs(leftDurMs)
         val splitSourceUs = msToUs(usToMs(oldMap.sourceUs(alignedLocalCutUs)))
-        val rightDurMs = oldClip.durationMs - leftDurMs
+            .coerceIn(oldMap.inUs, oldMap.outUs)
+        val rightDurMs = (oldClip.durationMs - leftDurMs).coerceAtLeast(200L)
 
         val leftMap = TimeMap(
             inUs = oldMap.inUs,
@@ -5085,9 +5102,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         importProgressFraction = 0.05f
                     )
                 }
+                val curProject = _uiState.value.project
+                val oldClipDurMs = curProject.clips.getOrNull(clipIndex)?.durationMs ?: 0L
+                val remainingProjectMs = (ProgramTimeline(curProject).total - oldClipDurMs).coerceAtLeast(0L)
                 val imported = clipImporter.importUris(
                     uris = listOf(uri),
-                    currentTotalMs = 0L,
+                    currentTotalMs = remainingProjectMs,
                     onProgress = { _, _ -> },
                     onError = { message -> showToast(message) },
                     onProgressFraction = { frac ->
@@ -5185,10 +5205,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             // Case A: Strictly inside clip k (>= 200_000L on left and right) -> split and insert in between
             else -> {
                 val localCutUs = playheadUs - startUs
-                val leftDurMs = usToMs(localCutUs)
+                val leftDurMs = usToMs(localCutUs).coerceIn(200L, (oldClip.durationMs - 200L).coerceAtLeast(200L))
                 val alignedLocalCutUs = msToUs(leftDurMs)
                 val splitSourceUs = msToUs(usToMs(oldMap.sourceUs(alignedLocalCutUs)))
-                val rightDurMs = oldClip.durationMs - leftDurMs
+                    .coerceIn(oldMap.inUs, oldMap.outUs)
+                val rightDurMs = (oldClip.durationMs - leftDurMs).coerceAtLeast(200L)
 
                 freezeSourceUs = splitSourceUs
                 freezeIndex = selectedK + 1
@@ -5225,6 +5246,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         // Push pre-freeze state onto Undo stack (with preFreezeTimeMaps before Case A mutation)
         pushUndoState(projectSnapshot = currentProject, timeMapsSnapshot = preFreezeTimeMaps)
+
+        // Shift custom GL transition style modes so downstream junctions stay aligned with newTransitions
+        val insertedJunctionCount = newTransitions.size - currentProject.transitions.size
+        if (insertedJunctionCount > 0 && junctionTransitionModes.isNotEmpty()) {
+            var shiftedModes: Map<Int, Int> = HashMap(junctionTransitionModes)
+            repeat(insertedJunctionCount) {
+                shiftedModes = shiftJunctionModesOnInsert(shiftedModes, selectedK)
+            }
+            junctionTransitionModes.clear()
+            junctionTransitionModes.putAll(shiftedModes)
+            RenderStateStore.syncJunctionTransitions(junctionTransitionModes)
+        }
 
         // Set up freeze clip metadata (silent still frame inheriting visual style)
         clipTimeMaps[freezeClipId] = TimeMap(
@@ -7419,9 +7452,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun removeTransition() {
         val junctionIndex = _uiState.value.selectedJunctionIndex ?: return
         val newTransitions = _uiState.value.project.transitions.toMutableList()
+        if (junctionIndex !in newTransitions.indices) {
+            _uiState.update { it.copy(selectedJunctionIndex = null, durationSheetVisible = false) }
+            return
+        }
         newTransitions[junctionIndex] = Transition(TransitionType.NONE, 0L)
         val newProject = _uiState.value.project.copy(transitions = newTransitions)
         updateProject(newProject, recordUndo = true)
+        junctionTransitionModes.remove(junctionIndex)
+        RenderStateStore.setJunctionTransitionType(junctionIndex, 0)
         _uiState.update { it.copy(durationSheetVisible = false) }
     }
 

@@ -256,7 +256,7 @@ NativeRemuxOutcome remuxTrimmedInternal(
                 foundFirstVideoKey = true;
                 baseVideoPtsUs = ptsUs;
                 baseAudioPtsUs = ptsUs;
-                outcome.syncOffsetUs = std::min(ptsUs, safeStartUs);
+                outcome.syncOffsetUs = baseVideoPtsUs;
             }
 
             if (ptsUs > stopUs && outcome.videoPacketsWritten > 0) {
@@ -335,6 +335,12 @@ NativeRemuxOutcome remuxTrimmedInternal(
             }
             av_packet_unref(pkt);
         } else {
+            if (videoDone && !audioDone && pkt->stream_index == inVideoIdx) {
+                const int64_t trailingVideoPtsUs = packetTimestampUs(pkt, inVideo->time_base, info.videoStartTimeUs);
+                if (trailingVideoPtsUs > stopUs + 1000000LL) {
+                    audioDone = true;
+                }
+            }
             av_packet_unref(pkt);
         }
     }

@@ -120,11 +120,13 @@ internal fun EditorLifecycleEffect(
     nativePreviewController: NativePreviewController?,
     displayedMs: androidx.compose.runtime.MutableLongState,
     onPlaybackStateChangeState: State<(Boolean) -> Unit>,
-    onPlayheadUpdateState: State<(Long) -> Unit>
+    onPlayheadUpdateState: State<(Long) -> Unit>,
+    totalDurationMs: Long = 0L
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var savedLifecyclePlayheadUs by rememberSaveable { mutableLongStateOf(-1L) }
     val currentNativeController by rememberUpdatedState(nativePreviewController)
+    val currentTotalDurationMs by rememberUpdatedState(totalDurationMs)
 
     DisposableEffect(lifecycleOwner, playbackController, nativePreviewController) {
         val observer = LifecycleEventObserver { _, event ->
@@ -154,6 +156,21 @@ internal fun EditorLifecycleEffect(
                 Lifecycle.Event.ON_RESUME -> {
                     BackgroundWorkGate.setAppBackgrounded(false)
                     currentNativeController?.onHostResume()
+                    if (savedLifecyclePlayheadUs >= 0L) {
+                        val effectiveTotalMs = currentTotalDurationMs.coerceAtLeast(usToMs(savedLifecyclePlayheadUs))
+                        val restoredUs = resolveLifecycleRestorePlayheadUs(
+                            savedPlayheadUs = savedLifecyclePlayheadUs,
+                            currentPlayheadUs = playbackController.playhead.timeUs,
+                            vmPlayheadMs = displayedMs.longValue,
+                            totalDurationMs = effectiveTotalMs
+                        )
+                        val restoredMs = usToMs(restoredUs)
+                        playbackController.seekTo(restoredUs)
+                        currentNativeController?.seekToMs(restoredMs)
+                        displayedMs.longValue = restoredMs
+                        onPlayheadUpdateState.value.invoke(restoredMs)
+                        savedLifecyclePlayheadUs = -1L
+                    }
                 }
                 else -> Unit
             }
@@ -233,17 +250,30 @@ internal fun rememberEditorMediaLaunchers(
     val handleOverlayUri: (android.net.Uri) -> Unit = { uri ->
         val vm = resolvedViewModel
         if (vm != null) {
-            val mimeType = context.contentResolver.getType(uri) ?: ""
-            val isVideo = mimeType.startsWith("video/")
-            val targetType = if (isVideo) com.flowcut.app.engine.LayerType.VIDEO else com.flowcut.app.engine.LayerType.IMAGE
-            if (!com.flowcut.app.engine.canAddLayerItem(vm.layerItems, targetType)) {
-                Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(targetType), Toast.LENGTH_SHORT).show()
-            } else {
-                val prefix = if (isVideo) "overlay_vid_" else "overlay_img_"
-                val playheadUs = playbackController.playhead.timeUs
-                coroutineScope.launch {
-                    vm.setProcessingEdit(true)
-                    try {
+            val mimeType = context.contentResolver.getType(uri)?.lowercase().orEmpty()
+            val ext = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase().orEmpty()
+            val guessedVideo = mimeType.startsWith("video/") ||
+                ((mimeType.isEmpty() || mimeType == "application/octet-stream") &&
+                    ext in setOf("mp4", "mov", "m4v", "mkv", "webm", "3gp", "avi"))
+            val playheadUs = playbackController.playhead.timeUs
+            coroutineScope.launch {
+                vm.setProcessingEdit(true)
+                try {
+                    val isVideo = if (mimeType.startsWith("video/") || mimeType.startsWith("image/")) {
+                        mimeType.startsWith("video/")
+                    } else if (guessedVideo) {
+                        true
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            val probed = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, uri.toString())
+                            probed != null && probed.hasVideo && probed.durationUs > 0L
+                        }
+                    }
+                    val targetType = if (isVideo) com.flowcut.app.engine.LayerType.VIDEO else com.flowcut.app.engine.LayerType.IMAGE
+                    if (!com.flowcut.app.engine.canAddLayerItem(vm.layerItems, targetType)) {
+                        Toast.makeText(context, com.flowcut.app.editor.getLayerCapLimitMessage(targetType), Toast.LENGTH_SHORT).show()
+                    } else {
+                        val prefix = if (isVideo) "overlay_vid_" else "overlay_img_"
                         val cachePath = withContext(Dispatchers.IO) {
                             copyUriToCacheFile(context, uri, prefix)
                         }
@@ -259,9 +289,9 @@ internal fun rememberEditorMediaLaunchers(
                         } else {
                             Toast.makeText(context, "Failed to import overlay media", Toast.LENGTH_SHORT).show()
                         }
-                    } finally {
-                        vm.setProcessingEdit(false)
                     }
+                } finally {
+                    vm.setProcessingEdit(false)
                 }
             }
         }
@@ -369,9 +399,11 @@ internal fun rememberEditorMediaLaunchers(
             coroutineScope.launch {
                 vm.setProcessingEdit(true)
                 try {
-                    val extractOutcome = withContext(Dispatchers.IO) {
-                        var extractedPath: String? = null
-                        var extractedDurUs = 0L
+                    val extractResult = withContext(Dispatchers.IO) {
+                        val sourceMeta = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, uri.toString())
+                        if (sourceMeta != null && !sourceMeta.hasAudio) {
+                            return@withContext Triple<String?, Long, String?>(null, 0L, "Selected video has no audio track")
+                        }
                         val uniqueSuffix = java.util.UUID.randomUUID().toString().substring(0, 8)
                         val outFile = File(
                             persistentMediaDir(context),
@@ -379,29 +411,23 @@ internal fun rememberEditorMediaLaunchers(
                         )
                         val res = NativeEngineBridge.extractAudioStreamFromUri(context, uri, outFile.absolutePath)
                         if (res.success && outFile.exists() && outFile.length() > 0L) {
-                            extractedPath = outFile.absolutePath
-                            extractedDurUs = res.muxedDurationUs
-                        } else {
-                            try { outFile.delete() } catch (_: Throwable) {}
-                        }
-                        val finalPath = extractedPath ?: copyUriToCacheFile(context, uri, "audio_extract_")
-                        if (finalPath == null) {
-                            null
-                        } else {
-                            var durMs = if (extractedDurUs > 0L) (extractedDurUs / 1000L).coerceAtLeast(100L) else 0L
+                            var durMs = if (res.muxedDurationUs > 0L) (res.muxedDurationUs / 1000L).coerceAtLeast(100L) else 0L
                             if (durMs <= 0L) {
-                                val nativeMeta = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, finalPath)
+                                val nativeMeta = NativeEngineBridge.probeMediaMetadataFromPathOrUri(context, outFile.absolutePath)
                                 durMs = if (nativeMeta != null && nativeMeta.durationUs > 0L) {
                                     (nativeMeta.durationUs / 1000L).coerceAtLeast(100L)
                                 } else {
                                     5000L
                                 }
                             }
-                            finalPath to durMs.coerceAtLeast(100L)
+                            Triple<String?, Long, String?>(outFile.absolutePath, durMs.coerceAtLeast(100L), null)
+                        } else {
+                            try { outFile.delete() } catch (_: Throwable) {}
+                            Triple<String?, Long, String?>(null, 0L, "Failed to extract audio from video")
                         }
                     }
-                    if (extractOutcome != null) {
-                        val (cachePath, durMs) = extractOutcome
+                    val (cachePath, durMs, errorMsg) = extractResult
+                    if (cachePath != null) {
                         val playheadUs = playbackController.playhead.timeUs
                         val totalUs = vm.getProjectTotalDurationUs()
                         val remainingUs = (totalUs - playheadUs).coerceAtLeast(1_000_000L)
@@ -419,6 +445,12 @@ internal fun rememberEditorMediaLaunchers(
                             vm.setFocusMode(TimelineFocusState.S5_AUDIO_GROUP)
                         }
                         onWakePreview()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            errorMsg ?: "Failed to extract audio from video",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 } finally {
                     vm.setProcessingEdit(false)

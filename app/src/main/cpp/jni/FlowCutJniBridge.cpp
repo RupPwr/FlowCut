@@ -1300,6 +1300,18 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportConfigur
 
     const jsize count = env->GetArrayLength(fds);
     if (count < 0) return JNI_FALSE;
+    if (env->GetArrayLength(lengths) != count ||
+        env->GetArrayLength(timelineStartsUs) != count ||
+        env->GetArrayLength(timelineEndsUs) != count ||
+        env->GetArrayLength(sourceInsUs) != count ||
+        env->GetArrayLength(volumes) != count ||
+        env->GetArrayLength(mutedFlags) != count ||
+        env->GetArrayLength(fadeInsUs) != count ||
+        env->GetArrayLength(fadeOutsUs) != count ||
+        env->GetArrayLength(speeds) != count ||
+        env->GetArrayLength(trackKinds) != count) {
+        return JNI_FALSE;
+    }
     if (count == 0) {
         return session->configureAudioTracks({}) ? JNI_TRUE : JNI_FALSE;
     }

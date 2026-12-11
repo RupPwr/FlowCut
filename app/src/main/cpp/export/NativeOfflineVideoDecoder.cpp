@@ -386,7 +386,12 @@ bool NativeOfflineVideoDecoder::stepHardwareToUs(int64_t targetSourceUs) {
             int64_t pktPtsUs = 0;
             bool isKey = false;
             const int readRes = demuxer_.readNextPacket(hwPacket_, pktPtsUs, isKey);
-            if (readRes == 1 && inBuf != nullptr && static_cast<size_t>(hwPacket_->size) <= inCap) {
+            if (readRes == 1) {
+                if (inBuf == nullptr || hwPacket_->size < 0 || static_cast<size_t>(hwPacket_->size) > inCap) {
+                    av_packet_unref(hwPacket_);
+                    AMediaCodec_queueInputBuffer(hwCodec_, static_cast<size_t>(inIdx), 0, 0, 0, 0);
+                    return false;
+                }
                 std::memcpy(inBuf, hwPacket_->data, static_cast<size_t>(hwPacket_->size));
                 AMediaCodec_queueInputBuffer(
                     hwCodec_, static_cast<size_t>(inIdx), 0,

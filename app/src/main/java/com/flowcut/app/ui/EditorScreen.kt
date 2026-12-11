@@ -2297,7 +2297,8 @@ private fun EditorEngineSideEffects(
         nativePreviewController = nativePreviewController,
         displayedMs = displayedMs,
         onPlaybackStateChangeState = onPlaybackStateChangeState,
-        onPlayheadUpdateState = onPlayheadUpdateState
+        onPlayheadUpdateState = onPlayheadUpdateState,
+        totalDurationMs = snapshotHolder.current.totalMs
     )
 
     DisposableEffect(Unit) {

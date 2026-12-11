@@ -738,7 +738,7 @@ class NativeExportEngine(private val context: Context) {
                 expectedHeight = passConfig.displayHeight,
                 codecName = activeEncoderName,
                 isHardwareEncoded = activeEncoderIsHw,
-                expectAudioTrack = hasAudioTracks && finalState.encodedAudioPackets > 0L
+                expectAudioTrack = hasAudioTracks
             )
             onVerified(verification)
             if (!verification.passed) {

@@ -331,7 +331,9 @@ object ExportCoordinator {
         if (e is OutOfMemoryError || e.cause is OutOfMemoryError) {
             return "Device ran out of memory. Close other apps or try a lower resolution."
         }
-        val raw = e.message.orEmpty()
+        val raw = generateSequence(e) { it.cause }
+            .mapNotNull { it.message }
+            .joinToString(" | ")
         return when {
             raw.contains("cancelled", ignoreCase = true) ->
                 "Export cancelled."
@@ -343,6 +345,7 @@ object ExportCoordinator {
             raw.contains("No clips", ignoreCase = true) ->
                 "Add at least one clip before exporting."
             e is SecurityException ||
+                e.cause is SecurityException ||
                 raw.contains("MediaStore", ignoreCase = true) ||
                 raw.contains("output stream", ignoreCase = true) ||
                 raw.contains("permission", ignoreCase = true) ->

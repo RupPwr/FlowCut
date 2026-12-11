@@ -251,7 +251,7 @@ bool NativeAudioTrackDecoder::seekToSourceUs(int64_t sourceUs) {
     AVStream* stream = demuxer_.activeStream();
     const int64_t startUs = demuxer_.streamInfo().audioStartTimeUs;
     int guard = 0;
-    while (!eof_ && guard++ < 64) {
+    while (!eof_ && guard++ < 512) {
         int64_t pktPtsUs = 0;
         bool isKey = false;
         const int readRes = demuxer_.readNextPacket(packet_, pktPtsUs, isKey);

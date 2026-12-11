@@ -8,11 +8,11 @@ import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.model.Clip
-import com.flowcut.app.model.MAX_4K_LONG_SIDE
-import com.flowcut.app.model.MAX_4K_SHORT_SIDE
 import com.flowcut.app.model.MAX_CLIP_MS
 import com.flowcut.app.model.MAX_TOTAL_MS
 import com.flowcut.app.model.MIN_CLIP_MS
+import com.flowcut.app.model.formatVideoImportResolutionError
+import com.flowcut.app.model.isVideoImportResolutionAllowed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -195,6 +195,22 @@ class ClipImporter(private val context: Context) {
         onFraction(1f)
     }
 
+    private fun classifyImportCopyError(e: Throwable): String {
+        val chainMsg = generateSequence(e) { it.cause }
+            .mapNotNull { it.message }
+            .joinToString(" | ")
+        return when {
+            chainMsg.contains("ENOSPC", ignoreCase = true) ||
+                chainMsg.contains("No space left", ignoreCase = true) ||
+                chainMsg.contains("Not enough storage", ignoreCase = true) ->
+                "Not enough storage"
+            e is java.io.IOException || e.cause is java.io.IOException ->
+                "Failed to read or copy video file"
+            else ->
+                "Unsupported video format"
+        }
+    }
+
     private fun importSingleCandidate(
         candidate: PreEditVideoCandidate,
         currentTotalMs: Long,
@@ -203,21 +219,31 @@ class ClipImporter(private val context: Context) {
     ): ImportValidationResult {
         if (isCancelled()) throw CancellationException("Import cancelled")
 
-        val shortSide = minOf(candidate.displayWidth, candidate.displayHeight)
-        val longSide = maxOf(candidate.displayWidth, candidate.displayHeight)
         if (candidate.durationMs < MIN_CLIP_MS) {
             return ImportValidationResult.Error("Clip must be at least 1 second")
         }
         if (candidate.durationMs > MAX_CLIP_MS) {
             return ImportValidationResult.Error("Video exceeds 15-minute limit")
         }
-        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+        if (!isVideoImportResolutionAllowed(candidate.rawWidth, candidate.rawHeight) ||
+            !isVideoImportResolutionAllowed(candidate.displayWidth, candidate.displayHeight)
+        ) {
             return ImportValidationResult.Error(
-                "Video resolution (${candidate.displayWidth}x${candidate.displayHeight}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+                formatVideoImportResolutionError(candidate.displayWidth, candidate.displayHeight)
             )
         }
         if (currentTotalMs + candidate.durationMs > MAX_TOTAL_MS) {
             return ImportValidationResult.Error("Project duration exceeds 15-minute limit")
+        }
+
+        val usableSpace = clipsDir.usableSpace
+        val requiredBytes = if (candidate.fileSizeBytes > 0L) {
+            (candidate.fileSizeBytes * 1.2).toLong()
+        } else {
+            50L * 1024L * 1024L
+        }
+        if (usableSpace < requiredBytes) {
+            return ImportValidationResult.Error("Not enough storage")
         }
 
         val uri = Uri.parse(candidate.uriString)
@@ -269,10 +295,10 @@ class ClipImporter(private val context: Context) {
             tempFile.delete()
             destFile.delete()
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             tempFile.delete()
             destFile.delete()
-            return ImportValidationResult.Error("Unsupported video format")
+            return ImportValidationResult.Error(classifyImportCopyError(e))
         }
     }
 
@@ -341,15 +367,15 @@ class ClipImporter(private val context: Context) {
 
         val displayWidth = if (canonicalRotation == 90 || canonicalRotation == 270) rawHeight else rawWidth
         val displayHeight = if (canonicalRotation == 90 || canonicalRotation == 270) rawWidth else rawHeight
-        val shortSide = minOf(displayWidth, displayHeight)
-        val longSide = maxOf(displayWidth, displayHeight)
 
         if (durationMs < MIN_CLIP_MS) {
             return ProbeVideoResult.Error("Clip must be at least 1 second")
         }
-        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+        if (!isVideoImportResolutionAllowed(rawWidth, rawHeight) ||
+            !isVideoImportResolutionAllowed(displayWidth, displayHeight)
+        ) {
             return ProbeVideoResult.Error(
-                "Video resolution (${displayWidth}x${displayHeight}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+                formatVideoImportResolutionError(displayWidth, displayHeight)
             )
         }
 
@@ -397,17 +423,25 @@ class ClipImporter(private val context: Context) {
                     onProgressFraction(ImportProgressMath.overallProgress(index, total, itemFrac))
                 }
             )
-            if (res != null) {
-                imported.add(res)
-                onClipReady?.invoke(res.clip, res.timeMap)
-            } else {
-                withContext(Dispatchers.Main) {
-                    onError("Failed to import ${seg.candidate.displayName}")
+            when (res) {
+                is SegmentImportOutcome.Success -> {
+                    imported.add(res.result)
+                    onClipReady?.invoke(res.result.clip, res.result.timeMap)
+                }
+                is SegmentImportOutcome.Error -> {
+                    withContext(Dispatchers.Main) {
+                        onError(res.message)
+                    }
                 }
             }
             onProgressFraction(ImportProgressMath.overallProgress(index, total, 1f))
         }
         imported
+    }
+
+    private sealed class SegmentImportOutcome {
+        data class Success(val result: ImportedSegmentResult) : SegmentImportOutcome()
+        data class Error(val message: String) : SegmentImportOutcome()
     }
 
     private data class RemuxOutcome(
@@ -420,9 +454,16 @@ class ClipImporter(private val context: Context) {
         seg: ConfirmedImportSegment,
         isCancelled: () -> Boolean,
         onProgressFraction: (Float) -> Unit
-    ): ImportedSegmentResult? {
+    ): SegmentImportOutcome {
         if (isCancelled()) throw CancellationException("Import cancelled")
         val c = seg.candidate
+        if (!isVideoImportResolutionAllowed(c.rawWidth, c.rawHeight) ||
+            !isVideoImportResolutionAllowed(c.displayWidth, c.displayHeight)
+        ) {
+            return SegmentImportOutcome.Error(
+                formatVideoImportResolutionError(c.displayWidth, c.displayHeight)
+            )
+        }
         val uri = Uri.parse(c.uriString)
         val isUntrimmedShort = seg.startMs <= 50L &&
             seg.endMs >= (c.durationMs - 50L) &&
@@ -430,18 +471,24 @@ class ClipImporter(private val context: Context) {
 
         if (isUntrimmedShort) {
             return when (val direct = importSingleCandidate(c, 0L, isCancelled, onProgressFraction)) {
-                is ImportValidationResult.Success -> ImportedSegmentResult(
-                    clip = direct.clip,
-                    timeMap = null,
-                    naturalDurationUs = msToUs(direct.clip.durationMs)
+                is ImportValidationResult.Success -> SegmentImportOutcome.Success(
+                    ImportedSegmentResult(
+                        clip = direct.clip,
+                        timeMap = null,
+                        naturalDurationUs = msToUs(direct.clip.durationMs)
+                    )
                 )
-                is ImportValidationResult.Error -> null
+                is ImportValidationResult.Error -> SegmentImportOutcome.Error(direct.message)
             }
         }
 
         val startUs = msToUs(seg.startMs.coerceIn(0L, c.durationMs))
         val endUs = msToUs(seg.endMs.coerceIn(seg.startMs + MIN_CLIP_MS, c.durationMs))
         val targetDurationUs = (endUs - startUs).coerceAtLeast(msToUs(MIN_CLIP_MS))
+        val minRemuxSpaceBytes = 50L * 1024L * 1024L
+        if (clipsDir.usableSpace < minRemuxSpaceBytes) {
+            return SegmentImportOutcome.Error("Not enough storage")
+        }
 
         val tempId = UUID.randomUUID().toString()
         val tempFile = File(clipsDir, "trim_temp_$tempId.mp4")
@@ -502,7 +549,7 @@ class ClipImporter(private val context: Context) {
                 // Only fall back to direct copy for small files (<= 250 MB); never hang copying multi-GB videos.
                 tempFile.delete()
                 if (!TrimmedRemuxPlanner.shouldAllowFullFileFallback(c.fileSizeBytes, clipsDir.usableSpace)) {
-                    return null
+                    return SegmentImportOutcome.Error("Not enough storage or video is too large to trim-copy")
                 }
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(tempFile).use { output ->
@@ -516,7 +563,7 @@ class ClipImporter(private val context: Context) {
                             }
                         )
                     }
-                } ?: return null
+                } ?: return SegmentImportOutcome.Error("Failed to read ${c.displayName}")
                 clipTimeMap = TimeMap(startUs, endUs)
                 naturalDurationUs = msToUs(c.durationMs)
             }
@@ -543,19 +590,21 @@ class ClipImporter(private val context: Context) {
                 rotation = finalRotation,
                 frameRate = c.frameRate
             )
-            return ImportedSegmentResult(
-                clip = clip,
-                timeMap = clipTimeMap,
-                naturalDurationUs = naturalDurationUs
+            return SegmentImportOutcome.Success(
+                ImportedSegmentResult(
+                    clip = clip,
+                    timeMap = clipTimeMap,
+                    naturalDurationUs = naturalDurationUs
+                )
             )
         } catch (ce: CancellationException) {
             try { tempFile.delete() } catch (_: Throwable) {}
             try { destFile.delete() } catch (_: Throwable) {}
             throw ce
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
             try { tempFile.delete() } catch (_: Throwable) {}
             try { destFile.delete() } catch (_: Throwable) {}
-            return null
+            return SegmentImportOutcome.Error(classifyImportCopyError(e))
         }
     }
 
@@ -650,8 +699,6 @@ class ClipImporter(private val context: Context) {
 
         val displayWidth = if (canonicalRotation == 90 || canonicalRotation == 270) rawHeight else rawWidth
         val displayHeight = if (canonicalRotation == 90 || canonicalRotation == 270) rawWidth else rawHeight
-        val shortSide = minOf(displayWidth, displayHeight)
-        val longSide = maxOf(displayWidth, displayHeight)
 
         if (durationMs < MIN_CLIP_MS) {
             return ImportValidationResult.Error("Clip must be at least 1 second")
@@ -659,9 +706,11 @@ class ClipImporter(private val context: Context) {
         if (durationMs > MAX_CLIP_MS) {
             return ImportValidationResult.Error("Video exceeds 15-minute limit")
         }
-        if (shortSide > MAX_4K_SHORT_SIDE || longSide > MAX_4K_LONG_SIDE) {
+        if (!isVideoImportResolutionAllowed(rawWidth, rawHeight) ||
+            !isVideoImportResolutionAllowed(displayWidth, displayHeight)
+        ) {
             return ImportValidationResult.Error(
-                "Video resolution (${displayWidth}x${displayHeight}) exceeds maximum 4K limit (${MAX_4K_LONG_SIDE}px)."
+                formatVideoImportResolutionError(displayWidth, displayHeight)
             )
         }
         if (currentTotalMs + durationMs > MAX_TOTAL_MS) {
@@ -716,10 +765,10 @@ class ClipImporter(private val context: Context) {
             tempFile.delete()
             destFile.delete()
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             tempFile.delete()
             destFile.delete()
-            return ImportValidationResult.Error("Unsupported video format")
+            return ImportValidationResult.Error(classifyImportCopyError(e))
         }
     }
 }

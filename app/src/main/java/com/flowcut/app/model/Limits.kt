@@ -9,6 +9,22 @@ const val MAX_1080P_LONG_SIDE = 2560
 const val MAX_4K_SHORT_SIDE = 2176
 const val MAX_4K_LONG_SIDE = 4096
 const val MAX_SIDE_PX = 4096
+const val MAX_IMPORT_DIMENSION_PX = 1920
+
+/**
+ * Mandatory import resolution check enforcing width and height separately.
+ * Rejects any video whose width > 1920px OR height > 1920px (or non-positive dimensions).
+ */
+fun isVideoImportResolutionAllowed(width: Int, height: Int): Boolean {
+    return width in 1..MAX_IMPORT_DIMENSION_PX && height in 1..MAX_IMPORT_DIMENSION_PX
+}
+
+/**
+ * Clear user-facing rejection message when a video exceeds the 1920px width or height import limit.
+ */
+fun formatVideoImportResolutionError(width: Int, height: Int): String {
+    return "Video resolution (${width}x${height}) is not supported. Width and height must each be ${MAX_IMPORT_DIMENSION_PX}px or less."
+}
 
 /**
  * Resolution check for 1080p class videos.
