@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.flowcut.app.core.edit.Command
 import com.flowcut.app.core.timeline.SnapshotHolder
+import com.flowcut.app.engine.AudioVolumeKeyframe
 
 /**
  * Public entry point for the Audio feature.
@@ -54,7 +55,14 @@ fun VolumeSheet(
     onCommitSingleVolume: (clipIndex: Int, volume: Float) -> Unit,
     onCommitApplyAllVolume: (volume: Float) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    volumeKeyframes: List<AudioVolumeKeyframe> = emptyList(),
+    currentLocalMs: Long = 0L,
+    onSetLiveVolumeAt: ((volume: Float, localMs: Long?) -> Unit)? = null,
+    onToggleVolumeKeyframe: ((localMs: Long) -> Boolean)? = null,
+    onJumpToLocalMs: ((localMs: Long) -> Unit)? = null,
+    onCommitVolumeSession: ((finalVolume: Float) -> Unit)? = null,
+    onCancelVolumeSession: ((originalVolume: Float, originalKeyframes: List<AudioVolumeKeyframe>) -> Unit)? = null
 ) {
     VolumeSheetUi(
         clipIndex = clipIndex,
@@ -65,6 +73,13 @@ fun VolumeSheet(
         onCommitSingleVolume = onCommitSingleVolume,
         onCommitApplyAllVolume = onCommitApplyAllVolume,
         onDismiss = onDismiss,
-        modifier = modifier
+        modifier = modifier,
+        volumeKeyframes = volumeKeyframes,
+        currentLocalMs = currentLocalMs,
+        onSetLiveVolumeAt = onSetLiveVolumeAt,
+        onToggleVolumeKeyframe = onToggleVolumeKeyframe,
+        onJumpToLocalMs = onJumpToLocalMs,
+        onCommitVolumeSession = onCommitVolumeSession,
+        onCancelVolumeSession = onCancelVolumeSession
     )
 }

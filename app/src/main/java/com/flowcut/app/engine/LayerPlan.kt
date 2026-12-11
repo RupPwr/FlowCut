@@ -160,10 +160,17 @@ data class OverlayItem(
     val sourceInUs: Long = 0L,
     val naturalDurationUs: Long = 0L,
     val keyframes: List<OverlayKeyframe> = emptyList(),
-    // Phase 7: Advanced GPU Tools (Mask, Crop, Chroma Cutout)
+    // Phase 7: Advanced GPU Tools (Mask, Crop, Chroma Cutout, Blend Modes)
     val maskType: Int = 0, // 0 = None, 1 = Circle, 2 = Rounded Rect, 3 = Heart, 4 = Star, 5 = Linear Split, 6 = Mirror Band
-    val maskFeather: Float = 0.05f, // 0.0f..0.5f soft edge feathering
+    val maskFeather: Float = 0.05f, // 0.0f..1.0f soft edge feathering
     val maskInvert: Boolean = false,
+    val maskCenterX: Float = 0.5f,
+    val maskCenterY: Float = 0.5f,
+    val maskWidth: Float = 1.0f,
+    val maskHeight: Float = 1.0f,
+    val maskRotationDeg: Float = 0.0f,
+    val maskCornerRadius: Float = 0.15f,
+    val blendMode: BlendMode = BlendMode.NORMAL,
     val cropLeft: Float = 0.0f,
     val cropTop: Float = 0.0f,
     val cropRight: Float = 1.0f,
@@ -181,7 +188,10 @@ data class OverlayItem(
     // Phase 9: Mosaic / Privacy Blur Layer
     val mosaicStyle: Int = 0, // 0 = Pixelate Grid, 1 = Frost/Box Blur, 2 = Halftone/Dot Matrix, 3 = Solid Blackout Censor Bar
     val mosaicIntensity: Float = 0.5f, // 0.1f..1.0f controlling pixel block size / blur radius
-    val mosaicFeather: Float = 0.05f // 0.0f..0.3f soft edge blending
+    val mosaicFeather: Float = 0.05f, // 0.0f..0.3f soft edge blending
+    // Feature Batch 3: Pro Audio DSP Suite & Volume Keyframes
+    val audioDsp: AudioDspConfig = AudioDspConfig.DEFAULT,
+    val volumeKeyframes: List<AudioVolumeKeyframe> = emptyList()
 ) {
     val kind: String get() = type.name
 

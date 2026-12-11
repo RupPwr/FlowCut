@@ -5,7 +5,8 @@ import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.core.time.usToMs
 import com.flowcut.app.editor.shiftJunctionModesOnInsert
 import com.flowcut.app.engine.export.ExportCoordinator
-import com.flowcut.app.model.MAX_IMPORT_DIMENSION_PX
+import com.flowcut.app.model.MAX_IMPORT_LONG_SIDE_PX
+import com.flowcut.app.model.MAX_IMPORT_SHORT_SIDE_PX
 import com.flowcut.app.model.formatVideoImportResolutionError
 import com.flowcut.app.model.isVideoImportResolutionAllowed
 import com.flowcut.app.ui.resolveLifecycleRestorePlayheadUs
@@ -16,8 +17,8 @@ import org.junit.Test
 import java.io.IOException
 
 /**
- * Regression test suite verifying all deep-audit fixes:
- * - Separate width & height <= 1920px import validation rule
+ * Regression test suite verifying deep-audit & Feature Batch 1 fixes:
+ * - Practical video import validation rule (shortSide <= 1920 && longSide <= 2560, 4K blocked)
  * - Export error cause-chain classification (ENOSPC vs MediaStore permission)
  * - Lifecycle playhead restoration clamping
  * - Freeze-frame multi-junction transition mode shifting
@@ -26,39 +27,32 @@ import java.io.IOException
 class AuditRegressionTest {
 
     @Test
-    fun importResolutionRule_checksWidthAndHeightSeparatelyAt1920px() {
-        assertEquals(1920, MAX_IMPORT_DIMENSION_PX)
+    fun importResolutionRule_allowsUpTo1920x2560AndBlocks4K() {
+        assertEquals(1920, MAX_IMPORT_SHORT_SIDE_PX)
+        assertEquals(2560, MAX_IMPORT_LONG_SIDE_PX)
 
-        // Valid dimensions (width <= 1920 AND height <= 1920)
+        // Allowed: standard 1080p, square 1920x1920, modern tall phone screen recordings, and 1440x2560 2K
         assertTrue(isVideoImportResolutionAllowed(1920, 1080))
         assertTrue(isVideoImportResolutionAllowed(1080, 1920))
         assertTrue(isVideoImportResolutionAllowed(1920, 1920))
-        assertTrue(isVideoImportResolutionAllowed(1280, 720))
-        assertTrue(isVideoImportResolutionAllowed(720, 1280))
-        assertTrue(isVideoImportResolutionAllowed(640, 480))
-        assertTrue(isVideoImportResolutionAllowed(1, 1))
+        assertTrue(isVideoImportResolutionAllowed(1080, 2400))
+        assertTrue(isVideoImportResolutionAllowed(2400, 1080))
+        assertTrue(isVideoImportResolutionAllowed(1080, 2340))
+        assertTrue(isVideoImportResolutionAllowed(1440, 2560))
 
-        // Invalid: width > 1920
-        assertFalse(isVideoImportResolutionAllowed(1921, 1080))
-        assertFalse(isVideoImportResolutionAllowed(2400, 1080))
-        assertFalse(isVideoImportResolutionAllowed(2560, 1440))
+        // Rejected: 4K landscape/portrait, exceeding shortSide (>1920) or longSide (>2560), non-positive
         assertFalse(isVideoImportResolutionAllowed(3840, 2160))
-
-        // Invalid: height > 1920 (e.g., tall 20:9 phone screen recording or portrait 4K)
-        assertFalse(isVideoImportResolutionAllowed(1080, 1921))
-        assertFalse(isVideoImportResolutionAllowed(1080, 2400))
-        assertFalse(isVideoImportResolutionAllowed(1440, 2560))
         assertFalse(isVideoImportResolutionAllowed(2160, 3840))
-
-        // Invalid: zero or negative dimensions
+        assertFalse(isVideoImportResolutionAllowed(1921, 2561))
+        assertFalse(isVideoImportResolutionAllowed(1080, 2561))
+        assertFalse(isVideoImportResolutionAllowed(2000, 2000))
         assertFalse(isVideoImportResolutionAllowed(0, 1080))
-        assertFalse(isVideoImportResolutionAllowed(1080, 0))
-        assertFalse(isVideoImportResolutionAllowed(-1920, 1080))
-        assertFalse(isVideoImportResolutionAllowed(1080, -1920))
+        assertFalse(isVideoImportResolutionAllowed(-1, 1080))
 
-        val err = formatVideoImportResolutionError(1080, 2400)
-        assertTrue(err.contains("1080x2400"))
-        assertTrue(err.contains("1920px"))
+        val err = formatVideoImportResolutionError(3840, 2160)
+        assertTrue(err.contains("3840x2160"))
+        assertTrue(err.contains("1920x2560"))
+        assertTrue(err.contains("4K"))
     }
 
     @Test

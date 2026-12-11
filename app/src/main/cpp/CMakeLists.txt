@@ -57,6 +57,7 @@ add_library(flowcut_native SHARED
     core/NativeTimelineGraph.cpp
     codec/NativeDeviceQuirkRegistry.cpp
     audio/NativeMasterClock.cpp
+    audio/NativeAudioDsp.cpp
     audio/NativeAudioTrackDecoder.cpp
     audio/NativeAudioMixerPipeline.cpp
     audio/NativeOboeMixer.cpp

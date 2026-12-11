@@ -29,7 +29,7 @@ class ToolbarOrderingSpecTest {
         )
         assertTrue(
             ToolbarOrderingSpec.MAIN_CLIP_OPTIONS.containsAll(
-                listOf("Filter", "Effect", "Background", "Rotate", "Flip", "Opacity", "Copy", "Replace", "Freeze")
+                listOf("Filter", "Effect", "Background", "Chroma Key", "Mask", "Audio FX", "Rotate", "Flip", "Opacity", "Copy", "Replace", "Freeze")
             )
         )
     }
@@ -45,7 +45,7 @@ class ToolbarOrderingSpecTest {
     @Test
     fun textToolOptionsMatchExactSpec() {
         assertEquals(
-            listOf("Add Text", "Split", "Edit", "Font", "Delete", "Color", "Animation", "Adjust", "Copy"),
+            listOf("Add Text", "Split", "Edit", "Font", "Delete", "Color", "Animation", "Adjust", "Blend", "Copy"),
             ToolbarOrderingSpec.TEXT_OPTIONS
         )
     }
@@ -53,7 +53,7 @@ class ToolbarOrderingSpecTest {
     @Test
     fun stickerToolOptionsMatchExactSpec() {
         assertEquals(
-            listOf("Add", "Split", "Animation", "Adjust", "Delete", "Replace", "Copy"),
+            listOf("Add", "Split", "Animation", "Adjust", "Blend", "Delete", "Replace", "Copy"),
             ToolbarOrderingSpec.STICKER_OPTIONS
         )
     }
@@ -64,13 +64,13 @@ class ToolbarOrderingSpecTest {
             listOf("Add", "Split", "Speed", "Volume", "Delete", "Crop", "Animation", "Adjust", "Copy"),
             ToolbarOrderingSpec.PIP_OPTIONS.take(9)
         )
-        assertTrue(ToolbarOrderingSpec.PIP_OPTIONS.containsAll(listOf("Mask", "Cutout", "Opacity", "Rotate", "Flip")))
+        assertTrue(ToolbarOrderingSpec.PIP_OPTIONS.containsAll(listOf("Mask", "Cutout", "Opacity", "Blend", "Audio FX", "Rotate", "Flip")))
     }
 
     @Test
     fun audioToolOptionsMatchExactSpec() {
         assertEquals(
-            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Animation", "Copy"),
+            listOf("Add", "Split", "Speed", "Volume", "Delete", "Fade", "Audio FX", "Animation", "Copy"),
             ToolbarOrderingSpec.AUDIO_ITEM_OPTIONS
         )
         assertEquals(

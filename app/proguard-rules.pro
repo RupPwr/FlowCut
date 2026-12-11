@@ -81,7 +81,10 @@
 -keep class com.flowcut.app.engine.nativeengine.NativeBackgroundLifecycleState$RestoreDirective { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeTierBudgetPolicy { *; }
 -keep class com.flowcut.app.engine.nativeengine.NativeUriFdDeduplicator { *; }
-
-
-
-
+-keep class com.flowcut.app.engine.AudioDspConfig { *; }
+-keep class com.flowcut.app.engine.AudioEqPreset { *; }
+-keep class com.flowcut.app.engine.VoiceEffect { *; }
+-keep class com.flowcut.app.engine.AudioVolumeKeyframe { *; }
+-keep class com.flowcut.app.engine.AudioVolumeKeyframeMath { *; }
+-keep class com.flowcut.app.storage.AudioDspDraft { *; }
+-keep class com.flowcut.app.storage.AudioVolumeKeyframeDraft { *; }

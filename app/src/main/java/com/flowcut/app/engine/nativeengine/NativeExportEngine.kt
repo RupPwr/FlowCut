@@ -252,12 +252,14 @@ object NativeExportPolicy {
         clipEffectIntensity: Float,
         hasActiveOverlayEffect: Boolean,
         hasActiveVideoOverlay: Boolean,
-        hasActiveGraphicOverlay: Boolean
+        hasActiveGraphicOverlay: Boolean,
+        hasMainClipMask: Boolean = false
     ): Boolean {
         if (targetFbo != 0) return false
         if (hasActiveTransition) return false
         if (!colorAdjustNeutral) return false
         if (chromaKeyEnabled) return false
+        if (hasMainClipMask) return false
         if (backgroundMode == 2) return false
         if (clipFilterPresetId > 0 && clipFilterIntensity > 0.001f) return false
         if (clipEffectPresetId > 0 && clipEffectIntensity > 0.001f) return false
@@ -520,7 +522,9 @@ class NativeExportEngine(private val context: Context) {
 
         var activeEncoderName = passConfig.preferredEncoderName.ifBlank { choice.codecName }
         var activeEncoderIsHw = !passConfig.forceSoftwareEncode && choice.hardware
-        val hasAudioTracks = nativeSnapshot.audioItems.any { !it.muted && it.volume > 0.0001f }
+        val hasAudioTracks = nativeSnapshot.audioItems.any {
+            !it.muted && (it.volume > 0.0001f || it.volumeKeyframes.any { kf -> kf.volume > 0.0001f })
+        }
 
         try {
             if (!lifecycle.beginRun()) {
@@ -552,7 +556,8 @@ class NativeExportEngine(private val context: Context) {
                 NativeUriFdDeduplicator<ParcelFileDescriptor> { uri -> openReadOnlyFd(uri) }.use { fdPool ->
                     val audioSpecs = ArrayList<NativeAudioTrackSpec>(nativeSnapshot.audioItems.size)
                     for (item in nativeSnapshot.audioItems) {
-                        if (item.muted || item.volume <= 0.0001f || item.mediaUri.isBlank()) continue
+                        val hasPositiveGain = item.volume > 0.0001f || item.volumeKeyframes.any { it.volume > 0.0001f }
+                        if (item.muted || !hasPositiveGain || item.mediaUri.isBlank()) continue
                         val pfd = fdPool.acquire(item.mediaUri) ?: continue
                         val len = pfd.statSize.takeIf { it > 0L } ?: -1L
                         audioSpecs.add(
@@ -567,7 +572,9 @@ class NativeExportEngine(private val context: Context) {
                                 fadeInUs = item.fadeInUs,
                                 fadeOutUs = item.fadeOutUs,
                                 speed = item.speed,
-                                trackKind = item.trackKind
+                                trackKind = item.trackKind,
+                                audioDsp = item.audioDsp,
+                                volumeKeyframes = item.volumeKeyframes
                             )
                         )
                     }
@@ -915,6 +922,12 @@ class NativeExportEngine(private val context: Context) {
             16f / 9f
         }
 
+        val clipTimeSegments = NativeTimelineSnapshotMapper.buildClipTimeSegments(
+            clips = modelClips,
+            clipTimeMaps = timeMaps,
+            clipSpeedCurves = renderState.clipSpeedCurves
+        )
+
         return NativeTimelineSnapshotMapper.buildSnapshot(
             version = snapshot.version.coerceAtLeast(1L),
             clips = modelClips,
@@ -931,7 +944,12 @@ class NativeExportEngine(private val context: Context) {
             junctionTransitionTypes = renderState.junctionTransitionTypes,
             clipVolumes = renderState.clipVolumes,
             isMainTrackMuted = renderState.isMainTrackMuted,
-            clipAnimations = renderState.clipAnimations
+            clipAnimations = renderState.clipAnimations,
+            clipKeyframes = renderState.clipKeyframes,
+            clipTimeSegments = clipTimeSegments,
+            clipMasks = renderState.clipMasks,
+            clipAudioDsp = renderState.clipAudioDsp,
+            clipVolumeKeyframes = renderState.clipVolumeKeyframes
         )
     }
 

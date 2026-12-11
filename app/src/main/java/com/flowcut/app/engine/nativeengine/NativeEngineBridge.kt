@@ -6,6 +6,9 @@ import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.view.Surface
+import com.flowcut.app.engine.AudioDspConfig
+import com.flowcut.app.engine.AudioVolumeKeyframe
+import com.flowcut.app.engine.AudioVolumeKeyframeMath
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -198,7 +201,9 @@ data class NativeAudioTrackSpec(
     val fadeInUs: Long = 0L,
     val fadeOutUs: Long = 0L,
     val speed: Float = 1.0f,
-    val trackKind: Int = TRACK_KIND_MAIN
+    val trackKind: Int = TRACK_KIND_MAIN,
+    val audioDsp: AudioDspConfig = AudioDspConfig.DEFAULT,
+    val volumeKeyframes: List<AudioVolumeKeyframe> = emptyList()
 ) {
     val isValid: Boolean get() = fd >= 0 && timelineStartUs >= 0L && timelineEndUs > timelineStartUs
 
@@ -208,7 +213,9 @@ data class NativeAudioTrackSpec(
         volume = if (volume.isFinite()) volume.coerceIn(MIN_VOLUME, MAX_VOLUME) else 1.0f,
         fadeInUs = fadeInUs.coerceAtLeast(0L),
         fadeOutUs = fadeOutUs.coerceAtLeast(0L),
-        speed = if (speed.isFinite() && speed > 0.01f) speed.coerceIn(MIN_SPEED, MAX_SPEED) else 1.0f
+        speed = if (speed.isFinite() && speed > 0.01f) speed.coerceIn(MIN_SPEED, MAX_SPEED) else 1.0f,
+        audioDsp = audioDsp.sanitized(),
+        volumeKeyframes = AudioVolumeKeyframeMath.sanitizeList(volumeKeyframes)
     )
 
     companion object {
@@ -691,24 +698,99 @@ object NativeEngineBridge {
     fun configureAudioTracks(tracks: List<NativeAudioTrackSpec>): Boolean =
         configureAudioTracks(acquireSessionHandle(), tracks)
 
+    private class PackedAudioTracksJni(
+        val fds: IntArray,
+        val lengths: LongArray,
+        val starts: LongArray,
+        val ends: LongArray,
+        val srcIns: LongArray,
+        val vols: FloatArray,
+        val muted: BooleanArray,
+        val fadeIns: LongArray,
+        val fadeOuts: LongArray,
+        val speeds: FloatArray,
+        val kinds: IntArray,
+        val eqBandsFlat: FloatArray,
+        val voiceEffects: IntArray,
+        val noiseReductions: FloatArray,
+        val autoDuckFlags: BooleanArray,
+        val duckAmounts: FloatArray,
+        val volKfOffsets: IntArray,
+        val volKfCounts: IntArray,
+        val volKfTimesMs: LongArray,
+        val volKfValues: FloatArray
+    )
+
+    private fun packAudioTracksForJni(valid: List<NativeAudioTrackSpec>): PackedAudioTracksJni {
+        val n = valid.size
+        val eqBandsFlat = FloatArray(n * AudioDspConfig.BAND_COUNT)
+        val voiceEffects = IntArray(n)
+        val noiseReductions = FloatArray(n)
+        val autoDuckFlags = BooleanArray(n)
+        val duckAmounts = FloatArray(n)
+        val volKfOffsets = IntArray(n)
+        val volKfCounts = IntArray(n)
+        var totalKfs = 0
+        for (i in 0 until n) {
+            val spec = valid[i]
+            val dsp = spec.audioDsp.sanitized()
+            val eqBase = i * AudioDspConfig.BAND_COUNT
+            for (b in 0 until AudioDspConfig.BAND_COUNT) {
+                eqBandsFlat[eqBase + b] = dsp.eqBandsDb.getOrElse(b) { 0.0f }
+            }
+            voiceEffects[i] = dsp.voiceEffect.id
+            noiseReductions[i] = dsp.noiseReduction
+            autoDuckFlags[i] = dsp.autoDuck
+            duckAmounts[i] = dsp.duckAmount
+            volKfOffsets[i] = totalKfs
+            volKfCounts[i] = spec.volumeKeyframes.size
+            totalKfs += spec.volumeKeyframes.size
+        }
+        val volKfTimesMs = LongArray(totalKfs)
+        val volKfValues = FloatArray(totalKfs)
+        var kfCursor = 0
+        for (i in 0 until n) {
+            for (kf in valid[i].volumeKeyframes) {
+                volKfTimesMs[kfCursor] = kf.localTimeMs
+                volKfValues[kfCursor] = kf.volume
+                kfCursor++
+            }
+        }
+        return PackedAudioTracksJni(
+            fds = IntArray(n) { valid[it].fd },
+            lengths = LongArray(n) { valid[it].length },
+            starts = LongArray(n) { valid[it].timelineStartUs },
+            ends = LongArray(n) { valid[it].timelineEndUs },
+            srcIns = LongArray(n) { valid[it].sourceInUs },
+            vols = FloatArray(n) { valid[it].volume },
+            muted = BooleanArray(n) { valid[it].muted },
+            fadeIns = LongArray(n) { valid[it].fadeInUs },
+            fadeOuts = LongArray(n) { valid[it].fadeOutUs },
+            speeds = FloatArray(n) { valid[it].speed },
+            kinds = IntArray(n) { valid[it].trackKind },
+            eqBandsFlat = eqBandsFlat,
+            voiceEffects = voiceEffects,
+            noiseReductions = noiseReductions,
+            autoDuckFlags = autoDuckFlags,
+            duckAmounts = duckAmounts,
+            volKfOffsets = volKfOffsets,
+            volKfCounts = volKfCounts,
+            volKfTimesMs = volKfTimesMs,
+            volKfValues = volKfValues
+        )
+    }
+
     fun configureAudioTracks(handle: Long, tracks: List<NativeAudioTrackSpec>): Boolean {
         val valid = NativeAudioTrackSpec.sanitizeTrackList(tracks)
         if (handle == 0L || !ensureLoaded()) return false
-        val n = valid.size
-        val fds = IntArray(n) { valid[it].fd }
-        val lengths = LongArray(n) { valid[it].length }
-        val starts = LongArray(n) { valid[it].timelineStartUs }
-        val ends = LongArray(n) { valid[it].timelineEndUs }
-        val srcIns = LongArray(n) { valid[it].sourceInUs }
-        val vols = FloatArray(n) { valid[it].volume }
-        val muted = BooleanArray(n) { valid[it].muted }
-        val fadeIns = LongArray(n) { valid[it].fadeInUs }
-        val fadeOuts = LongArray(n) { valid[it].fadeOutUs }
-        val speeds = FloatArray(n) { valid[it].speed }
-        val kinds = IntArray(n) { valid[it].trackKind }
+        val p = packAudioTracksForJni(valid)
         return try {
             nativeConfigureAudioTracks(
-                handle, fds, lengths, starts, ends, srcIns, vols, muted, fadeIns, fadeOuts, speeds, kinds
+                handle,
+                p.fds, p.lengths, p.starts, p.ends, p.srcIns, p.vols, p.muted,
+                p.fadeIns, p.fadeOuts, p.speeds, p.kinds,
+                p.eqBandsFlat, p.voiceEffects, p.noiseReductions, p.autoDuckFlags, p.duckAmounts,
+                p.volKfOffsets, p.volKfCounts, p.volKfTimesMs, p.volKfValues
             )
         } catch (_: Throwable) {
             false
@@ -990,21 +1072,30 @@ object NativeEngineBridge {
     fun exportConfigureAudioTracks(exportHandle: Long, tracks: List<NativeAudioTrackSpec>): Boolean {
         if (exportHandle == 0L || !ensureLoaded()) return false
         val valid = NativeAudioTrackSpec.sanitizeTrackList(tracks)
-        val n = valid.size
+        val p = packAudioTracksForJni(valid)
         return try {
             nativeExportConfigureAudioTracks(
                 exportHandle = exportHandle,
-                fds = IntArray(n) { valid[it].fd },
-                lengths = LongArray(n) { valid[it].length },
-                timelineStartsUs = LongArray(n) { valid[it].timelineStartUs },
-                timelineEndsUs = LongArray(n) { valid[it].timelineEndUs },
-                sourceInsUs = LongArray(n) { valid[it].sourceInUs },
-                volumes = FloatArray(n) { valid[it].volume },
-                mutedFlags = BooleanArray(n) { valid[it].muted },
-                fadeInsUs = LongArray(n) { valid[it].fadeInUs },
-                fadeOutsUs = LongArray(n) { valid[it].fadeOutUs },
-                speeds = FloatArray(n) { valid[it].speed },
-                trackKinds = IntArray(n) { valid[it].trackKind }
+                fds = p.fds,
+                lengths = p.lengths,
+                timelineStartsUs = p.starts,
+                timelineEndsUs = p.ends,
+                sourceInsUs = p.srcIns,
+                volumes = p.vols,
+                mutedFlags = p.muted,
+                fadeInsUs = p.fadeIns,
+                fadeOutsUs = p.fadeOuts,
+                speeds = p.speeds,
+                trackKinds = p.kinds,
+                eqBandsFlat = p.eqBandsFlat,
+                voiceEffects = p.voiceEffects,
+                noiseReductions = p.noiseReductions,
+                autoDuckFlags = p.autoDuckFlags,
+                duckAmounts = p.duckAmounts,
+                volKfOffsets = p.volKfOffsets,
+                volKfCounts = p.volKfCounts,
+                volKfTimesMs = p.volKfTimesMs,
+                volKfValues = p.volKfValues
             )
         } catch (_: Throwable) {
             false
@@ -1723,7 +1814,16 @@ object NativeEngineBridge {
         fadeInsUs: LongArray,
         fadeOutsUs: LongArray,
         speeds: FloatArray,
-        trackKinds: IntArray
+        trackKinds: IntArray,
+        eqBandsFlat: FloatArray,
+        voiceEffects: IntArray,
+        noiseReductions: FloatArray,
+        autoDuckFlags: BooleanArray,
+        duckAmounts: FloatArray,
+        volKfOffsets: IntArray,
+        volKfCounts: IntArray,
+        volKfTimesMs: LongArray,
+        volKfValues: FloatArray
     ): Boolean
     private external fun nativePlay(handle: Long): Boolean
     private external fun nativePause(handle: Long)
@@ -1813,7 +1913,16 @@ object NativeEngineBridge {
         fadeInsUs: LongArray,
         fadeOutsUs: LongArray,
         speeds: FloatArray,
-        trackKinds: IntArray
+        trackKinds: IntArray,
+        eqBandsFlat: FloatArray,
+        voiceEffects: IntArray,
+        noiseReductions: FloatArray,
+        autoDuckFlags: BooleanArray,
+        duckAmounts: FloatArray,
+        volKfOffsets: IntArray,
+        volKfCounts: IntArray,
+        volKfTimesMs: LongArray,
+        volKfValues: FloatArray
     ): Boolean
     private external fun nativeExportUploadOverlayTexture(
         exportHandle: Long,

@@ -32,7 +32,7 @@ class NativeWave2ParityAndAudioDspTest {
 
     @Test
     fun snapshotV5_roundTripsAllThreeAnimationTargetsKeyframesAndPiecewise10xAudioTimeMap() {
-        assertEquals(5, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
+        assertEquals(6, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
 
         val clip = Clip("main_clip_1", "/movies/hero.mp4", 6_000L, 1920, 1080, 0)
         val mainAnim = ClipAnimation(

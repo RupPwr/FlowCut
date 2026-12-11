@@ -1,18 +1,26 @@
 package com.flowcut.app.storage
 
 import android.content.Context
+import com.flowcut.app.core.time.SpeedCurve
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.AudioDspConfig
+import com.flowcut.app.engine.AudioEqPreset
+import com.flowcut.app.engine.AudioVolumeKeyframe
+import com.flowcut.app.engine.AudioVolumeKeyframeMath
 import com.flowcut.app.engine.BackgroundType
+import com.flowcut.app.engine.BlendMode
 import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
 import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipFilterState
+import com.flowcut.app.engine.ClipMask
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.OverlayKeyframe
+import com.flowcut.app.engine.VoiceEffect
 import com.flowcut.app.model.CURRENT_PROJECT_SCHEMA
 import com.flowcut.app.model.Project
 import kotlinx.coroutines.CancellationException
@@ -120,6 +128,19 @@ data class ClipChromaKeyDraft(
 )
 
 @Serializable
+data class ClipMaskDraft(
+    val type: Int = ClipMask.TYPE_NONE,
+    val feather: Float = ClipMask.DEFAULT_FEATHER,
+    val invert: Boolean = false,
+    val centerX: Float = 0.5f,
+    val centerY: Float = 0.5f,
+    val width: Float = 1.0f,
+    val height: Float = 1.0f,
+    val rotationDeg: Float = 0.0f,
+    val cornerRadius: Float = 0.15f
+)
+
+@Serializable
 data class ClipAnimationDraft(
     val inType: Int = 0,
     val inDurationUs: Long = ClipAnimation.DEFAULT_IN_OUT_DURATION_US,
@@ -151,6 +172,22 @@ data class OverlayKeyframeDraft(
     val scale: Float,
     val rotationDeg: Float,
     val opacity: Float = 1.0f
+)
+
+@Serializable
+data class AudioDspDraft(
+    val eqPreset: String = AudioEqPreset.FLAT.name,
+    val eqBandsDb: List<Float> = AudioEqPreset.FLAT.bandsDb,
+    val voiceEffectId: Int = VoiceEffect.NONE.id,
+    val noiseReduction: Float = 0.0f,
+    val autoDuck: Boolean = false,
+    val duckAmount: Float = AudioDspConfig.DEFAULT_DUCK_AMOUNT
+)
+
+@Serializable
+data class AudioVolumeKeyframeDraft(
+    val localTimeMs: Long = 0L,
+    val volume: Float = 1.0f
 )
 
 @Serializable
@@ -208,6 +245,13 @@ data class OverlayItemDraft(
     val maskType: Int = 0,
     val maskFeather: Float = 0.05f,
     val maskInvert: Boolean = false,
+    val maskCenterX: Float = 0.5f,
+    val maskCenterY: Float = 0.5f,
+    val maskWidth: Float = 1.0f,
+    val maskHeight: Float = 1.0f,
+    val maskRotationDeg: Float = 0.0f,
+    val maskCornerRadius: Float = 0.15f,
+    val blendMode: Int = 0,
     val cropLeft: Float = 0.0f,
     val cropTop: Float = 0.0f,
     val cropRight: Float = 1.0f,
@@ -223,7 +267,9 @@ data class OverlayItemDraft(
     val adjustUhd: Float = 0.0f,
     val mosaicStyle: Int = 0,
     val mosaicIntensity: Float = 0.5f,
-    val mosaicFeather: Float = 0.05f
+    val mosaicFeather: Float = 0.05f,
+    val audioDsp: AudioDspDraft = AudioDspDraft(),
+    val volumeKeyframes: List<AudioVolumeKeyframeDraft> = emptyList()
 )
 
 @Serializable
@@ -242,13 +288,18 @@ data class FullProjectDraft(
     val canvasColorArgb: Int = 0xFF000000.toInt(),
     val canvasGradientId: Int = -1,
     val clipTimeMaps: Map<String, TimeMapDraft> = emptyMap(),
+    val clipSpeedCurves: Map<String, SpeedCurve> = emptyMap(),
     val clipVolumes: Map<String, Float> = emptyMap(),
+    val clipAudioDsp: Map<String, AudioDspDraft> = emptyMap(),
+    val clipVolumeKeyframes: Map<String, List<AudioVolumeKeyframeDraft>> = emptyMap(),
     val savedPreMuteVolumes: Map<String, Float> = emptyMap(),
     val clipTransforms: Map<String, ClipTransformDraft> = emptyMap(),
     val clipColorAdjusts: Map<String, ClipColorAdjustDraft> = emptyMap(),
     val clipBackgrounds: Map<String, ClipBackgroundDraft> = emptyMap(),
     val clipChromaKeys: Map<String, ClipChromaKeyDraft> = emptyMap(),
+    val clipMasks: Map<String, ClipMaskDraft> = emptyMap(),
     val clipAnimations: Map<String, ClipAnimationDraft> = emptyMap(),
+    val clipKeyframes: Map<String, List<OverlayKeyframeDraft>> = emptyMap(),
     val clipFilterStates: Map<String, ClipFilterStateDraft> = emptyMap(),
     val junctionTransitions: Map<Int, JunctionTransitionDraft> = emptyMap(),
     val layerItems: List<OverlayItemDraft> = emptyList()
@@ -467,6 +518,33 @@ fun ClipChromaKey.toDraft(): ClipChromaKeyDraft = ClipChromaKeyDraft(
     shadow = shadow.coerceIn(0f, ClipChromaKey.MAX_SHADOW)
 )
 
+fun ClipMaskDraft.toDomain(): ClipMask = ClipMask(
+    type = type,
+    feather = feather,
+    invert = invert,
+    centerX = centerX,
+    centerY = centerY,
+    width = width,
+    height = height,
+    rotationDeg = rotationDeg,
+    cornerRadius = cornerRadius
+).sanitized()
+
+fun ClipMask.toDraft(): ClipMaskDraft {
+    val clean = sanitized()
+    return ClipMaskDraft(
+        type = clean.type,
+        feather = clean.feather,
+        invert = clean.invert,
+        centerX = clean.centerX,
+        centerY = clean.centerY,
+        width = clean.width,
+        height = clean.height,
+        rotationDeg = clean.rotationDeg,
+        cornerRadius = clean.cornerRadius
+    )
+}
+
 fun ClipAnimationDraft.toDomain(): ClipAnimation = ClipAnimation(
     inType = inType.coerceAtLeast(0),
     inDurationUs = inDurationUs.coerceIn(ClipAnimation.MIN_IN_OUT_DURATION_US, ClipAnimation.MAX_IN_OUT_DURATION_US),
@@ -516,6 +594,35 @@ fun OverlayKeyframe.toDraft(): OverlayKeyframeDraft = OverlayKeyframeDraft(
     rotationDeg = rotationDeg,
     opacity = opacity
 )
+
+fun AudioDspDraft.toDomain(): AudioDspConfig = AudioDspConfig(
+    eqPreset = AudioEqPreset.fromNameOrFlat(eqPreset),
+    eqBandsDb = eqBandsDb,
+    voiceEffect = VoiceEffect.fromId(voiceEffectId),
+    noiseReduction = noiseReduction,
+    autoDuck = autoDuck,
+    duckAmount = duckAmount
+).sanitized()
+
+fun AudioDspConfig.toDraft(): AudioDspDraft {
+    val clean = sanitized()
+    return AudioDspDraft(
+        eqPreset = clean.eqPreset.name,
+        eqBandsDb = clean.eqBandsDb,
+        voiceEffectId = clean.voiceEffect.id,
+        noiseReduction = clean.noiseReduction,
+        autoDuck = clean.autoDuck,
+        duckAmount = clean.duckAmount
+    )
+}
+
+fun AudioVolumeKeyframeDraft.toDomain(): AudioVolumeKeyframe =
+    AudioVolumeKeyframe(localTimeMs = localTimeMs, volume = volume).sanitized()
+
+fun AudioVolumeKeyframe.toDraft(): AudioVolumeKeyframeDraft {
+    val clean = sanitized()
+    return AudioVolumeKeyframeDraft(localTimeMs = clean.localTimeMs, volume = clean.volume)
+}
 
 fun OverlayItemDraft.toDomain(): OverlayItem {
     val resolvedType = LayerType.entries.firstOrNull { it.name == this.type } ?: LayerType.TEXT
@@ -570,9 +677,16 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         sourceInUs = sourceInUs,
         naturalDurationUs = naturalDurationUs,
         keyframes = keyframes.map { it.toDomain() }.sortedBy { it.offsetUs },
-        maskType = maskType,
-        maskFeather = maskFeather,
+        maskType = maskType.coerceIn(ClipMask.TYPE_NONE, ClipMask.TYPE_MIRROR),
+        maskFeather = maskFeather.coerceIn(0.0f, 1.0f),
         maskInvert = maskInvert,
+        maskCenterX = maskCenterX.coerceIn(0.0f, 1.0f),
+        maskCenterY = maskCenterY.coerceIn(0.0f, 1.0f),
+        maskWidth = maskWidth.coerceIn(0.1f, 2.0f),
+        maskHeight = maskHeight.coerceIn(0.1f, 2.0f),
+        maskRotationDeg = maskRotationDeg.coerceIn(-180.0f, 180.0f),
+        maskCornerRadius = maskCornerRadius.coerceIn(0.0f, 0.5f),
+        blendMode = BlendMode.fromId(blendMode),
         cropLeft = cropLeft,
         cropTop = cropTop,
         cropRight = cropRight,
@@ -588,7 +702,9 @@ fun OverlayItemDraft.toDomain(): OverlayItem {
         adjustUhd = adjustUhd.coerceIn(0.0f, 1.0f),
         mosaicStyle = mosaicStyle,
         mosaicIntensity = mosaicIntensity,
-        mosaicFeather = mosaicFeather
+        mosaicFeather = mosaicFeather,
+        audioDsp = audioDsp.toDomain(),
+        volumeKeyframes = AudioVolumeKeyframeMath.sanitizeList(volumeKeyframes.map { it.toDomain() })
     )
 }
 
@@ -646,6 +762,13 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     maskType = maskType,
     maskFeather = maskFeather,
     maskInvert = maskInvert,
+    maskCenterX = maskCenterX,
+    maskCenterY = maskCenterY,
+    maskWidth = maskWidth,
+    maskHeight = maskHeight,
+    maskRotationDeg = maskRotationDeg,
+    maskCornerRadius = maskCornerRadius,
+    blendMode = blendMode.id,
     cropLeft = cropLeft,
     cropTop = cropTop,
     cropRight = cropRight,
@@ -661,7 +784,9 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     adjustUhd = adjustUhd,
     mosaicStyle = mosaicStyle,
     mosaicIntensity = mosaicIntensity,
-    mosaicFeather = mosaicFeather
+    mosaicFeather = mosaicFeather,
+    audioDsp = audioDsp.toDraft(),
+    volumeKeyframes = AudioVolumeKeyframeMath.sanitizeList(volumeKeyframes).map { it.toDraft() }
 )
 
 class ProjectStore(private val context: Context) {

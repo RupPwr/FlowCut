@@ -1,15 +1,20 @@
 package com.flowcut.app.engine.nativeengine
 
 import com.flowcut.app.core.model.TransitionConstraints
+import com.flowcut.app.core.time.SpeedCurve
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import com.flowcut.app.engine.AspectRatioMode
+import com.flowcut.app.engine.AudioDspConfig
+import com.flowcut.app.engine.AudioVolumeKeyframe
+import com.flowcut.app.engine.AudioVolumeKeyframeMath
 import com.flowcut.app.engine.BackgroundType
 import com.flowcut.app.engine.ClipAnimation
 import com.flowcut.app.engine.ClipBackground
 import com.flowcut.app.engine.ClipChromaKey
 import com.flowcut.app.engine.ClipColorAdjust
 import com.flowcut.app.engine.ClipFilterState
+import com.flowcut.app.engine.ClipMask
 import com.flowcut.app.engine.ClipTransform
 import com.flowcut.app.engine.LayerType
 import com.flowcut.app.engine.OverlayItem
@@ -66,13 +71,20 @@ data class NativeSnapshotChromaKey(
 )
 
 /**
- * Mask config matching `OverlayItem.maskType/maskFeather/maskInvert` (0=None, 1=Circle, 2=RoundedRect,
- * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand).
+ * Unified clip & overlay mask config (0=None, 1=Circle, 2=RoundedRect,
+ * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand) with smooth AA feather, invert,
+ * and normalized mask geometry (wire format v6).
  */
 data class NativeSnapshotMask(
     val type: Int = 0,
     val feather: Float = 0.05f,
-    val invert: Boolean = false
+    val invert: Boolean = false,
+    val centerX: Float = 0.5f,
+    val centerY: Float = 0.5f,
+    val width: Float = 1.0f,
+    val height: Float = 1.0f,
+    val rotationDeg: Float = 0.0f,
+    val cornerRadius: Float = 0.15f
 )
 
 /**
@@ -173,7 +185,9 @@ data class NativeSnapshotGraphicOverlayItem(
     val colorAdjust: NativeSnapshotColorAdjust = NativeSnapshotColorAdjust(),
     val mosaic: NativeSnapshotMosaic = NativeSnapshotMosaic(),
     val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
-    val keyframes: List<NativeSnapshotKeyframe> = emptyList()
+    val keyframes: List<NativeSnapshotKeyframe> = emptyList(),
+    // Feature Batch 2 (v6): Layer blend mode (0=Normal .. 7=SoftLight)
+    val blendMode: Int = 0
 ) {
     companion object {
         const val KIND_TEXT: Int = 0
@@ -230,7 +244,9 @@ data class NativeSnapshotVideoItem(
     val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
     val keyframes: List<NativeSnapshotKeyframe> = emptyList(),
     // Wave 2 (v5) optional piecewise multi-segment speed/freeze TimeMap
-    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList()
+    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList(),
+    // Feature Batch 2 (v6) layer blend mode (0=Normal .. 7=SoftLight)
+    val blendMode: Int = 0
 ) {
     val playbackRate: Float
         get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 0f else speedNum.toFloat() / speedDen.toFloat()
@@ -279,7 +295,8 @@ data class NativeSnapshotVideoItem(
             mask == other.mask &&
             animation == other.animation &&
             keyframes == other.keyframes &&
-            timeSegments == other.timeSegments
+            timeSegments == other.timeSegments &&
+            blendMode == other.blendMode
 }
 
 data class NativeSnapshotAudioItem(
@@ -299,7 +316,9 @@ data class NativeSnapshotAudioItem(
     val fadeOutUs: Long,
     val trackKind: Int = NativeAudioTrackSpec.TRACK_KIND_MAIN,
     val animation: NativeSnapshotAnimation = NativeSnapshotAnimation(),
-    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList()
+    val timeSegments: List<NativeSnapshotTimeSegment> = emptyList(),
+    val audioDsp: AudioDspConfig = AudioDspConfig.DEFAULT,
+    val volumeKeyframes: List<AudioVolumeKeyframe> = emptyList()
 ) {
     val speed: Float
         get() = if (isFreeze || speedNum <= 0 || speedDen <= 0) 1.0f else speedNum.toFloat() / speedDen.toFloat()
@@ -361,7 +380,8 @@ object NativeTimelineSnapshotMapper {
     const val WIRE_FORMAT_VERSION_V2: Int = 2
     const val WIRE_FORMAT_VERSION_V3: Int = 3
     const val WIRE_FORMAT_VERSION_V4: Int = 4
-    const val WIRE_FORMAT_VERSION: Int = 5
+    const val WIRE_FORMAT_VERSION_V5: Int = 5
+    const val WIRE_FORMAT_VERSION: Int = 6
 
     /**
      * Deterministic 64-bit FNV-1a content hash for rasterized graphic overlays (`TEXT`, `STICKER`, `IMAGE`).
@@ -499,6 +519,44 @@ object NativeTimelineSnapshotMapper {
     }
 
     /**
+     * Converts per-clip [SpeedCurve] definitions into monotonic [NativeSnapshotTimeSegment] lists
+     * ready for Snapshot v5 serialization across both live preview and offline export.
+     */
+    fun buildClipTimeSegments(
+        clips: List<Clip>,
+        clipTimeMaps: Map<String, TimeMap>,
+        clipSpeedCurves: Map<String, SpeedCurve>
+    ): Map<String, List<NativeSnapshotTimeSegment>> {
+        if (clipSpeedCurves.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, List<NativeSnapshotTimeSegment>>(clipSpeedCurves.size)
+        for (clip in clips) {
+            if (clip.isStill) continue
+            val curve = clipSpeedCurves[clip.id] ?: continue
+            if (!curve.isNonTrivial()) continue
+            val tm = clipTimeMaps[clip.id]
+            if (tm != null && tm.speedNum == 0) continue // Preserve freeze-frames untouched
+            val srcIn = tm?.inUs ?: 0L
+            val srcOut = tm?.outUs ?: msToUs(clip.durationMs)
+            if (srcOut <= srcIn) continue
+            val segs = curve.sampleToSegments(srcIn, srcOut)
+            if (segs.isNotEmpty()) {
+                out[clip.id] = segs.map { s ->
+                    NativeSnapshotTimeSegment(
+                        localTimelineStartUs = s.localTimelineStartUs,
+                        localTimelineEndUs = s.localTimelineEndUs,
+                        sourceStartUs = s.sourceStartUs,
+                        sourceEndUs = s.sourceEndUs,
+                        speedNum = s.speedNum,
+                        speedDen = s.speedDen,
+                        isFreeze = s.isFreeze
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    /**
      * Maps current Kotlin editor state into an immutable versioned [NativeTimelineSnapshotData].
      * Defaults pull live visual/audio render state from [RenderStateStore] while allowing explicit
      * map injection for pure deterministic JVM unit tests.
@@ -520,8 +578,15 @@ object NativeTimelineSnapshotMapper {
         clipVolumes: Map<String, Float> = RenderStateStore.clipVolumes,
         isMainTrackMuted: Boolean = RenderStateStore.isMainTrackMuted,
         clipAnimations: Map<String, ClipAnimation> = RenderStateStore.clipAnimations,
-        clipKeyframes: Map<String, List<OverlayKeyframe>> = emptyMap(),
-        clipTimeSegments: Map<String, List<NativeSnapshotTimeSegment>> = emptyMap()
+        clipKeyframes: Map<String, List<OverlayKeyframe>> = RenderStateStore.clipKeyframes,
+        clipTimeSegments: Map<String, List<NativeSnapshotTimeSegment>> = buildClipTimeSegments(
+            clips = clips,
+            clipTimeMaps = clipTimeMaps,
+            clipSpeedCurves = RenderStateStore.clipSpeedCurves
+        ),
+        clipMasks: Map<String, ClipMask> = RenderStateStore.clipMasks,
+        clipAudioDsp: Map<String, AudioDspConfig> = RenderStateStore.clipAudioDsp,
+        clipVolumeKeyframes: Map<String, List<AudioVolumeKeyframe>> = RenderStateStore.clipVolumeKeyframes
     ): NativeTimelineSnapshotData {
         val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0.05f) aspectRatio else 16f / 9f
         val (canvasW, canvasH) = NativePreviewLayoutMath.computePreviewFboDimensions(
@@ -574,12 +639,15 @@ object NativeTimelineSnapshotMapper {
             val clipAdj = clipColorAdjusts[clip.id] ?: ClipColorAdjust.DEFAULT
             val clipBg = clipBackgrounds[clip.id] ?: ClipBackground.DEFAULT
             val clipChroma = clipChromaKeys[clip.id] ?: ClipChromaKey.DEFAULT
+            val clipMask = (clipMasks[clip.id] ?: ClipMask.DEFAULT).sanitized()
             val filterState = liveFilterOverrides[clip.id] ?: clip.renderParams.filter
             val clipVol = (clipVolumes[clip.id] ?: 1.0f).coerceIn(
                 NativeAudioTrackSpec.MIN_VOLUME,
                 NativeAudioTrackSpec.MAX_VOLUME
             )
-            val clipMuted = isMainTrackMuted || clipVol <= 0.0001f
+            val clipDsp = (clipAudioDsp[clip.id] ?: AudioDspConfig.DEFAULT).sanitized()
+            val clipVolKfs = AudioVolumeKeyframeMath.sanitizeList(clipVolumeKeyframes[clip.id].orEmpty())
+            val clipMuted = isMainTrackMuted || (clipVol <= 0.0001f && clipVolKfs.none { it.volume > 0.0001f })
 
             val cropL = if (clipTr.customCropEnabled) clipTr.cropLeft.coerceIn(0f, 0.9f) else 0f
             val cropT = if (clipTr.customCropEnabled) clipTr.cropTop.coerceIn(0f, 0.9f) else 0f
@@ -597,6 +665,17 @@ object NativeTimelineSnapshotMapper {
             )
             val mainKeyframes = mapKeyframes(clipKeyframes[clip.id].orEmpty())
             val mainTimeSegs = clipTimeSegments[clip.id].orEmpty()
+            val mainMask = NativeSnapshotMask(
+                type = clipMask.type,
+                feather = clipMask.feather,
+                invert = clipMask.invert,
+                centerX = clipMask.centerX,
+                centerY = clipMask.centerY,
+                width = clipMask.width,
+                height = clipMask.height,
+                rotationDeg = clipMask.rotationDeg,
+                cornerRadius = clipMask.cornerRadius
+            )
 
             mainItems.add(
                 NativeSnapshotVideoItem(
@@ -627,7 +706,7 @@ object NativeTimelineSnapshotMapper {
                         cropT = cropT,
                         cropR = cropR,
                         cropB = cropB,
-                        opacity = 1.0f,
+                        opacity = clipTr.opacity.coerceIn(0f, 1f),
                         visible = true
                     ),
                     filterPresetId = filterState.filterPresetId,
@@ -666,9 +745,11 @@ object NativeTimelineSnapshotMapper {
                         threshold = clipChroma.threshold,
                         shadow = clipChroma.shadow
                     ),
+                    mask = mainMask,
                     animation = mainAnim,
                     keyframes = mainKeyframes,
-                    timeSegments = mainTimeSegs
+                    timeSegments = mainTimeSegs,
+                    blendMode = 0
                 )
             )
 
@@ -690,7 +771,9 @@ object NativeTimelineSnapshotMapper {
                         fadeInUs = 0L,
                         fadeOutUs = 0L,
                         trackKind = NativeAudioTrackSpec.TRACK_KIND_MAIN,
-                        timeSegments = mainTimeSegs
+                        timeSegments = mainTimeSegs,
+                        audioDsp = clipDsp,
+                        volumeKeyframes = clipVolKfs
                     )
                 )
             }
@@ -812,8 +895,14 @@ object NativeTimelineSnapshotMapper {
                     ),
                     mask = NativeSnapshotMask(
                         type = ov.maskType,
-                        feather = ov.maskFeather,
-                        invert = ov.maskInvert
+                        feather = ov.maskFeather.coerceIn(0f, 1f),
+                        invert = ov.maskInvert,
+                        centerX = ov.maskCenterX.coerceIn(0f, 1f),
+                        centerY = ov.maskCenterY.coerceIn(0f, 1f),
+                        width = ov.maskWidth.coerceIn(0.1f, 2f),
+                        height = ov.maskHeight.coerceIn(0.1f, 2f),
+                        rotationDeg = ov.maskRotationDeg.coerceIn(-180f, 180f),
+                        cornerRadius = ov.maskCornerRadius.coerceIn(0f, 0.5f)
                     ),
                     animation = NativeSnapshotAnimation(
                         inType = ov.animInType,
@@ -823,10 +912,12 @@ object NativeTimelineSnapshotMapper {
                         loopType = ov.animLoopType,
                         loopDurationUs = ov.animLoopDurationUs.coerceAtLeast(0L)
                     ),
-                    keyframes = mapKeyframes(ov.keyframes)
+                    keyframes = mapKeyframes(ov.keyframes),
+                    blendMode = ov.blendMode.id
                 )
             )
 
+            val pipVolKfs = AudioVolumeKeyframeMath.sanitizeList(ov.volumeKeyframes)
             audioItems.add(
                 NativeSnapshotAudioItem(
                     itemId = itemId,
@@ -840,10 +931,12 @@ object NativeTimelineSnapshotMapper {
                     speedDen = speedDen,
                     isFreeze = false,
                     volume = ov.volume,
-                    muted = ov.volume <= 0.001f,
+                    muted = ov.volume <= 0.001f && pipVolKfs.none { it.volume > 0.001f },
                     fadeInUs = ov.fadeInUs.coerceAtLeast(0L),
                     fadeOutUs = ov.fadeOutUs.coerceAtLeast(0L),
-                    trackKind = NativeAudioTrackSpec.TRACK_KIND_PIP
+                    trackKind = NativeAudioTrackSpec.TRACK_KIND_PIP,
+                    audioDsp = ov.audioDsp.sanitized(),
+                    volumeKeyframes = pipVolKfs
                 )
             )
         }
@@ -867,6 +960,7 @@ object NativeTimelineSnapshotMapper {
             val srcStartUs = aud.sourceInUs.coerceAtLeast(0L)
             val srcEndUs = srcStartUs + (durUs * speedNum / speedDen)
 
+            val audVolKfs = AudioVolumeKeyframeMath.sanitizeList(aud.volumeKeyframes)
             audioItems.add(
                 NativeSnapshotAudioItem(
                     itemId = itemId,
@@ -880,7 +974,7 @@ object NativeTimelineSnapshotMapper {
                     speedDen = speedDen,
                     isFreeze = false,
                     volume = aud.volume.coerceIn(NativeAudioTrackSpec.MIN_VOLUME, NativeAudioTrackSpec.MAX_VOLUME),
-                    muted = aud.volume <= 0.001f,
+                    muted = aud.volume <= 0.001f && audVolKfs.none { it.volume > 0.001f },
                     fadeInUs = aud.fadeInUs.coerceAtLeast(0L),
                     fadeOutUs = aud.fadeOutUs.coerceAtLeast(0L),
                     trackKind = NativeAudioTrackSpec.TRACK_KIND_AUDIO_OVERLAY,
@@ -891,7 +985,9 @@ object NativeTimelineSnapshotMapper {
                         outDurationUs = aud.animOutDurationUs.coerceAtLeast(0L),
                         loopType = aud.animLoopType,
                         loopDurationUs = aud.animLoopDurationUs.coerceAtLeast(0L)
-                    )
+                    ),
+                    audioDsp = aud.audioDsp.sanitized(),
+                    volumeKeyframes = audVolKfs
                 )
             )
         }
@@ -970,8 +1066,14 @@ object NativeTimelineSnapshotMapper {
                     cropB = ov.cropBottom,
                     mask = NativeSnapshotMask(
                         type = ov.maskType,
-                        feather = ov.maskFeather,
-                        invert = ov.maskInvert
+                        feather = ov.maskFeather.coerceIn(0f, 1f),
+                        invert = ov.maskInvert,
+                        centerX = ov.maskCenterX.coerceIn(0f, 1f),
+                        centerY = ov.maskCenterY.coerceIn(0f, 1f),
+                        width = ov.maskWidth.coerceIn(0.1f, 2f),
+                        height = ov.maskHeight.coerceIn(0.1f, 2f),
+                        rotationDeg = ov.maskRotationDeg.coerceIn(-180f, 180f),
+                        cornerRadius = ov.maskCornerRadius.coerceIn(0f, 0.5f)
                     ),
                     chromaKey = NativeSnapshotChromaKey(
                         enabled = ov.chromaEnabled,
@@ -1006,7 +1108,8 @@ object NativeTimelineSnapshotMapper {
                         loopType = ov.animLoopType,
                         loopDurationUs = ov.animLoopDurationUs.coerceAtLeast(0L)
                     ),
-                    keyframes = mapKeyframes(ov.keyframes)
+                    keyframes = mapKeyframes(ov.keyframes),
+                    blendMode = ov.blendMode.id
                 )
             }
             .toList()
@@ -1198,6 +1301,7 @@ object NativeTimelineSnapshotMapper {
             formatVer != WIRE_FORMAT_VERSION_V2 &&
             formatVer != WIRE_FORMAT_VERSION_V3 &&
             formatVer != WIRE_FORMAT_VERSION_V4 &&
+            formatVer != WIRE_FORMAT_VERSION_V5 &&
             formatVer != WIRE_FORMAT_VERSION
         ) {
             return null
@@ -1355,9 +1459,22 @@ object NativeTimelineSnapshotMapper {
                     threshold = dup.float,
                     shadow = dup.float
                 )
-                val mask = if (formatVer >= WIRE_FORMAT_VERSION_V4) readMask() else NativeSnapshotMask()
+                val baseMask = if (formatVer >= WIRE_FORMAT_VERSION_V4) readMask() else NativeSnapshotMask()
                 val animation = if (formatVer >= WIRE_FORMAT_VERSION_V4) readAnimation() else NativeSnapshotAnimation()
                 val keyframes = if (formatVer >= WIRE_FORMAT_VERSION_V4) readKeyframes() else emptyList()
+                val blendMode = if (formatVer >= WIRE_FORMAT_VERSION) dup.int else 0
+                val mask = if (formatVer >= WIRE_FORMAT_VERSION) {
+                    baseMask.copy(
+                        centerX = dup.float,
+                        centerY = dup.float,
+                        width = dup.float,
+                        height = dup.float,
+                        rotationDeg = dup.float,
+                        cornerRadius = dup.float
+                    )
+                } else {
+                    baseMask
+                }
                 return NativeSnapshotVideoItem(
                     itemId = itemId,
                     stableKey = stableKey,
@@ -1398,7 +1515,8 @@ object NativeTimelineSnapshotMapper {
                     mask = mask,
                     animation = animation,
                     keyframes = keyframes,
-                    timeSegments = timeSegments
+                    timeSegments = timeSegments,
+                    blendMode = blendMode
                 )
             }
 
@@ -1488,7 +1606,7 @@ object NativeTimelineSnapshotMapper {
             val fadeInUs = dup.long
             val fadeOutUs = dup.long
             val trackKind = if (formatVer >= WIRE_FORMAT_VERSION_V2) dup.int else NativeAudioTrackSpec.TRACK_KIND_MAIN
-            val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimationShared() else NativeSnapshotAnimation()
+            val animation = if (formatVer >= WIRE_FORMAT_VERSION_V5) readAnimationShared() else NativeSnapshotAnimation()
             NativeSnapshotAudioItem(
                 itemId = itemId,
                 stableKey = stableKey,
@@ -1527,7 +1645,7 @@ object NativeTimelineSnapshotMapper {
             val timelineEndUs = dup.long
             val presetId = dup.int
             val intensity = dup.float
-            val animation = if (formatVer >= WIRE_FORMAT_VERSION) readAnimationShared() else NativeSnapshotAnimation()
+            val animation = if (formatVer >= WIRE_FORMAT_VERSION_V5) readAnimationShared() else NativeSnapshotAnimation()
             NativeSnapshotOverlayEffectItem(
                 itemId = itemId,
                 stableKey = stableKey,
@@ -1562,7 +1680,7 @@ object NativeTimelineSnapshotMapper {
             val cropT = dup.float
             val cropR = dup.float
             val cropB = dup.float
-            val mask = NativeSnapshotMask(
+            val baseMask = NativeSnapshotMask(
                 type = dup.int,
                 feather = dup.float,
                 invert = dup.get().toInt() != 0
@@ -1611,6 +1729,19 @@ object NativeTimelineSnapshotMapper {
                     opacity = dup.float
                 )
             }
+            val blendMode = if (formatVer >= WIRE_FORMAT_VERSION) dup.int else 0
+            val mask = if (formatVer >= WIRE_FORMAT_VERSION) {
+                baseMask.copy(
+                    centerX = dup.float,
+                    centerY = dup.float,
+                    width = dup.float,
+                    height = dup.float,
+                    rotationDeg = dup.float,
+                    cornerRadius = dup.float
+                )
+            } else {
+                baseMask
+            }
             NativeSnapshotGraphicOverlayItem(
                 itemId = itemId,
                 stableKey = stableKey,
@@ -1638,7 +1769,8 @@ object NativeTimelineSnapshotMapper {
                 colorAdjust = colorAdjust,
                 mosaic = mosaic,
                 animation = anim,
-                keyframes = kfs
+                keyframes = kfs,
+                blendMode = blendMode
             )
         }
         return NativeTimelineSnapshotData(
@@ -1659,7 +1791,7 @@ object NativeTimelineSnapshotMapper {
     private fun estimateSizeBytes(s: NativeTimelineSnapshotData): Int {
         var total = 96
         fun videoSize(v: NativeSnapshotVideoItem): Int =
-            440 + v.stableKey.length * 3 + v.mediaUri.length * 3 +
+            476 + v.stableKey.length * 3 + v.mediaUri.length * 3 +
                 v.keyframes.size * 32 + maxOf(1, v.timeSegments.size) * 44
         fun audioSize(a: NativeSnapshotAudioItem): Int =
             200 + a.stableKey.length * 3 + a.mediaUri.length * 3 +
@@ -1667,7 +1799,7 @@ object NativeTimelineSnapshotMapper {
         fun fxSize(fx: NativeSnapshotOverlayEffectItem): Int =
             104 + fx.stableKey.length * 3
         fun gfxSize(g: NativeSnapshotGraphicOverlayItem): Int =
-            260 + g.stableKey.length * 3 + g.keyframes.size * 32
+            296 + g.stableKey.length * 3 + g.keyframes.size * 32
         s.mainClips.forEach { total += videoSize(it) }
         s.overlayClips.forEach { total += videoSize(it) }
         s.audioItems.forEach { total += audioSize(it) }
@@ -1798,12 +1930,25 @@ object NativeTimelineSnapshotMapper {
         writeMaskSpec(buf, item.mask)
         writeAnimationSpec(buf, item.animation)
         writeKeyframes(buf, item.keyframes)
+
+        // Wire format v6 suffix: BlendMode + extended mask geometry
+        buf.putInt(item.blendMode)
+        writeMaskGeomV6(buf, item.mask)
     }
 
     private fun writeMaskSpec(buf: ByteBuffer, mask: NativeSnapshotMask) {
         buf.putInt(mask.type)
         buf.putFloat(mask.feather)
         buf.put(if (mask.invert) 1.toByte() else 0.toByte())
+    }
+
+    private fun writeMaskGeomV6(buf: ByteBuffer, mask: NativeSnapshotMask) {
+        buf.putFloat(mask.centerX)
+        buf.putFloat(mask.centerY)
+        buf.putFloat(mask.width)
+        buf.putFloat(mask.height)
+        buf.putFloat(mask.rotationDeg)
+        buf.putFloat(mask.cornerRadius)
     }
 
     private fun writeAnimationSpec(buf: ByteBuffer, anim: NativeSnapshotAnimation) {
@@ -1874,6 +2019,9 @@ object NativeTimelineSnapshotMapper {
         buf.putFloat(mos.feather)
         writeAnimationSpec(buf, item.animation)
         writeKeyframes(buf, item.keyframes)
+        // Wire format v6 suffix: BlendMode + extended mask geometry
+        buf.putInt(item.blendMode)
+        writeMaskGeomV6(buf, item.mask)
     }
 
     private fun writeAudioItem(buf: ByteBuffer, item: NativeSnapshotAudioItem) {

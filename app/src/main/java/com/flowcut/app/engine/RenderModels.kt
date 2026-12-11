@@ -161,6 +161,400 @@ data class ClipBackground(
 }
 
 /**
+ * GPU layer blend modes for Video PiP, Image, Sticker, and Text overlays.
+ * IDs match the C++ snapshot wire format and GLES 3.0 shader `uBlendMode` constants 1:1.
+ * NORMAL (0) preserves the zero-extra-FBO hardware alpha-blending fast path.
+ */
+enum class BlendMode(val id: Int, val label: String) {
+    NORMAL(0, "Normal"),
+    MULTIPLY(1, "Multiply"),
+    SCREEN(2, "Screen"),
+    OVERLAY(3, "Overlay"),
+    ADD(4, "Add"),
+    DARKEN(5, "Darken"),
+    LIGHTEN(6, "Lighten"),
+    SOFT_LIGHT(7, "Soft Light");
+
+    companion object {
+        fun fromId(id: Int): BlendMode = entries.firstOrNull { it.id == id } ?: NORMAL
+    }
+}
+
+/**
+ * Per-clip shape mask specification with smooth anti-aliased feathering, invert, and
+ * normalized mask geometry. Uses FlowCut's canonical mask shape IDs (0..6) for 1:1 parity
+ * between main-track clips and overlays across live preview and offline export.
+ */
+data class ClipMask(
+    val type: Int = TYPE_NONE,
+    val feather: Float = DEFAULT_FEATHER,    // 0.0f (crisp 1-2px AA) .. 1.0f (wide smooth gradient)
+    val invert: Boolean = false,
+    val centerX: Float = 0.5f,               // Normalized [0.0f..1.0f]
+    val centerY: Float = 0.5f,               // Normalized [0.0f..1.0f]
+    val width: Float = 1.0f,                 // Relative scale [0.1f..2.0f]
+    val height: Float = 1.0f,                // Relative scale [0.1f..2.0f]
+    val rotationDeg: Float = 0.0f,           // Degrees [-180f..180f]
+    val cornerRadius: Float = 0.15f          // Normalized [0.0f..0.5f] for Rounded Rect
+) {
+    val isActive: Boolean
+        get() = type in TYPE_CIRCLE..TYPE_MIRROR
+
+    fun sanitized(): ClipMask = copy(
+        type = if (type in TYPE_NONE..TYPE_MIRROR) type else TYPE_NONE,
+        feather = if (feather.isFinite()) feather.coerceIn(0.0f, 1.0f) else DEFAULT_FEATHER,
+        centerX = if (centerX.isFinite()) centerX.coerceIn(0.0f, 1.0f) else 0.5f,
+        centerY = if (centerY.isFinite()) centerY.coerceIn(0.0f, 1.0f) else 0.5f,
+        width = if (width.isFinite()) width.coerceIn(0.1f, 2.0f) else 1.0f,
+        height = if (height.isFinite()) height.coerceIn(0.1f, 2.0f) else 1.0f,
+        rotationDeg = if (rotationDeg.isFinite()) rotationDeg.coerceIn(-180.0f, 180.0f) else 0.0f,
+        cornerRadius = if (cornerRadius.isFinite()) cornerRadius.coerceIn(0.0f, 0.5f) else 0.15f
+    )
+
+    companion object {
+        const val TYPE_NONE: Int = 0
+        const val TYPE_CIRCLE: Int = 1
+        const val TYPE_RECT: Int = 2
+        const val TYPE_HEART: Int = 3
+        const val TYPE_STAR: Int = 4
+        const val TYPE_LINEAR: Int = 5
+        const val TYPE_MIRROR: Int = 6
+        const val DEFAULT_FEATHER: Float = 0.05f
+
+        val DEFAULT = ClipMask()
+    }
+}
+
+/**
+ * 5-band parametric EQ presets (60 Hz Low-Shelf, 230 / 910 / 3600 Hz Peak, 12 kHz High-Shelf).
+ * Band gains are in dB within [-12.0f..+12.0f].
+ */
+enum class AudioEqPreset(val label: String, val bandsDb: List<Float>) {
+    FLAT("Flat", listOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f)),
+    BASS_BOOST("Bass Boost", listOf(6.0f, 3.0f, 0.0f, -1.0f, 1.0f)),
+    VOCAL_CLARITY("Vocal Clarity", listOf(-3.0f, -1.0f, 3.5f, 4.5f, 2.0f)),
+    TREBLE_BOOST("Treble Boost", listOf(0.0f, 0.0f, 1.0f, 4.0f, 6.0f)),
+    PODCAST("Podcast", listOf(-4.0f, 1.0f, 3.0f, 4.0f, 1.5f)),
+    WARM("Warm", listOf(3.5f, 2.5f, 0.0f, -1.5f, -2.5f)),
+    CUSTOM("Custom", listOf(0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+
+    companion object {
+        fun fromNameOrFlat(name: String): AudioEqPreset =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: FLAT
+
+        fun matchPresetOrCustom(bands: List<Float>): AudioEqPreset {
+            if (bands.size != AudioDspConfig.BAND_COUNT) return CUSTOM
+            for (preset in entries) {
+                if (preset == CUSTOM) continue
+                var matches = true
+                for (i in 0 until AudioDspConfig.BAND_COUNT) {
+                    if (abs(bands[i] - preset.bandsDb[i]) > 0.05f) {
+                        matches = false
+                        break
+                    }
+                }
+                if (matches) return preset
+            }
+            return CUSTOM
+        }
+    }
+}
+
+/**
+ * Deterministic duration-preserving Voice FX modes.
+ * IDs match C++ `NativeVoiceEffect` (`NativeAudioDsp.h`) 1:1.
+ */
+enum class VoiceEffect(val id: Int, val label: String) {
+    NONE(0, "None"),
+    CHIPMUNK(1, "Chipmunk"),
+    DEEP(2, "Deep"),
+    ROBOT(3, "Robot"),
+    ECHO(4, "Echo"),
+    RADIO(5, "Radio"),
+    HALL(6, "Hall");
+
+    companion object {
+        fun fromId(id: Int): VoiceEffect = entries.firstOrNull { it.id == id } ?: NONE
+    }
+}
+
+/**
+ * Per-track C++20 Audio DSP configuration (5-Band EQ, Voice FX, Non-AI Denoise, Sidechain Auto-Ducking).
+ * Mirrors `NativeAudioDspConfig` in `NativeAudioDsp.h` for 1:1 live preview & offline export parity.
+ */
+data class AudioDspConfig(
+    val eqPreset: AudioEqPreset = AudioEqPreset.FLAT,
+    val eqBandsDb: List<Float> = AudioEqPreset.FLAT.bandsDb,
+    val voiceEffect: VoiceEffect = VoiceEffect.NONE,
+    val noiseReduction: Float = 0.0f,
+    val autoDuck: Boolean = false,
+    val duckAmount: Float = DEFAULT_DUCK_AMOUNT
+) {
+    val isEqFlat: Boolean
+        get() {
+            if (eqBandsDb.size != BAND_COUNT) return eqBandsDb.all { !it.isFinite() || abs(it) <= 0.05f }
+            for (i in 0 until BAND_COUNT) {
+                val v = eqBandsDb[i]
+                if (v.isFinite() && abs(v) > 0.05f) return false
+            }
+            return true
+        }
+
+    /** True when per-track EQ, Voice FX, and Denoise are all disabled (zero-cost bypass). */
+    val isTrackDspBypassed: Boolean
+        get() = isEqFlat && voiceEffect == VoiceEffect.NONE && (!noiseReduction.isFinite() || noiseReduction <= 0.001f)
+
+    /** True when all DSP features including auto-ducking are at their default off state. */
+    val isDefault: Boolean
+        get() = isTrackDspBypassed && !autoDuck
+
+    fun sanitized(): AudioDspConfig {
+        val cleanBands = List(BAND_COUNT) { idx ->
+            val raw = eqBandsDb.getOrElse(idx) { 0.0f }
+            if (raw.isFinite()) raw.coerceIn(MIN_EQ_DB, MAX_EQ_DB) else 0.0f
+        }
+        val cleanPreset = if (eqPreset == AudioEqPreset.CUSTOM) {
+            AudioEqPreset.matchPresetOrCustom(cleanBands)
+        } else {
+            AudioEqPreset.matchPresetOrCustom(cleanBands).let { matched ->
+                if (matched == eqPreset) eqPreset else AudioEqPreset.CUSTOM
+            }
+        }
+        val cleanNr = if (noiseReduction.isFinite()) noiseReduction.coerceIn(0.0f, 1.0f) else 0.0f
+        val cleanDuck = if (duckAmount.isFinite()) duckAmount.coerceIn(0.0f, MAX_DUCK_AMOUNT) else DEFAULT_DUCK_AMOUNT
+        return AudioDspConfig(
+            eqPreset = cleanPreset,
+            eqBandsDb = cleanBands,
+            voiceEffect = voiceEffect,
+            noiseReduction = cleanNr,
+            autoDuck = autoDuck,
+            duckAmount = cleanDuck
+        )
+    }
+
+    fun withEqPreset(preset: AudioEqPreset): AudioDspConfig {
+        if (preset == AudioEqPreset.CUSTOM) return copy(eqPreset = AudioEqPreset.CUSTOM).sanitized()
+        return copy(eqPreset = preset, eqBandsDb = preset.bandsDb).sanitized()
+    }
+
+    fun withBandDb(bandIndex: Int, db: Float): AudioDspConfig {
+        if (bandIndex !in 0 until BAND_COUNT) return sanitized()
+        val base = sanitized()
+        val updated = base.eqBandsDb.toMutableList()
+        val cleanDb = if (db.isFinite()) db.coerceIn(MIN_EQ_DB, MAX_EQ_DB) else 0.0f
+        updated[bandIndex] = cleanDb
+        return base.copy(
+            eqPreset = AudioEqPreset.matchPresetOrCustom(updated),
+            eqBandsDb = updated
+        ).sanitized()
+    }
+
+    companion object {
+        const val BAND_COUNT: Int = 5
+        const val MIN_EQ_DB: Float = -12.0f
+        const val MAX_EQ_DB: Float = 12.0f
+        const val MAX_DUCK_AMOUNT: Float = 0.90f
+        const val DEFAULT_DUCK_AMOUNT: Float = 0.72f
+        val BAND_LABELS: List<String> = listOf("60Hz", "230Hz", "910Hz", "3.6kHz", "12kHz")
+        val DEFAULT: AudioDspConfig = AudioDspConfig()
+    }
+}
+
+/**
+ * Per-track volume automation keyframe anchored to clip-local / overlay-local time in milliseconds.
+ */
+data class AudioVolumeKeyframe(
+    val localTimeMs: Long,
+    val volume: Float
+) {
+    fun sanitized(): AudioVolumeKeyframe = AudioVolumeKeyframe(
+        localTimeMs = localTimeMs.coerceAtLeast(0L),
+        volume = if (volume.isFinite()) volume.coerceIn(AudioVolumeKeyframeMath.MIN_VOLUME, AudioVolumeKeyframeMath.MAX_VOLUME) else 1.0f
+    )
+}
+
+/**
+ * Pure deterministic volume-keyframe evaluator & timeline edit math.
+ * Matches C++ `evaluateAudioVolumeKeyframes()` in `NativeAudioDsp.cpp` 1:1.
+ */
+object AudioVolumeKeyframeMath {
+    const val MIN_VOLUME: Float = 0.0f
+    const val MAX_VOLUME: Float = 2.0f
+    const val MATCH_TOLERANCE_MS: Long = 50L
+
+    fun sanitizeList(
+        keyframes: List<AudioVolumeKeyframe>,
+        maxDurationMs: Long = Long.MAX_VALUE
+    ): List<AudioVolumeKeyframe> {
+        if (keyframes.isEmpty()) return emptyList()
+        val upper = maxDurationMs.coerceAtLeast(0L)
+        val sorted = keyframes
+            .map {
+                val clean = it.sanitized()
+                clean.copy(localTimeMs = clean.localTimeMs.coerceIn(0L, upper))
+            }
+            .sortedBy { it.localTimeMs }
+        val deduped = ArrayList<AudioVolumeKeyframe>(sorted.size)
+        for (kf in sorted) {
+            if (deduped.isNotEmpty() && deduped.last().localTimeMs == kf.localTimeMs) {
+                deduped[deduped.lastIndex] = kf
+            } else {
+                deduped.add(kf)
+            }
+        }
+        return deduped
+    }
+
+    fun evaluateVolume(
+        keyframes: List<AudioVolumeKeyframe>,
+        localTimeUs: Long,
+        fallbackVolume: Float
+    ): Float {
+        val safeFallback = if (fallbackVolume.isFinite()) fallbackVolume.coerceIn(MIN_VOLUME, MAX_VOLUME) else 1.0f
+        if (keyframes.isEmpty()) return safeFallback
+        val tMs = localTimeUs.coerceAtLeast(0L).toDouble() / 1000.0
+        val first = keyframes.first()
+        if (keyframes.size == 1 || tMs <= first.localTimeMs.toDouble()) {
+            return first.volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+        }
+        val last = keyframes.last()
+        if (tMs >= last.localTimeMs.toDouble()) {
+            return last.volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+        }
+        for (i in 0 until keyframes.size - 1) {
+            val a = keyframes[i]
+            val b = keyframes[i + 1]
+            if (tMs >= a.localTimeMs.toDouble() && tMs <= b.localTimeMs.toDouble()) {
+                val span = (b.localTimeMs - a.localTimeMs).toDouble()
+                if (span <= 0.0001) return b.volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+                val frac = ((tMs - a.localTimeMs.toDouble()) / span).coerceIn(0.0, 1.0)
+                val v = a.volume.toDouble() + (b.volume.toDouble() - a.volume.toDouble()) * frac
+                return v.toFloat().coerceIn(MIN_VOLUME, MAX_VOLUME)
+            }
+        }
+        return last.volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+    }
+
+    fun findKeyframeIndexNear(
+        keyframes: List<AudioVolumeKeyframe>,
+        localTimeMs: Long,
+        toleranceMs: Long = MATCH_TOLERANCE_MS
+    ): Int {
+        var bestIdx = -1
+        var bestDist = Long.MAX_VALUE
+        for (i in keyframes.indices) {
+            val dist = abs(keyframes[i].localTimeMs - localTimeMs)
+            if (dist <= toleranceMs && dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    fun upsertKeyframe(
+        keyframes: List<AudioVolumeKeyframe>,
+        localTimeMs: Long,
+        volume: Float,
+        toleranceMs: Long = MATCH_TOLERANCE_MS,
+        maxDurationMs: Long = Long.MAX_VALUE
+    ): List<AudioVolumeKeyframe> {
+        val clampedTime = localTimeMs.coerceIn(0L, maxDurationMs.coerceAtLeast(0L))
+        val clampedVol = if (volume.isFinite()) volume.coerceIn(MIN_VOLUME, MAX_VOLUME) else 1.0f
+        val list = sanitizeList(keyframes, maxDurationMs).toMutableList()
+        val nearIdx = findKeyframeIndexNear(list, clampedTime, toleranceMs)
+        if (nearIdx >= 0) {
+            list[nearIdx] = AudioVolumeKeyframe(list[nearIdx].localTimeMs, clampedVol)
+        } else {
+            list.add(AudioVolumeKeyframe(clampedTime, clampedVol))
+        }
+        return sanitizeList(list, maxDurationMs)
+    }
+
+    fun removeKeyframeNear(
+        keyframes: List<AudioVolumeKeyframe>,
+        localTimeMs: Long,
+        toleranceMs: Long = MATCH_TOLERANCE_MS
+    ): List<AudioVolumeKeyframe> {
+        val idx = findKeyframeIndexNear(keyframes, localTimeMs, toleranceMs)
+        if (idx < 0) return keyframes
+        val list = keyframes.toMutableList()
+        list.removeAt(idx)
+        return list
+    }
+
+    fun splitKeyframes(
+        keyframes: List<AudioVolumeKeyframe>,
+        splitLocalMs: Long,
+        totalDurationMs: Long,
+        fallbackVolume: Float = 1.0f
+    ): Pair<List<AudioVolumeKeyframe>, List<AudioVolumeKeyframe>> {
+        if (keyframes.isEmpty()) return emptyList<AudioVolumeKeyframe>() to emptyList()
+        val clean = sanitizeList(keyframes, totalDurationMs.coerceAtLeast(splitLocalMs))
+        val clampedSplit = splitLocalMs.coerceAtLeast(0L)
+        val rightDuration = (totalDurationMs - clampedSplit).coerceAtLeast(0L)
+        val volAtSplit = evaluateVolume(clean, clampedSplit * 1000L, fallbackVolume)
+
+        val left = clean.filter { it.localTimeMs <= clampedSplit }.toMutableList()
+        val hasRightPoints = clean.any { it.localTimeMs > clampedSplit }
+        if (hasRightPoints && left.none { it.localTimeMs == clampedSplit }) {
+            left.add(AudioVolumeKeyframe(clampedSplit, volAtSplit))
+        } else if (left.isEmpty()) {
+            left.add(AudioVolumeKeyframe(0L, volAtSplit))
+        }
+
+        val right = clean
+            .filter { it.localTimeMs >= clampedSplit }
+            .map { AudioVolumeKeyframe((it.localTimeMs - clampedSplit).coerceIn(0L, rightDuration), it.volume) }
+            .toMutableList()
+        val hasLeftPoints = clean.any { it.localTimeMs < clampedSplit }
+        if (hasLeftPoints && right.none { it.localTimeMs == 0L }) {
+            right.add(0, AudioVolumeKeyframe(0L, volAtSplit))
+        } else if (right.isEmpty()) {
+            right.add(AudioVolumeKeyframe(0L, volAtSplit))
+        }
+
+        return sanitizeList(left, clampedSplit) to sanitizeList(right, rightDuration)
+    }
+
+    fun remapOnTrim(
+        keyframes: List<AudioVolumeKeyframe>,
+        deltaStartMs: Long,
+        newDurationMs: Long,
+        fallbackVolume: Float = 1.0f
+    ): List<AudioVolumeKeyframe> {
+        if (keyframes.isEmpty()) return emptyList()
+        val safeDur = newDurationMs.coerceAtLeast(0L)
+        val clean = sanitizeList(keyframes)
+        val oldEndMs = deltaStartMs + safeDur
+        val kept = ArrayList<AudioVolumeKeyframe>(clean.size + 2)
+
+        val trimmedLeft = clean.any { it.localTimeMs < deltaStartMs }
+        val trimmedRight = clean.any { it.localTimeMs > oldEndMs }
+
+        for (kf in clean) {
+            val shifted = kf.localTimeMs - deltaStartMs
+            if (shifted in 0L..safeDur) {
+                kept.add(AudioVolumeKeyframe(shifted, kf.volume))
+            }
+        }
+
+        if (trimmedLeft && kept.none { it.localTimeMs == 0L }) {
+            val startVol = evaluateVolume(clean, deltaStartMs.coerceAtLeast(0L) * 1000L, fallbackVolume)
+            kept.add(AudioVolumeKeyframe(0L, startVol))
+        }
+        if (trimmedRight && kept.none { it.localTimeMs == safeDur }) {
+            val endVol = evaluateVolume(clean, oldEndMs.coerceAtLeast(0L) * 1000L, fallbackVolume)
+            kept.add(AudioVolumeKeyframe(safeDur, endVol))
+        }
+        if (kept.isEmpty()) {
+            val midVol = evaluateVolume(clean, deltaStartMs.coerceAtLeast(0L) * 1000L, fallbackVolume)
+            kept.add(AudioVolumeKeyframe(0L, midVol))
+        }
+        return sanitizeList(kept, safeDur)
+    }
+}
+
+/**
  * 12 Pro aspect ratios supported across Preview and Export.
  * All export dimensions are even integers divisible by 2 for MediaCodec H.264/HEVC compatibility.
  */

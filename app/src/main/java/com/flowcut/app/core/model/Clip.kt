@@ -1,6 +1,7 @@
 package com.flowcut.app.core.model
 
 import androidx.compose.runtime.Immutable
+import com.flowcut.app.core.time.SpeedCurve
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.time.msToUs
 import kotlinx.serialization.Serializable
@@ -16,6 +17,7 @@ data class Clip(
     val rotation: Int,
     val frameRate: Int = 30,
     val timeMap: TimeMap? = null,
+    val speedCurve: SpeedCurve? = null,
     val renderParams: ClipRenderParams = ClipRenderParams.DEFAULT,
     val isStill: Boolean = false
 ) {

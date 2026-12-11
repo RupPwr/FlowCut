@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.flowcut.app.core.edit.Command
 import com.flowcut.app.core.model.Clip
+import com.flowcut.app.core.time.SpeedCurve
 import com.flowcut.app.core.time.TimeMap
 import com.flowcut.app.core.timeline.SnapshotHolder
 import com.flowcut.app.model.Project
@@ -51,7 +52,7 @@ object SpeedFeature {
 }
 
 /**
- * Public Composable for the Speed bottom sheet.
+ * Public Composable for the Speed bottom sheet (supports both Normal linear speed and Curve Speed ramps).
  */
 @Composable
 fun SpeedSheet(
@@ -67,7 +68,17 @@ fun SpeedSheet(
     initialProject: Project,
     initialTimeMaps: Map<String, TimeMap>,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    getClipSpeedCurve: (clipId: String) -> SpeedCurve? = { null },
+    onSetLiveSpeedCurve: (clipIndex: Int, curve: SpeedCurve?) -> Unit = { _, _ -> },
+    onCommitSpeedCurve: (
+        clipIndex: Int,
+        curve: SpeedCurve?,
+        initialProject: Project,
+        initialTimeMaps: Map<String, TimeMap>,
+        initialSpeedCurves: Map<String, SpeedCurve>
+    ) -> Unit = { _, _, _, _, _ -> },
+    initialSpeedCurves: Map<String, SpeedCurve> = emptyMap()
 ) {
     SpeedSheetUi(
         clipIndex = clipIndex,
@@ -82,6 +93,10 @@ fun SpeedSheet(
         initialProject = initialProject,
         initialTimeMaps = initialTimeMaps,
         onDismiss = onDismiss,
-        modifier = modifier
+        modifier = modifier,
+        getClipSpeedCurve = getClipSpeedCurve,
+        onSetLiveSpeedCurve = onSetLiveSpeedCurve,
+        onCommitSpeedCurve = onCommitSpeedCurve,
+        initialSpeedCurves = initialSpeedCurves
     )
 }

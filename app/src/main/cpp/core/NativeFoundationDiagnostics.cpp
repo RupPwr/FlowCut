@@ -29,6 +29,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "audio/NativeAudioDsp.h"
 #include "audio/NativeAudioMixerPipeline.h"
 #include "audio/NativeMasterClock.h"
 #include "audio/NativeOboeMixer.h"
@@ -413,7 +414,7 @@ std::vector<uint8_t> buildSyntheticSnapshotV5(
 ) {
     SnapshotWriter w;
     w.writeU32(NativeTimelineSnapshot::kWireMagic);
-    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v5
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersionV5); // v5 backward compat
     w.writeU64(version);
     w.writeI64(4000000LL);
     w.writeI32(1080);
@@ -491,6 +492,118 @@ std::vector<uint8_t> buildSyntheticSnapshotV5(
     return w.bytes();
 }
 
+std::vector<uint8_t> buildSyntheticSnapshotV6(
+    uint64_t version,
+    int32_t mainMaskType,
+    float mainMaskFeather,
+    bool mainMaskInvert,
+    int32_t pipBlendMode,
+    int32_t textBlendMode
+) {
+    SnapshotWriter w;
+    w.writeU32(NativeTimelineSnapshot::kWireMagic);
+    w.writeU32(NativeTimelineSnapshot::kWireFormatVersion); // v6
+    w.writeU64(version);
+    w.writeI64(4000000LL);
+    w.writeI32(1080);
+    w.writeI32(1920);
+    w.writeF32(30.0f);
+    w.writeU32(1u); // 1 main clip
+    w.writeU32(1u); // 1 video PiP overlay
+    w.writeU32(0u); // 0 audio
+    w.writeU32(0u); // 0 transitions
+    w.writeU32(0u); // 0 overlayEffects
+    w.writeU32(1u); // 1 graphic overlay (TEXT)
+
+    // Main clip (v6) with mask + geometry
+    w.writeI32(101);
+    w.writeString("diag-main-1");
+    w.writeString("file:///diag/main.mp4");
+    w.writeU8(1u);
+    w.writeI32(0);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI64(0LL); w.writeI64(4000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1920); w.writeI32(1080); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(1.0f); w.writeU8(1u);
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(0.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(1); w.writeI32(static_cast<int32_t>(0xFF223344u)); w.writeF32(0.5f); w.writeI32(-1);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    w.writeI32(mainMaskType); w.writeF32(mainMaskFeather); w.writeU8(mainMaskInvert ? 1u : 0u);
+    w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(0u);
+    // v6 suffix (blendMode + 6 mask geometry floats)
+    w.writeI32(0);
+    w.writeF32(0.45f); w.writeF32(0.55f); w.writeF32(0.85f); w.writeF32(0.90f); w.writeF32(15.0f); w.writeF32(0.22f);
+
+    // Video PiP overlay (v6) with blendMode + mask geometry
+    w.writeI32(102);
+    w.writeString("diag-pip-1");
+    w.writeString("file:///diag/pip.mp4");
+    w.writeU8(0u);
+    w.writeI32(10);
+    w.writeI64(500000LL); w.writeI64(3500000LL);
+    w.writeU32(1u);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI32(1); w.writeI32(1); w.writeU8(0u);
+    w.writeI32(1280); w.writeI32(720); w.writeI32(0); w.writeI32(30);
+    w.writeU8(0u);
+    w.writeF32(0.5f); w.writeF32(0.5f);
+    w.writeF32(0.6f); w.writeF32(0.6f);
+    w.writeF32(0.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.85f); w.writeU8(1u);
+    w.writeI32(0); w.writeF32(0.8f);
+    w.writeI32(0); w.writeF32(0.7f);
+    w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(0.6f); w.writeF32(0.0f);
+    w.writeU8(0u); w.writeU8(0u); w.writeU8(0u); w.writeF32(0.0f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeI32(static_cast<int32_t>(0xFF000000u)); w.writeF32(0.5f); w.writeI32(-1);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    w.writeI32(1); w.writeF32(0.4f); w.writeU8(0u);
+    w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(0u);
+    w.writeI32(pipBlendMode);
+    w.writeF32(0.5f); w.writeF32(0.5f); w.writeF32(1.0f); w.writeF32(1.0f); w.writeF32(0.0f); w.writeF32(0.15f);
+
+    // Graphic Overlay (v6): TEXT with blendMode
+    w.writeI32(401);
+    w.writeString("diag-text-1");
+    w.writeI32(NativeGraphicOverlayItem::kKindText);
+    w.writeI64(555666777LL);
+    w.writeI32(20);
+    w.writeI64(0LL); w.writeI64(3000000LL);
+    w.writeI32(640); w.writeI32(180);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(0.0f); w.writeF32(0.9f);
+    w.writeU8(1u); w.writeU8(0u); w.writeU8(0u);
+    w.writeF32(0.0f); w.writeF32(0.0f); w.writeF32(1.0f); w.writeF32(1.0f);
+    w.writeI32(0); w.writeF32(0.0f); w.writeU8(0u);
+    w.writeU8(0u); w.writeI32(static_cast<int32_t>(0xFF00FF00u)); w.writeF32(0.35f); w.writeF32(0.2f);
+    for (int i = 0; i < 12; ++i) w.writeF32(0.0f);
+    w.writeI32(0); w.writeF32(0.5f); w.writeF32(0.0f);
+    w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(500000LL); w.writeI32(0); w.writeI64(1000000LL);
+    w.writeU32(0u);
+    // v6 suffix
+    w.writeI32(textBlendMode);
+    w.writeF32(0.5f); w.writeF32(0.5f); w.writeF32(1.0f); w.writeF32(1.0f); w.writeF32(0.0f); w.writeF32(0.15f);
+
+    return w.bytes();
+}
+
 struct LayerCheckResult {
     bool passed = false;
     std::string summary;
@@ -528,9 +641,11 @@ LayerCheckResult checkLayers1And2() {
     bool snapshotV3Ok = false;
     bool snapshotV4Ok = false;
     bool snapshotV5Ok = false;
+    bool snapshotV6Ok = false;
     bool zeroTeardownOk = false;
     bool zeroTeardownV4Ok = false;
     bool zeroTeardownV5Ok = false;
+    bool zeroTeardownV6Ok = false;
     bool suspendGuardOk = false;
     const NativeEngineHandle testHandle = registry.createEngine();
     if (auto engine = registry.find(testHandle)) {
@@ -620,6 +735,33 @@ LayerCheckResult checkLayers1And2() {
                            diffV5Edit.overlayEffectsChanged &&
                            diffV5Edit.audioTopologyChanged;
 
+        // v6 round-trip (main-clip mask + feather + invert + geometry & PiP/Text blendMode)
+        const std::vector<uint8_t> bufV6 = buildSyntheticSnapshotV6(14u, 2, 0.45f, true, 3, 7);
+        const NativeSnapshotDiff diffV6 = engine->applyTimelineSnapshot(bufV6.data(), bufV6.size());
+        const auto snapV6 = engine->currentTimelineSnapshot();
+        snapshotV6Ok = diffV6.applied &&
+                       snapV6 != nullptr &&
+                       snapV6->version == 14u &&
+                       snapV6->mainClips.size() == 1u &&
+                       snapV6->mainClips[0].mask.type == 2 &&
+                       std::fabs(snapV6->mainClips[0].mask.feather - 0.45f) < 0.001f &&
+                       snapV6->mainClips[0].mask.invert &&
+                       std::fabs(snapV6->mainClips[0].mask.cornerRadius - 0.22f) < 0.001f &&
+                       snapV6->overlayClips.size() == 1u &&
+                       snapV6->overlayClips[0].blendMode == 3 &&
+                       snapV6->graphicOverlays.size() == 1u &&
+                       snapV6->graphicOverlays[0].blendMode == 7;
+
+        // Mutating main-clip mask & overlay blend modes must produce 0 video decoder teardowns.
+        const std::vector<uint8_t> bufV6Edit = buildSyntheticSnapshotV6(15u, 4, 0.8f, false, 2, 1);
+        const NativeSnapshotDiff diffV6Edit = engine->applyTimelineSnapshot(bufV6Edit.data(), bufV6Edit.size());
+        zeroTeardownV6Ok = diffV6Edit.applied &&
+                           diffV6Edit.addedCount == 0 &&
+                           diffV6Edit.removedCount == 0 &&
+                           diffV6Edit.mediaChangedCount == 0 &&
+                           diffV6Edit.transformOrParamsOnlyCount == 2 &&
+                           diffV6Edit.graphicOverlaysChanged;
+
         engine->seekTo(2500000LL);
         engine->suspendForExport();
         const bool suspendedStateOk = engine->isSuspendedForExport() &&
@@ -663,12 +805,12 @@ LayerCheckResult checkLayers1And2() {
                           (freezeMap.timelineToSourceUs(1750000LL) == 1000000LL);
 
     res.passed = handlesOk && countRestored && finalCountRestored &&
-                 snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok &&
-                 zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok &&
+                 snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok && snapshotV6Ok &&
+                 zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok && zeroTeardownV6Ok &&
                  suspendGuardOk && linearOk && freezeOk;
     oss << "handles5x=" << (handlesOk && countRestored && finalCountRestored ? "OK" : "FAIL")
-        << ", snapV2/V3/V4/V5=" << (snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok ? "OK" : "FAIL")
-        << ", zeroTeardown=" << (zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok ? "OK" : "FAIL")
+        << ", snapV2/V3/V4/V5/V6=" << (snapshotV2Ok && snapshotV3Ok && snapshotV4Ok && snapshotV5Ok && snapshotV6Ok ? "OK" : "FAIL")
+        << ", zeroTeardown=" << (zeroTeardownOk && zeroTeardownV4Ok && zeroTeardownV5Ok && zeroTeardownV6Ok ? "OK" : "FAIL")
         << ", suspendGuard=" << (suspendGuardOk ? "OK" : "FAIL")
         << ", timeMap(2x+freeze)=" << (linearOk && freezeOk ? "OK" : "FAIL");
     res.summary = oss.str();
@@ -795,12 +937,71 @@ LayerCheckResult checkLayer3BOboe() {
     mixer.release();
     pipeline.releaseAll();
 
-    res.passed = started && callbacks > 0 && advancedUs > 0;
+    // Exercise Feature Batch 3 C++20 Pro Audio DSP Suite (zero-cost bypass, 5-band EQ,
+    // all 7 Voice FX, HPF+Expander Denoise, Volume Keyframes, and Sidechain Auto-Ducking)
+    bool dspOk = true;
+    {
+        NativeTrackAudioDsp dsp;
+        NativeAudioDspConfig bypassCfg;
+        dsp.configure(bypassCfg);
+        if (!dsp.isBypassed()) dspOk = false;
+
+        constexpr int32_t kTestFrames = 960; // 20 ms @ 48 kHz
+        std::vector<float> buf(static_cast<size_t>(kTestFrames) * 2, 0.0f);
+        auto fillTone = [&](float freqHz, float amp) {
+            for (int32_t i = 0; i < kTestFrames; ++i) {
+                const float s = amp * std::sin(6.2831853f * freqHz * static_cast<float>(i) / 48000.0f);
+                buf[static_cast<size_t>(i) * 2] = s;
+                buf[static_cast<size_t>(i) * 2 + 1] = s;
+            }
+        };
+        auto allFinite = [&]() -> bool {
+            for (float v : buf) {
+                if (!std::isfinite(v)) return false;
+            }
+            return true;
+        };
+
+        // 1) 5-Band EQ + Denoise + all 7 Voice FX produce finite non-NaN output
+        for (int32_t fx = NativeAudioDspConfig::kVoiceEffectNone; fx <= NativeAudioDspConfig::kVoiceEffectMax; ++fx) {
+            NativeAudioDspConfig cfg;
+            cfg.eqBandsDb = {4.5f, -2.0f, 1.5f, 3.0f, 5.0f};
+            cfg.voiceEffect = fx;
+            cfg.noiseReduction = 0.65f;
+            dsp.configure(cfg);
+            dsp.resetState();
+            fillTone(440.0f, 0.35f);
+            dsp.processBlock(buf.data(), kTestFrames);
+            if (!allFinite()) {
+                dspOk = false;
+                break;
+            }
+        }
+
+        // 2) Sidechain auto-ducking rises on speech and resets cleanly on seek
+        NativeSidechainDucker ducker;
+        std::vector<float> activity(kTestFrames, 0.0f);
+        fillTone(300.0f, 0.4f);
+        for (int pass = 0; pass < 8; ++pass) {
+            ducker.analyzeForeground(buf.data(), kTestFrames, activity.data());
+        }
+        if (ducker.currentActivity() < 0.5f) dspOk = false;
+        ducker.reset();
+        if (ducker.currentActivity() != 0.0f) dspOk = false;
+
+        // 3) Volume keyframe piecewise interpolation
+        const std::vector<NativeAudioVolumeKeyframe> kfs = {{0, 0.0f}, {1000, 2.0f}};
+        const float midVol = evaluateAudioVolumeKeyframes(kfs, 500000LL, 1.0f);
+        if (std::fabs(midVol - 1.0f) > 0.001f) dspOk = false;
+    }
+
+    res.passed = started && callbacks > 0 && advancedUs > 0 && dspOk;
     oss << "api=" << apiName
         << " sr=" << sr << "Hz"
         << " burst=" << burst
         << " callbacks=" << callbacks
-        << " clockAdvUs=" << advancedUs;
+        << " clockAdvUs=" << advancedUs
+        << " proDsp=" << (dspOk ? "OK" : "FAIL");
     res.summary = oss.str();
     return res;
 }

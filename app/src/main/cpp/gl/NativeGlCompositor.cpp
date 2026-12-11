@@ -746,6 +746,28 @@ NativeGlCompositor::ClipRenderOutput NativeGlCompositor::renderSingleClip(
         if (progComp->uChromaThreshold >= 0) glUniform1f(progComp->uChromaThreshold, ck.threshold);
         if (progComp->uChromaShadow >= 0) glUniform1f(progComp->uChromaShadow, ck.shadow);
 
+        // Pack Main-Clip Mask (unified 6-shape SDF + feather + invert + geometry)
+        const NativeMaskSpec& mk = clip.mask;
+        if (progComp->uMaskType >= 0) glUniform1i(progComp->uMaskType, mk.type);
+        if (progComp->uMaskFeather >= 0) glUniform1f(progComp->uMaskFeather, std::clamp(mk.feather, 0.0f, 1.0f));
+        if (progComp->uMaskInvert >= 0) glUniform1i(progComp->uMaskInvert, mk.invert ? 1 : 0);
+        if (progComp->uMaskGeom0 >= 0) {
+            glUniform4f(
+                progComp->uMaskGeom0,
+                std::clamp(mk.centerX, 0.0f, 1.0f),
+                std::clamp(mk.centerY, 0.0f, 1.0f),
+                std::clamp(mk.width, 0.05f, 2.0f),
+                std::clamp(mk.height, 0.05f, 2.0f)
+            );
+        }
+        if (progComp->uMaskGeom1 >= 0) {
+            glUniform2f(
+                progComp->uMaskGeom1,
+                mk.rotationDeg * (kPi / 180.0f),
+                std::clamp(mk.cornerRadius, 0.0f, 1.0f)
+            );
+        }
+
         drawFullscreenQuad();
     }
 
@@ -766,6 +788,7 @@ bool NativeGlCompositor::canUseDirectSinglePass(
     if (targetFbo != 0u) return false;
     if (!activeClip.effects.colorAdjust.isNeutral()) return false;
     if (activeClip.effects.chromaKey.enabled) return false;
+    if (activeClip.mask.type != 0) return false; // Masked main clip must composite over background via ClipComposite
     if (activeClip.effects.background.mode == 2) return false; // Blurred background requires pyramid FBOs
     if (activeClip.effects.filterPresetId > 0 && activeClip.effects.filterIntensity > 0.001f) return false;
     if (activeClip.effects.effectPresetId > 0 && activeClip.effects.effectIntensity > 0.001f) return false;
@@ -1057,7 +1080,8 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
         const NativeColorAdjust& adj,
         int32_t texW,
         int32_t texH,
-        int32_t premultipliedFlag
+        int32_t premultipliedFlag,
+        int32_t blendMode
     ) {
         if (prog->uOverlayMvp >= 0) glUniformMatrix4fv(prog->uOverlayMvp, 1, GL_FALSE, mvp.data());
         if (prog->uStMatrix >= 0) glUniformMatrix4fv(prog->uStMatrix, 1, GL_FALSE, stMatrix);
@@ -1066,10 +1090,27 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
         }
         if (prog->uOpacity >= 0) glUniform1f(prog->uOpacity, std::clamp(ev.opacity, 0.0f, 1.0f));
         if (prog->uPremultiplied >= 0) glUniform1i(prog->uPremultiplied, premultipliedFlag);
+        if (prog->uBlendMode >= 0) glUniform1i(prog->uBlendMode, std::clamp(blendMode, 0, 7));
 
         if (prog->uMaskType >= 0) glUniform1i(prog->uMaskType, mask.type);
-        if (prog->uMaskFeather >= 0) glUniform1f(prog->uMaskFeather, std::clamp(mask.feather, 0.0f, 0.5f));
+        if (prog->uMaskFeather >= 0) glUniform1f(prog->uMaskFeather, std::clamp(mask.feather, 0.0f, 1.0f));
         if (prog->uMaskInvert >= 0) glUniform1i(prog->uMaskInvert, mask.invert ? 1 : 0);
+        if (prog->uMaskGeom0 >= 0) {
+            glUniform4f(
+                prog->uMaskGeom0,
+                std::clamp(mask.centerX, 0.0f, 1.0f),
+                std::clamp(mask.centerY, 0.0f, 1.0f),
+                std::clamp(mask.width, 0.05f, 2.0f),
+                std::clamp(mask.height, 0.05f, 2.0f)
+            );
+        }
+        if (prog->uMaskGeom1 >= 0) {
+            glUniform2f(
+                prog->uMaskGeom1,
+                mask.rotationDeg * (kPi / 180.0f),
+                std::clamp(mask.cornerRadius, 0.0f, 1.0f)
+            );
+        }
 
         if (prog->uChromaEnabled >= 0) glUniform1i(prog->uChromaEnabled, ck.enabled ? 1 : 0);
         if (prog->uChromaKeyColor >= 0) {
@@ -1094,6 +1135,89 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
                 glUniform2f(prog->uTexelSize, 1.0f / static_cast<float>(std::max(1, texW)), 1.0f / static_cast<float>(std::max(1, texH)));
             }
         }
+    };
+
+    // Zero-regression fast path for NORMAL (0): direct hardware GL_BLEND onto sceneFbo (0 extra FBOs).
+    // Non-normal blend modes (1..7): acquire recycled ping-pong FBO from fboPool_, blit backdrop,
+    // sample backdrop via uTex1 with GL_BLEND disabled, and swap sceneFbo.
+    auto drawOverlayQuad = [&](
+        const CachedShaderProgram* prog,
+        GLenum srcTexTarget,
+        GLuint srcTexId,
+        const std::array<float, 16>& mvp,
+        const float* stMatrix,
+        const NativeEvaluatedTransform& ev,
+        const NativeMaskSpec& mask,
+        const NativeChromaKeySpec& ck,
+        const NativeColorAdjust& adj,
+        int32_t texW,
+        int32_t texH,
+        int32_t premultipliedFlag,
+        int32_t rawBlendMode
+    ) {
+        const int32_t blendMode = std::clamp(rawBlendMode, 0, 7);
+        if (blendMode == 0) {
+            glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
+            glViewport(0, 0, sceneFbo.width, sceneFbo.height);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+            glUseProgram(prog->program);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(srcTexTarget, srcTexId);
+            uploadCommonOverlayUniforms(
+                prog, mvp, stMatrix, ev, mask, ck, adj, texW, texH, premultipliedFlag, 0
+            );
+            drawFullscreenQuad();
+            return;
+        }
+
+        const auto* progBlit = shaderCache_.get(ShaderProgramKey::DisplayBlit);
+        NativeFboTarget nextFbo = progBlit ? fboPool_.acquire(workW, workH) : NativeFboTarget{};
+        if (!nextFbo.valid()) {
+            // Graceful fallback to NORMAL hardware blend if FBO pool allocation ever fails.
+            glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
+            glViewport(0, 0, sceneFbo.width, sceneFbo.height);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(prog->program);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(srcTexTarget, srcTexId);
+            uploadCommonOverlayUniforms(
+                prog, mvp, stMatrix, ev, mask, ck, adj, texW, texH, premultipliedFlag, 0
+            );
+            drawFullscreenQuad();
+            return;
+        }
+
+        // 1) Copy current backdrop into nextFbo so discarded overlay fragments keep the backdrop intact
+        glDisable(GL_BLEND);
+        glBindFramebuffer(GL_FRAMEBUFFER, nextFbo.fbo);
+        glViewport(0, 0, nextFbo.width, nextFbo.height);
+        glUseProgram(progBlit->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, sceneFbo.tex);
+        if (progBlit->uFlipY >= 0) glUniform1f(progBlit->uFlipY, 0.0f);
+        if (progBlit->uRotationDeg >= 0) glUniform1i(progBlit->uRotationDeg, 0);
+        drawFullscreenQuad();
+
+        // 2) Draw blended overlay quad with GL_BLEND disabled and uTex1 bound to backdrop sceneFbo.tex
+        glUseProgram(prog->program);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(srcTexTarget, srcTexId);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, sceneFbo.tex);
+        uploadCommonOverlayUniforms(
+            prog, mvp, stMatrix, ev, mask, ck, adj, texW, texH, premultipliedFlag, blendMode
+        );
+        drawFullscreenQuad();
+
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+
+        fboPool_.release(sceneFbo);
+        sceneFbo = nextFbo;
     };
 
     for (const auto& ref : activeItems) {
@@ -1135,20 +1259,21 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
             );
             if (!prog) continue;
 
-            glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
-            glViewport(0, 0, sceneFbo.width, sceneFbo.height);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-            glUseProgram(prog->program);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(use2d ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES, rawTex);
-            uploadCommonOverlayUniforms(
-                prog, mvp, slot.stMatrix.data(), ev,
-                ov.mask, ov.effects.chromaKey, ov.effects.colorAdjust,
-                texW, texH, 0
+            drawOverlayQuad(
+                prog,
+                use2d ? GL_TEXTURE_2D : GL_TEXTURE_EXTERNAL_OES,
+                rawTex,
+                mvp,
+                slot.stMatrix.data(),
+                ev,
+                ov.mask,
+                ov.effects.chromaKey,
+                ov.effects.colorAdjust,
+                texW,
+                texH,
+                0,
+                ov.blendMode
             );
-            drawFullscreenQuad();
             continue;
         }
 
@@ -1186,6 +1311,7 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, sceneFbo.tex);
             if (progBlit->uFlipY >= 0) glUniform1f(progBlit->uFlipY, 0.0f);
+            if (progBlit->uRotationDeg >= 0) glUniform1i(progBlit->uRotationDeg, 0);
             drawFullscreenQuad();
 
             // Draw mosaic region with premultiplied feather blending onto nextFbo
@@ -1232,21 +1358,21 @@ NativeFboTarget NativeGlCompositor::renderUnifiedOverlaysPass(
         std::array<float, 16> mvp{};
         NativeKeyframeEvaluator::computeOverlayMvp(mvp, ev, handle.width, handle.height, workW, workH);
 
-        glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo.fbo);
-        glViewport(0, 0, sceneFbo.width, sceneFbo.height);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-        glUseProgram(prog2D->program);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, handle.textureId);
-        uploadCommonOverlayUniforms(
-            prog2D, mvp, kTopDownBitmapStMatrix, ev,
-            g.mask, g.chromaKey, g.colorAdjust,
-            handle.width, handle.height,
-            handle.premultipliedAlpha ? 1 : 0
+        drawOverlayQuad(
+            prog2D,
+            GL_TEXTURE_2D,
+            handle.textureId,
+            mvp,
+            kTopDownBitmapStMatrix,
+            ev,
+            g.mask,
+            g.chromaKey,
+            g.colorAdjust,
+            handle.width,
+            handle.height,
+            handle.premultipliedAlpha ? 1 : 0,
+            g.blendMode
         );
-        drawFullscreenQuad();
     }
 
     glDisable(GL_BLEND);
@@ -1581,6 +1707,9 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     cA.effects.filterIntensity = 0.8f;
     cA.effects.effectPresetId = 3; // VHS Scanlines
     cA.effects.effectIntensity = 0.5f;
+    cA.mask.type = 2; // RoundedRect main-clip mask
+    cA.mask.feather = 0.15f;
+    cA.mask.cornerRadius = 0.25f;
 
     NativeVideoItem cB = cA;
     cB.itemId = 11;
@@ -1588,6 +1717,7 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     cB.timelineEndUs = 4000000;
     cB.effects.background.mode = 3; // Gradient
     cB.effects.background.gradientIndex = 1;
+    cB.mask.type = 0;
 
     diagSnap.mainClips.push_back(cA);
     diagSnap.mainClips.push_back(cB);
@@ -1600,7 +1730,7 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     tr.timelineEndUs = 2500000;
     diagSnap.transitions.push_back(tr);
 
-    // Phase 3B synthetic Graphic (Text/Sticker) + Mosaic overlays + Keyframes + Mask + Chroma
+    // Phase 3B + Batch 2 synthetic Graphic (Text/Sticker) + Blend Mode + Mosaic + Keyframes + Mask
     NativeOverlayTextureCache diagOverlayCache;
     diagOverlayCache.stageRgbaUpload("diag_text", 424242LL, pixels.data(), 64, 64, 64 * 4, true);
     diagOverlayCache.drainPendingOnGlThread();
@@ -1616,8 +1746,9 @@ bool NativeGlCompositor::runPhase3ADiagnostics(std::string& outSummary) {
     diagGraphic.intrinsicWidth = 64;
     diagGraphic.intrinsicHeight = 64;
     diagGraphic.transform.userScale = 0.6f;
+    diagGraphic.blendMode = 3; // OVERLAY (exercises ping-pong NativeFboPool backdrop blend)
     diagGraphic.mask.type = 1; // Circle mask
-    diagGraphic.mask.feather = 0.05f;
+    diagGraphic.mask.feather = 0.12f;
     diagGraphic.animation.inType = 1; // Fade in
     diagGraphic.keyframes.push_back(NativeKeyframe{0, -0.1f, 0.0f, 0.5f, 0.0f, 0.8f});
     diagGraphic.keyframes.push_back(NativeKeyframe{4000000, 0.1f, 0.0f, 0.8f, 15.0f, 1.0f});

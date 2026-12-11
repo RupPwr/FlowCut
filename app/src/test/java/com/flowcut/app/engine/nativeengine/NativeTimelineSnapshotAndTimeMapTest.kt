@@ -319,7 +319,7 @@ class NativeTimelineSnapshotAndTimeMapTest {
 
     @Test
     fun buildSnapshot_includesLayerTypeAudioOverlaysInWireV2() {
-        assertEquals(5, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
+        assertEquals(6, NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION)
 
         val mainClip = Clip("main_1", "/movies/main.mp4", 6000L, 1920, 1080, 0)
         val pipOverlay = OverlayItem(
@@ -374,7 +374,7 @@ class NativeTimelineSnapshotAndTimeMapTest {
         val (buf, written) = NativeTimelineSnapshotMapper.serializeToDirectBuffer(snapshot)
         buf.order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(NativeTimelineSnapshotMapper.WIRE_MAGIC, buf.int)
-        assertEquals(5, buf.int) // wire version 5
+        assertEquals(NativeTimelineSnapshotMapper.WIRE_FORMAT_VERSION, buf.int) // wire version 6
         assertEquals(42L, buf.long)
         buf.long // totalDurationUs
         buf.int // canvasW
@@ -468,6 +468,9 @@ class NativeTimelineSnapshotAndTimeMapTest {
         repeat(kfCount) {
             buf.long; buf.float; buf.float; buf.float; buf.float; buf.float
         }
+        // v6 mask geometry (centerX, centerY, width, height, rotationDeg, cornerRadius) + blendMode
+        repeat(6) { buf.float }
+        buf.int
     }
 
     private fun readWireString(buf: ByteBuffer): String {

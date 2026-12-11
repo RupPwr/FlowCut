@@ -683,13 +683,23 @@ class NativePreviewController(
             hasRenderStateDirty.set(false)
             val overlaysCopy = cachedOverlays.toList()
             snapshotVersion += 1L
+            val clipTimeSegments = NativeTimelineSnapshotMapper.buildClipTimeSegments(
+                clips = cachedClips,
+                clipTimeMaps = cachedTimeMaps,
+                clipSpeedCurves = RenderStateStore.clipSpeedCurves
+            )
             val nextSnapshot = NativeTimelineSnapshotMapper.buildSnapshot(
                 version = snapshotVersion,
                 clips = cachedClips,
                 overlays = overlaysCopy,
                 aspectRatio = currentAspectRatio,
                 clipTimeMaps = cachedTimeMaps,
-                transitions = cachedTransitions
+                transitions = cachedTransitions,
+                clipKeyframes = RenderStateStore.clipKeyframes,
+                clipTimeSegments = clipTimeSegments,
+                clipMasks = RenderStateStore.clipMasks,
+                clipAudioDsp = RenderStateStore.clipAudioDsp,
+                clipVolumeKeyframes = RenderStateStore.clipVolumeKeyframes
             )
 
             val prevCommitted = if (forceAttachAll) null else lastCommittedSnapshotData
@@ -917,7 +927,9 @@ class NativePreviewController(
                                 fadeInUs = audio.fadeInUs,
                                 fadeOutUs = audio.fadeOutUs,
                                 speed = audio.speed,
-                                trackKind = audio.trackKind
+                                trackKind = audio.trackKind,
+                                audioDsp = audio.audioDsp,
+                                volumeKeyframes = audio.volumeKeyframes
                             )
                         )
                     }

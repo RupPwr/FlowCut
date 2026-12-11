@@ -319,4 +319,190 @@ object KeyframeOps {
         }
         return left to right
     }
+
+    // ---- Main-Clip Keyframe Operations (Feature Batch 1) ----
+
+    /**
+     * Evaluates a main clip's effective [ClipTransform] at [localUs] given its base transform and
+     * sorted [keyframes] (using the exact same linear interpolation as C++ `NativeKeyframeEvaluator`).
+     */
+    fun evaluateMainClipTransform(
+        baseTransform: ClipTransform,
+        keyframes: List<OverlayKeyframe>,
+        localUs: Long,
+        clipDurationUs: Long,
+        animEvaluator: AnimatedTransformEvaluator
+    ): ClipTransform {
+        if (keyframes.isEmpty()) return baseTransform.copy()
+        val safeDur = clipDurationUs.coerceAtLeast(1L)
+        val clampedLocal = localUs.coerceIn(0L, safeDur)
+        val synthetic = OverlayItem(
+            id = "",
+            type = LayerType.VIDEO,
+            startUs = 0L,
+            endUs = safeDur,
+            laneIndex = 0,
+            zIndex = 0,
+            transform = baseTransform,
+            keyframes = keyframes
+        )
+        return evaluateWithoutTransientAnimations(animEvaluator, synthetic, clampedLocal)
+    }
+
+    /**
+     * Adds or updates a main-clip keyframe at [localUs] within `[0, clipDurationUs]`, sampling the
+     * currently evaluated transform when creating a new keyframe so playback stays seamless.
+     */
+    fun addOrUpdateMainClipKeyframe(
+        baseTransform: ClipTransform,
+        keyframes: List<OverlayKeyframe>,
+        localUs: Long,
+        clipDurationUs: Long,
+        animEvaluator: AnimatedTransformEvaluator
+    ): List<OverlayKeyframe> {
+        val safeDur = clipDurationUs.coerceAtLeast(1L)
+        val clampedLocal = localUs.coerceIn(0L, safeDur)
+        val evaluated = evaluateMainClipTransform(baseTransform, keyframes, clampedLocal, safeDur, animEvaluator)
+        val newKf = OverlayKeyframe(
+            offsetUs = clampedLocal,
+            panX = evaluated.panX,
+            panY = evaluated.panY,
+            scale = evaluated.scale,
+            rotationDeg = evaluated.rotationDeg,
+            opacity = evaluated.opacity
+        )
+        val list = keyframes.toMutableList()
+        val matchIdx = findClosestIndex(list, clampedLocal)
+        if (matchIdx >= 0) {
+            list[matchIdx] = newKf
+        } else {
+            list.add(newKf)
+        }
+        list.sortBy { it.offsetUs }
+        return list
+    }
+
+    /**
+     * Removes the main-clip keyframe within [MATCH_TOLERANCE_US] of [localUs], or returns null if none matches.
+     */
+    fun removeMainClipKeyframe(
+        keyframes: List<OverlayKeyframe>,
+        localUs: Long,
+        clipDurationUs: Long
+    ): List<OverlayKeyframe>? {
+        if (keyframes.isEmpty()) return null
+        val clampedLocal = localUs.coerceIn(0L, clipDurationUs.coerceAtLeast(0L))
+        val matchIdx = findClosestIndex(keyframes, clampedLocal)
+        if (matchIdx < 0) return null
+        return keyframes.toMutableList().apply { removeAt(matchIdx) }
+    }
+
+    /**
+     * Applies a transform edit to a main clip: when [keyframes] is non-empty and [localUs] is provided,
+     * auto-updates or inserts a keyframe at [localUs] while preserving non-keyframed base fields
+     * (flip, crop) on the returned base [ClipTransform].
+     */
+    fun applyMainClipTransformForEdit(
+        baseTransform: ClipTransform,
+        keyframes: List<OverlayKeyframe>,
+        editedTransform: ClipTransform,
+        localUs: Long?,
+        clipDurationUs: Long
+    ): Pair<ClipTransform, List<OverlayKeyframe>> {
+        if (keyframes.isEmpty() || localUs == null) {
+            return editedTransform to keyframes
+        }
+        val clampedLocal = localUs.coerceIn(0L, clipDurationUs.coerceAtLeast(0L))
+        val updatedKf = OverlayKeyframe(
+            offsetUs = clampedLocal,
+            panX = editedTransform.panX,
+            panY = editedTransform.panY,
+            scale = editedTransform.scale,
+            rotationDeg = editedTransform.rotationDeg,
+            opacity = editedTransform.opacity
+        )
+        val list = keyframes.toMutableList()
+        val matchIdx = findClosestIndex(list, clampedLocal)
+        if (matchIdx >= 0) {
+            list[matchIdx] = updatedKf.copy(offsetUs = list[matchIdx].offsetUs)
+        } else {
+            list.add(updatedKf)
+            list.sortBy { it.offsetUs }
+        }
+        val updatedBase = baseTransform.copy(
+            isFlippedH = editedTransform.isFlippedH,
+            cropAspectMode = editedTransform.cropAspectMode,
+            customCropEnabled = editedTransform.customCropEnabled,
+            cropLeft = editedTransform.cropLeft,
+            cropTop = editedTransform.cropTop,
+            cropRight = editedTransform.cropRight,
+            cropBottom = editedTransform.cropBottom
+        )
+        return updatedBase to list
+    }
+
+    /**
+     * Splits main-clip keyframes cleanly at [splitOffsetUs] into left and right keyframe lists
+     * with exact evaluated boundary keyframes so motion continuity across the cut is preserved.
+     */
+    fun splitMainClipKeyframes(
+        baseTransform: ClipTransform,
+        keyframes: List<OverlayKeyframe>,
+        splitOffsetUs: Long,
+        clipDurationUs: Long,
+        animEvaluator: AnimatedTransformEvaluator
+    ): Pair<List<OverlayKeyframe>, List<OverlayKeyframe>> {
+        if (keyframes.isEmpty()) return emptyList<OverlayKeyframe>() to emptyList()
+        val safeDur = clipDurationUs.coerceAtLeast(1L)
+        val clampedSplit = splitOffsetUs.coerceIn(0L, safeDur)
+        val synthetic = OverlayItem(
+            id = "",
+            type = LayerType.VIDEO,
+            startUs = 0L,
+            endUs = safeDur,
+            laneIndex = 0,
+            zIndex = 0,
+            transform = baseTransform,
+            keyframes = keyframes
+        )
+        return splitKeyframes(synthetic, clampedSplit, clampedSplit, animEvaluator)
+    }
+
+    /**
+     * Finds the previous keyframe offset strictly before `localUs - toleranceUs`, or null if none.
+     */
+    fun findPrevKeyframeOffsetUs(
+        keyframes: List<OverlayKeyframe>,
+        localUs: Long,
+        toleranceUs: Long = 10_000L
+    ): Long? {
+        var best: Long? = null
+        for (kf in keyframes) {
+            if (kf.offsetUs < localUs - toleranceUs) {
+                if (best == null || kf.offsetUs > best) {
+                    best = kf.offsetUs
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * Finds the next keyframe offset strictly after `localUs + toleranceUs`, or null if none.
+     */
+    fun findNextKeyframeOffsetUs(
+        keyframes: List<OverlayKeyframe>,
+        localUs: Long,
+        toleranceUs: Long = 10_000L
+    ): Long? {
+        var best: Long? = null
+        for (kf in keyframes) {
+            if (kf.offsetUs > localUs + toleranceUs) {
+                if (best == null || kf.offsetUs < best) {
+                    best = kf.offsetUs
+                }
+            }
+        }
+        return best
+    }
 }

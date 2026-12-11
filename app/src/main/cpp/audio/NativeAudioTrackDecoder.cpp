@@ -229,6 +229,9 @@ void NativeAudioTrackDecoder::resetWsolaState() {
     wsolaPrimed_ = false;
     highSpeedInputPosFrames_ = 0.0;
     lastSpeedMode_ = 0;
+    lastOutputSampleL_ = 0.0f;
+    lastOutputSampleR_ = 0.0f;
+    modeSwitchFadeRemaining_ = 0;
 }
 
 bool NativeAudioTrackDecoder::seekToSourceUs(int64_t sourceUs) {
@@ -616,7 +619,8 @@ int32_t NativeAudioTrackDecoder::readStereoFrames(float* outStereo, int32_t requ
     }
 
     if (targetMode != lastSpeedMode_) {
-        // Cleanly reset resampler overlap state on speed-ramp regime transitions without re-opening decoder.
+        // Cleanly reset resampler overlap state on speed-ramp regime transitions without re-opening decoder,
+        // and arm a short 64-frame (~1.33 ms) linear crossfade from the previous output sample to avoid clicks.
         wsolaOverlap_.assign(static_cast<size_t>(kWsolaHopFrames) * kOutputChannels, 0.0f);
         wsolaOutFifo_.clear();
         wsolaOutReadOffset_ = 0;
@@ -624,34 +628,53 @@ int32_t NativeAudioTrackDecoder::readStereoFrames(float* outStereo, int32_t requ
         wsolaPrimed_ = false;
         highSpeedInputPosFrames_ = 0.0;
         lastSpeedMode_ = targetMode;
+        modeSwitchFadeRemaining_ = kModeSwitchFadeFrames;
     }
 
-    if (targetMode == 2) {
-        return produceHighSpeedFrames(outStereo, requestedFrames, clampedSpeed);
-    }
-    if (targetMode == 1) {
-        return produceWsolaFrames(outStereo, requestedFrames, clampedSpeed);
-    }
-
-    // 1.0x straight pass-through directly from libswresample 48kHz stereo float32 FIFO.
     int32_t written = 0;
-    while (written < requestedFrames) {
-        const size_t availFrames = (pcmFifo_.size() / kOutputChannels) - pcmReadFrameOffset_;
-        if (availFrames == 0) {
-            if (!decodeMoreSourceFrames(requestedFrames - written)) {
-                break;
+    if (targetMode == 2) {
+        written = produceHighSpeedFrames(outStereo, requestedFrames, clampedSpeed);
+    } else if (targetMode == 1) {
+        written = produceWsolaFrames(outStereo, requestedFrames, clampedSpeed);
+    } else {
+        // 1.0x straight pass-through directly from libswresample 48kHz stereo float32 FIFO.
+        while (written < requestedFrames) {
+            const size_t availFrames = (pcmFifo_.size() / kOutputChannels) - pcmReadFrameOffset_;
+            if (availFrames == 0) {
+                if (!decodeMoreSourceFrames(requestedFrames - written)) {
+                    break;
+                }
+                continue;
             }
-            continue;
+            const int32_t take = std::min<int32_t>(requestedFrames - written, static_cast<int32_t>(availFrames));
+            std::memcpy(
+                outStereo + static_cast<size_t>(written) * kOutputChannels,
+                pcmFifo_.data() + pcmReadFrameOffset_ * kOutputChannels,
+                static_cast<size_t>(take) * kOutputChannels * sizeof(float)
+            );
+            pcmReadFrameOffset_ += static_cast<size_t>(take);
+            written += take;
+            currentSourceUs_ += framesToUs(take);
         }
-        const int32_t take = std::min<int32_t>(requestedFrames - written, static_cast<int32_t>(availFrames));
-        std::memcpy(
-            outStereo + static_cast<size_t>(written) * kOutputChannels,
-            pcmFifo_.data() + pcmReadFrameOffset_ * kOutputChannels,
-            static_cast<size_t>(take) * kOutputChannels * sizeof(float)
-        );
-        pcmReadFrameOffset_ += static_cast<size_t>(take);
-        written += take;
-        currentSourceUs_ += framesToUs(take);
+    }
+
+    if (written > 0) {
+        if (modeSwitchFadeRemaining_ > 0) {
+            const int32_t fadeCount = std::min<int32_t>(written, modeSwitchFadeRemaining_);
+            const int32_t alreadyDone = kModeSwitchFadeFrames - modeSwitchFadeRemaining_;
+            for (int32_t i = 0; i < fadeCount; ++i) {
+                const float alpha = static_cast<float>(alreadyDone + i + 1) /
+                    static_cast<float>(kModeSwitchFadeFrames);
+                const float invAlpha = 1.0f - alpha;
+                const size_t idx = static_cast<size_t>(i) * kOutputChannels;
+                outStereo[idx] = lastOutputSampleL_ * invAlpha + outStereo[idx] * alpha;
+                outStereo[idx + 1] = lastOutputSampleR_ * invAlpha + outStereo[idx + 1] * alpha;
+            }
+            modeSwitchFadeRemaining_ -= fadeCount;
+        }
+        const size_t lastIdx = static_cast<size_t>(written - 1) * kOutputChannels;
+        lastOutputSampleL_ = outStereo[lastIdx];
+        lastOutputSampleR_ = outStereo[lastIdx + 1];
     }
     return written;
 }

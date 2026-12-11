@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio/NativeAudioDsp.h"
 #include "audio/NativeAudioRingBuffer.h"
 #include "audio/NativeAudioTrackDecoder.h"
 #include "audio/NativeMasterClock.h"
@@ -110,14 +111,26 @@ private:
         NativeAudioTrackSpec spec;
         std::shared_ptr<NativeSharedFd> sharedFd;
         std::unique_ptr<NativeAudioTrackDecoder> decoder;
+        std::unique_ptr<NativeTrackAudioDsp> dsp;
         bool openFailed = false;
         int64_t expectedSourceUs = -1;
+        float smoothedGain = -1.0f;
     };
 
     void workerLoop();
     void applyPendingTracksLocked();
     void closeAllTrackEntries();
     void resetForSeek(int64_t targetTimelineUs);
+    bool mixTrackEntryIntoBuffer(
+        TrackEntry& entry,
+        int64_t chunkStartUs,
+        int64_t chunkEndUs,
+        int64_t preopenHorizonUs,
+        int64_t evictBeforeUs,
+        int32_t frameCount,
+        float* outInterleavedStereo,
+        const float* sidechainActivityOrNull
+    );
     void mixWindowIntoBuffer(int64_t windowStartUs, float* outInterleavedStereo, int32_t frameCount);
     void renderNextMixChunk();
 
@@ -128,6 +141,8 @@ private:
     std::vector<NativeTransitionItem> activeTransitions_;
     std::vector<float> mixScratch_;
     std::vector<float> trackScratch_;
+    std::vector<float> sidechainActivityScratch_;
+    NativeSidechainDucker sidechainDucker_;
 
     int64_t mixCursorUs_ = 0;
     uint64_t observedSeekGen_ = 0;

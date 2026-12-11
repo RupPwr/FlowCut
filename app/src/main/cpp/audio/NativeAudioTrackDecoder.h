@@ -4,6 +4,7 @@
 #include <deque>
 #include <vector>
 
+#include "audio/NativeAudioDsp.h"
 #include "core/NativeTimeMap.h"
 #include "core/NativeTimelineSnapshot.h"
 #include "media/NativeFfmpegDemuxer.h"
@@ -35,6 +36,8 @@ struct NativeAudioTrackSpec {
     int32_t trackKind = static_cast<int32_t>(NativeAudioTrackKind::MainClip);
     NativeTimeMap timeMap;
     NativeAnimationSpec animation;
+    NativeAudioDspConfig dsp;
+    std::vector<NativeAudioVolumeKeyframe> volumeKeyframes;
 };
 
 /**
@@ -133,6 +136,12 @@ private:
     // Anti-aliased high-speed (>4.0x..10.0x) fractional frame cursor & active speed mode
     double highSpeedInputPosFrames_ = 0.0;
     int32_t lastSpeedMode_ = 0; // 0 = 1.0x pass-through, 1 = WSOLA, 2 = >4x decimation
+
+    // Clickless 64-frame (~1.33 ms) linear micro-crossfade across curve speed regime boundaries
+    static constexpr int32_t kModeSwitchFadeFrames = 64;
+    float lastOutputSampleL_ = 0.0f;
+    float lastOutputSampleR_ = 0.0f;
+    int32_t modeSwitchFadeRemaining_ = 0;
 
     int64_t currentSourceUs_ = 0;
     bool inputEos_ = false;

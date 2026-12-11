@@ -79,6 +79,9 @@ struct CachedShaderProgram {
     GLint uMaskType = -1;
     GLint uMaskFeather = -1;
     GLint uMaskInvert = -1;
+    GLint uMaskGeom0 = -1;
+    GLint uMaskGeom1 = -1;
+    GLint uBlendMode = -1;
     GLint uPremultiplied = -1;
     GLint uUseClipAdjust = -1;
     GLint uMosaicStyle = -1;

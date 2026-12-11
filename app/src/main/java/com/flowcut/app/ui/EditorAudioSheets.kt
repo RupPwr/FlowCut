@@ -44,16 +44,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -80,7 +87,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.flowcut.app.engine.AudioDspConfig
+import com.flowcut.app.engine.AudioEqPreset
+import com.flowcut.app.engine.AudioVolumeKeyframe
+import com.flowcut.app.engine.AudioVolumeKeyframeMath
 import com.flowcut.app.engine.OverlayItem
+import com.flowcut.app.engine.VoiceEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1176,13 +1188,61 @@ internal fun AudioFadeSheet(
 internal fun AudioVolumeSheet(
     item: OverlayItem,
     onUpdateVolume: (volume: Float) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    currentLocalMs: Long = 0L,
+    onLiveVolumeAt: ((volume: Float, localMs: Long?) -> Unit)? = null,
+    onToggleKeyframe: ((localMs: Long) -> Boolean)? = null,
+    onJumpToLocalMs: ((localMs: Long) -> Unit)? = null,
+    onConfirmVolume: (() -> Unit)? = null,
+    onCancelVolume: ((originalVolume: Float, originalKeyframes: List<AudioVolumeKeyframe>) -> Unit)? = null
 ) {
-    var volume by remember(item.id) { mutableFloatStateOf(item.volume) }
+    val colors = FlowCutTheme.colors
+    val originalVolume = remember(item.id) { item.volume }
+    val originalKeyframes = remember(item.id) { item.volumeKeyframes.toList() }
+    val keyframes = item.volumeKeyframes
+    val evaluatedVolume = remember(item.volume, keyframes, currentLocalMs) {
+        AudioVolumeKeyframeMath.evaluateVolume(keyframes, currentLocalMs * 1000L, item.volume)
+    }
+    var volume by remember(item.id) { mutableFloatStateOf(evaluatedVolume) }
+    LaunchedEffect(evaluatedVolume) {
+        volume = evaluatedVolume
+    }
+    var isCommitted by remember(item.id) { mutableStateOf(false) }
+
+    val handleCancel = {
+        if (!isCommitted && onCancelVolume != null) {
+            onCancelVolume(originalVolume, originalKeyframes)
+        }
+        onDismiss()
+    }
+
+    val handleConfirm = {
+        isCommitted = true
+        if (onConfirmVolume != null) {
+            onConfirmVolume()
+        } else {
+            onUpdateVolume(volume)
+        }
+        onDismiss()
+    }
+
+    BackHandler { handleCancel() }
+
+    DisposableEffect(item.id) {
+        onDispose {
+            if (!isCommitted && onCancelVolume != null) {
+                onCancelVolume(originalVolume, originalKeyframes)
+            }
+        }
+    }
+
+    val activeKfIdx = AudioVolumeKeyframeMath.findKeyframeIndexNear(keyframes, currentLocalMs)
+    val prevKf = keyframes.lastOrNull { it.localTimeMs < currentLocalMs - AudioVolumeKeyframeMath.MATCH_TOLERANCE_MS }
+    val nextKf = keyframes.firstOrNull { it.localTimeMs > currentLocalMs + AudioVolumeKeyframeMath.MATCH_TOLERANCE_MS }
 
     EditorBottomSheet(
         size = EditorSheetSize.COMPACT,
-        onDismiss = onDismiss,
+        onDismiss = handleCancel,
         wrapContentHeight = true,
         scrollContent = true,
         allowBackgroundInteraction = true
@@ -1201,9 +1261,13 @@ internal fun AudioVolumeSheet(
             EditorSheetSliderRow(
                 label = "Volume",
                 value = volume,
-                onValueChange = {
-                    volume = it
-                    onUpdateVolume(it)
+                onValueChange = { newVal ->
+                    volume = newVal
+                    if (onLiveVolumeAt != null) {
+                        onLiveVolumeAt(newVal, currentLocalMs)
+                    } else {
+                        onUpdateVolume(newVal)
+                    }
                 },
                 valueRange = 0.0f..2.0f,
                 valueText = "${(volume * 100f).roundToInt()}%",
@@ -1211,13 +1275,513 @@ internal fun AudioVolumeSheet(
                 accentValueText = true
             )
 
+            if (onToggleKeyframe != null) {
+                VolumeKeyframeControlBar(
+                    isAtKeyframe = activeKfIdx >= 0,
+                    keyframeCount = keyframes.size,
+                    hasPrev = prevKf != null,
+                    hasNext = nextKf != null,
+                    onPrev = { prevKf?.let { onJumpToLocalMs?.invoke(it.localTimeMs) } },
+                    onToggle = { onToggleKeyframe(currentLocalMs) },
+                    onNext = { nextKf?.let { onJumpToLocalMs?.invoke(it.localTimeMs) } }
+                )
+            }
+
             EditorSheetBottomBar(
                 title = "Volume",
-                onLeadingClick = onDismiss,
-                onConfirm = {
-                    onUpdateVolume(volume)
-                    onDismiss()
+                onLeadingClick = handleCancel,
+                onConfirm = handleConfirm
+            )
+        }
+    }
+}
+
+@Composable
+internal fun VolumeKeyframeControlBar(
+    isAtKeyframe: Boolean,
+    keyframeCount: Int,
+    hasPrev: Boolean,
+    hasNext: Boolean,
+    onPrev: () -> Unit,
+    onToggle: () -> Unit,
+    onNext: () -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(FlowCutShapes.Control)
+            .background(colors.surface2)
+            .border(0.75.dp, colors.border, FlowCutShapes.Control)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = if (keyframeCount > 0) "Keyframes ($keyframeCount)" else "Volume Keyframes",
+            color = colors.textSecondary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(FlowCutShapes.Control)
+                    .background(if (hasPrev) colors.surface1 else Color.Transparent)
+                    .clickable(enabled = hasPrev, onClick = onPrev),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ChevronLeft,
+                    contentDescription = "Previous volume keyframe",
+                    tint = if (hasPrev) colors.textPrimary else colors.textSecondary.copy(alpha = 0.35f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(FlowCutShapes.Control)
+                    .background(if (isAtKeyframe) colors.accent.copy(alpha = 0.18f) else colors.surface1)
+                    .border(
+                        width = 1.dp,
+                        color = if (isAtKeyframe) colors.accent else colors.border,
+                        shape = FlowCutShapes.Control
+                    )
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = if (isAtKeyframe) "◆" else "◇",
+                    color = if (isAtKeyframe) colors.accent else colors.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (isAtKeyframe) "Remove" else "Add",
+                    color = if (isAtKeyframe) colors.accent else colors.textPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(FlowCutShapes.Control)
+                    .background(if (hasNext) colors.surface1 else Color.Transparent)
+                    .clickable(enabled = hasNext, onClick = onNext),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = "Next volume keyframe",
+                    tint = if (hasNext) colors.textPrimary else colors.textSecondary.copy(alpha = 0.35f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AudioDspSheet(
+    initialDsp: AudioDspConfig,
+    showAutoDuck: Boolean = true,
+    onLiveDspChange: (AudioDspConfig) -> Unit,
+    onConfirm: (AudioDspConfig) -> Unit,
+    onCancel: (AudioDspConfig) -> Unit,
+    onApplyToAll: ((AudioDspConfig) -> Unit)? = null
+) {
+    val colors = FlowCutTheme.colors
+    val safeInitial = remember(initialDsp) { initialDsp.sanitized() }
+    var dsp by remember(safeInitial) { mutableStateOf(safeInitial) }
+    var activeTab by remember { mutableIntStateOf(0) } // 0: EQ, 1: Voice FX, 2: Denoise
+    var applyToAll by remember { mutableStateOf(false) }
+    var isCommitted by remember(safeInitial) { mutableStateOf(false) }
+
+    fun updateDsp(next: AudioDspConfig) {
+        val clean = next.sanitized()
+        dsp = clean
+        onLiveDspChange(clean)
+    }
+
+    val handleCancel = {
+        if (!isCommitted) {
+            onCancel(safeInitial)
+        }
+    }
+
+    val handleConfirm = {
+        isCommitted = true
+        if (applyToAll && onApplyToAll != null) {
+            onApplyToAll(dsp)
+        } else {
+            onConfirm(dsp)
+        }
+    }
+
+    BackHandler { handleCancel() }
+
+    DisposableEffect(safeInitial) {
+        onDispose {
+            if (!isCommitted) {
+                onCancel(safeInitial)
+            }
+        }
+    }
+
+    val eqPresets = remember {
+        listOf(
+            AudioEqPreset.FLAT to "Flat",
+            AudioEqPreset.VOCAL_CLARITY to "Vocal",
+            AudioEqPreset.BASS_BOOST to "Bass",
+            AudioEqPreset.TREBLE_BOOST to "Treble",
+            AudioEqPreset.PODCAST to "Podcast",
+            AudioEqPreset.WARM to "Warm"
+        )
+    }
+    val voiceEffects = remember {
+        listOf(
+            VoiceEffect.NONE to "Natural",
+            VoiceEffect.CHIPMUNK to "High pitch",
+            VoiceEffect.DEEP to "Deep bass",
+            VoiceEffect.ROBOT to "Metallic",
+            VoiceEffect.ECHO to "Slapback",
+            VoiceEffect.RADIO to "Bandpass",
+            VoiceEffect.HALL to "Spacious"
+        )
+    }
+    val bandLabels = AudioDspConfig.BAND_LABELS
+    val tabLabels = remember(showAutoDuck) {
+        listOf("EQ", "Voice FX", if (showAutoDuck) "Denoise & Duck" else "Denoise")
+    }
+
+    EditorBottomSheet(
+        size = EditorSheetSize.LARGE,
+        onDismiss = handleCancel,
+        wrapContentHeight = true,
+        scrollContent = false,
+        allowBackgroundInteraction = true
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = EditorBottomSheetTokens.HorizontalPadding,
+                    end = EditorBottomSheetTokens.HorizontalPadding,
+                    top = 6.dp,
+                    bottom = EditorBottomSheetTokens.BottomPadding
+                ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Sleek tab strip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                tabLabels.forEachIndexed { idx, label ->
+                    val selected = activeTab == idx
+                    val hasDot = when (idx) {
+                        0 -> !dsp.isEqFlat
+                        1 -> dsp.voiceEffect != VoiceEffect.NONE
+                        else -> dsp.noiseReduction > 0.001f || (showAutoDuck && dsp.autoDuck)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .clickable { activeTab = idx }
+                            .padding(horizontal = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) colors.textPrimary else colors.textSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (hasDot) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accent)
+                                )
+                            }
+                        }
+                        if (selected) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .width(24.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(colors.accent)
+                            )
+                        }
+                    }
                 }
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (activeTab) {
+                    0 -> {
+                        // Preset strip + Reset EQ
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            eqPresets.forEach { (preset, label) ->
+                                val isSel = dsp.eqPreset == preset
+                                Box(
+                                    modifier = Modifier
+                                        .clip(FlowCutShapes.Control)
+                                        .background(if (isSel) colors.accent else colors.surface2)
+                                        .border(
+                                            width = 0.75.dp,
+                                            color = if (isSel) colors.accent else colors.border,
+                                            shape = FlowCutShapes.Control
+                                        )
+                                        .clickable {
+                                            updateDsp(dsp.withEqPreset(preset))
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (isSel) Color.White else colors.textPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            if (!dsp.isEqFlat) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(FlowCutShapes.Control)
+                                        .background(colors.surface2)
+                                        .border(0.75.dp, colors.border, FlowCutShapes.Control)
+                                        .clickable {
+                                            updateDsp(dsp.withEqPreset(AudioEqPreset.FLAT))
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Reset EQ",
+                                            tint = colors.textSecondary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "Reset",
+                                            color = colors.textSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 5 Band Sliders
+                        val bands = dsp.eqBandsDb
+                        for (bandIdx in 0 until AudioDspConfig.BAND_COUNT) {
+                            val gain = bands.getOrElse(bandIdx) { 0f }
+                            val gainText = if (gain > 0.05f) {
+                                String.format(Locale.US, "+%.1fdB", gain)
+                            } else if (gain < -0.05f) {
+                                String.format(Locale.US, "%.1fdB", gain)
+                            } else {
+                                "0.0dB"
+                            }
+                            EditorSheetSliderRow(
+                                label = bandLabels[bandIdx],
+                                value = gain,
+                                onValueChange = { newGain ->
+                                    updateDsp(dsp.withBandDb(bandIdx, newGain))
+                                },
+                                valueRange = AudioDspConfig.MIN_EQ_DB..AudioDspConfig.MAX_EQ_DB,
+                                valueText = gainText,
+                                valueWidth = 52.dp,
+                                accentValueText = kotlin.math.abs(gain) > 0.05f
+                            )
+                        }
+                    }
+
+                    1 -> {
+                        // Voice FX selector chips in 2-column rows
+                        val chunked = voiceEffects.chunked(2)
+                        chunked.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowItems.forEach { (fx, subtitle) ->
+                                    val isSel = dsp.voiceEffect == fx
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(FlowCutShapes.Control)
+                                            .background(if (isSel) colors.accent.copy(alpha = 0.16f) else colors.surface2)
+                                            .border(
+                                                width = if (isSel) 1.25.dp else 0.75.dp,
+                                                color = if (isSel) colors.accent else colors.border,
+                                                shape = FlowCutShapes.Control
+                                            )
+                                            .clickable { updateDsp(dsp.copy(voiceEffect = fx)) }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = fx.label,
+                                            color = if (isSel) colors.accent else colors.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = subtitle,
+                                            color = colors.textSecondary,
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (rowItems.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        // Denoise + Sidechain Auto-Ducking
+                        EditorSheetSliderRow(
+                            label = "Denoise",
+                            value = dsp.noiseReduction,
+                            onValueChange = { v ->
+                                updateDsp(dsp.copy(noiseReduction = v.coerceIn(0f, 1f)))
+                            },
+                            valueRange = 0f..1f,
+                            valueText = "${(dsp.noiseReduction * 100f).roundToInt()}%",
+                            valueWidth = 46.dp,
+                            accentValueText = dsp.noiseReduction > 0.005f
+                        )
+                        Text(
+                            text = "Deterministic DSP high-pass rumble filter and soft noise gate.",
+                            color = colors.textSecondary,
+                            fontSize = 11.sp
+                        )
+
+                        if (showAutoDuck) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = colors.border,
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Auto-Duck Music",
+                                        color = colors.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Automatically lowers this track when dialogue or voiceover plays",
+                                        color = colors.textSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Switch(
+                                    checked = dsp.autoDuck,
+                                    onCheckedChange = { enabled ->
+                                        updateDsp(dsp.copy(autoDuck = enabled))
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = colors.accent
+                                    )
+                                )
+                            }
+
+                            if (dsp.autoDuck) {
+                                EditorSheetSliderRow(
+                                    label = "Duck Depth",
+                                    value = dsp.duckAmount,
+                                    onValueChange = { v ->
+                                        updateDsp(
+                                            dsp.copy(
+                                                duckAmount = v.coerceIn(0f, AudioDspConfig.MAX_DUCK_AMOUNT)
+                                            )
+                                        )
+                                    },
+                                    valueRange = 0f..AudioDspConfig.MAX_DUCK_AMOUNT,
+                                    valueText = "${(dsp.duckAmount * 100f).roundToInt()}%",
+                                    valueWidth = 46.dp,
+                                    accentValueText = true
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (onApplyToAll != null) {
+                    EditorSheetToggleChip(
+                        label = "Apply Audio FX to All Clips",
+                        icon = Icons.Default.DoneAll,
+                        selected = applyToAll,
+                        onClick = { applyToAll = !applyToAll },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            EditorSheetBottomBar(
+                title = "Audio FX",
+                onLeadingClick = handleCancel,
+                leadingContentDescription = "Discard Audio FX",
+                onConfirm = handleConfirm,
+                confirmContentDescription = "Apply Audio FX"
             )
         }
     }

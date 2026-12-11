@@ -485,6 +485,12 @@ fun EditorScreen(
     var isPipCropSheetVisible by remember { mutableStateOf(false) }
     var isPipCutoutSheetVisible by remember { mutableStateOf(false) }
     var isPipCutoutMenuActive by remember { mutableStateOf(false) }
+    var isMainClipMaskSheetVisible by remember { mutableStateOf(false) }
+    var isOverlayBlendSheetVisible by remember { mutableStateOf(false) }
+    var activeBlendOverlayId by remember { mutableStateOf<String?>(null) }
+    var isMainClipAudioFxSheetVisible by remember { mutableStateOf(false) }
+    var isOverlayAudioFxSheetVisible by remember { mutableStateOf(false) }
+    var activeAudioFxOverlayId by remember { mutableStateOf<String?>(null) }
     val chromaKeySession = remember { ChromaKeySessionState() }
     val filterEffectSheets = remember { FilterEffectSheetState() }
     val clipReorderSheet = remember { ClipReorderSheetState() }
@@ -521,6 +527,18 @@ fun EditorScreen(
             if (!animStillValid) {
                 animationSession.dismiss()
             }
+        }
+        if (isMainClipMaskSheetVisible && selectedClipIndex == null) {
+            isMainClipMaskSheetVisible = false
+        }
+        if (isOverlayBlendSheetVisible && activeBlendOverlayId == null && vmUiState?.selectedOverlayId == null) {
+            isOverlayBlendSheetVisible = false
+        }
+        if (isMainClipAudioFxSheetVisible && selectedClipIndex == null) {
+            isMainClipAudioFxSheetVisible = false
+        }
+        if (isOverlayAudioFxSheetVisible && activeAudioFxOverlayId == null && vmUiState?.selectedOverlayId == null) {
+            isOverlayAudioFxSheetVisible = false
         }
     }
 
@@ -646,6 +664,12 @@ fun EditorScreen(
             isPipCropSheetVisible = false
             isPipCutoutSheetVisible = false
             isPipCutoutMenuActive = false
+            isMainClipMaskSheetVisible = false
+            isOverlayBlendSheetVisible = false
+            activeBlendOverlayId = null
+            isMainClipAudioFxSheetVisible = false
+            isOverlayAudioFxSheetVisible = false
+            activeAudioFxOverlayId = null
             chromaKeySession.dismiss()
             filterEffectSheets.dismissAll()
             isOverlayAdjustSheetVisible = false
@@ -932,6 +956,12 @@ fun EditorScreen(
                     isPipCropSheetVisible = false
                     isPipCutoutSheetVisible = false
                     isPipCutoutMenuActive = false
+                    isMainClipMaskSheetVisible = false
+                    isOverlayBlendSheetVisible = false
+                    activeBlendOverlayId = null
+                    isMainClipAudioFxSheetVisible = false
+                    isOverlayAudioFxSheetVisible = false
+                    activeAudioFxOverlayId = null
                     chromaKeySession.dismiss()
                     filterEffectSheets.dismissAll()
                     isOverlayAdjustSheetVisible = false
@@ -1319,6 +1349,12 @@ fun EditorScreen(
                 isPipCropSheetVisible = false
                 isPipCutoutSheetVisible = false
                 isPipCutoutMenuActive = false
+                isMainClipMaskSheetVisible = false
+                isOverlayBlendSheetVisible = false
+                activeBlendOverlayId = null
+                isMainClipAudioFxSheetVisible = false
+                isOverlayAudioFxSheetVisible = false
+                activeAudioFxOverlayId = null
                 chromaKeySession.dismiss()
                 animationSession.dismiss()
                 isOverlayAdjustSheetVisible = false
@@ -1526,6 +1562,28 @@ fun EditorScreen(
                             animationSession.dismiss()
                             isTextAdjustSheetVisible = true
                         }
+                        EditorToolSheet.MAIN_CLIP_MASK -> {
+                            dismissNonFilterSheets()
+                            filterEffectSheets.dismissAll()
+                            isMainClipMaskSheetVisible = true
+                        }
+                        EditorToolSheet.OVERLAY_BLEND -> {
+                            dismissNonFilterSheets()
+                            filterEffectSheets.dismissAll()
+                            activeBlendOverlayId = overlayId
+                            isOverlayBlendSheetVisible = true
+                        }
+                        EditorToolSheet.MAIN_CLIP_AUDIO_FX -> {
+                            dismissNonFilterSheets()
+                            filterEffectSheets.dismissAll()
+                            isMainClipAudioFxSheetVisible = true
+                        }
+                        EditorToolSheet.OVERLAY_AUDIO_FX -> {
+                            dismissNonFilterSheets()
+                            filterEffectSheets.dismissAll()
+                            activeAudioFxOverlayId = overlayId
+                            isOverlayAudioFxSheetVisible = true
+                        }
                     }
                 }
             )
@@ -1609,6 +1667,13 @@ fun EditorScreen(
             isPipMaskSheetVisible = isPipMaskSheetVisible,
             isPipCropSheetVisible = isPipCropSheetVisible,
             isPipCutoutSheetVisible = isPipCutoutSheetVisible,
+            isMainClipMaskSheetVisible = isMainClipMaskSheetVisible,
+            isOverlayBlendSheetVisible = isOverlayBlendSheetVisible,
+            activeBlendOverlayId = activeBlendOverlayId,
+            isMainClipAudioFxSheetVisible = isMainClipAudioFxSheetVisible,
+            isOverlayAudioFxSheetVisible = isOverlayAudioFxSheetVisible,
+            activeAudioFxOverlayId = activeAudioFxOverlayId,
+            selectedClipId = selectedClipIndex?.let { timeline.project.clips.getOrNull(it)?.id },
             isAudioSoundsSheetVisible = isAudioSoundsSheetVisible,
             isAudioEffectsSheetVisible = isAudioEffectsSheetVisible,
             isAudioRecordSheetVisible = isAudioRecordSheetVisible,
@@ -1637,6 +1702,16 @@ fun EditorScreen(
             onDismissPipMask = { isPipMaskSheetVisible = false },
             onDismissPipCrop = { isPipCropSheetVisible = false },
             onDismissPipCutout = { isPipCutoutSheetVisible = false },
+            onDismissMainClipMask = { isMainClipMaskSheetVisible = false },
+            onDismissOverlayBlend = {
+                isOverlayBlendSheetVisible = false
+                activeBlendOverlayId = null
+            },
+            onDismissMainClipAudioFx = { isMainClipAudioFxSheetVisible = false },
+            onDismissOverlayAudioFx = {
+                isOverlayAudioFxSheetVisible = false
+                activeAudioFxOverlayId = null
+            },
             onDismissConflictDialog = { overlappingConflictItemIds = null },
             onDismissAudioSounds = { isAudioSoundsSheetVisible = false },
             onDismissAudioEffects = { isAudioEffectsSheetVisible = false },
@@ -1671,7 +1746,11 @@ private enum class EditorToolSheet {
     TEXT_EDITOR,
     TEXT_FONT,
     TEXT_COLOR,
-    TEXT_ADJUST
+    TEXT_ADJUST,
+    MAIN_CLIP_MASK,
+    OVERLAY_BLEND,
+    MAIN_CLIP_AUDIO_FX,
+    OVERLAY_AUDIO_FX
 }
 
 @Composable
@@ -1983,6 +2062,12 @@ private fun EditorBottomToolbarHost(
             onAudioExtractClick = openExtractVideoPicker,
             onAudioRecordClick = { onOpenToolSheet(EditorToolSheet.AUDIO_RECORD, null) },
             onAudioFadeClick = { onOpenToolSheet(EditorToolSheet.AUDIO_FADE, null) },
+            onAudioFxClick = {
+                val targetId = selectedAudioItem?.id ?: vmUiState?.selectedOverlayId
+                if (targetId != null) {
+                    onOpenToolSheet(EditorToolSheet.OVERLAY_AUDIO_FX, targetId)
+                }
+            },
             onAudioAnimationClick = {
                 val item = selectedAudioItem
                     ?: vmUiState?.selectedOverlayId?.let { resolvedViewModel?.getOverlayItem(it) }
@@ -2057,6 +2142,21 @@ private fun EditorBottomToolbarHost(
                     chromaKeySession.openForMainClip(idx, clip.id, currentChroma)
                 }
             },
+            onMainMaskClick = {
+                val idx = selectedClipIndex
+                val clip = idx?.let { timeline.project.clips.getOrNull(it) }
+                if (idx != null && clip != null) {
+                    pauseIfPlaying()
+                    onOpenToolSheet(EditorToolSheet.MAIN_CLIP_MASK, null)
+                }
+            },
+            onMainAudioFxClick = {
+                val idx = selectedClipIndex
+                val clip = idx?.let { timeline.project.clips.getOrNull(it) }
+                if (idx != null && clip != null) {
+                    onOpenToolSheet(EditorToolSheet.MAIN_CLIP_AUDIO_FX, null)
+                }
+            },
             onClipAnimationClick = {
                 val idx = selectedClipIndex
                 val clip = idx?.let { timeline.project.clips.getOrNull(it) }
@@ -2081,7 +2181,7 @@ private fun EditorBottomToolbarHost(
                     resolvedViewModel?.rotateSelectedOverlay(playbackController.playhead.timeUs)
                     onWakePreview()
                 } else {
-                    resolvedViewModel?.rotateSelectedClip()
+                    resolvedViewModel?.rotateSelectedClip(playbackController.playhead.timeUs)
                     if (USE_NEW_CORE) {
                         resolvedViewModel?.let { vm ->
                             snapshotHolder.current = vm.getSnapshot()
@@ -2117,6 +2217,22 @@ private fun EditorBottomToolbarHost(
                     }
                 } else {
                     onOpenToolSheet(EditorToolSheet.OPACITY, null)
+                }
+            },
+            onOverlayBlendClick = {
+                pauseIfPlaying()
+                val targetId = when {
+                    isTextToolbarMode -> resolveTextOverlayOrToast()?.id
+                    else -> vmUiState?.selectedOverlayId
+                }
+                if (targetId != null) {
+                    onOpenToolSheet(EditorToolSheet.OVERLAY_BLEND, targetId)
+                }
+            },
+            onPipAudioFxClick = {
+                val targetId = vmUiState?.selectedOverlayId
+                if (targetId != null && isPipItemSelected && isPipVideo) {
+                    onOpenToolSheet(EditorToolSheet.OVERLAY_AUDIO_FX, targetId)
                 }
             },
             onCopyClick = {
@@ -2647,6 +2763,13 @@ private fun EditorAuxSheetsHost(
     isPipMaskSheetVisible: Boolean,
     isPipCropSheetVisible: Boolean,
     isPipCutoutSheetVisible: Boolean,
+    isMainClipMaskSheetVisible: Boolean,
+    isOverlayBlendSheetVisible: Boolean,
+    activeBlendOverlayId: String?,
+    isMainClipAudioFxSheetVisible: Boolean,
+    isOverlayAudioFxSheetVisible: Boolean,
+    activeAudioFxOverlayId: String?,
+    selectedClipId: String?,
     isAudioSoundsSheetVisible: Boolean,
     isAudioEffectsSheetVisible: Boolean,
     isAudioRecordSheetVisible: Boolean,
@@ -2675,6 +2798,10 @@ private fun EditorAuxSheetsHost(
     onDismissPipMask: () -> Unit,
     onDismissPipCrop: () -> Unit,
     onDismissPipCutout: () -> Unit,
+    onDismissMainClipMask: () -> Unit,
+    onDismissOverlayBlend: () -> Unit,
+    onDismissMainClipAudioFx: () -> Unit,
+    onDismissOverlayAudioFx: () -> Unit,
     onDismissConflictDialog: () -> Unit,
     onDismissAudioSounds: () -> Unit,
     onDismissAudioEffects: () -> Unit,
@@ -2715,6 +2842,31 @@ private fun EditorAuxSheetsHost(
         onDismissMask = onDismissPipMask,
         onDismissCrop = onDismissPipCrop,
         onDismissCutout = onDismissPipCutout
+    )
+
+    // Feature Batch 2: Main-Clip Masking + Overlay Blend Modes (GLES 3.0)
+    BlendAndMainMaskSheetsHost(
+        isMainClipMaskVisible = isMainClipMaskSheetVisible,
+        selectedClipId = selectedClipId,
+        isOverlayBlendVisible = isOverlayBlendSheetVisible,
+        blendOverlayId = activeBlendOverlayId ?: selectedOverlayId,
+        playheadUs = playbackController.playhead.timeUs,
+        resolvedViewModel = resolvedViewModel,
+        onWakePreview = onWakePreview,
+        onDismissMainClipMask = onDismissMainClipMask,
+        onDismissOverlayBlend = onDismissOverlayBlend
+    )
+
+    // Feature Batch 3: Pro Audio DSP Suite (5-Band EQ, Voice FX, Denoise, Sidechain Auto-Duck)
+    AudioDspSheetHost(
+        isMainClipAudioFxVisible = isMainClipAudioFxSheetVisible,
+        selectedClipId = selectedClipId,
+        isOverlayAudioFxVisible = isOverlayAudioFxSheetVisible,
+        audioFxOverlayId = activeAudioFxOverlayId ?: selectedOverlayId,
+        resolvedViewModel = resolvedViewModel,
+        onWakePreview = onWakePreview,
+        onDismissMainClipAudioFx = onDismissMainClipAudioFx,
+        onDismissOverlayAudioFx = onDismissOverlayAudioFx
     )
 
     // Unified Chroma Key BottomSheet (shared identically by Main Clip & PIP layers)
@@ -2780,6 +2932,8 @@ private fun EditorAuxSheetsHost(
         isVolumeVisible = isAudioVolumeSheetVisible,
         isSpeedVisible = isAudioSpeedSheetVisible,
         currentAudioItem = currentAudioItem,
+        playbackController = playbackController,
+        onPlayheadUpdate = onPlayheadUpdate,
         resolvedViewModel = resolvedViewModel,
         onWakePreview = onWakePreview,
         onDismissFade = onDismissAudioFade,
@@ -2902,7 +3056,8 @@ private fun EditorPreviewSection(
                     onWakePreview = onWakePreview,
                     snapshotHolder = snapshotHolder,
                     triggerApplyToAllPill = { triggerApplyToAllPill() },
-                    targetCanvasAspect = targetCanvasAspect
+                    targetCanvasAspect = targetCanvasAspect,
+                    playheadUsProvider = { playbackController.playhead.timeUs }
                 )
             }
         }
@@ -3715,6 +3870,8 @@ private fun AudioAdjustmentSheetsHost(
     isVolumeVisible: Boolean,
     isSpeedVisible: Boolean,
     currentAudioItem: com.flowcut.app.engine.OverlayItem?,
+    playbackController: PlaybackController,
+    onPlayheadUpdate: (Long) -> Unit,
     resolvedViewModel: EditorViewModel?,
     onWakePreview: () -> Unit,
     onDismissFade: () -> Unit,
@@ -3733,13 +3890,51 @@ private fun AudioAdjustmentSheetsHost(
         )
     }
     if (isVolumeVisible) {
+        var playheadUsLive by remember(currentAudioItem.id) { mutableLongStateOf(playbackController.playhead.timeUs) }
+        LaunchedEffect(currentAudioItem.id, isVolumeVisible) {
+            while (true) {
+                val cur = playbackController.playhead.timeUs
+                if (cur != playheadUsLive) playheadUsLive = cur
+                kotlinx.coroutines.delay(48L)
+            }
+        }
+        val itemStartMs = usToMs(currentAudioItem.startUs)
+        val itemDurationMs = usToMs((currentAudioItem.endUs - currentAudioItem.startUs).coerceAtLeast(0L))
+        val currentLocalMs = (usToMs(playheadUsLive) - itemStartMs).coerceIn(0L, itemDurationMs)
+
         AudioVolumeSheet(
             item = currentAudioItem,
             onUpdateVolume = { vol ->
                 resolvedViewModel?.updateAudioVolume(currentAudioItem.id, vol)
                 onWakePreview()
             },
-            onDismiss = onDismissVolume
+            onDismiss = onDismissVolume,
+            currentLocalMs = currentLocalMs,
+            onLiveVolumeAt = { vol, localMs ->
+                resolvedViewModel?.liveUpdateOverlayVolumeAt(currentAudioItem.id, vol, localMs)
+                onWakePreview()
+            },
+            onToggleKeyframe = { localMs ->
+                val added = resolvedViewModel?.toggleOverlayVolumeKeyframe(currentAudioItem.id, localMs) ?: false
+                onWakePreview()
+                added
+            },
+            onJumpToLocalMs = { localMs ->
+                val targetMs = (itemStartMs + localMs).coerceAtLeast(0L)
+                val targetUs = msToUs(targetMs)
+                playbackController.seekTo(targetUs)
+                playheadUsLive = targetUs
+                onPlayheadUpdate(targetMs)
+                onWakePreview()
+            },
+            onConfirmVolume = {
+                resolvedViewModel?.commitOverlayVolumeEdit(currentAudioItem.id)
+                onWakePreview()
+            },
+            onCancelVolume = { origVol, origKfs ->
+                resolvedViewModel?.cancelOverlayVolumeEdit(currentAudioItem.id, origVol, origKfs)
+                onWakePreview()
+            }
         )
     }
     if (isSpeedVisible) {
@@ -3986,8 +4181,9 @@ private fun KeyframeDiamondButton(
 ) {
     val context = LocalContext.current
     val diamondPath = remember { Path() }
+    val vmUiState = resolvedViewModel?.uiState?.collectAsState()?.value
 
-    fun resolveExplicitId(): String? =
+    fun resolveExplicitOverlayId(): String? =
         selectedOverlayId
             ?: (selection as? TimelineSelection.OverlaySelected)?.itemId
             ?: when (val fm = currentFocus) {
@@ -3997,112 +4193,241 @@ private fun KeyframeDiamondButton(
                 else -> null
             }
 
+    fun resolveSelectedMainClipIndex(): Int? {
+        val explicitOv = resolveExplicitOverlayId()
+        if (explicitOv != null) return null
+        val idx = vmUiState?.selectedClipIndex ?: (selection as? TimelineSelection.ClipSelected)?.index
+        val project = vmUiState?.project ?: return null
+        return if (idx != null && idx in project.clips.indices) idx else null
+    }
+
     // Read directly from live layerItems instead of caching a mutable SnapshotStateList identity in remember().
     fun resolveTargetOverlay(playheadUs: Long): com.flowcut.app.engine.OverlayItem? {
+        if (resolveSelectedMainClipIndex() != null) return null
         val items = resolvedViewModel?.layerItems ?: allOverlayItems
-        val idx = com.flowcut.app.editor.KeyframeOps.resolveTargetOverlayIndex(items, resolveExplicitId(), playheadUs)
+        val idx = com.flowcut.app.editor.KeyframeOps.resolveTargetOverlayIndex(items, resolveExplicitOverlayId(), playheadUs)
         return if (idx >= 0) items[idx] else null
     }
 
-    Box(
-        modifier = Modifier
-            .width(38.dp)
-            .fillMaxHeight()
-            .clip(CircleShape)
-            .clickable(role = androidx.compose.ui.semantics.Role.Button) {
-                val currentPlayheadUs = playbackController.playhead.timeUs
-                val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
-                if (targetKeyframeOverlay != null) {
-                    if (selectedOverlayId != targetKeyframeOverlay.id) {
-                        resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
-                    }
-                    val wasInRange = currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs
-                    val effectivePlayheadUs = if (wasInRange && currentPlayheadUs < targetKeyframeOverlay.endUs) {
-                        currentPlayheadUs
-                    } else {
-                        com.flowcut.app.editor.KeyframeOps.computeVisibleSeekUs(
-                            targetKeyframeOverlay,
-                            (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                        )
-                    }
-                    if (currentPlayheadUs != effectivePlayheadUs) {
-                        playbackController.seekTo(effectivePlayheadUs)
-                    }
-                    val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                    val hasMatch = com.flowcut.app.editor.KeyframeOps.findClosestIndex(
-                        targetKeyframeOverlay.keyframes,
-                        effLocalUs
-                    ) >= 0
-                    if (!wasInRange && hasMatch) {
-                        // Button showed '+' outside overlay bounds; jump to reveal the boundary keyframe rather than deleting it.
-                    } else if (hasMatch) {
-                        resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
-                    } else {
-                        resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
-                    }
-                    onWakePreview()
-                } else {
-                    Toast.makeText(context, "Select a Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
-                }
-            },
-        contentAlignment = Alignment.Center
+    val selMainIdx = resolveSelectedMainClipIndex()
+    val selMainClipId = selMainIdx?.let { vmUiState?.project?.clips?.getOrNull(it)?.id }
+    val selMainKeyframes = remember(selMainClipId, vmUiState?.projectRevision) {
+        if (selMainClipId != null) resolvedViewModel?.getClipKeyframes(selMainClipId) ?: emptyList() else emptyList()
+    }
+    val hasMainKeyframes = selMainIdx != null && selMainKeyframes.isNotEmpty()
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxHeight()
     ) {
-        Canvas(modifier = Modifier.size(22.dp)) {
-            @Suppress("UNUSED_VARIABLE")
-            val tick = frameTick.longValue
-            val currentPlayheadUs = playbackController.playhead.timeUs
-            val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
-            val canKeyframe = targetKeyframeOverlay != null
-            val hasKeyframeAtPlayhead = targetKeyframeOverlay != null &&
-                currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs &&
-                com.flowcut.app.editor.KeyframeOps.findClosestIndex(
-                    targetKeyframeOverlay.keyframes,
-                    (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
-                ) >= 0
-
-            val alpha = if (canKeyframe) 1f else 0.35f
-            val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
-            val badgeColor = diamondColor
-
-            val cx = size.width * 0.42f
-            val cy = size.height * 0.5f
-            val r = 5.5f * density
-
-            diamondPath.rewind()
-            diamondPath.moveTo(cx, cy - r)
-            diamondPath.lineTo(cx + r, cy)
-            diamondPath.lineTo(cx, cy + r)
-            diamondPath.lineTo(cx - r, cy)
-            diamondPath.close()
-
-            if (hasKeyframeAtPlayhead) {
-                drawPath(path = diamondPath, color = diamondColor)
-            } else {
-                drawPath(path = diamondPath, color = diamondColor, style = Stroke(width = 1.6f * density))
+        if (hasMainKeyframes && selMainIdx != null) {
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                        val prevUs = resolvedViewModel?.findPrevClipKeyframeGlobalUs(
+                            selMainIdx,
+                            playbackController.playhead.timeUs
+                        )
+                        if (prevUs != null) {
+                            playbackController.seekTo(prevUs)
+                            onWakePreview()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "◀",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 10.sp
+                )
             }
+        }
 
-            // Badge + or - at upper right
-            val badgeX = size.width * 0.74f
-            val badgeY = size.height * 0.36f
-            val armLen = 2.6f * density
+        Box(
+            modifier = Modifier
+                .width(38.dp)
+                .fillMaxHeight()
+                .clip(CircleShape)
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                    val currentPlayheadUs = playbackController.playhead.timeUs
+                    val mainClipIdx = resolveSelectedMainClipIndex()
+                    if (mainClipIdx != null && resolvedViewModel != null) {
+                        val project = vmUiState?.project
+                        val clip = project?.clips?.getOrNull(mainClipIdx)
+                        if (project != null && clip != null) {
+                            val tl = com.flowcut.app.model.ProgramTimeline(project)
+                            val clipStartUs = msToUs(tl.startMs[mainClipIdx])
+                            val clipEndUs = msToUs(tl.endMs[mainClipIdx])
+                            val clipDurUs = msToUs(tl.durMs[mainClipIdx]).coerceAtLeast(1L)
+                            val wasInRange = currentPlayheadUs in clipStartUs..clipEndUs
+                            val maxVisibleUs = (clipEndUs - 1_000L).coerceAtLeast(clipStartUs)
+                            val effectivePlayheadUs = if (wasInRange && currentPlayheadUs < clipEndUs) {
+                                currentPlayheadUs
+                            } else {
+                                currentPlayheadUs.coerceIn(clipStartUs, maxVisibleUs)
+                            }
+                            if (currentPlayheadUs != effectivePlayheadUs) {
+                                playbackController.seekTo(effectivePlayheadUs)
+                            }
+                            val effLocalUs = (effectivePlayheadUs - clipStartUs).coerceIn(0L, clipDurUs)
+                            val existingKfs = resolvedViewModel.getClipKeyframes(clip.id)
+                            val hasMatch = com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                                existingKfs,
+                                effLocalUs
+                            ) >= 0
+                            if (!wasInRange && hasMatch) {
+                                // Playhead was outside the clip; jump to reveal the boundary keyframe rather than deleting it.
+                            } else if (hasMatch) {
+                                resolvedViewModel.removeClipKeyframeAtPlayhead(mainClipIdx, effectivePlayheadUs)
+                            } else {
+                                resolvedViewModel.addOrUpdateClipKeyframeAtPlayhead(mainClipIdx, effectivePlayheadUs)
+                            }
+                            onWakePreview()
+                            return@clickable
+                        }
+                    }
 
-            // Minus arm (horizontal line)
-            drawLine(
-                color = badgeColor,
-                start = Offset(badgeX - armLen, badgeY),
-                end = Offset(badgeX + armLen, badgeY),
-                strokeWidth = 1.7f * density,
-                cap = StrokeCap.Round
-            )
+                    val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
+                    if (targetKeyframeOverlay != null) {
+                        if (selectedOverlayId != targetKeyframeOverlay.id) {
+                            resolvedViewModel?.selectOverlay(targetKeyframeOverlay.id)
+                        }
+                        val wasInRange = currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs
+                        val effectivePlayheadUs = if (wasInRange && currentPlayheadUs < targetKeyframeOverlay.endUs) {
+                            currentPlayheadUs
+                        } else {
+                            com.flowcut.app.editor.KeyframeOps.computeVisibleSeekUs(
+                                targetKeyframeOverlay,
+                                (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                            )
+                        }
+                        if (currentPlayheadUs != effectivePlayheadUs) {
+                            playbackController.seekTo(effectivePlayheadUs)
+                        }
+                        val effLocalUs = (effectivePlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                        val hasMatch = com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                            targetKeyframeOverlay.keyframes,
+                            effLocalUs
+                        ) >= 0
+                        if (!wasInRange && hasMatch) {
+                            // Button showed '+' outside overlay bounds; jump to reveal the boundary keyframe rather than deleting it.
+                        } else if (hasMatch) {
+                            resolvedViewModel?.removeKeyframeAtPlayhead(effectivePlayheadUs)
+                        } else {
+                            resolvedViewModel?.addOrUpdateKeyframeAtPlayhead(effectivePlayheadUs)
+                        }
+                        onWakePreview()
+                    } else {
+                        Toast.makeText(context, "Select a Clip, Text, Sticker, Mosaic, or PIP layer to add keyframes", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(22.dp)) {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = frameTick.longValue
+                val currentPlayheadUs = playbackController.playhead.timeUs
+                val mainClipIdx = resolveSelectedMainClipIndex()
+                val canKeyframe: Boolean
+                val hasKeyframeAtPlayhead: Boolean
 
-            // Plus vertical arm (if not hasKeyframeAtPlayhead)
-            if (!hasKeyframeAtPlayhead) {
+                if (mainClipIdx != null && vmUiState != null && mainClipIdx in vmUiState.project.clips.indices) {
+                    val clip = vmUiState.project.clips[mainClipIdx]
+                    val tl = com.flowcut.app.model.ProgramTimeline(vmUiState.project)
+                    val clipStartUs = msToUs(tl.startMs[mainClipIdx])
+                    val clipEndUs = msToUs(tl.endMs[mainClipIdx])
+                    val clipDurUs = msToUs(tl.durMs[mainClipIdx]).coerceAtLeast(1L)
+                    val kfs = resolvedViewModel?.getClipKeyframes(clip.id) ?: emptyList()
+                    canKeyframe = true
+                    hasKeyframeAtPlayhead = currentPlayheadUs in clipStartUs..clipEndUs &&
+                        com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                            kfs,
+                            (currentPlayheadUs - clipStartUs).coerceIn(0L, clipDurUs)
+                        ) >= 0
+                } else {
+                    val targetKeyframeOverlay = resolveTargetOverlay(currentPlayheadUs)
+                    canKeyframe = targetKeyframeOverlay != null
+                    hasKeyframeAtPlayhead = targetKeyframeOverlay != null &&
+                        currentPlayheadUs in targetKeyframeOverlay.startUs..targetKeyframeOverlay.endUs &&
+                        com.flowcut.app.editor.KeyframeOps.findClosestIndex(
+                            targetKeyframeOverlay.keyframes,
+                            (currentPlayheadUs - targetKeyframeOverlay.startUs).coerceIn(0L, targetKeyframeOverlay.durationUs)
+                        ) >= 0
+                }
+
+                val alpha = if (canKeyframe) 1f else 0.35f
+                val diamondColor = if (hasKeyframeAtPlayhead) FlowCutAccentEnd.copy(alpha = alpha) else Color.White.copy(alpha = alpha)
+                val badgeColor = diamondColor
+
+                val cx = size.width * 0.42f
+                val cy = size.height * 0.5f
+                val r = 5.5f * density
+
+                diamondPath.rewind()
+                diamondPath.moveTo(cx, cy - r)
+                diamondPath.lineTo(cx + r, cy)
+                diamondPath.lineTo(cx, cy + r)
+                diamondPath.lineTo(cx - r, cy)
+                diamondPath.close()
+
+                if (hasKeyframeAtPlayhead) {
+                    drawPath(path = diamondPath, color = diamondColor)
+                } else {
+                    drawPath(path = diamondPath, color = diamondColor, style = Stroke(width = 1.6f * density))
+                }
+
+                // Badge + or - at upper right
+                val badgeX = size.width * 0.74f
+                val badgeY = size.height * 0.36f
+                val armLen = 2.6f * density
+
+                // Minus arm (horizontal line)
                 drawLine(
                     color = badgeColor,
-                    start = Offset(badgeX, badgeY - armLen),
-                    end = Offset(badgeX, badgeY + armLen),
+                    start = Offset(badgeX - armLen, badgeY),
+                    end = Offset(badgeX + armLen, badgeY),
                     strokeWidth = 1.7f * density,
                     cap = StrokeCap.Round
+                )
+
+                // Plus vertical arm (if not hasKeyframeAtPlayhead)
+                if (!hasKeyframeAtPlayhead) {
+                    drawLine(
+                        color = badgeColor,
+                        start = Offset(badgeX, badgeY - armLen),
+                        end = Offset(badgeX, badgeY + armLen),
+                        strokeWidth = 1.7f * density,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+        }
+
+        if (hasMainKeyframes && selMainIdx != null) {
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                        val nextUs = resolvedViewModel?.findNextClipKeyframeGlobalUs(
+                            selMainIdx,
+                            playbackController.playhead.timeUs
+                        )
+                        if (nextUs != null) {
+                            playbackController.seekTo(nextUs)
+                            onWakePreview()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "▶",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 10.sp
                 )
             }
         }
@@ -4129,24 +4454,70 @@ private fun PipAdvancedSheetsHost(
     val overlayItem = resolvedViewModel?.getOverlayItem(selectedOverlayId) ?: return
 
     if (isMaskVisible) {
-        val origMaskType = remember(selectedOverlayId) { overlayItem.maskType }
-        val origMaskFeather = remember(selectedOverlayId) { overlayItem.maskFeather }
-        val origMaskInvert = remember(selectedOverlayId) { overlayItem.maskInvert }
+        val origMask = remember(selectedOverlayId) {
+            com.flowcut.app.engine.ClipMask(
+                type = overlayItem.maskType,
+                feather = overlayItem.maskFeather,
+                invert = overlayItem.maskInvert,
+                centerX = overlayItem.maskCenterX,
+                centerY = overlayItem.maskCenterY,
+                width = overlayItem.maskWidth,
+                height = overlayItem.maskHeight,
+                rotationDeg = overlayItem.maskRotationDeg,
+                cornerRadius = overlayItem.maskCornerRadius
+            ).sanitized()
+        }
         PipMaskSheet(
-            initialMaskType = overlayItem.maskType,
-            initialMaskFeather = overlayItem.maskFeather,
-            initialMaskInvert = overlayItem.maskInvert,
-            onLiveChange = { maskType, feather, invert ->
-                resolvedViewModel?.liveUpdatePipMask(selectedOverlayId, maskType, feather, invert)
+            initialMaskType = origMask.type,
+            initialMaskFeather = origMask.feather,
+            initialMaskInvert = origMask.invert,
+            initialMask = origMask,
+            onLiveChange = { _, _, _ -> },
+            onDone = { _, _, _ -> },
+            onLiveMaskChange = { mask ->
+                resolvedViewModel?.liveUpdatePipMask(
+                    itemId = selectedOverlayId,
+                    maskType = mask.type,
+                    maskFeather = mask.feather,
+                    maskInvert = mask.invert,
+                    maskCenterX = mask.centerX,
+                    maskCenterY = mask.centerY,
+                    maskWidth = mask.width,
+                    maskHeight = mask.height,
+                    maskRotationDeg = mask.rotationDeg,
+                    maskCornerRadius = mask.cornerRadius
+                )
                 onWakePreview()
             },
-            onDone = { maskType, feather, invert ->
-                resolvedViewModel?.updatePipMask(selectedOverlayId, maskType, feather, invert)
+            onDoneMask = { mask ->
+                resolvedViewModel?.updatePipMask(
+                    itemId = selectedOverlayId,
+                    maskType = mask.type,
+                    maskFeather = mask.feather,
+                    maskInvert = mask.invert,
+                    maskCenterX = mask.centerX,
+                    maskCenterY = mask.centerY,
+                    maskWidth = mask.width,
+                    maskHeight = mask.height,
+                    maskRotationDeg = mask.rotationDeg,
+                    maskCornerRadius = mask.cornerRadius
+                )
                 onWakePreview()
                 onDismissMask()
             },
             onCancel = {
-                resolvedViewModel?.liveUpdatePipMask(selectedOverlayId, origMaskType, origMaskFeather, origMaskInvert)
+                resolvedViewModel?.liveUpdatePipMask(
+                    itemId = selectedOverlayId,
+                    maskType = origMask.type,
+                    maskFeather = origMask.feather,
+                    maskInvert = origMask.invert,
+                    maskCenterX = origMask.centerX,
+                    maskCenterY = origMask.centerY,
+                    maskWidth = origMask.width,
+                    maskHeight = origMask.height,
+                    maskRotationDeg = origMask.rotationDeg,
+                    maskCornerRadius = origMask.cornerRadius
+                )
                 resolvedViewModel?.discardPendingOverlayUndo()
                 onWakePreview()
                 onDismissMask()
@@ -4211,6 +4582,155 @@ private fun PipAdvancedSheetsHost(
                 onDismissCutout()
             }
         )
+    }
+}
+
+/**
+ * Isolated Host for Main-Clip Masking and Overlay Blend Mode BottomSheets.
+ * Separated to avoid JVM 64KB MethodTooLargeException in EditorScreen.
+ */
+@Composable
+private fun BlendAndMainMaskSheetsHost(
+    isMainClipMaskVisible: Boolean,
+    selectedClipId: String?,
+    isOverlayBlendVisible: Boolean,
+    blendOverlayId: String?,
+    playheadUs: Long,
+    resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
+    onWakePreview: () -> Unit,
+    onDismissMainClipMask: () -> Unit,
+    onDismissOverlayBlend: () -> Unit
+) {
+    if (isMainClipMaskVisible && selectedClipId != null) {
+        val clipIndex = resolvedViewModel?.uiState?.value?.project?.clips?.indexOfFirst { it.id == selectedClipId } ?: -1
+        if (clipIndex >= 0) {
+            val origMask = remember(selectedClipId) {
+                resolvedViewModel?.getClipMask(selectedClipId) ?: com.flowcut.app.engine.ClipMask.DEFAULT
+            }
+            PipMaskSheet(
+                initialMaskType = origMask.type,
+                initialMaskFeather = origMask.feather,
+                initialMaskInvert = origMask.invert,
+                initialMask = origMask,
+                onLiveChange = { _, _, _ -> },
+                onDone = { _, _, _ -> },
+                onLiveMaskChange = { mask ->
+                    resolvedViewModel?.setClipMaskLive(clipIndex, mask)
+                    onWakePreview()
+                },
+                onDoneMask = { mask ->
+                    resolvedViewModel?.commitClipMask(clipIndex, mask)
+                    onWakePreview()
+                    onDismissMainClipMask()
+                },
+                onCancel = {
+                    resolvedViewModel?.cancelClipMaskEdit(clipIndex, origMask)
+                    onWakePreview()
+                    onDismissMainClipMask()
+                }
+            )
+        }
+    }
+
+    if (isOverlayBlendVisible && blendOverlayId != null) {
+        val overlayItem = resolvedViewModel?.getOverlayItem(blendOverlayId)
+        if (overlayItem != null) {
+            val sessionPlayheadUs = remember(blendOverlayId) { playheadUs }
+            val origMode = remember(blendOverlayId) { overlayItem.blendMode }
+            val origOpacity = remember(blendOverlayId) { overlayItem.transform.opacity }
+            BlendModeSheet(
+                initialBlendMode = origMode,
+                initialOpacity = origOpacity,
+                onLiveChange = { mode, opacity ->
+                    resolvedViewModel.liveUpdateOverlayBlendMode(blendOverlayId, mode, opacity, sessionPlayheadUs)
+                    onWakePreview()
+                },
+                onDone = { mode, opacity ->
+                    resolvedViewModel.commitOverlayBlendMode(blendOverlayId, mode, opacity, sessionPlayheadUs)
+                    onWakePreview()
+                    onDismissOverlayBlend()
+                },
+                onCancel = {
+                    resolvedViewModel.cancelOverlayBlendModeEdit(blendOverlayId, origMode, origOpacity, sessionPlayheadUs)
+                    onWakePreview()
+                    onDismissOverlayBlend()
+                }
+            )
+        }
+    }
+}
+
+/**
+ * Isolated Host for Feature Batch 3 Pro Audio DSP Suite (5-Band EQ, Voice FX, DSP Denoise, Auto-Ducking).
+ * Separated to keep EditorScreen well below the JVM 64KB bytecode method limit.
+ */
+@Composable
+private fun AudioDspSheetHost(
+    isMainClipAudioFxVisible: Boolean,
+    selectedClipId: String?,
+    isOverlayAudioFxVisible: Boolean,
+    audioFxOverlayId: String?,
+    resolvedViewModel: com.flowcut.app.editor.EditorViewModel?,
+    onWakePreview: () -> Unit,
+    onDismissMainClipAudioFx: () -> Unit,
+    onDismissOverlayAudioFx: () -> Unit
+) {
+    if (isMainClipAudioFxVisible && selectedClipId != null) {
+        val clipIndex = resolvedViewModel?.uiState?.value?.project?.clips?.indexOfFirst { it.id == selectedClipId } ?: -1
+        if (clipIndex >= 0) {
+            val origDsp = remember(selectedClipId) {
+                resolvedViewModel?.getClipAudioDsp(selectedClipId) ?: com.flowcut.app.engine.AudioDspConfig.DEFAULT
+            }
+            AudioDspSheet(
+                initialDsp = origDsp,
+                showAutoDuck = true,
+                onLiveDspChange = { dsp ->
+                    resolvedViewModel?.setClipAudioDspLive(clipIndex, dsp)
+                    onWakePreview()
+                },
+                onConfirm = { dsp ->
+                    resolvedViewModel?.commitClipAudioDsp(clipIndex, dsp)
+                    onWakePreview()
+                    onDismissMainClipAudioFx()
+                },
+                onCancel = { original ->
+                    resolvedViewModel?.cancelClipAudioDspEdit(clipIndex, original)
+                    onWakePreview()
+                    onDismissMainClipAudioFx()
+                },
+                onApplyToAll = { dsp ->
+                    resolvedViewModel?.applyClipAudioDspToAll(dsp)
+                    onWakePreview()
+                    onDismissMainClipAudioFx()
+                }
+            )
+        }
+    }
+
+    if (isOverlayAudioFxVisible && audioFxOverlayId != null) {
+        val overlayItem = resolvedViewModel?.getOverlayItem(audioFxOverlayId)
+        if (overlayItem != null) {
+            val origDsp = remember(audioFxOverlayId) { overlayItem.audioDsp }
+            AudioDspSheet(
+                initialDsp = origDsp,
+                showAutoDuck = true,
+                onLiveDspChange = { dsp ->
+                    resolvedViewModel.liveUpdateOverlayAudioDsp(audioFxOverlayId, dsp)
+                    onWakePreview()
+                },
+                onConfirm = { dsp ->
+                    resolvedViewModel.commitOverlayAudioDsp(audioFxOverlayId, dsp)
+                    onWakePreview()
+                    onDismissOverlayAudioFx()
+                },
+                onCancel = { original ->
+                    resolvedViewModel.cancelOverlayAudioDspEdit(audioFxOverlayId, original)
+                    onWakePreview()
+                    onDismissOverlayAudioFx()
+                },
+                onApplyToAll = null
+            )
+        }
     }
 }
 
@@ -5441,6 +5961,7 @@ private fun PreviewClipTransformOverlay(
     snapshotHolder: com.flowcut.app.core.timeline.SnapshotHolder,
     triggerApplyToAllPill: () -> Unit,
     targetCanvasAspect: Float = 9f / 16f,
+    playheadUsProvider: () -> Long = { 0L },
     modifier: Modifier = Modifier
 ) {
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -5457,6 +5978,7 @@ private fun PreviewClipTransformOverlay(
     val currentViewModel by rememberUpdatedState(resolvedViewModel)
     val currentClip by rememberUpdatedState(activeClip)
     val currentOnWakePreview by rememberUpdatedState(onWakePreview)
+    val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
 
     Box(
         modifier = modifier
@@ -5470,8 +5992,9 @@ private fun PreviewClipTransformOverlay(
                     val downTime = System.currentTimeMillis()
                     val downPos = down.position
                     var isDragOrTransform = false
+                    val gesturePlayheadUs = currentPlayheadUsProvider()
 
-                    val initialTransform = currentViewModel?.getClipTransform(activeClipId)
+                    val initialTransform = currentViewModel?.getClipTransformAt(selectedClipIndex, gesturePlayheadUs)
                         ?: RenderStateStore.getClipTransform(activeClipId)
 
                     var rawPanX = initialTransform.panX
@@ -5681,7 +6204,8 @@ private fun PreviewClipTransformOverlay(
                                 rotationDeg = snappedRotationDeg,
                                 isFlippedH = isFlippedH
                             )
-                            RenderStateStore.setClipTransform(activeClipId, currentTransform)
+                            currentViewModel?.setClipTransformLive(activeClipId, currentTransform, gesturePlayheadUs)
+                                ?: RenderStateStore.setClipTransform(activeClipId, currentTransform)
                             currentOnWakePreview()
                         }
                     } while (true)
@@ -5698,7 +6222,7 @@ private fun PreviewClipTransformOverlay(
 
                     // Gesture completed (all fingers up)
                     if (isDragOrTransform) {
-                        currentViewModel?.commitClipTransform(selectedClipIndex, currentTransform)
+                        currentViewModel?.commitClipTransform(selectedClipIndex, currentTransform, gesturePlayheadUs)
                         if (USE_NEW_CORE) {
                             currentViewModel?.let { vm ->
                                 snapshotHolder.current = vm.getSnapshot()
@@ -5720,13 +6244,12 @@ private fun PreviewClipTransformOverlay(
                                 panY = 0f,
                                 rotationDeg = 0f
                             )
-                            currentViewModel?.commitClipTransform(selectedClipIndex, resetTransform)
+                            currentViewModel?.commitClipTransform(selectedClipIndex, resetTransform, gesturePlayheadUs)
                             if (USE_NEW_CORE) {
                                 currentViewModel?.let { vm ->
                                     snapshotHolder.current = vm.getSnapshot()
                                 }
                             }
-                            RenderStateStore.setClipTransform(activeClipId, resetTransform)
                             currentOnWakePreview()
                             triggerApplyToAllPill()
                             lastTapTimeMs = 0L
@@ -6912,13 +7435,36 @@ private fun ClipActionSheetsHost(
         )
     }
 
-    // Volume BottomSheet (0% to 200%) for selected clip
+    // Volume BottomSheet (0% to 200% + Volume Keyframes) for selected clip
     if (isVolumeSheetVisible && selectedClipIndex != null) {
         val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
         var volumeCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
         var lastObservedVolume by remember(selectedClipIndex, activeClipId) {
             mutableFloatStateOf(activeClipId?.let { resolvedViewModel?.getClipVolume(it) } ?: 1.0f)
         }
+        var kfRevision by remember(selectedClipIndex, activeClipId) { mutableIntStateOf(0) }
+        var playheadUsLive by remember(selectedClipIndex, activeClipId) {
+            mutableLongStateOf(playbackController.playhead.timeUs)
+        }
+        LaunchedEffect(selectedClipIndex, activeClipId, isVolumeSheetVisible) {
+            while (true) {
+                val cur = playbackController.playhead.timeUs
+                if (cur != playheadUsLive) playheadUsLive = cur
+                kotlinx.coroutines.delay(48L)
+            }
+        }
+        val mainSnap = snapshotHolder.current.main
+        val clipStartMs = if (selectedClipIndex in 0 until mainSnap.n) mainSnap.startMs[selectedClipIndex] else 0L
+        val clipDurMs = if (selectedClipIndex in 0 until mainSnap.n) {
+            (mainSnap.endMs[selectedClipIndex] - mainSnap.startMs[selectedClipIndex]).coerceAtLeast(0L)
+        } else {
+            currentProject.clips.getOrNull(selectedClipIndex)?.durationMs?.coerceAtLeast(0L) ?: 0L
+        }
+        val currentLocalMs = (usToMs(playheadUsLive) - clipStartMs).coerceIn(0L, clipDurMs)
+        val clipVolKeyframes = remember(activeClipId, kfRevision) {
+            resolvedViewModel?.getClipVolumeKeyframes(activeClipId) ?: emptyList()
+        }
+
         VolumeSheet(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
@@ -6981,15 +7527,48 @@ private fun ClipActionSheetsHost(
                     onCancelApplyToAll(ApplyToAllOperation.VOLUME)
                 }
                 onDismissVolume()
+            },
+            volumeKeyframes = clipVolKeyframes,
+            currentLocalMs = currentLocalMs,
+            onSetLiveVolumeAt = { vol, localMs ->
+                resolvedViewModel?.setClipVolumeLiveAt(selectedClipIndex, vol, localMs)
+                kfRevision++
+                onWakePreview()
+            },
+            onToggleVolumeKeyframe = { localMs ->
+                val added = resolvedViewModel?.toggleClipVolumeKeyframe(selectedClipIndex, localMs) ?: false
+                kfRevision++
+                onWakePreview()
+                added
+            },
+            onJumpToLocalMs = { localMs ->
+                val targetMs = (clipStartMs + localMs).coerceAtLeast(0L)
+                val targetUs = msToUs(targetMs)
+                playbackController.seekTo(targetUs)
+                playheadUsLive = targetUs
+                onPlayheadUpdate(targetMs)
+                onWakePreview()
+            },
+            onCommitVolumeSession = { finalVol ->
+                volumeCommitted = true
+                resolvedViewModel?.commitClipVolumeSession(selectedClipIndex, finalVol)
+                kfRevision++
+                onWakePreview()
+            },
+            onCancelVolumeSession = { origVol, origKfs ->
+                resolvedViewModel?.cancelClipVolumeSession(selectedClipIndex, origVol, origKfs)
+                kfRevision++
+                onWakePreview()
             }
         )
     }
 
-    // Speed BottomSheet (0.2x to 4.0x) for selected clip
+    // Speed BottomSheet (Normal 0.2x..4.0x + Curve Speed 0.1x..8.0x ramps) for selected clip
     if (isSpeedSheetVisible && selectedClipIndex != null) {
         val activeClipId = currentProject.clips.getOrNull(selectedClipIndex)?.id
         val initialProject = remember(selectedClipIndex) { currentProject }
         val initialTimeMaps = remember(selectedClipIndex) { HashMap(resolvedViewModel?.clipTimeMaps ?: emptyMap()) }
+        val initialSpeedCurves = remember(selectedClipIndex) { HashMap(resolvedViewModel?.clipSpeedCurves ?: emptyMap()) }
         var speedCommitted by remember(selectedClipIndex) { mutableStateOf(false) }
 
         SpeedSheet(
@@ -7017,7 +7596,7 @@ private fun ClipActionSheetsHost(
             },
             onCommitSingleSpeed = { k, spd, initProj, initMaps ->
                 speedCommitted = true
-                resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps)
+                resolvedViewModel?.commitClipSpeed(k, spd, initProj, initMaps, initialSpeedCurves)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                     onWakePreview()
@@ -7039,7 +7618,7 @@ private fun ClipActionSheetsHost(
                 val preSnap = activeClipId?.let { id ->
                     UniversalApplyToAllSnapshot.Speeds(id, initProj, HashMap(initMaps))
                 }
-                resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps)
+                resolvedViewModel?.commitApplySpeedToAll(spd, initProj, initMaps, initialSpeedCurves)
                 resolvedViewModel?.let { vm ->
                     snapshotHolder.current = vm.getSnapshot()
                     onWakePreview()
@@ -7060,7 +7639,7 @@ private fun ClipActionSheetsHost(
                 val appliedViaPreview =
                     applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.SPEED
                 if (!appliedViaPreview) {
-                    resolvedViewModel?.revertSpeedEdit(initProj, initMaps)
+                    resolvedViewModel?.revertSpeedEdit(initProj, initMaps, initialSpeedCurves)
                     onCancelApplyToAll(ApplyToAllOperation.SPEED)
                 }
                 resolvedViewModel?.let { vm ->
@@ -7070,6 +7649,22 @@ private fun ClipActionSheetsHost(
             },
             initialProject = initialProject,
             initialTimeMaps = initialTimeMaps,
+            getClipSpeedCurve = { id -> resolvedViewModel?.getClipSpeedCurve(id) },
+            onSetLiveSpeedCurve = { k, curve ->
+                resolvedViewModel?.setLiveClipSpeedCurve(k, curve)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                }
+            },
+            onCommitSpeedCurve = { k, curve, initProj, initMaps, initCurves ->
+                speedCommitted = true
+                resolvedViewModel?.commitClipSpeedCurve(k, curve, initProj, initMaps, initCurves)
+                resolvedViewModel?.let { vm ->
+                    snapshotHolder.current = vm.getSnapshot()
+                    onWakePreview()
+                }
+            },
+            initialSpeedCurves = initialSpeedCurves,
             onDismiss = {
                 val appliedViaPreview =
                     applyToAllState.isApplied && applyToAllState.activeRequest?.operation == ApplyToAllOperation.SPEED
@@ -7246,10 +7841,11 @@ private fun ClipActionSheetsHost(
             clipIndex = selectedClipIndex,
             snapshotHolder = snapshotHolder,
             getClipOpacity = { id ->
-                resolvedViewModel?.getClipOpacity(id) ?: RenderStateStore.getClipOpacity(id)
+                resolvedViewModel?.getClipOpacityAt(selectedClipIndex, playbackController.playhead.timeUs)
+                    ?: RenderStateStore.getClipOpacity(id)
             },
             onSetLiveOpacity = { id, opacity ->
-                resolvedViewModel?.setClipOpacityLive(id, opacity)
+                resolvedViewModel?.setClipOpacityLive(id, opacity, playbackController.playhead.timeUs)
                 onWakePreview()
                 if (activeClipId != null && id == activeClipId && kotlin.math.abs(opacity - lastObservedOpacity) > 0.0005f) {
                     lastObservedOpacity = opacity
@@ -7265,7 +7861,7 @@ private fun ClipActionSheetsHost(
             },
             onCommitSingleOpacity = { idx, opacity ->
                 opacityCommitted = true
-                resolvedViewModel?.commitClipOpacity(idx, opacity)
+                resolvedViewModel?.commitClipOpacity(idx, opacity, playbackController.playhead.timeUs)
                 onWakePreview()
                 val clipId = currentProject.clips.getOrNull(idx)?.id ?: activeClipId
                 if (clipId != null) {

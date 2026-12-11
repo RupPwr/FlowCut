@@ -642,6 +642,185 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeRequestRender(
 // Unlimited Multi-Track FFmpeg Audio & Master Clock
 // =========================================================================
 
+namespace {
+
+bool parseAudioTrackSpecsFromJni(
+    JNIEnv* env,
+    jintArray fds,
+    jlongArray lengths,
+    jlongArray timelineStartsUs,
+    jlongArray timelineEndsUs,
+    jlongArray sourceInsUs,
+    jfloatArray volumes,
+    jbooleanArray mutedFlags,
+    jlongArray fadeInsUs,
+    jlongArray fadeOutsUs,
+    jfloatArray speeds,
+    jintArray trackKinds,
+    jfloatArray eqBandsFlat,
+    jintArray voiceEffects,
+    jfloatArray noiseReductions,
+    jbooleanArray autoDuckFlags,
+    jfloatArray duckAmounts,
+    jintArray volKfOffsets,
+    jintArray volKfCounts,
+    jlongArray volKfTimesMs,
+    jfloatArray volKfValues,
+    std::vector<flowcut::NativeAudioTrackSpec>& outSpecs
+) {
+    outSpecs.clear();
+    if (fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
+        timelineEndsUs == nullptr || sourceInsUs == nullptr || volumes == nullptr || mutedFlags == nullptr) {
+        return false;
+    }
+
+    const jsize n = env->GetArrayLength(fds);
+    if (n < 0 ||
+        env->GetArrayLength(lengths) != n ||
+        env->GetArrayLength(timelineStartsUs) != n ||
+        env->GetArrayLength(timelineEndsUs) != n ||
+        env->GetArrayLength(sourceInsUs) != n ||
+        env->GetArrayLength(volumes) != n ||
+        env->GetArrayLength(mutedFlags) != n) {
+        return false;
+    }
+
+    // Strict parallel-array length validation for optional & DSP arrays:
+    // If provided (non-null), every array MUST match the exact expected length.
+    if (fadeInsUs != nullptr && env->GetArrayLength(fadeInsUs) != n) return false;
+    if (fadeOutsUs != nullptr && env->GetArrayLength(fadeOutsUs) != n) return false;
+    if (speeds != nullptr && env->GetArrayLength(speeds) != n) return false;
+    if (trackKinds != nullptr && env->GetArrayLength(trackKinds) != n) return false;
+
+    const int64_t expectedEqLen = static_cast<int64_t>(n) * flowcut::NativeAudioDspConfig::kEqBandCount;
+    if (eqBandsFlat != nullptr && static_cast<int64_t>(env->GetArrayLength(eqBandsFlat)) != expectedEqLen) return false;
+    if (voiceEffects != nullptr && env->GetArrayLength(voiceEffects) != n) return false;
+    if (noiseReductions != nullptr && env->GetArrayLength(noiseReductions) != n) return false;
+    if (autoDuckFlags != nullptr && env->GetArrayLength(autoDuckFlags) != n) return false;
+    if (duckAmounts != nullptr && env->GetArrayLength(duckAmounts) != n) return false;
+
+    const bool hasVolKfMeta = (volKfOffsets != nullptr || volKfCounts != nullptr);
+    if (hasVolKfMeta) {
+        if (volKfOffsets == nullptr || volKfCounts == nullptr ||
+            env->GetArrayLength(volKfOffsets) != n ||
+            env->GetArrayLength(volKfCounts) != n) {
+            return false;
+        }
+    }
+    jsize totalKfCount = 0;
+    if (volKfTimesMs != nullptr || volKfValues != nullptr) {
+        if (volKfTimesMs == nullptr || volKfValues == nullptr) return false;
+        totalKfCount = env->GetArrayLength(volKfTimesMs);
+        if (totalKfCount < 0 || env->GetArrayLength(volKfValues) != totalKfCount) return false;
+    }
+
+    if (n == 0) {
+        return true;
+    }
+
+    jint* fdElems = env->GetIntArrayElements(fds, nullptr);
+    jlong* lenElems = env->GetLongArrayElements(lengths, nullptr);
+    jlong* startElems = env->GetLongArrayElements(timelineStartsUs, nullptr);
+    jlong* endElems = env->GetLongArrayElements(timelineEndsUs, nullptr);
+    jlong* srcInElems = env->GetLongArrayElements(sourceInsUs, nullptr);
+    jfloat* volElems = env->GetFloatArrayElements(volumes, nullptr);
+    jboolean* muteElems = env->GetBooleanArrayElements(mutedFlags, nullptr);
+    jlong* fadeInElems = fadeInsUs ? env->GetLongArrayElements(fadeInsUs, nullptr) : nullptr;
+    jlong* fadeOutElems = fadeOutsUs ? env->GetLongArrayElements(fadeOutsUs, nullptr) : nullptr;
+    jfloat* speedElems = speeds ? env->GetFloatArrayElements(speeds, nullptr) : nullptr;
+    jint* kindElems = trackKinds ? env->GetIntArrayElements(trackKinds, nullptr) : nullptr;
+
+    jfloat* eqElems = eqBandsFlat ? env->GetFloatArrayElements(eqBandsFlat, nullptr) : nullptr;
+    jint* voiceElems = voiceEffects ? env->GetIntArrayElements(voiceEffects, nullptr) : nullptr;
+    jfloat* nrElems = noiseReductions ? env->GetFloatArrayElements(noiseReductions, nullptr) : nullptr;
+    jboolean* duckFlagElems = autoDuckFlags ? env->GetBooleanArrayElements(autoDuckFlags, nullptr) : nullptr;
+    jfloat* duckAmtElems = duckAmounts ? env->GetFloatArrayElements(duckAmounts, nullptr) : nullptr;
+
+    jint* kfOffElems = hasVolKfMeta ? env->GetIntArrayElements(volKfOffsets, nullptr) : nullptr;
+    jint* kfCntElems = hasVolKfMeta ? env->GetIntArrayElements(volKfCounts, nullptr) : nullptr;
+    jlong* kfTimeElems = (totalKfCount > 0 && volKfTimesMs) ? env->GetLongArrayElements(volKfTimesMs, nullptr) : nullptr;
+    jfloat* kfValElems = (totalKfCount > 0 && volKfValues) ? env->GetFloatArrayElements(volKfValues, nullptr) : nullptr;
+
+    bool valid = (fdElems && lenElems && startElems && endElems && srcInElems && volElems && muteElems);
+    if (valid) {
+        outSpecs.reserve(static_cast<size_t>(n));
+        for (jsize i = 0; i < n; ++i) {
+            flowcut::NativeAudioTrackSpec s;
+            s.fd = static_cast<int>(fdElems[i]);
+            s.length = static_cast<int64_t>(lenElems[i]);
+            s.timelineStartUs = static_cast<int64_t>(startElems[i]);
+            s.timelineEndUs = static_cast<int64_t>(endElems[i]);
+            s.sourceInUs = static_cast<int64_t>(srcInElems[i]);
+            s.volume = static_cast<float>(volElems[i]);
+            s.muted = (muteElems[i] == JNI_TRUE);
+            s.fadeInUs = fadeInElems ? static_cast<int64_t>(fadeInElems[i]) : 0;
+            s.fadeOutUs = fadeOutElems ? static_cast<int64_t>(fadeOutElems[i]) : 0;
+            s.speed = speedElems ? static_cast<float>(speedElems[i]) : 1.0f;
+            s.trackKind = kindElems ? static_cast<int32_t>(kindElems[i]) : 0;
+
+            if (eqElems) {
+                const size_t base = static_cast<size_t>(i) * flowcut::NativeAudioDspConfig::kEqBandCount;
+                for (size_t b = 0; b < static_cast<size_t>(flowcut::NativeAudioDspConfig::kEqBandCount); ++b) {
+                    s.dsp.eqBandsDb[b] = static_cast<float>(eqElems[base + b]);
+                }
+            }
+            if (voiceElems) s.dsp.voiceEffect = static_cast<int32_t>(voiceElems[i]);
+            if (nrElems) s.dsp.noiseReduction = static_cast<float>(nrElems[i]);
+            if (duckFlagElems) s.dsp.autoDuck = (duckFlagElems[i] == JNI_TRUE);
+            if (duckAmtElems) s.dsp.duckAmount = static_cast<float>(duckAmtElems[i]);
+            s.dsp.sanitize();
+
+            if (kfOffElems && kfCntElems) {
+                const jint off = kfOffElems[i];
+                const jint cnt = kfCntElems[i];
+                if (off < 0 || cnt < 0 || off > totalKfCount || cnt > (totalKfCount - off)) {
+                    valid = false;
+                    break;
+                }
+                if (cnt > 0 && kfTimeElems && kfValElems) {
+                    s.volumeKeyframes.reserve(static_cast<size_t>(cnt));
+                    for (jint k = 0; k < cnt; ++k) {
+                        flowcut::NativeAudioVolumeKeyframe kf;
+                        kf.localTimeMs = static_cast<int64_t>(kfTimeElems[off + k]);
+                        kf.volume = static_cast<float>(kfValElems[off + k]);
+                        s.volumeKeyframes.push_back(kf);
+                    }
+                }
+            }
+
+            outSpecs.push_back(std::move(s));
+        }
+    }
+
+    if (fdElems) env->ReleaseIntArrayElements(fds, fdElems, JNI_ABORT);
+    if (lenElems) env->ReleaseLongArrayElements(lengths, lenElems, JNI_ABORT);
+    if (startElems) env->ReleaseLongArrayElements(timelineStartsUs, startElems, JNI_ABORT);
+    if (endElems) env->ReleaseLongArrayElements(timelineEndsUs, endElems, JNI_ABORT);
+    if (srcInElems) env->ReleaseLongArrayElements(sourceInsUs, srcInElems, JNI_ABORT);
+    if (volElems) env->ReleaseFloatArrayElements(volumes, volElems, JNI_ABORT);
+    if (muteElems) env->ReleaseBooleanArrayElements(mutedFlags, muteElems, JNI_ABORT);
+    if (fadeInElems) env->ReleaseLongArrayElements(fadeInsUs, fadeInElems, JNI_ABORT);
+    if (fadeOutElems) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutElems, JNI_ABORT);
+    if (speedElems) env->ReleaseFloatArrayElements(speeds, speedElems, JNI_ABORT);
+    if (kindElems) env->ReleaseIntArrayElements(trackKinds, kindElems, JNI_ABORT);
+    if (eqElems) env->ReleaseFloatArrayElements(eqBandsFlat, eqElems, JNI_ABORT);
+    if (voiceElems) env->ReleaseIntArrayElements(voiceEffects, voiceElems, JNI_ABORT);
+    if (nrElems) env->ReleaseFloatArrayElements(noiseReductions, nrElems, JNI_ABORT);
+    if (duckFlagElems) env->ReleaseBooleanArrayElements(autoDuckFlags, duckFlagElems, JNI_ABORT);
+    if (duckAmtElems) env->ReleaseFloatArrayElements(duckAmounts, duckAmtElems, JNI_ABORT);
+    if (kfOffElems) env->ReleaseIntArrayElements(volKfOffsets, kfOffElems, JNI_ABORT);
+    if (kfCntElems) env->ReleaseIntArrayElements(volKfCounts, kfCntElems, JNI_ABORT);
+    if (kfTimeElems) env->ReleaseLongArrayElements(volKfTimesMs, kfTimeElems, JNI_ABORT);
+    if (kfValElems) env->ReleaseFloatArrayElements(volKfValues, kfValElems, JNI_ABORT);
+
+    if (!valid) {
+        outSpecs.clear();
+    }
+    return valid;
+}
+
+} // namespace
+
 JNIEXPORT jboolean JNICALL
 Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudioTracks(
     JNIEnv* env,
@@ -657,75 +836,28 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     jlongArray fadeInsUs,
     jlongArray fadeOutsUs,
     jfloatArray speeds,
-    jintArray trackKinds
+    jintArray trackKinds,
+    jfloatArray eqBandsFlat,
+    jintArray voiceEffects,
+    jfloatArray noiseReductions,
+    jbooleanArray autoDuckFlags,
+    jfloatArray duckAmounts,
+    jintArray volKfOffsets,
+    jintArray volKfCounts,
+    jlongArray volKfTimesMs,
+    jfloatArray volKfValues
 ) {
     auto engine = lookupEngine(handle);
-    if (!engine || fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
-        timelineEndsUs == nullptr || sourceInsUs == nullptr || volumes == nullptr || mutedFlags == nullptr) {
-        return JNI_FALSE;
-    }
-
-    const jsize n = env->GetArrayLength(fds);
-    if (n < 0 ||
-        env->GetArrayLength(lengths) != n ||
-        env->GetArrayLength(timelineStartsUs) != n ||
-        env->GetArrayLength(timelineEndsUs) != n ||
-        env->GetArrayLength(sourceInsUs) != n ||
-        env->GetArrayLength(volumes) != n ||
-        env->GetArrayLength(mutedFlags) != n) {
-        return JNI_FALSE;
-    }
-
-    const bool hasFadeIn = (fadeInsUs != nullptr && env->GetArrayLength(fadeInsUs) == n);
-    const bool hasFadeOut = (fadeOutsUs != nullptr && env->GetArrayLength(fadeOutsUs) == n);
-    const bool hasSpeeds = (speeds != nullptr && env->GetArrayLength(speeds) == n);
-    const bool hasKinds = (trackKinds != nullptr && env->GetArrayLength(trackKinds) == n);
-
-    jint* fdElems = env->GetIntArrayElements(fds, nullptr);
-    jlong* lenElems = env->GetLongArrayElements(lengths, nullptr);
-    jlong* startElems = env->GetLongArrayElements(timelineStartsUs, nullptr);
-    jlong* endElems = env->GetLongArrayElements(timelineEndsUs, nullptr);
-    jlong* srcInElems = env->GetLongArrayElements(sourceInsUs, nullptr);
-    jfloat* volElems = env->GetFloatArrayElements(volumes, nullptr);
-    jboolean* muteElems = env->GetBooleanArrayElements(mutedFlags, nullptr);
-    jlong* fadeInElems = hasFadeIn ? env->GetLongArrayElements(fadeInsUs, nullptr) : nullptr;
-    jlong* fadeOutElems = hasFadeOut ? env->GetLongArrayElements(fadeOutsUs, nullptr) : nullptr;
-    jfloat* speedElems = hasSpeeds ? env->GetFloatArrayElements(speeds, nullptr) : nullptr;
-    jint* kindElems = hasKinds ? env->GetIntArrayElements(trackKinds, nullptr) : nullptr;
-
+    if (!engine) return JNI_FALSE;
     std::vector<flowcut::NativeAudioTrackSpec> specs;
-    if (fdElems && lenElems && startElems && endElems && srcInElems && volElems && muteElems) {
-        // Unlimited audio tracks (no legacy 5-track hard cap).
-        specs.reserve(static_cast<size_t>(n));
-        for (jsize i = 0; i < n; ++i) {
-            flowcut::NativeAudioTrackSpec s;
-            s.fd = static_cast<int>(fdElems[i]);
-            s.length = static_cast<int64_t>(lenElems[i]);
-            s.timelineStartUs = static_cast<int64_t>(startElems[i]);
-            s.timelineEndUs = static_cast<int64_t>(endElems[i]);
-            s.sourceInUs = static_cast<int64_t>(srcInElems[i]);
-            s.volume = static_cast<float>(volElems[i]);
-            s.muted = (muteElems[i] == JNI_TRUE);
-            s.fadeInUs = fadeInElems ? static_cast<int64_t>(fadeInElems[i]) : 0;
-            s.fadeOutUs = fadeOutElems ? static_cast<int64_t>(fadeOutElems[i]) : 0;
-            s.speed = speedElems ? static_cast<float>(speedElems[i]) : 1.0f;
-            s.trackKind = kindElems ? static_cast<int32_t>(kindElems[i]) : 0;
-            specs.push_back(s);
-        }
+    if (!parseAudioTrackSpecsFromJni(
+            env, fds, lengths, timelineStartsUs, timelineEndsUs, sourceInsUs,
+            volumes, mutedFlags, fadeInsUs, fadeOutsUs, speeds, trackKinds,
+            eqBandsFlat, voiceEffects, noiseReductions, autoDuckFlags, duckAmounts,
+            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, specs
+        )) {
+        return JNI_FALSE;
     }
-
-    if (fdElems) env->ReleaseIntArrayElements(fds, fdElems, JNI_ABORT);
-    if (lenElems) env->ReleaseLongArrayElements(lengths, lenElems, JNI_ABORT);
-    if (startElems) env->ReleaseLongArrayElements(timelineStartsUs, startElems, JNI_ABORT);
-    if (endElems) env->ReleaseLongArrayElements(timelineEndsUs, endElems, JNI_ABORT);
-    if (srcInElems) env->ReleaseLongArrayElements(sourceInsUs, srcInElems, JNI_ABORT);
-    if (volElems) env->ReleaseFloatArrayElements(volumes, volElems, JNI_ABORT);
-    if (muteElems) env->ReleaseBooleanArrayElements(mutedFlags, muteElems, JNI_ABORT);
-    if (fadeInElems) env->ReleaseLongArrayElements(fadeInsUs, fadeInElems, JNI_ABORT);
-    if (fadeOutElems) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutElems, JNI_ABORT);
-    if (speedElems) env->ReleaseFloatArrayElements(speeds, speedElems, JNI_ABORT);
-    if (kindElems) env->ReleaseIntArrayElements(trackKinds, kindElems, JNI_ABORT);
-
     return engine->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1287,80 +1419,28 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportConfigur
     jlongArray fadeInsUs,
     jlongArray fadeOutsUs,
     jfloatArray speeds,
-    jintArray trackKinds
+    jintArray trackKinds,
+    jfloatArray eqBandsFlat,
+    jintArray voiceEffects,
+    jfloatArray noiseReductions,
+    jbooleanArray autoDuckFlags,
+    jfloatArray duckAmounts,
+    jintArray volKfOffsets,
+    jintArray volKfCounts,
+    jlongArray volKfTimesMs,
+    jfloatArray volKfValues
 ) {
     auto session = lookupExportSession(exportHandle);
     if (!session) return JNI_FALSE;
-    if (fds == nullptr || lengths == nullptr || timelineStartsUs == nullptr ||
-        timelineEndsUs == nullptr || sourceInsUs == nullptr || volumes == nullptr ||
-        mutedFlags == nullptr || fadeInsUs == nullptr || fadeOutsUs == nullptr ||
-        speeds == nullptr || trackKinds == nullptr) {
-        return JNI_FALSE;
-    }
-
-    const jsize count = env->GetArrayLength(fds);
-    if (count < 0) return JNI_FALSE;
-    if (env->GetArrayLength(lengths) != count ||
-        env->GetArrayLength(timelineStartsUs) != count ||
-        env->GetArrayLength(timelineEndsUs) != count ||
-        env->GetArrayLength(sourceInsUs) != count ||
-        env->GetArrayLength(volumes) != count ||
-        env->GetArrayLength(mutedFlags) != count ||
-        env->GetArrayLength(fadeInsUs) != count ||
-        env->GetArrayLength(fadeOutsUs) != count ||
-        env->GetArrayLength(speeds) != count ||
-        env->GetArrayLength(trackKinds) != count) {
-        return JNI_FALSE;
-    }
-    if (count == 0) {
-        return session->configureAudioTracks({}) ? JNI_TRUE : JNI_FALSE;
-    }
-
-    jint* fdPtr = env->GetIntArrayElements(fds, nullptr);
-    jlong* lenPtr = env->GetLongArrayElements(lengths, nullptr);
-    jlong* startPtr = env->GetLongArrayElements(timelineStartsUs, nullptr);
-    jlong* endPtr = env->GetLongArrayElements(timelineEndsUs, nullptr);
-    jlong* srcInPtr = env->GetLongArrayElements(sourceInsUs, nullptr);
-    jfloat* volPtr = env->GetFloatArrayElements(volumes, nullptr);
-    jboolean* mutedPtr = env->GetBooleanArrayElements(mutedFlags, nullptr);
-    jlong* fadeInPtr = env->GetLongArrayElements(fadeInsUs, nullptr);
-    jlong* fadeOutPtr = env->GetLongArrayElements(fadeOutsUs, nullptr);
-    jfloat* speedPtr = env->GetFloatArrayElements(speeds, nullptr);
-    jint* kindPtr = env->GetIntArrayElements(trackKinds, nullptr);
-
     std::vector<flowcut::NativeAudioTrackSpec> specs;
-    specs.reserve(static_cast<size_t>(count));
-    if (fdPtr && lenPtr && startPtr && endPtr && srcInPtr && volPtr &&
-        mutedPtr && fadeInPtr && fadeOutPtr && speedPtr && kindPtr) {
-        for (jsize i = 0; i < count; ++i) {
-            flowcut::NativeAudioTrackSpec s;
-            s.fd = static_cast<int>(fdPtr[i]);
-            s.length = static_cast<int64_t>(lenPtr[i]);
-            s.timelineStartUs = static_cast<int64_t>(startPtr[i]);
-            s.timelineEndUs = static_cast<int64_t>(endPtr[i]);
-            s.sourceInUs = static_cast<int64_t>(srcInPtr[i]);
-            s.volume = static_cast<float>(volPtr[i]);
-            s.muted = (mutedPtr[i] == JNI_TRUE);
-            s.fadeInUs = static_cast<int64_t>(fadeInPtr[i]);
-            s.fadeOutUs = static_cast<int64_t>(fadeOutPtr[i]);
-            s.speed = static_cast<float>(speedPtr[i]);
-            s.trackKind = static_cast<int32_t>(kindPtr[i]);
-            specs.push_back(s);
-        }
+    if (!parseAudioTrackSpecsFromJni(
+            env, fds, lengths, timelineStartsUs, timelineEndsUs, sourceInsUs,
+            volumes, mutedFlags, fadeInsUs, fadeOutsUs, speeds, trackKinds,
+            eqBandsFlat, voiceEffects, noiseReductions, autoDuckFlags, duckAmounts,
+            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, specs
+        )) {
+        return JNI_FALSE;
     }
-
-    if (fdPtr) env->ReleaseIntArrayElements(fds, fdPtr, JNI_ABORT);
-    if (lenPtr) env->ReleaseLongArrayElements(lengths, lenPtr, JNI_ABORT);
-    if (startPtr) env->ReleaseLongArrayElements(timelineStartsUs, startPtr, JNI_ABORT);
-    if (endPtr) env->ReleaseLongArrayElements(timelineEndsUs, endPtr, JNI_ABORT);
-    if (srcInPtr) env->ReleaseLongArrayElements(sourceInsUs, srcInPtr, JNI_ABORT);
-    if (volPtr) env->ReleaseFloatArrayElements(volumes, volPtr, JNI_ABORT);
-    if (mutedPtr) env->ReleaseBooleanArrayElements(mutedFlags, mutedPtr, JNI_ABORT);
-    if (fadeInPtr) env->ReleaseLongArrayElements(fadeInsUs, fadeInPtr, JNI_ABORT);
-    if (fadeOutPtr) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutPtr, JNI_ABORT);
-    if (speedPtr) env->ReleaseFloatArrayElements(speeds, speedPtr, JNI_ABORT);
-    if (kindPtr) env->ReleaseIntArrayElements(trackKinds, kindPtr, JNI_ABORT);
-
     return session->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
 }
 

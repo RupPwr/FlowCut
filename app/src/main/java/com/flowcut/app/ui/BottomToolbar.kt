@@ -113,6 +113,8 @@ object ToolbarOrderingSpec {
         "Effect",
         "Background",
         "Chroma Key",
+        "Mask",
+        "Audio FX",
         "Animation",
         "Rotate",
         "Flip",
@@ -137,6 +139,7 @@ object ToolbarOrderingSpec {
         "Color",
         "Animation",
         "Adjust",
+        "Blend",
         "Copy"
     )
 
@@ -147,6 +150,7 @@ object ToolbarOrderingSpec {
         "Split",
         "Animation",
         "Adjust",
+        "Blend",
         "Delete",
         "Replace",
         "Copy"
@@ -167,6 +171,8 @@ object ToolbarOrderingSpec {
         "Mask",
         "Cutout",
         "Opacity",
+        "Blend",
+        "Audio FX",
         "Rotate",
         "Flip"
     )
@@ -178,6 +184,7 @@ object ToolbarOrderingSpec {
         "Volume",
         "Delete",
         "Fade",
+        "Audio FX",
         "Animation",
         "Copy"
     )
@@ -424,10 +431,14 @@ fun BottomToolbar(
     onAdjustClick: () -> Unit = {},
     onBackgroundClick: () -> Unit = {},
     onChromaKeyClick: () -> Unit = {},
+    onMainMaskClick: () -> Unit = {},
+    onMainAudioFxClick: () -> Unit = {},
     onClipAnimationClick: () -> Unit = {},
     onRotateClick: () -> Unit = {},
     onFlipClick: () -> Unit = {},
     onOpacityClick: () -> Unit = {},
+    onOverlayBlendClick: () -> Unit = {},
+    onPipAudioFxClick: () -> Unit = {},
     onCopyClick: () -> Unit = {},
     onReplaceClick: () -> Unit = {},
     onFreezeClick: () -> Unit = {},
@@ -442,6 +453,7 @@ fun BottomToolbar(
     onAudioExtractClick: () -> Unit = {},
     onAudioRecordClick: () -> Unit = {},
     onAudioFadeClick: () -> Unit = {},
+    onAudioFxClick: () -> Unit = {},
     onAudioAnimationClick: () -> Unit = {},
     onDeleteAudioClick: () -> Unit = {},
     onTextClick: () -> Unit = {},
@@ -526,6 +538,8 @@ fun BottomToolbar(
                             onEffectClick = onEffectClick,
                             onBackgroundClick = onBackgroundClick,
                             onChromaKeyClick = onChromaKeyClick,
+                            onMaskClick = onMainMaskClick,
+                            onAudioFxClick = onMainAudioFxClick,
                             onAnimationClick = onClipAnimationClick,
                             onRotateClick = onRotateClick,
                             onFlipClick = onFlipClick,
@@ -547,6 +561,7 @@ fun BottomToolbar(
                             onSplitClick = onSplitClick,
                             onDeleteClipClick = onDeleteClipClick,
                             onAdjustClick = onAdjustClick,
+                            onBlendClick = onOverlayBlendClick,
                             onCopyClick = onCopyClick
                         )
                     }
@@ -557,6 +572,7 @@ fun BottomToolbar(
                             onAddStickerClick = onAddStickerClick,
                             onAnimationClick = onStickerAnimationClick,
                             onAdjustClick = onStickerAdjustClick,
+                            onBlendClick = onOverlayBlendClick,
                             onSplitClick = onSplitClick,
                             onDeleteClipClick = onDeleteClipClick,
                             onReplaceClick = onStickerReplaceClick,
@@ -603,6 +619,8 @@ fun BottomToolbar(
                             onAnimationClick = onAnimationClick,
                             onDeleteClipClick = onDeleteClipClick,
                             onOpacityClick = onOpacityClick,
+                            onBlendClick = onOverlayBlendClick,
+                            onAudioFxClick = onPipAudioFxClick,
                             onVolumeClick = onVolumeClick,
                             onSpeedClick = onSpeedClick,
                             onCopyClick = onCopyClick,
@@ -628,6 +646,7 @@ fun BottomToolbar(
                             onClearSelection = onClearSelection,
                             onVolumeClick = onVolumeClick,
                             onAudioFadeClick = onAudioFadeClick,
+                            onAudioFxClick = onAudioFxClick,
                             onAnimationClick = onAudioAnimationClick,
                             onSpeedClick = onSpeedClick,
                             onSplitClick = onSplitClick,
@@ -691,6 +710,8 @@ private fun SelectedClipToolbar(
     onEffectClick: () -> Unit,
     onBackgroundClick: () -> Unit,
     onChromaKeyClick: () -> Unit,
+    onMaskClick: () -> Unit = {},
+    onAudioFxClick: () -> Unit = {},
     onAnimationClick: () -> Unit,
     onRotateClick: () -> Unit,
     onFlipClick: () -> Unit,
@@ -813,7 +834,22 @@ private fun SelectedClipToolbar(
                 minWidth = 64.dp,
                 onClick = onChromaKeyClick
             )
-            // 12. Animation (In / Out / Loop)
+            // 12. Mask (main-clip masking + soft feather + invert)
+            ToolbarActionButton(
+                icon = Icons.Default.CropOriginal,
+                label = "Mask",
+                tint = colors.textPrimary,
+                onClick = onMaskClick
+            )
+            // 13. Audio FX (5-Band EQ, Voice FX, Denoise, Auto-Duck)
+            ToolbarActionButton(
+                icon = Icons.Default.GraphicEq,
+                label = "Audio FX",
+                tint = colors.textPrimary,
+                minWidth = 56.dp,
+                onClick = onAudioFxClick
+            )
+            // 14. Animation (In / Out / Loop)
             ToolbarActionButton(
                 icon = Icons.Default.Animation,
                 label = "Animation",
@@ -874,6 +910,7 @@ private fun StickerToolbarContent(
     onAddStickerClick: () -> Unit,
     onAnimationClick: () -> Unit,
     onAdjustClick: () -> Unit,
+    onBlendClick: () -> Unit = {},
     onSplitClick: () -> Unit,
     onDeleteClipClick: (() -> Unit)?,
     onReplaceClick: () -> Unit,
@@ -942,7 +979,14 @@ private fun StickerToolbarContent(
                 tint = colors.textPrimary,
                 onClick = onAdjustClick
             )
-            // 5. Delete
+            // 5. Blend
+            ToolbarActionButton(
+                icon = Icons.Default.Layers,
+                label = "Blend",
+                tint = colors.textPrimary,
+                onClick = onBlendClick
+            )
+            // 6. Delete
             ToolbarActionButton(
                 icon = Icons.Default.Delete,
                 label = "Delete",
@@ -978,6 +1022,7 @@ private fun TextToolbarContent(
     onSplitClick: () -> Unit,
     onDeleteClipClick: (() -> Unit)?,
     onAdjustClick: () -> Unit,
+    onBlendClick: () -> Unit = {},
     onCopyClick: () -> Unit
 ) {
     val colors = FlowCutTheme.colors
@@ -1076,7 +1121,14 @@ private fun TextToolbarContent(
                 tint = colors.textPrimary,
                 onClick = onAdjustClick
             )
-            // 9. Copy
+            // 9. Blend
+            ToolbarActionButton(
+                icon = Icons.Default.Layers,
+                label = "Blend",
+                tint = colors.textPrimary,
+                onClick = onBlendClick
+            )
+            // 10. Copy
             ToolbarActionButton(
                 icon = Icons.Default.ContentCopy,
                 label = "Copy",
@@ -1330,6 +1382,8 @@ private fun PipToolbarContent(
     onAnimationClick: () -> Unit,
     onDeleteClipClick: (() -> Unit)?,
     onOpacityClick: () -> Unit,
+    onBlendClick: () -> Unit = {},
+    onAudioFxClick: () -> Unit = {},
     onVolumeClick: () -> Unit,
     onSpeedClick: () -> Unit,
     onCopyClick: () -> Unit,
@@ -1473,7 +1527,24 @@ private fun PipToolbarContent(
                         enabled = itemToolsEnabled,
                         onClick = onOpacityClick
                     )
-                    // 13. Rotate
+                    // 13. Blend
+                    ToolbarActionButton(
+                        icon = Icons.Default.Layers,
+                        label = "Blend",
+                        tint = colors.textPrimary,
+                        enabled = itemToolsEnabled,
+                        onClick = onBlendClick
+                    )
+                    // 14. Audio FX (Video PiP EQ / Voice FX / Denoise / Auto-Duck)
+                    ToolbarActionButton(
+                        icon = Icons.Default.GraphicEq,
+                        label = "Audio FX",
+                        tint = colors.textPrimary,
+                        enabled = volumeSpeedEnabled,
+                        minWidth = 56.dp,
+                        onClick = onAudioFxClick
+                    )
+                    // 15. Rotate
                     ToolbarActionButton(
                         icon = Icons.AutoMirrored.Filled.RotateRight,
                         label = "Rotate",
@@ -1501,6 +1572,7 @@ private fun AudioToolbarContent(
     onClearSelection: () -> Unit,
     onVolumeClick: () -> Unit,
     onAudioFadeClick: () -> Unit,
+    onAudioFxClick: () -> Unit = {},
     onAnimationClick: () -> Unit = {},
     onSpeedClick: () -> Unit,
     onSplitClick: () -> Unit,
@@ -1590,7 +1662,15 @@ private fun AudioToolbarContent(
                     tint = colors.textPrimary,
                     onClick = onAudioFadeClick
                 )
-                // 7. Animation (In / Out / Loop audio envelope)
+                // 7. Audio FX (5-Band EQ, Voice FX, Denoise, Auto-Duck)
+                ToolbarActionButton(
+                    icon = Icons.Default.GraphicEq,
+                    label = "Audio FX",
+                    tint = colors.textPrimary,
+                    minWidth = 56.dp,
+                    onClick = onAudioFxClick
+                )
+                // 8. Animation (In / Out / Loop audio envelope)
                 ToolbarActionButton(
                     icon = Icons.Default.Animation,
                     label = "Animation",

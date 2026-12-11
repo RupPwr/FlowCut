@@ -1,5 +1,6 @@
 package com.flowcut.app.engine
 
+import com.flowcut.app.core.time.SpeedCurve
 import kotlin.math.ceil
 import kotlin.math.ln
 import kotlin.math.pow
@@ -17,10 +18,15 @@ data class ExportRenderState(
     val clipColorAdjusts: Map<String, ClipColorAdjust> = emptyMap(),
     val clipBackgrounds: Map<String, ClipBackground> = emptyMap(),
     val clipChromaKeys: Map<String, ClipChromaKey> = emptyMap(),
+    val clipMasks: Map<String, ClipMask> = emptyMap(),
     val clipAnimations: Map<String, ClipAnimation> = emptyMap(),
+    val clipSpeedCurves: Map<String, SpeedCurve> = emptyMap(),
+    val clipKeyframes: Map<String, List<OverlayKeyframe>> = emptyMap(),
     val liveFilterOverrides: Map<String, ClipFilterState> = emptyMap(),
     val junctionTransitionTypes: Map<Int, Int> = emptyMap(),
     val clipVolumes: Map<String, Float> = emptyMap(),
+    val clipAudioDsp: Map<String, AudioDspConfig> = emptyMap(),
+    val clipVolumeKeyframes: Map<String, List<AudioVolumeKeyframe>> = emptyMap(),
     val isMainTrackMuted: Boolean = false,
     val layerPlan: CompiledLayerPlan = CompiledLayerPlan.EMPTY,
     val audioOverlays: List<OverlayItem> = emptyList()
@@ -45,6 +51,11 @@ data class ExportRenderState(
         return clipChromaKeys[clipId] ?: ClipChromaKey.DEFAULT
     }
 
+    fun getClipMask(clipId: String?): ClipMask {
+        if (clipId == null) return ClipMask.DEFAULT
+        return clipMasks[clipId] ?: ClipMask.DEFAULT
+    }
+
     fun getClipAnimation(clipId: String?): ClipAnimation {
         if (clipId == null) return ClipAnimation.DEFAULT
         return clipAnimations[clipId] ?: ClipAnimation.DEFAULT
@@ -61,6 +72,12 @@ data class ExportRenderState(
     fun getClipVolume(clipId: String): Float =
         clipVolumes[clipId] ?: 1.0f
 
+    fun getClipAudioDsp(clipId: String?): AudioDspConfig =
+        if (clipId == null) AudioDspConfig.DEFAULT else clipAudioDsp[clipId] ?: AudioDspConfig.DEFAULT
+
+    fun getClipVolumeKeyframes(clipId: String?): List<AudioVolumeKeyframe> =
+        if (clipId == null) emptyList() else clipVolumeKeyframes[clipId] ?: emptyList()
+
     companion object {
         val EMPTY = ExportRenderState()
 
@@ -71,7 +88,7 @@ data class ExportRenderState(
         fun captureFromRenderStateStore(): ExportRenderState {
             val plan = RenderStateStore.currentLayerPlan
             val overlaysFromPlan = plan.items.filter {
-                it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f)
+                it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && (it.volume > 0.001f || it.volumeKeyframes.any { kf -> kf.volume > 0.001f }))
             }
             val audioOverlays = if (overlaysFromPlan.isNotEmpty()) {
                 overlaysFromPlan
@@ -83,10 +100,15 @@ data class ExportRenderState(
                 clipColorAdjusts = HashMap(RenderStateStore.clipColorAdjusts),
                 clipBackgrounds = HashMap(RenderStateStore.clipBackgrounds),
                 clipChromaKeys = HashMap(RenderStateStore.clipChromaKeys),
+                clipMasks = HashMap(RenderStateStore.clipMasks),
                 clipAnimations = HashMap(RenderStateStore.clipAnimations),
+                clipSpeedCurves = HashMap(RenderStateStore.clipSpeedCurves),
+                clipKeyframes = RenderStateStore.clipKeyframes.mapValuesTo(HashMap()) { (_, v) -> ArrayList(v) },
                 liveFilterOverrides = HashMap(RenderStateStore.liveFilterOverrides),
                 junctionTransitionTypes = HashMap(RenderStateStore.junctionTransitionTypes),
                 clipVolumes = HashMap(RenderStateStore.clipVolumes),
+                clipAudioDsp = HashMap(RenderStateStore.clipAudioDsp),
+                clipVolumeKeyframes = RenderStateStore.clipVolumeKeyframes.mapValuesTo(HashMap()) { (_, v) -> ArrayList(v) },
                 isMainTrackMuted = RenderStateStore.isMainTrackMuted,
                 layerPlan = plan,
                 audioOverlays = audioOverlays
@@ -106,22 +128,32 @@ data class ExportRenderState(
             isMainTrackMuted: Boolean,
             layerItems: List<OverlayItem>,
             chromaKeys: Map<String, ClipChromaKey> = emptyMap(),
-            animations: Map<String, ClipAnimation> = emptyMap()
+            animations: Map<String, ClipAnimation> = emptyMap(),
+            speedCurves: Map<String, SpeedCurve> = emptyMap(),
+            clipKeyframes: Map<String, List<OverlayKeyframe>> = emptyMap(),
+            masks: Map<String, ClipMask> = emptyMap(),
+            audioDsp: Map<String, AudioDspConfig> = emptyMap(),
+            volumeKeyframes: Map<String, List<AudioVolumeKeyframe>> = emptyMap()
         ): ExportRenderState {
             val itemsCopy = ArrayList(layerItems)
             val plan = CompiledLayerPlan.compile(itemsCopy)
             val audioOverlays = itemsCopy.filter {
-                it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && it.volume > 0.001f)
+                it.type == LayerType.AUDIO || (it.type == LayerType.VIDEO && (it.volume > 0.001f || it.volumeKeyframes.any { kf -> kf.volume > 0.001f }))
             }
             return ExportRenderState(
                 clipTransforms = HashMap(transforms),
                 clipColorAdjusts = HashMap(colorAdjusts),
                 clipBackgrounds = HashMap(backgrounds),
                 clipChromaKeys = HashMap(chromaKeys),
+                clipMasks = HashMap(masks),
                 clipAnimations = HashMap(animations),
+                clipSpeedCurves = HashMap(speedCurves),
+                clipKeyframes = clipKeyframes.mapValuesTo(HashMap()) { (_, v) -> ArrayList(v) },
                 liveFilterOverrides = HashMap(liveFilterOverrides),
                 junctionTransitionTypes = HashMap(junctionTransitions),
                 clipVolumes = HashMap(volumes),
+                clipAudioDsp = HashMap(audioDsp),
+                clipVolumeKeyframes = volumeKeyframes.mapValuesTo(HashMap()) { (_, v) -> ArrayList(v) },
                 isMainTrackMuted = isMainTrackMuted,
                 layerPlan = plan,
                 audioOverlays = audioOverlays

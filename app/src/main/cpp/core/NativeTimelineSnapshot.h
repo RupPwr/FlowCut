@@ -88,13 +88,20 @@ struct NativeChromaKeySpec {
 };
 
 /**
- * Overlay mask shape parameters matching `OverlayItem` (0=None, 1=Circle, 2=RoundedRect,
- * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand).
+ * Unified clip & overlay mask shape parameters (0=None, 1=Circle, 2=RoundedRect,
+ * 3=Heart, 4=Star5, 5=LinearSplit, 6=MirrorBand) with smooth anti-aliased feathering,
+ * invert, and normalized geometry (v6).
  */
 struct NativeMaskSpec {
     int32_t type = 0;
     float feather = 0.05f;
     bool invert = false;
+    float centerX = 0.5f;
+    float centerY = 0.5f;
+    float width = 1.0f;
+    float height = 1.0f;
+    float rotationDeg = 0.0f;
+    float cornerRadius = 0.15f;
 
     bool operator==(const NativeMaskSpec& other) const noexcept = default;
 };
@@ -177,6 +184,8 @@ struct NativeVideoItem {
     NativeMaskSpec mask;
     NativeAnimationSpec animation;
     std::vector<NativeKeyframe> keyframes;
+    // Feature Batch 2 (v6): Layer blend mode (0=Normal .. 7=SoftLight)
+    int32_t blendMode = 0;
 
     [[nodiscard]] bool isFreezeFrame() const noexcept {
         return !isStill && timeMap.isFreezeAt(0);
@@ -206,7 +215,8 @@ struct NativeVideoItem {
                effects == other.effects &&
                mask == other.mask &&
                animation == other.animation &&
-               keyframes == other.keyframes;
+               keyframes == other.keyframes &&
+               blendMode == other.blendMode;
     }
 };
 
@@ -237,6 +247,8 @@ struct NativeGraphicOverlayItem {
     NativeMosaicSpec mosaic;
     NativeAnimationSpec animation;
     std::vector<NativeKeyframe> keyframes;
+    // Feature Batch 2 (v6): Layer blend mode (0=Normal .. 7=SoftLight)
+    int32_t blendMode = 0;
 
     bool operator==(const NativeGraphicOverlayItem& other) const noexcept = default;
 };
@@ -265,8 +277,8 @@ struct NativeAudioItem {
 
 /**
  * Immutable versioned timeline snapshot pushed from Kotlin across the single JNI gateway.
- * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v5; fully
- * backward compatible with v1, v2, v3, and v4).
+ * Wire format is a compact little-endian direct ByteBuffer (magic 'FCSN', format v6; fully
+ * backward compatible with v1, v2, v3, v4, and v5).
  */
 struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireMagic = 0x4E534346u; // 'FCSN' little-endian
@@ -274,7 +286,8 @@ struct NativeTimelineSnapshot {
     static constexpr uint32_t kWireFormatVersionV2 = 2u;
     static constexpr uint32_t kWireFormatVersionV3 = 3u;
     static constexpr uint32_t kWireFormatVersionV4 = 4u;
-    static constexpr uint32_t kWireFormatVersion = 5u;
+    static constexpr uint32_t kWireFormatVersionV5 = 5u;
+    static constexpr uint32_t kWireFormatVersion = 6u;
 
     uint64_t version = 0;
     int64_t totalDurationUs = 0;

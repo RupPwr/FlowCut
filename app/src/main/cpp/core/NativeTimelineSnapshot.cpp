@@ -202,6 +202,11 @@ public:
                 return false;
             }
         }
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readI32(item.blendMode) || !readMaskGeomV6(item.mask)) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -212,6 +217,15 @@ public:
         }
         mask.invert = (invertByte != 0);
         return true;
+    }
+
+    bool readMaskGeomV6(NativeMaskSpec& mask) noexcept {
+        return readF32(mask.centerX) &&
+               readF32(mask.centerY) &&
+               readF32(mask.width) &&
+               readF32(mask.height) &&
+               readF32(mask.rotationDeg) &&
+               readF32(mask.cornerRadius);
     }
 
     bool readAnimationSpec(NativeAnimationSpec& anim) noexcept {
@@ -243,7 +257,7 @@ public:
         return true;
     }
 
-    bool readGraphicOverlayItem(NativeGraphicOverlayItem& item) {
+    bool readGraphicOverlayItem(NativeGraphicOverlayItem& item, uint32_t formatVersion) {
         uint8_t visibleByte = 1;
         uint8_t flipHByte = 0;
         uint8_t flipVByte = 0;
@@ -297,6 +311,11 @@ public:
         item.transform.isFlippedH = (flipHByte != 0);
         item.transform.isFlippedV = (flipVByte != 0);
         item.chromaKey.enabled = (chromaEnabledByte != 0);
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+            if (!readI32(item.blendMode) || !readMaskGeomV6(item.mask)) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -320,7 +339,7 @@ public:
         } else {
             item.trackKind = NativeAudioItem::kTrackKindMain;
         }
-        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersionV5) {
             if (!readAnimationSpec(item.animation)) return false;
         }
         return true;
@@ -347,7 +366,7 @@ public:
             return false;
         }
         item.isEffect = (isEffectByte != 0);
-        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersion) {
+        if (formatVersion >= NativeTimelineSnapshot::kWireFormatVersionV5) {
             if (!readAnimationSpec(item.animation)) return false;
         }
         return true;
@@ -373,6 +392,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
          formatVer != kWireFormatVersionV2 &&
          formatVer != kWireFormatVersionV3 &&
          formatVer != kWireFormatVersionV4 &&
+         formatVer != kWireFormatVersionV5 &&
          formatVer != kWireFormatVersion)) {
         return false;
     }
@@ -451,7 +471,7 @@ bool NativeTimelineSnapshot::deserialize(const uint8_t* data, size_t sizeBytes, 
     parsed.graphicOverlays.reserve(graphicOverlayCount);
     for (uint32_t i = 0; i < graphicOverlayCount; ++i) {
         NativeGraphicOverlayItem item;
-        if (!reader.readGraphicOverlayItem(item)) return false;
+        if (!reader.readGraphicOverlayItem(item, formatVer)) return false;
         parsed.graphicOverlays.push_back(std::move(item));
     }
 

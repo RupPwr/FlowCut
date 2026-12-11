@@ -83,7 +83,9 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.UploadFile
+import com.flowcut.app.engine.BlendMode
 import com.flowcut.app.engine.ClipColorAdjust
+import com.flowcut.app.engine.ClipMask
 import androidx.compose.material3.Button
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
@@ -1802,17 +1804,67 @@ fun PipMaskSheet(
     onLiveChange: (maskType: Int, feather: Float, invert: Boolean) -> Unit,
     onDone: (maskType: Int, feather: Float, invert: Boolean) -> Unit,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialMask: ClipMask? = null,
+    onLiveMaskChange: ((ClipMask) -> Unit)? = null,
+    onDoneMask: ((ClipMask) -> Unit)? = null
 ) {
-    var selectedMaskType by remember { mutableIntStateOf(initialMaskType) }
-    var feather by remember { mutableFloatStateOf(initialMaskFeather.coerceIn(0.0f, 0.5f)) }
-    var invert by remember { mutableStateOf(initialMaskInvert) }
+    val startMask = remember(initialMask, initialMaskType, initialMaskFeather, initialMaskInvert) {
+        (initialMask ?: ClipMask(
+            type = initialMaskType,
+            feather = initialMaskFeather,
+            invert = initialMaskInvert
+        )).sanitized()
+    }
+    var selectedMaskType by remember(startMask) { mutableIntStateOf(startMask.type) }
+    var feather by remember(startMask) { mutableFloatStateOf(startMask.feather.coerceIn(0.0f, 1.0f)) }
+    var invert by remember(startMask) { mutableStateOf(startMask.invert) }
+    var centerX by remember(startMask) { mutableFloatStateOf(startMask.centerX) }
+    var centerY by remember(startMask) { mutableFloatStateOf(startMask.centerY) }
+    var maskWidth by remember(startMask) { mutableFloatStateOf(startMask.width) }
+    var maskHeight by remember(startMask) { mutableFloatStateOf(startMask.height) }
+    var rotationDeg by remember(startMask) { mutableFloatStateOf(startMask.rotationDeg) }
+    var cornerRadius by remember(startMask) { mutableFloatStateOf(startMask.cornerRadius) }
     var activeCategory by remember { mutableStateOf("All") }
     var showBookmarkedOnly by remember { mutableStateOf(false) }
     var bookmarkedIds by remember { mutableStateOf(setOf<Int>()) }
 
+    fun currentMask(): ClipMask = ClipMask(
+        type = selectedMaskType,
+        feather = feather,
+        invert = invert,
+        centerX = centerX,
+        centerY = centerY,
+        width = maskWidth,
+        height = maskHeight,
+        rotationDeg = rotationDeg,
+        cornerRadius = cornerRadius
+    ).sanitized()
+
     fun notifyChange() {
-        onLiveChange(selectedMaskType, feather, invert)
+        val m = currentMask()
+        onLiveMaskChange?.invoke(m)
+        onLiveChange(m.type, m.feather, m.invert)
+    }
+
+    fun handleDone() {
+        val m = currentMask()
+        onDoneMask?.invoke(m)
+        onDone(m.type, m.feather, m.invert)
+    }
+
+    fun handleReset() {
+        selectedMaskType = ClipMask.TYPE_NONE
+        feather = ClipMask.DEFAULT.feather
+        invert = ClipMask.DEFAULT.invert
+        centerX = ClipMask.DEFAULT.centerX
+        centerY = ClipMask.DEFAULT.centerY
+        maskWidth = ClipMask.DEFAULT.width
+        maskHeight = ClipMask.DEFAULT.height
+        rotationDeg = ClipMask.DEFAULT.rotationDeg
+        cornerRadius = ClipMask.DEFAULT.cornerRadius
+        if (activeCategory == "Adjust") activeCategory = "All"
+        notifyChange()
     }
 
     BackHandler { onCancel() }
@@ -1831,7 +1883,7 @@ fun PipMaskSheet(
         )
     }
 
-    val categories = remember { listOf("All", "Shape", "Split") }
+    val categories = remember { listOf("All", "Shape", "Split", "Adjust") }
     val activeSelectionCategory = when (selectedMaskType) {
         1, 2, 3, 4 -> "Shape"
         5, 6 -> "Split"
@@ -1909,11 +1961,13 @@ fun PipMaskSheet(
                 ) {
                     categories.forEach { category ->
                         val selected = activeCategory == category
-                        val hasActiveDot = category != "All" && activeSelectionCategory == category
+                        val enabled = category != "Adjust" || selectedMaskType > 0
+                        val hasActiveDot = category != "All" && category != "Adjust" && activeSelectionCategory == category
                         Box(
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .clickable { activeCategory = category }
+                                .alpha(if (enabled) 1f else 0.42f)
+                                .then(if (enabled) Modifier.clickable { activeCategory = category } else Modifier)
                                 .padding(horizontal = 2.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -1955,9 +2009,27 @@ fun PipMaskSheet(
 
                 Box(
                     modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .alpha(if (selectedMaskType > 0) 1f else 0.42f)
+                        .then(if (selectedMaskType > 0) Modifier.clickable { handleReset() } else Modifier),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Reset Mask",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                Box(
+                    modifier = Modifier
                         .size(34.dp)
                         .clip(FlowCutShapes.Control)
-                        .clickable { onDone(selectedMaskType, feather, invert) },
+                        .clickable { handleDone() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1976,47 +2048,103 @@ fun PipMaskSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 5-Column Square Grid matching Animation Bottom Sheet's item styling
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(MaskSheetUiSpec.GRID_COLUMNS),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(
-                    horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
-                    vertical = 0.dp
-                ),
-                horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(displayedShapes, key = { it.first }) { (typeId, label, icon) ->
-                    AnimationPresetSquareItem(
-                        name = label,
-                        emblemText = "",
-                        isNone = typeId == 0,
-                        isSelected = selectedMaskType == typeId,
-                        customIcon = icon,
-                        isBookmarked = typeId in bookmarkedIds,
-                        onLongClick = {
-                            bookmarkedIds = if (typeId in bookmarkedIds) {
-                                bookmarkedIds - typeId
-                            } else {
-                                bookmarkedIds + typeId
-                            }
-                        },
-                        onClick = {
-                            selectedMaskType = typeId
-                            notifyChange()
-                        }
+            if (activeCategory == "Adjust" && selectedMaskType > 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MaskGeometrySliderRow(
+                        label = "Width",
+                        value = maskWidth,
+                        valueRange = 0.1f..1.8f,
+                        valueText = "${(maskWidth * 100f).roundToInt()}%",
+                        onValueChange = { maskWidth = it; notifyChange() }
                     )
+                    MaskGeometrySliderRow(
+                        label = "Height",
+                        value = maskHeight,
+                        valueRange = 0.1f..1.8f,
+                        valueText = "${(maskHeight * 100f).roundToInt()}%",
+                        onValueChange = { maskHeight = it; notifyChange() }
+                    )
+                    MaskGeometrySliderRow(
+                        label = "Pos X",
+                        value = centerX,
+                        valueRange = 0.0f..1.0f,
+                        valueText = "${((centerX - 0.5f) * 200f).roundToInt()}%",
+                        onValueChange = { centerX = it; notifyChange() }
+                    )
+                    MaskGeometrySliderRow(
+                        label = "Pos Y",
+                        value = centerY,
+                        valueRange = 0.0f..1.0f,
+                        valueText = "${((centerY - 0.5f) * 200f).roundToInt()}%",
+                        onValueChange = { centerY = it; notifyChange() }
+                    )
+                    MaskGeometrySliderRow(
+                        label = "Rotate",
+                        value = rotationDeg,
+                        valueRange = -180f..180f,
+                        valueText = "${rotationDeg.roundToInt()}°",
+                        onValueChange = { rotationDeg = it; notifyChange() }
+                    )
+                    if (selectedMaskType == ClipMask.TYPE_RECT) {
+                        MaskGeometrySliderRow(
+                            label = "Corner",
+                            value = cornerRadius,
+                            valueRange = 0.0f..1.0f,
+                            valueText = "${(cornerRadius * 100f).roundToInt()}%",
+                            onValueChange = { cornerRadius = it; notifyChange() }
+                        )
+                    }
+                }
+            } else {
+                // 5-Column Square Grid matching Animation Bottom Sheet's item styling
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(MaskSheetUiSpec.GRID_COLUMNS),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(
+                        horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING,
+                        vertical = 0.dp
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(LayerAnimationSheetUiSpec.GRID_SPACING),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(displayedShapes, key = { it.first }) { (typeId, label, icon) ->
+                        AnimationPresetSquareItem(
+                            name = label,
+                            emblemText = "",
+                            isNone = typeId == 0,
+                            isSelected = selectedMaskType == typeId,
+                            customIcon = icon,
+                            isBookmarked = typeId in bookmarkedIds,
+                            onLongClick = {
+                                bookmarkedIds = if (typeId in bookmarkedIds) {
+                                    bookmarkedIds - typeId
+                                } else {
+                                    bookmarkedIds + typeId
+                                }
+                            },
+                            onClick = {
+                                selectedMaskType = typeId
+                                notifyChange()
+                            }
+                        )
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(LayerAnimationSheetUiSpec.SECTION_SPACING))
 
-            // Bottom Control Bar: Feather Slider (matching Animation Duration Bar) + Invert Toggle
+            // Bottom Control Bar: Soft Feather Slider (0..100%) + Invert Toggle
             val featherEnabled = selectedMaskType > 0
-            val featherPct = (feather / 0.5f * 100f).roundToInt()
+            val featherPct = (feather.coerceIn(0f, 1f) * 100f).roundToInt()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2030,19 +2158,18 @@ fun PipMaskSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "$featherPct%",
-                        color = colors.textPrimary,
-                        fontSize = 12.5.sp,
+                        text = "Feather",
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.width(38.dp)
+                        modifier = Modifier.width(46.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
                     FlowCutSlider(
-                        value = feather / 0.5f,
+                        value = feather.coerceIn(0f, 1f),
                         onValueChange = { norm ->
-                            feather = norm * 0.5f
+                            feather = norm.coerceIn(0f, 1f)
                             notifyChange()
                         },
                         valueRange = 0f..1f,
@@ -2051,17 +2178,264 @@ fun PipMaskSheet(
                         showValueBubble = true,
                         modifier = Modifier.weight(1f)
                     )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "$featherPct%",
+                        color = colors.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.width(36.dp)
+                    )
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 EditorSheetToggleChip(
                     label = "Invert",
                     selected = invert,
                     onClick = {
-                        invert = !invert
-                        notifyChange()
+                        if (featherEnabled) {
+                            invert = !invert
+                            notifyChange()
+                        }
                     }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MaskGeometrySliderRow(
+    label: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit
+) {
+    val colors = FlowCutTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = colors.textSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(52.dp)
+        )
+        FlowCutSlider(
+            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            valueLabel = valueText,
+            showValueBubble = true,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = valueText,
+            color = colors.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(42.dp)
+        )
+    }
+}
+
+/**
+ * Layer Blend Mode & Opacity BottomSheet for Video PiP, Image, Sticker, and Text overlays.
+ * Supports all 8 GLES 3.0 blend modes with live canvas preview, Reset, Undo/Redo on confirm,
+ * and clean Cancel revert.
+ */
+@Composable
+fun BlendModeSheet(
+    initialBlendMode: BlendMode,
+    initialOpacity: Float,
+    onLiveChange: (BlendMode, Float) -> Unit,
+    onDone: (BlendMode, Float) -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var selectedMode by remember(initialBlendMode) { mutableStateOf(initialBlendMode) }
+    var opacity by remember(initialOpacity) { mutableFloatStateOf(initialOpacity.coerceIn(0f, 1f)) }
+    val colors = FlowCutTheme.colors
+
+    BackHandler { onCancel() }
+
+    EditorBottomSheet(
+        size = EditorSheetSize.COMPACT,
+        onDismiss = onCancel,
+        wrapContentHeight = true,
+        allowBackgroundInteraction = true,
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    top = 4.dp,
+                    bottom = LayerAnimationSheetUiSpec.SHEET_BOTTOM_PADDING
+                )
+        ) {
+            // Top bar: Reset | Title | Confirm
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(EditorBottomSheetTokens.ActionBarHeight)
+                    .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable {
+                            selectedMode = BlendMode.NORMAL
+                            opacity = 1.0f
+                            onLiveChange(selectedMode, opacity)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Reset Blend Mode",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Text(
+                    text = "Blend",
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(FlowCutShapes.Control)
+                        .clickable { onDone(selectedMode, opacity) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Apply Blend Mode",
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 8 Blend Mode Chips (2 clean 4-column rows for instant single-tap comparison)
+            val modes = remember { BlendMode.entries.toList() }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                modes.chunked(4).forEach { rowModes ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowModes.forEach { mode ->
+                            val isSelected = selectedMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (isSelected) colors.accent.copy(alpha = 0.16f)
+                                        else colors.surface2
+                                    )
+                                    .border(
+                                        width = if (isSelected) 1.5.dp else 0.5.dp,
+                                        color = if (isSelected) colors.accent else colors.border,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        selectedMode = mode
+                                        onLiveChange(selectedMode, opacity)
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Live Opacity Slider (0%..100%)
+            val opacityPct = (opacity * 100f).roundToInt()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = LayerAnimationSheetUiSpec.SHEET_HORIZONTAL_PADDING),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Opacity",
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.width(52.dp)
+                )
+                FlowCutSlider(
+                    value = opacity,
+                    onValueChange = { next ->
+                        opacity = next.coerceIn(0f, 1f)
+                        onLiveChange(selectedMode, opacity)
+                    },
+                    valueRange = 0f..1f,
+                    valueLabel = "$opacityPct%",
+                    showValueBubble = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "$opacityPct%",
+                    color = colors.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.width(40.dp)
                 )
             }
         }

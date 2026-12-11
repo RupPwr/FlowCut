@@ -40,7 +40,8 @@ int64_t resolveFileLength(int fd, int64_t requested) {
 NativeAudioMixerPipeline::NativeAudioMixerPipeline(NativeMasterClock& clock)
     : clock_(clock),
       mixScratch_(static_cast<size_t>(kMixChunkFrames) * kOutputChannels, 0.0f),
-      trackScratch_(static_cast<size_t>(kMixChunkFrames) * kOutputChannels, 0.0f) {}
+      trackScratch_(static_cast<size_t>(kMixChunkFrames) * kOutputChannels, 0.0f),
+      sidechainActivityScratch_(static_cast<size_t>(kMixChunkFrames), 0.0f) {}
 
 NativeAudioMixerPipeline::~NativeAudioMixerPipeline() {
     releaseAll();
@@ -69,6 +70,22 @@ bool NativeAudioMixerPipeline::configureTracks(const std::vector<NativeAudioTrac
         copy.speed = (std::isfinite(s.speed) && s.speed > 0.01f)
             ? std::clamp(s.speed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
             : 1.0f;
+        copy.dsp.sanitize();
+        if (!copy.volumeKeyframes.empty()) {
+            for (auto& kf : copy.volumeKeyframes) {
+                kf.localTimeMs = std::max<int64_t>(0, kf.localTimeMs);
+                kf.volume = std::isfinite(kf.volume)
+                    ? std::clamp(kf.volume, audio_dsp::kMinSliderVolume, audio_dsp::kMaxSliderVolume)
+                    : 1.0f;
+            }
+            std::stable_sort(
+                copy.volumeKeyframes.begin(),
+                copy.volumeKeyframes.end(),
+                [](const NativeAudioVolumeKeyframe& a, const NativeAudioVolumeKeyframe& b) {
+                    return a.localTimeMs < b.localTimeMs;
+                }
+            );
+        }
         duplicated.push_back(StagedTrack{std::move(copy), std::move(sharedFd)});
     }
 
@@ -169,9 +186,14 @@ void NativeAudioMixerPipeline::applyPendingTracksLocked() {
 void NativeAudioMixerPipeline::resetForSeek(int64_t targetTimelineUs) {
     mixCursorUs_ = std::max<int64_t>(0, targetTimelineUs);
     busHeadroomGain_ = 1.0f;
+    sidechainDucker_.reset();
     masterMixBuffer_.requestFlush();
     for (auto& entry : tracks_) {
         entry.expectedSourceUs = -1;
+        entry.smoothedGain = -1.0f;
+        if (entry.dsp) {
+            entry.dsp->resetState();
+        }
     }
 }
 
@@ -236,12 +258,29 @@ bool NativeAudioMixerPipeline::configureTracksOffline(
         entry.spec.speed = (std::isfinite(s.speed) && s.speed > 0.01f)
             ? std::clamp(s.speed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
             : 1.0f;
+        entry.spec.dsp.sanitize();
+        if (!entry.spec.volumeKeyframes.empty()) {
+            for (auto& kf : entry.spec.volumeKeyframes) {
+                kf.localTimeMs = std::max<int64_t>(0, kf.localTimeMs);
+                kf.volume = std::isfinite(kf.volume)
+                    ? std::clamp(kf.volume, audio_dsp::kMinSliderVolume, audio_dsp::kMaxSliderVolume)
+                    : 1.0f;
+            }
+            std::stable_sort(
+                entry.spec.volumeKeyframes.begin(),
+                entry.spec.volumeKeyframes.end(),
+                [](const NativeAudioVolumeKeyframe& a, const NativeAudioVolumeKeyframe& b) {
+                    return a.localTimeMs < b.localTimeMs;
+                }
+            );
+        }
         entry.sharedFd = std::move(sharedFd);
         tracks_.push_back(std::move(entry));
     }
     configuredTrackCount_.store(tracks_.size(), std::memory_order_relaxed);
     mixCursorUs_ = 0;
     busHeadroomGain_ = 1.0f;
+    sidechainDucker_.reset();
     return true;
 }
 
@@ -258,6 +297,247 @@ void NativeAudioMixerPipeline::renderOfflineFrames(
     for (size_t i = 0; i < totalSamples; ++i) {
         outInterleavedStereo[i] = audio_dsp::softLimitSample(outInterleavedStereo[i]);
     }
+}
+
+bool NativeAudioMixerPipeline::mixTrackEntryIntoBuffer(
+    TrackEntry& entry,
+    int64_t chunkStartUs,
+    int64_t chunkEndUs,
+    int64_t preopenHorizonUs,
+    int64_t evictBeforeUs,
+    int32_t frameCount,
+    float* outInterleavedStereo,
+    const float* sidechainActivityOrNull
+) {
+    const auto& s = entry.spec;
+    const double usPerFrame = 1000000.0 / static_cast<double>(kOutputSampleRate);
+    // ~5 ms per-sample de-zipper coefficient @ 48 kHz for click-free volume keyframes & ducking
+    constexpr float kGainDezipperAlpha = 0.004158f;
+
+    // Evict decoders well behind cursor or well ahead of lookahead horizon to bound FDs/RAM.
+    const bool inWindow = (s.timelineEndUs >= evictBeforeUs && s.timelineStartUs <= preopenHorizonUs);
+    if (!inWindow) {
+        if (entry.decoder) {
+            entry.decoder->close();
+            entry.decoder.reset();
+            entry.expectedSourceUs = -1;
+            entry.smoothedGain = -1.0f;
+            if (entry.dsp) {
+                entry.dsp->resetState();
+            }
+        }
+        return false;
+    }
+
+    // Skip muted tracks (or zero-volume tracks without volume keyframes) from active decoding.
+    if (s.muted || (s.volume <= 0.0001f && s.volumeKeyframes.empty())) {
+        return false;
+    }
+
+    // Lazily open FFmpeg decoder for tracks entering lookahead window.
+    if (!entry.decoder && !entry.openFailed) {
+        const int trackFd = (entry.sharedFd && entry.sharedFd->valid()) ? entry.sharedFd->fd() : -1;
+        auto dec = std::make_unique<NativeAudioTrackDecoder>();
+        if (trackFd >= 0 && dec->open(trackFd, s.length)) {
+            entry.decoder = std::move(dec);
+            entry.expectedSourceUs = -1;
+            entry.smoothedGain = -1.0f;
+        } else {
+            entry.openFailed = true;
+            return false;
+        }
+    }
+    if (!entry.decoder) return false;
+
+    // Check whether track actually overlaps [chunkStartUs, chunkEndUs).
+    const int64_t overlapStartUs = std::max(chunkStartUs, s.timelineStartUs);
+    const int64_t overlapEndUs = std::min(chunkEndUs, s.timelineEndUs);
+    if (overlapEndUs <= overlapStartUs) {
+        return false;
+    }
+
+    const int32_t startFrame = std::clamp<int32_t>(
+        static_cast<int32_t>(((overlapStartUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
+        0,
+        frameCount
+    );
+    const int32_t endFrame = std::clamp<int32_t>(
+        static_cast<int32_t>(((overlapEndUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
+        startFrame,
+        frameCount
+    );
+    if (endFrame <= startFrame) return false;
+
+    const bool hasTrackDsp = !s.dsp.isTrackDspBypassed();
+    if (hasTrackDsp) {
+        if (!entry.dsp) {
+            entry.dsp = std::make_unique<NativeTrackAudioDsp>();
+        }
+        if (entry.dsp->config() != s.dsp) {
+            entry.dsp->configure(s.dsp);
+        }
+    }
+
+    const int64_t clipDurUs = s.timelineEndUs - s.timelineStartUs;
+    const bool isMainTrack = (s.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip));
+    const bool hasPiecewiseTimeMap = !s.timeMap.empty();
+    const bool hasVolumeKeyframes = !s.volumeKeyframes.empty();
+    const bool applyDucking = (sidechainActivityOrNull != nullptr && s.dsp.autoDuck && s.dsp.duckAmount > 0.001f);
+    const bool useDezipper = hasVolumeKeyframes || applyDucking;
+    bool trackContributed = false;
+
+    int32_t curFrame = startFrame;
+    while (curFrame < endFrame) {
+        const int64_t subOffsetUs = static_cast<int64_t>(
+            std::llround(static_cast<double>(curFrame - startFrame) * usPerFrame)
+        );
+        const int64_t subTimelineUs = overlapStartUs + subOffsetUs;
+        const int64_t subLocalUs = std::max<int64_t>(0, subTimelineUs - s.timelineStartUs);
+
+        bool segIsFreeze = false;
+        float segSpeed = s.speed;
+        int32_t segFrames = endFrame - curFrame;
+        int64_t desiredSourceUs = s.sourceInUs + static_cast<int64_t>(
+            std::llround(static_cast<double>(subLocalUs) * static_cast<double>(s.speed))
+        );
+
+        if (hasPiecewiseTimeMap) {
+            const auto& segs = s.timeMap.segments();
+            const NativeTimeSegment* activeSeg = &segs.back();
+            for (const auto& seg : segs) {
+                if (subLocalUs < seg.localTimelineEndUs) {
+                    activeSeg = &seg;
+                    break;
+                }
+            }
+            segIsFreeze = activeSeg->isFreezeSegment();
+            if (!segIsFreeze) {
+                const float rawSpeed = static_cast<float>(activeSeg->speedNum) /
+                    static_cast<float>(std::max<int32_t>(1, activeSeg->speedDen));
+                segSpeed = (std::isfinite(rawSpeed) && rawSpeed > 0.01f)
+                    ? std::clamp(rawSpeed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
+                    : 1.0f;
+            } else {
+                segSpeed = 0.0f;
+            }
+            const int64_t remSegUs = std::max<int64_t>(1, activeSeg->localTimelineEndUs - subLocalUs);
+            const int32_t maxFramesInSeg = std::max<int32_t>(
+                1,
+                static_cast<int32_t>(std::ceil(
+                    static_cast<double>(remSegUs) * static_cast<double>(kOutputSampleRate) / 1000000.0
+                ))
+            );
+            segFrames = std::min<int32_t>(endFrame - curFrame, maxFramesInSeg);
+            desiredSourceUs = s.timeMap.timelineToSourceUs(subLocalUs);
+        }
+
+        if (segIsFreeze || segSpeed <= 0.001f) {
+            // Freeze-frame segments emit exact digital silence (matching Kotlin) and force
+            // exact re-sync when the following non-freeze segment begins.
+            entry.expectedSourceUs = -1;
+            entry.smoothedGain = -1.0f;
+            curFrame += segFrames;
+            continue;
+        }
+
+        if (entry.expectedSourceUs < 0 ||
+            std::abs(entry.expectedSourceUs - desiredSourceUs) > kSeekToleranceUs) {
+            if (!entry.decoder->seekToSourceUs(desiredSourceUs)) {
+                break;
+            }
+            if (entry.dsp) {
+                entry.dsp->resetState();
+            }
+            entry.smoothedGain = -1.0f;
+            entry.expectedSourceUs = desiredSourceUs;
+        }
+
+        const int32_t readFrames = entry.decoder->readStereoFrames(
+            trackScratch_.data(),
+            segFrames,
+            segSpeed
+        );
+        if (readFrames <= 0) {
+            break;
+        }
+
+        // Run unified C++20 per-track DSP (Denoise -> 5-Band EQ -> Voice FX) on producer thread.
+        // Completely bypassed with zero CPU overhead when flat/off.
+        if (hasTrackDsp && entry.dsp) {
+            entry.dsp->processBlock(trackScratch_.data(), readFrames);
+        }
+
+        for (int32_t f = 0; f < readFrames; ++f) {
+            const int64_t frameOffsetUs = static_cast<int64_t>(std::llround(static_cast<double>(f) * usPerFrame));
+            const int64_t frameLocalUs = subLocalUs + frameOffsetUs;
+            const float frameSliderVol = hasVolumeKeyframes
+                ? evaluateAudioVolumeKeyframes(s.volumeKeyframes, frameLocalUs, s.volume)
+                : s.volume;
+
+            float targetGain = NativeAudioTrackDecoder::computeEnvelopeGain(
+                frameLocalUs,
+                clipDurUs,
+                s.fadeInUs,
+                s.fadeOutUs,
+                frameSliderVol,
+                s.muted,
+                &s.animation
+            );
+
+            if (targetGain > 0.0001f && isMainTrack && !activeTransitions_.empty()) {
+                const int64_t frameTimelineUs = subTimelineUs + frameOffsetUs;
+                constexpr int64_t kBoundaryTolUs = 2000; // 2ms alignment tolerance
+                for (const auto& tr : activeTransitions_) {
+                    if (frameTimelineUs >= tr.timelineStartUs && frameTimelineUs <= tr.timelineEndUs) {
+                        if (std::abs(s.timelineEndUs - tr.timelineEndUs) <= kBoundaryTolUs) {
+                            targetGain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
+                                frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/true
+                            );
+                        } else if (std::abs(s.timelineStartUs - tr.timelineStartUs) <= kBoundaryTolUs) {
+                            targetGain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
+                                frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/false
+                            );
+                        }
+                    }
+                }
+            }
+
+            if (applyDucking) {
+                const float activity = sidechainActivityOrNull[curFrame + f];
+                const float duckGain = std::clamp(1.0f - s.dsp.duckAmount * activity, 0.05f, 1.0f);
+                targetGain *= duckGain;
+            }
+
+            float appliedGain = targetGain;
+            if (useDezipper) {
+                if (entry.smoothedGain < 0.0f) {
+                    entry.smoothedGain = targetGain;
+                } else {
+                    entry.smoothedGain += (targetGain - entry.smoothedGain) * kGainDezipperAlpha;
+                }
+                appliedGain = entry.smoothedGain;
+            }
+            if (appliedGain <= 0.0001f) continue;
+
+            trackContributed = true;
+            const size_t dstIdx = static_cast<size_t>(curFrame + f) * kOutputChannels;
+            const size_t srcIdx = static_cast<size_t>(f) * kOutputChannels;
+            outInterleavedStereo[dstIdx] += trackScratch_[srcIdx] * appliedGain;
+            outInterleavedStereo[dstIdx + 1] += trackScratch_[srcIdx + 1] * appliedGain;
+        }
+
+        const double sourceAdvanceUs =
+            (static_cast<double>(readFrames) * 1000000.0 / static_cast<double>(kOutputSampleRate)) *
+            static_cast<double>(segSpeed);
+        entry.expectedSourceUs += static_cast<int64_t>(std::llround(sourceAdvanceUs));
+        curFrame += readFrames;
+
+        if (readFrames < segFrames) {
+            break; // Source reached EOF
+        }
+    }
+
+    return trackContributed;
 }
 
 void NativeAudioMixerPipeline::mixWindowIntoBuffer(
@@ -278,194 +558,70 @@ void NativeAudioMixerPipeline::mixWindowIntoBuffer(
 
     const int64_t preopenHorizonUs = chunkEndUs + kTrackPreopenAheadUs;
     const int64_t evictBeforeUs = std::max<int64_t>(0, chunkStartUs - kTrackEvictBehindUs);
-    const double usPerFrame = 1000000.0 / static_cast<double>(kOutputSampleRate);
+
+    bool anyAutoDuckTrack = false;
+    for (const auto& entry : tracks_) {
+        if (entry.spec.dsp.autoDuck && entry.spec.dsp.duckAmount > 0.001f && !entry.spec.muted) {
+            anyAutoDuckTrack = true;
+            break;
+        }
+    }
 
     bool mainContributed = false;
     int32_t overlayContributed = 0;
 
-    for (auto& entry : tracks_) {
-        const auto& s = entry.spec;
-
-        // Evict decoders well behind cursor or well ahead of lookahead horizon to bound FDs/RAM.
-        const bool inWindow = (s.timelineEndUs >= evictBeforeUs && s.timelineStartUs <= preopenHorizonUs);
-        if (!inWindow) {
-            if (entry.decoder) {
-                entry.decoder->close();
-                entry.decoder.reset();
-                entry.expectedSourceUs = -1;
-            }
-            continue;
-        }
-
-        // Skip muted tracks from active decoding while keeping them eligible if unmuted later.
-        if (s.muted || s.volume <= 0.0001f) {
-            continue;
-        }
-
-        // Lazily open FFmpeg decoder for tracks entering lookahead window.
-        if (!entry.decoder && !entry.openFailed) {
-            const int trackFd = (entry.sharedFd && entry.sharedFd->valid()) ? entry.sharedFd->fd() : -1;
-            auto dec = std::make_unique<NativeAudioTrackDecoder>();
-            if (trackFd >= 0 && dec->open(trackFd, s.length)) {
-                entry.decoder = std::move(dec);
-                entry.expectedSourceUs = -1;
-            } else {
-                entry.openFailed = true;
-                continue;
-            }
-        }
-        if (!entry.decoder) continue;
-
-        // Check whether track actually overlaps [chunkStartUs, chunkEndUs).
-        const int64_t overlapStartUs = std::max(chunkStartUs, s.timelineStartUs);
-        const int64_t overlapEndUs = std::min(chunkEndUs, s.timelineEndUs);
-        if (overlapEndUs <= overlapStartUs) {
-            continue;
-        }
-
-        const int32_t startFrame = std::clamp<int32_t>(
-            static_cast<int32_t>(((overlapStartUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
-            0,
-            frameCount
-        );
-        const int32_t endFrame = std::clamp<int32_t>(
-            static_cast<int32_t>(((overlapEndUs - chunkStartUs) * kOutputSampleRate) / 1000000LL),
-            startFrame,
-            frameCount
-        );
-        if (endFrame <= startFrame) continue;
-
-        const int64_t clipDurUs = s.timelineEndUs - s.timelineStartUs;
-        const bool isMainTrack = (s.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip));
-        const bool hasPiecewiseTimeMap = !s.timeMap.empty();
-        bool trackContributed = false;
-
-        int32_t curFrame = startFrame;
-        while (curFrame < endFrame) {
-            const int64_t subOffsetUs = static_cast<int64_t>(
-                std::llround(static_cast<double>(curFrame - startFrame) * usPerFrame)
+    if (!anyAutoDuckTrack) {
+        // Zero-overhead single-pass fast path when no track enables Auto-Ducking.
+        for (auto& entry : tracks_) {
+            const bool contributed = mixTrackEntryIntoBuffer(
+                entry, chunkStartUs, chunkEndUs, preopenHorizonUs, evictBeforeUs,
+                frameCount, outInterleavedStereo, nullptr
             );
-            const int64_t subTimelineUs = overlapStartUs + subOffsetUs;
-            const int64_t subLocalUs = std::max<int64_t>(0, subTimelineUs - s.timelineStartUs);
-
-            bool segIsFreeze = false;
-            float segSpeed = s.speed;
-            int32_t segFrames = endFrame - curFrame;
-            int64_t desiredSourceUs = s.sourceInUs + static_cast<int64_t>(
-                std::llround(static_cast<double>(subLocalUs) * static_cast<double>(s.speed))
-            );
-
-            if (hasPiecewiseTimeMap) {
-                const auto& segs = s.timeMap.segments();
-                const NativeTimeSegment* activeSeg = &segs.back();
-                for (const auto& seg : segs) {
-                    if (subLocalUs < seg.localTimelineEndUs) {
-                        activeSeg = &seg;
-                        break;
-                    }
-                }
-                segIsFreeze = activeSeg->isFreezeSegment();
-                if (!segIsFreeze) {
-                    const float rawSpeed = static_cast<float>(activeSeg->speedNum) /
-                        static_cast<float>(std::max<int32_t>(1, activeSeg->speedDen));
-                    segSpeed = (std::isfinite(rawSpeed) && rawSpeed > 0.01f)
-                        ? std::clamp(rawSpeed, audio_dsp::kMinAudioSpeed, audio_dsp::kMaxAudioSpeed)
-                        : 1.0f;
+            if (contributed) {
+                if (entry.spec.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip)) {
+                    mainContributed = true;
                 } else {
-                    segSpeed = 0.0f;
+                    ++overlayContributed;
                 }
-                const int64_t remSegUs = std::max<int64_t>(1, activeSeg->localTimelineEndUs - subLocalUs);
-                const int32_t maxFramesInSeg = std::max<int32_t>(
-                    1,
-                    static_cast<int32_t>(std::ceil(
-                        static_cast<double>(remSegUs) * static_cast<double>(kOutputSampleRate) / 1000000.0
-                    ))
-                );
-                segFrames = std::min<int32_t>(endFrame - curFrame, maxFramesInSeg);
-                desiredSourceUs = s.timeMap.timelineToSourceUs(subLocalUs);
             }
-
-            if (segIsFreeze || segSpeed <= 0.001f) {
-                // Freeze-frame segments emit exact digital silence (matching Kotlin) and force
-                // exact re-sync when the following non-freeze segment begins.
-                entry.expectedSourceUs = -1;
-                curFrame += segFrames;
-                continue;
-            }
-
-            if (entry.expectedSourceUs < 0 ||
-                std::abs(entry.expectedSourceUs - desiredSourceUs) > kSeekToleranceUs) {
-                if (!entry.decoder->seekToSourceUs(desiredSourceUs)) {
-                    break;
-                }
-                entry.expectedSourceUs = desiredSourceUs;
-            }
-
-            const int32_t readFrames = entry.decoder->readStereoFrames(
-                trackScratch_.data(),
-                segFrames,
-                segSpeed
+        }
+    } else {
+        // Two-pass deterministic sidechain auto-ducking:
+        // Pass 1: Mix all foreground tracks (non-ducked Main/PiP/Voiceover/Speech tracks).
+        for (auto& entry : tracks_) {
+            if (entry.spec.dsp.autoDuck) continue;
+            const bool contributed = mixTrackEntryIntoBuffer(
+                entry, chunkStartUs, chunkEndUs, preopenHorizonUs, evictBeforeUs,
+                frameCount, outInterleavedStereo, nullptr
             );
-            if (readFrames <= 0) {
-                break;
-            }
-
-            for (int32_t f = 0; f < readFrames; ++f) {
-                const int64_t frameOffsetUs = static_cast<int64_t>(std::llround(static_cast<double>(f) * usPerFrame));
-                const int64_t frameLocalUs = subLocalUs + frameOffsetUs;
-                float gain = NativeAudioTrackDecoder::computeEnvelopeGain(
-                    frameLocalUs,
-                    clipDurUs,
-                    s.fadeInUs,
-                    s.fadeOutUs,
-                    s.volume,
-                    s.muted,
-                    &s.animation
-                );
-                if (gain <= 0.0001f) continue;
-
-                if (isMainTrack && !activeTransitions_.empty()) {
-                    const int64_t frameTimelineUs = subTimelineUs + frameOffsetUs;
-                    constexpr int64_t kBoundaryTolUs = 2000; // 2ms alignment tolerance
-                    for (const auto& tr : activeTransitions_) {
-                        if (frameTimelineUs >= tr.timelineStartUs && frameTimelineUs <= tr.timelineEndUs) {
-                            if (std::abs(s.timelineEndUs - tr.timelineEndUs) <= kBoundaryTolUs) {
-                                gain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
-                                    frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/true
-                                );
-                            } else if (std::abs(s.timelineStartUs - tr.timelineStartUs) <= kBoundaryTolUs) {
-                                gain *= NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
-                                    frameTimelineUs, tr.timelineStartUs, tr.timelineEndUs, /*isOutgoing=*/false
-                                );
-                            }
-                        }
-                    }
+            if (contributed) {
+                if (entry.spec.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip)) {
+                    mainContributed = true;
+                } else {
+                    ++overlayContributed;
                 }
-                if (gain <= 0.0001f) continue;
-
-                trackContributed = true;
-                const size_t dstIdx = static_cast<size_t>(curFrame + f) * kOutputChannels;
-                const size_t srcIdx = static_cast<size_t>(f) * kOutputChannels;
-                outInterleavedStereo[dstIdx] += trackScratch_[srcIdx] * gain;
-                outInterleavedStereo[dstIdx + 1] += trackScratch_[srcIdx + 1] * gain;
-            }
-
-            const double sourceAdvanceUs =
-                (static_cast<double>(readFrames) * 1000000.0 / static_cast<double>(kOutputSampleRate)) *
-                static_cast<double>(segSpeed);
-            entry.expectedSourceUs += static_cast<int64_t>(std::llround(sourceAdvanceUs));
-            curFrame += readFrames;
-
-            if (readFrames < segFrames) {
-                break; // Source reached EOF
             }
         }
 
-        if (trackContributed) {
-            if (isMainTrack) {
-                mainContributed = true;
-            } else {
-                ++overlayContributed;
+        // Compute smooth sidechain speech envelope from the mixed foreground bus (never self-ducking).
+        if (sidechainActivityScratch_.size() < static_cast<size_t>(frameCount)) {
+            sidechainActivityScratch_.resize(static_cast<size_t>(frameCount), 0.0f);
+        }
+        sidechainDucker_.analyzeForeground(outInterleavedStereo, frameCount, sidechainActivityScratch_.data());
+
+        // Pass 2: Mix ducked background tracks attenuated smoothly by foreground speech activity.
+        for (auto& entry : tracks_) {
+            if (!entry.spec.dsp.autoDuck) continue;
+            const bool contributed = mixTrackEntryIntoBuffer(
+                entry, chunkStartUs, chunkEndUs, preopenHorizonUs, evictBeforeUs,
+                frameCount, outInterleavedStereo, sidechainActivityScratch_.data()
+            );
+            if (contributed) {
+                if (entry.spec.trackKind == static_cast<int32_t>(NativeAudioTrackKind::MainClip)) {
+                    mainContributed = true;
+                } else {
+                    ++overlayContributed;
+                }
             }
         }
     }

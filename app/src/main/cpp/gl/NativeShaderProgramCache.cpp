@@ -101,6 +101,77 @@ uniform vec3 uChromaKeyColor;
 uniform float uChromaThreshold;
 uniform float uChromaShadow;
 
+// Main-Clip Mask (6 shapes + smooth AA feather + invert + center/size/rotation/cornerRadius)
+uniform int uMaskType;
+uniform float uMaskFeather;
+uniform int uMaskInvert;
+uniform vec4 uMaskGeom0; // (centerX, centerY, width, height)
+uniform vec2 uMaskGeom1; // (rotationRad, cornerRadius)
+
+float sdHeartClip(vec2 p) {
+    p.y = -p.y + 0.25;
+    p.x = abs(p.x) * 1.15;
+    if (p.y + p.x > 1.0) {
+        return sqrt(dot(p - vec2(0.25, 0.75), p - vec2(0.25, 0.75))) - 0.35355;
+    }
+    vec2 d1 = p - vec2(0.0, 1.0);
+    vec2 d2 = p - 0.5 * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(d1, d1), dot(d2, d2))) * sign(p.x - p.y);
+}
+
+float sdStar5Clip(vec2 p, float r, float rf) {
+    const vec2 k1 = vec2(0.809016994375, -0.587785252292);
+    const vec2 k2 = vec2(-k1.x, k1.y);
+    p.x = abs(p.x);
+    p -= 2.0 * max(dot(k1, p), 0.0) * k1;
+    p -= 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y -= r;
+    vec2 ba = rf * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
+    float h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
+float evaluateClipMaskAlpha(vec2 uv) {
+    if (uMaskType <= 0) return 1.0;
+    vec2 delta = (uv - vec2(uMaskGeom0.x, 1.0 - uMaskGeom0.y)) * 2.0;
+    float rot = uMaskGeom1.x;
+    float c = cos(rot);
+    float s = sin(rot);
+    vec2 pr = vec2(c * delta.x + s * delta.y, -s * delta.x + c * delta.y);
+
+    float halfW = max(uMaskGeom0.z, 0.05);
+    float halfH = max(uMaskGeom0.w, 0.05);
+    float minHalf = min(halfW, halfH);
+    float d = 0.0;
+
+    if (uMaskType == 1) {
+        vec2 q = pr / vec2(halfW, halfH);
+        d = (length(q) - 1.0) * minHalf;
+    } else if (uMaskType == 2) {
+        float cr = clamp(uMaskGeom1.y, 0.0, 1.0) * minHalf;
+        vec2 q = abs(pr) - (vec2(halfW, halfH) - vec2(cr));
+        d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cr;
+    } else if (uMaskType == 3) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdHeartClip(q) * (minHalf / 0.85);
+    } else if (uMaskType == 4) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdStar5Clip(q, 0.85, 0.45) * (minHalf / 0.85);
+    } else if (uMaskType == 5) {
+        d = pr.y;
+    } else if (uMaskType == 6) {
+        d = abs(pr.y) - (halfH * 0.53);
+    }
+
+    float feather = 0.004 + clamp(uMaskFeather, 0.0, 1.0) * 0.65;
+    float m = 1.0 - smoothstep(-feather, feather, d);
+    if (uMaskInvert == 1) {
+        m = 1.0 - m;
+    }
+    return clamp(m, 0.0, 1.0);
+}
+
 vec4 applyColorAdjust(vec4 color, vec2 uv) {
     float brightness = uAdjust0.x;
     float contrast   = uAdjust0.y;
@@ -270,6 +341,10 @@ void main() {
         float totalDist = sqrt(chromaDist * chromaDist + (lumaDiff * lumaWeight) * (lumaDiff * lumaWeight));
         float feather = mix(0.02, 0.14, shadowNorm);
         alpha *= smoothstep(uChromaThreshold, uChromaThreshold + feather, totalDist);
+    }
+
+    if (uMaskType > 0) {
+        alpha *= evaluateClipMaskAlpha(fgNorm);
     }
 
     fragColor = vec4(mix(bgCol.rgb, fgCol.rgb, alpha), 1.0);
@@ -770,8 +845,11 @@ uniform vec4 uCropBounds;
 out vec2 vTexUV;
 out vec2 vPreUV;
 out vec2 vLocalUV;
+out vec2 vScreenUV;
 void main() {
-    gl_Position = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    vec4 clipPos = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    gl_Position = clipPos;
+    vScreenUV = clipPos.xy * 0.5 + 0.5;
     vLocalUV = aUv;
     float topDownU = mix(uCropBounds.x, uCropBounds.z, aUv.x);
     float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUv.y);
@@ -790,8 +868,11 @@ uniform vec4 uCropBounds;
 varying vec2 vTexUV;
 varying vec2 vPreUV;
 varying vec2 vLocalUV;
+varying vec2 vScreenUV;
 void main() {
-    gl_Position = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    vec4 clipPos = uOverlayMvp * vec4(aPos, 0.0, 1.0);
+    gl_Position = clipPos;
+    vScreenUV = clipPos.xy * 0.5 + 0.5;
     vLocalUV = aUv;
     float topDownU = mix(uCropBounds.x, uCropBounds.z, aUv.x);
     float topDownV = mix(uCropBounds.y, uCropBounds.w, 1.0 - aUv.y);
@@ -804,13 +885,17 @@ void main() {
 constexpr const char* kOverlayGraphic2DFragEssl3 = R"(#version 300 es
 precision highp float;
 uniform sampler2D uTex0;
+uniform sampler2D uTex1; // Backdrop FBO texture (bound only when uBlendMode > 0)
 uniform mat4 uStMatrix;
 uniform vec4 uCropBounds;
 uniform float uOpacity;
 uniform int uPremultiplied;
+uniform int uBlendMode;
 uniform int uMaskType;
 uniform float uMaskFeather;
 uniform int uMaskInvert;
+uniform vec4 uMaskGeom0; // (centerX, centerY, width, height)
+uniform vec2 uMaskGeom1; // (rotationRad, cornerRadius)
 uniform int uChromaEnabled;
 uniform vec3 uChromaKeyColor;
 uniform float uChromaThreshold;
@@ -823,6 +908,7 @@ uniform vec2 uTexelSize;
 in vec2 vTexUV;
 in vec2 vPreUV;
 in vec2 vLocalUV;
+in vec2 vScreenUV;
 out vec4 fragColor;
 
 float sdHeart(vec2 p) {
@@ -849,6 +935,83 @@ float sdStar5(vec2 p, float r, float rf) {
     return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
 }
 
+float evaluateMaskAlpha(vec2 uv) {
+    if (uMaskType <= 0) return 1.0;
+    vec2 delta = (uv - vec2(uMaskGeom0.x, 1.0 - uMaskGeom0.y)) * 2.0;
+    float rot = uMaskGeom1.x;
+    float c = cos(rot);
+    float s = sin(rot);
+    vec2 pr = vec2(c * delta.x + s * delta.y, -s * delta.x + c * delta.y);
+
+    float halfW = max(uMaskGeom0.z, 0.05);
+    float halfH = max(uMaskGeom0.w, 0.05);
+    float minHalf = min(halfW, halfH);
+    float d = 0.0;
+
+    if (uMaskType == 1) {
+        vec2 q = pr / vec2(halfW, halfH);
+        d = (length(q) - 1.0) * minHalf;
+    } else if (uMaskType == 2) {
+        float cr = clamp(uMaskGeom1.y, 0.0, 1.0) * minHalf;
+        vec2 q = abs(pr) - (vec2(halfW, halfH) - vec2(cr));
+        d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cr;
+    } else if (uMaskType == 3) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdHeart(q) * (minHalf / 0.85);
+    } else if (uMaskType == 4) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdStar5(q, 0.85, 0.45) * (minHalf / 0.85);
+    } else if (uMaskType == 5) {
+        d = pr.y;
+    } else if (uMaskType == 6) {
+        d = abs(pr.y) - (halfH * 0.53);
+    }
+
+    float feather = 0.004 + clamp(uMaskFeather, 0.0, 1.0) * 0.65;
+    float m = 1.0 - smoothstep(-feather, feather, d);
+    if (uMaskInvert == 1) {
+        m = 1.0 - m;
+    }
+    return clamp(m, 0.0, 1.0);
+}
+
+float softLightChannel(float dst, float src) {
+    if (src <= 0.5) {
+        return dst - (1.0 - 2.0 * src) * dst * (1.0 - dst);
+    }
+    float g = (dst <= 0.25)
+        ? (((16.0 * dst - 12.0) * dst + 4.0) * dst)
+        : sqrt(max(dst, 0.0));
+    return dst + (2.0 * src - 1.0) * (g - dst);
+}
+
+vec3 applyBlendMode(vec3 dst, vec3 src, int mode) {
+    if (mode == 1) {
+        return dst * src;
+    } else if (mode == 2) {
+        return vec3(1.0) - (vec3(1.0) - dst) * (vec3(1.0) - src);
+    } else if (mode == 3) {
+        return vec3(
+            (dst.r < 0.5) ? (2.0 * dst.r * src.r) : (1.0 - 2.0 * (1.0 - dst.r) * (1.0 - src.r)),
+            (dst.g < 0.5) ? (2.0 * dst.g * src.g) : (1.0 - 2.0 * (1.0 - dst.g) * (1.0 - src.g)),
+            (dst.b < 0.5) ? (2.0 * dst.b * src.b) : (1.0 - 2.0 * (1.0 - dst.b) * (1.0 - src.b))
+        );
+    } else if (mode == 4) {
+        return min(dst + src, vec3(1.0));
+    } else if (mode == 5) {
+        return min(dst, src);
+    } else if (mode == 6) {
+        return max(dst, src);
+    } else if (mode == 7) {
+        return vec3(
+            softLightChannel(dst.r, src.r),
+            softLightChannel(dst.g, src.g),
+            softLightChannel(dst.b, src.b)
+        );
+    }
+    return src;
+}
+
 vec3 sample2DAtPre(vec2 preOffset, vec2 preMin, vec2 preMax) {
     vec2 clampedPre = clamp(vPreUV + preOffset, preMin, preMax);
     vec2 uv = (uStMatrix * vec4(clampedPre, 0.0, 1.0)).xy;
@@ -868,30 +1031,7 @@ void main() {
         ? clamp(texColor.rgb / max(srcAlpha, 0.0001), 0.0, 1.0)
         : texColor.rgb;
 
-    float maskAlpha = 1.0;
-    if (uMaskType > 0) {
-        vec2 p = (vLocalUV - 0.5) * 2.0;
-        float d = 0.0;
-        if (uMaskType == 1) {
-            d = length(p) - 0.85;
-        } else if (uMaskType == 2) {
-            vec2 q = abs(p) - vec2(0.70, 0.70);
-            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
-        } else if (uMaskType == 3) {
-            d = sdHeart(p);
-        } else if (uMaskType == 4) {
-            d = sdStar5(p, 0.85, 0.45);
-        } else if (uMaskType == 5) {
-            d = p.y;
-        } else if (uMaskType == 6) {
-            d = abs(p.y) - 0.45;
-        }
-        float feather = max(uMaskFeather, 0.001);
-        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
-        if (uMaskInvert == 1) {
-            maskAlpha = 1.0 - maskAlpha;
-        }
-    }
+    float maskAlpha = evaluateMaskAlpha(vLocalUV);
 
     float chromaAlpha = 1.0;
     if (uChromaEnabled == 1) {
@@ -1002,8 +1142,17 @@ void main() {
         rgb = clamp(rgb, 0.0, 1.0);
     }
 
-    // Output premultiplied RGBA for clean GL_ONE / GL_ONE_MINUS_SRC_ALPHA compositing (zero dark halos)
-    fragColor = vec4(rgb * finalAlpha, finalAlpha);
+    if (uBlendMode > 0) {
+        vec4 dstCol = texture(uTex1, clamp(vScreenUV, vec2(0.0), vec2(1.0)));
+        vec3 dstRgb = (dstCol.a > 0.0001) ? clamp(dstCol.rgb / dstCol.a, 0.0, 1.0) : dstCol.rgb;
+        vec3 blended = clamp(applyBlendMode(dstRgb, rgb, uBlendMode), 0.0, 1.0);
+        vec3 outRgb = mix(dstRgb, blended, finalAlpha);
+        float outAlpha = clamp(dstCol.a + finalAlpha * (1.0 - dstCol.a), 0.0, 1.0);
+        fragColor = vec4(outRgb, outAlpha);
+    } else {
+        // Output premultiplied RGBA for clean GL_ONE / GL_ONE_MINUS_SRC_ALPHA compositing (zero dark halos)
+        fragColor = vec4(rgb * finalAlpha, finalAlpha);
+    }
 }
 )";
 
@@ -1011,12 +1160,16 @@ constexpr const char* kOverlayVideoOesFragEssl3 = R"(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 uniform samplerExternalOES uTex0;
+uniform sampler2D uTex1; // Backdrop FBO texture (bound only when uBlendMode > 0)
 uniform mat4 uStMatrix;
 uniform vec4 uCropBounds;
 uniform float uOpacity;
+uniform int uBlendMode;
 uniform int uMaskType;
 uniform float uMaskFeather;
 uniform int uMaskInvert;
+uniform vec4 uMaskGeom0; // (centerX, centerY, width, height)
+uniform vec2 uMaskGeom1; // (rotationRad, cornerRadius)
 uniform int uChromaEnabled;
 uniform vec3 uChromaKeyColor;
 uniform float uChromaThreshold;
@@ -1029,6 +1182,7 @@ uniform vec2 uTexelSize;
 in vec2 vTexUV;
 in vec2 vPreUV;
 in vec2 vLocalUV;
+in vec2 vScreenUV;
 out vec4 fragColor;
 
 float sdHeart(vec2 p) {
@@ -1055,6 +1209,83 @@ float sdStar5(vec2 p, float r, float rf) {
     return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
 }
 
+float evaluateMaskAlpha(vec2 uv) {
+    if (uMaskType <= 0) return 1.0;
+    vec2 delta = (uv - vec2(uMaskGeom0.x, 1.0 - uMaskGeom0.y)) * 2.0;
+    float rot = uMaskGeom1.x;
+    float c = cos(rot);
+    float s = sin(rot);
+    vec2 pr = vec2(c * delta.x + s * delta.y, -s * delta.x + c * delta.y);
+
+    float halfW = max(uMaskGeom0.z, 0.05);
+    float halfH = max(uMaskGeom0.w, 0.05);
+    float minHalf = min(halfW, halfH);
+    float d = 0.0;
+
+    if (uMaskType == 1) {
+        vec2 q = pr / vec2(halfW, halfH);
+        d = (length(q) - 1.0) * minHalf;
+    } else if (uMaskType == 2) {
+        float cr = clamp(uMaskGeom1.y, 0.0, 1.0) * minHalf;
+        vec2 q = abs(pr) - (vec2(halfW, halfH) - vec2(cr));
+        d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cr;
+    } else if (uMaskType == 3) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdHeart(q) * (minHalf / 0.85);
+    } else if (uMaskType == 4) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdStar5(q, 0.85, 0.45) * (minHalf / 0.85);
+    } else if (uMaskType == 5) {
+        d = pr.y;
+    } else if (uMaskType == 6) {
+        d = abs(pr.y) - (halfH * 0.53);
+    }
+
+    float feather = 0.004 + clamp(uMaskFeather, 0.0, 1.0) * 0.65;
+    float m = 1.0 - smoothstep(-feather, feather, d);
+    if (uMaskInvert == 1) {
+        m = 1.0 - m;
+    }
+    return clamp(m, 0.0, 1.0);
+}
+
+float softLightChannel(float dst, float src) {
+    if (src <= 0.5) {
+        return dst - (1.0 - 2.0 * src) * dst * (1.0 - dst);
+    }
+    float g = (dst <= 0.25)
+        ? (((16.0 * dst - 12.0) * dst + 4.0) * dst)
+        : sqrt(max(dst, 0.0));
+    return dst + (2.0 * src - 1.0) * (g - dst);
+}
+
+vec3 applyBlendMode(vec3 dst, vec3 src, int mode) {
+    if (mode == 1) {
+        return dst * src;
+    } else if (mode == 2) {
+        return vec3(1.0) - (vec3(1.0) - dst) * (vec3(1.0) - src);
+    } else if (mode == 3) {
+        return vec3(
+            (dst.r < 0.5) ? (2.0 * dst.r * src.r) : (1.0 - 2.0 * (1.0 - dst.r) * (1.0 - src.r)),
+            (dst.g < 0.5) ? (2.0 * dst.g * src.g) : (1.0 - 2.0 * (1.0 - dst.g) * (1.0 - src.g)),
+            (dst.b < 0.5) ? (2.0 * dst.b * src.b) : (1.0 - 2.0 * (1.0 - dst.b) * (1.0 - src.b))
+        );
+    } else if (mode == 4) {
+        return min(dst + src, vec3(1.0));
+    } else if (mode == 5) {
+        return min(dst, src);
+    } else if (mode == 6) {
+        return max(dst, src);
+    } else if (mode == 7) {
+        return vec3(
+            softLightChannel(dst.r, src.r),
+            softLightChannel(dst.g, src.g),
+            softLightChannel(dst.b, src.b)
+        );
+    }
+    return src;
+}
+
 vec3 sampleOesAtPre(vec2 preOffset, vec2 preMin, vec2 preMax) {
     vec2 clampedPre = clamp(vPreUV + preOffset, preMin, preMax);
     vec2 uv = (uStMatrix * vec4(clampedPre, 0.0, 1.0)).xy;
@@ -1066,30 +1297,7 @@ void main() {
     if (texColor.a <= 0.001 || uOpacity <= 0.001) discard;
     vec3 rgb = texColor.rgb;
 
-    float maskAlpha = 1.0;
-    if (uMaskType > 0) {
-        vec2 p = (vLocalUV - 0.5) * 2.0;
-        float d = 0.0;
-        if (uMaskType == 1) {
-            d = length(p) - 0.85;
-        } else if (uMaskType == 2) {
-            vec2 q = abs(p) - vec2(0.70, 0.70);
-            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
-        } else if (uMaskType == 3) {
-            d = sdHeart(p);
-        } else if (uMaskType == 4) {
-            d = sdStar5(p, 0.85, 0.45);
-        } else if (uMaskType == 5) {
-            d = p.y;
-        } else if (uMaskType == 6) {
-            d = abs(p.y) - 0.45;
-        }
-        float feather = max(uMaskFeather, 0.001);
-        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
-        if (uMaskInvert == 1) {
-            maskAlpha = 1.0 - maskAlpha;
-        }
-    }
+    float maskAlpha = evaluateMaskAlpha(vLocalUV);
 
     float chromaAlpha = 1.0;
     if (uChromaEnabled == 1) {
@@ -1199,7 +1407,16 @@ void main() {
         rgb = clamp(rgb, 0.0, 1.0);
     }
 
-    fragColor = vec4(rgb * finalAlpha, finalAlpha);
+    if (uBlendMode > 0) {
+        vec4 dstCol = texture(uTex1, clamp(vScreenUV, vec2(0.0), vec2(1.0)));
+        vec3 dstRgb = (dstCol.a > 0.0001) ? clamp(dstCol.rgb / dstCol.a, 0.0, 1.0) : dstCol.rgb;
+        vec3 blended = clamp(applyBlendMode(dstRgb, rgb, uBlendMode), 0.0, 1.0);
+        vec3 outRgb = mix(dstRgb, blended, finalAlpha);
+        float outAlpha = clamp(dstCol.a + finalAlpha * (1.0 - dstCol.a), 0.0, 1.0);
+        fragColor = vec4(outRgb, outAlpha);
+    } else {
+        fragColor = vec4(rgb * finalAlpha, finalAlpha);
+    }
 }
 )";
 
@@ -1207,12 +1424,16 @@ constexpr const char* kOverlayVideoOesFragEssl1 = R"(
 #extension GL_OES_EGL_image_external : require
 precision highp float;
 uniform samplerExternalOES uTex0;
+uniform sampler2D uTex1;
 uniform mat4 uStMatrix;
 uniform vec4 uCropBounds;
 uniform float uOpacity;
+uniform int uBlendMode;
 uniform int uMaskType;
 uniform float uMaskFeather;
 uniform int uMaskInvert;
+uniform vec4 uMaskGeom0;
+uniform vec2 uMaskGeom1;
 uniform int uChromaEnabled;
 uniform vec3 uChromaKeyColor;
 uniform float uChromaThreshold;
@@ -1225,6 +1446,7 @@ uniform vec2 uTexelSize;
 varying vec2 vTexUV;
 varying vec2 vPreUV;
 varying vec2 vLocalUV;
+varying vec2 vScreenUV;
 
 float sdHeart(vec2 p) {
     p.y = -p.y + 0.25;
@@ -1250,6 +1472,83 @@ float sdStar5(vec2 p, float r, float rf) {
     return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
 }
 
+float evaluateMaskAlpha(vec2 uv) {
+    if (uMaskType <= 0) return 1.0;
+    vec2 delta = (uv - vec2(uMaskGeom0.x, 1.0 - uMaskGeom0.y)) * 2.0;
+    float rot = uMaskGeom1.x;
+    float c = cos(rot);
+    float s = sin(rot);
+    vec2 pr = vec2(c * delta.x + s * delta.y, -s * delta.x + c * delta.y);
+
+    float halfW = max(uMaskGeom0.z, 0.05);
+    float halfH = max(uMaskGeom0.w, 0.05);
+    float minHalf = min(halfW, halfH);
+    float d = 0.0;
+
+    if (uMaskType == 1) {
+        vec2 q = pr / vec2(halfW, halfH);
+        d = (length(q) - 1.0) * minHalf;
+    } else if (uMaskType == 2) {
+        float cr = clamp(uMaskGeom1.y, 0.0, 1.0) * minHalf;
+        vec2 q = abs(pr) - (vec2(halfW, halfH) - vec2(cr));
+        d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cr;
+    } else if (uMaskType == 3) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdHeart(q) * (minHalf / 0.85);
+    } else if (uMaskType == 4) {
+        vec2 q = (pr / vec2(halfW, halfH)) * 0.85;
+        d = sdStar5(q, 0.85, 0.45) * (minHalf / 0.85);
+    } else if (uMaskType == 5) {
+        d = pr.y;
+    } else if (uMaskType == 6) {
+        d = abs(pr.y) - (halfH * 0.53);
+    }
+
+    float feather = 0.004 + clamp(uMaskFeather, 0.0, 1.0) * 0.65;
+    float m = 1.0 - smoothstep(-feather, feather, d);
+    if (uMaskInvert == 1) {
+        m = 1.0 - m;
+    }
+    return clamp(m, 0.0, 1.0);
+}
+
+float softLightChannel(float dst, float src) {
+    if (src <= 0.5) {
+        return dst - (1.0 - 2.0 * src) * dst * (1.0 - dst);
+    }
+    float g = (dst <= 0.25)
+        ? (((16.0 * dst - 12.0) * dst + 4.0) * dst)
+        : sqrt(max(dst, 0.0));
+    return dst + (2.0 * src - 1.0) * (g - dst);
+}
+
+vec3 applyBlendMode(vec3 dst, vec3 src, int mode) {
+    if (mode == 1) {
+        return dst * src;
+    } else if (mode == 2) {
+        return vec3(1.0) - (vec3(1.0) - dst) * (vec3(1.0) - src);
+    } else if (mode == 3) {
+        return vec3(
+            (dst.r < 0.5) ? (2.0 * dst.r * src.r) : (1.0 - 2.0 * (1.0 - dst.r) * (1.0 - src.r)),
+            (dst.g < 0.5) ? (2.0 * dst.g * src.g) : (1.0 - 2.0 * (1.0 - dst.g) * (1.0 - src.g)),
+            (dst.b < 0.5) ? (2.0 * dst.b * src.b) : (1.0 - 2.0 * (1.0 - dst.b) * (1.0 - src.b))
+        );
+    } else if (mode == 4) {
+        return min(dst + src, vec3(1.0));
+    } else if (mode == 5) {
+        return min(dst, src);
+    } else if (mode == 6) {
+        return max(dst, src);
+    } else if (mode == 7) {
+        return vec3(
+            softLightChannel(dst.r, src.r),
+            softLightChannel(dst.g, src.g),
+            softLightChannel(dst.b, src.b)
+        );
+    }
+    return src;
+}
+
 vec3 sampleOesAtPre(vec2 preOffset, vec2 preMin, vec2 preMax) {
     vec2 clampedPre = clamp(vPreUV + preOffset, preMin, preMax);
     vec2 uv = (uStMatrix * vec4(clampedPre, 0.0, 1.0)).xy;
@@ -1261,28 +1560,7 @@ void main() {
     if (texColor.a <= 0.001 || uOpacity <= 0.001) discard;
     vec3 rgb = texColor.rgb;
 
-    float maskAlpha = 1.0;
-    if (uMaskType > 0) {
-        vec2 p = (vLocalUV - 0.5) * 2.0;
-        float d = 0.0;
-        if (uMaskType == 1) {
-            d = length(p) - 0.85;
-        } else if (uMaskType == 2) {
-            vec2 q = abs(p) - vec2(0.70, 0.70);
-            d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;
-        } else if (uMaskType == 3) {
-            d = sdHeart(p);
-        } else if (uMaskType == 4) {
-            d = sdStar5(p, 0.85, 0.45);
-        } else if (uMaskType == 5) {
-            d = p.y;
-        } else if (uMaskType == 6) {
-            d = abs(p.y) - 0.45;
-        }
-        float feather = max(uMaskFeather, 0.001);
-        maskAlpha = 1.0 - smoothstep(-feather, feather + 0.005, d);
-        if (uMaskInvert == 1) maskAlpha = 1.0 - maskAlpha;
-    }
+    float maskAlpha = evaluateMaskAlpha(vLocalUV);
 
     float chromaAlpha = 1.0;
     if (uChromaEnabled == 1) {
@@ -1390,7 +1668,16 @@ void main() {
         rgb = clamp(rgb, 0.0, 1.0);
     }
 
-    gl_FragColor = vec4(rgb * finalAlpha, finalAlpha);
+    if (uBlendMode > 0) {
+        vec4 dstCol = texture2D(uTex1, clamp(vScreenUV, vec2(0.0), vec2(1.0)));
+        vec3 dstRgb = (dstCol.a > 0.0001) ? clamp(dstCol.rgb / dstCol.a, 0.0, 1.0) : dstCol.rgb;
+        vec3 blended = clamp(applyBlendMode(dstRgb, rgb, uBlendMode), 0.0, 1.0);
+        vec3 outRgb = mix(dstRgb, blended, finalAlpha);
+        float outAlpha = clamp(dstCol.a + finalAlpha * (1.0 - dstCol.a), 0.0, 1.0);
+        gl_FragColor = vec4(outRgb, outAlpha);
+    } else {
+        gl_FragColor = vec4(rgb * finalAlpha, finalAlpha);
+    }
 }
 )";
 
@@ -1745,6 +2032,9 @@ bool NativeShaderProgramCache::compileProgram(ShaderProgramKey key, CachedShader
     out.uMaskType = glGetUniformLocation(prog, "uMaskType");
     out.uMaskFeather = glGetUniformLocation(prog, "uMaskFeather");
     out.uMaskInvert = glGetUniformLocation(prog, "uMaskInvert");
+    out.uMaskGeom0 = glGetUniformLocation(prog, "uMaskGeom0");
+    out.uMaskGeom1 = glGetUniformLocation(prog, "uMaskGeom1");
+    out.uBlendMode = glGetUniformLocation(prog, "uBlendMode");
     out.uPremultiplied = glGetUniformLocation(prog, "uPremultiplied");
     out.uUseClipAdjust = glGetUniformLocation(prog, "uUseClipAdjust");
     out.uMosaicStyle = glGetUniformLocation(prog, "uMosaicStyle");

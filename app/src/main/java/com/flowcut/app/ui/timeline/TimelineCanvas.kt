@@ -477,6 +477,8 @@ private object TimelineCanvasPalette {
     val keyframeInactiveStrokeColor = Color(0xCC0F172A)
     val keyframeActiveFillColor = FlowCutAccentEnd
     val keyframeActiveStrokeColor = Color.White
+    val volumeKeyframeFillColor = Color(0xFF34D399)
+    val volumeKeyframeActiveFillColor = Color(0xFFFBBF24)
     val snapGuideColor = Color(0xCCFFFFFF)
 }
 
@@ -3761,6 +3763,87 @@ fun TimelineCanvas(
                     rightChevronPath.lineTo(rightCenterX + chevronHalfWPx, clipCenterY)
                     rightChevronPath.lineTo(rightCenterX - chevronHalfWPx, clipCenterY + chevronHalfHPx)
                     drawPath(path = rightChevronPath, color = chevronColor, style = chevronStroke)
+
+                    // Subtle Main-Clip Keyframe Diamond Markers on the selected clip (zero heap allocations)
+                    val selClipId = snapshot.project.clips.getOrNull(selectedK)?.id
+                    val mainKfs = if (selClipId != null) {
+                        com.flowcut.app.engine.RenderStateStore.clipKeyframes[selClipId]
+                    } else null
+                    if (mainKfs != null && mainKfs.isNotEmpty()) {
+                        val activeMainKfIdx = KeyframeOps.findClosestIndex(
+                            mainKfs,
+                            tUs - selClipStartUs,
+                            EditorViewModel.KEYFRAME_MATCH_TOLERANCE_US
+                        )
+                        val markerY = mainClipBottom - (9f * density)
+                        for (mk in mainKfs.indices) {
+                            val kfTimeUs = selClipStartUs + mainKfs[mk].offsetUs
+                            if (kfTimeUs < selClipStartUs || kfTimeUs > selClipEndUs) continue
+                            val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                            if (kfX >= -20f && kfX <= canvasW + 20f) {
+                                val isActiveKf = (mk == activeMainKfIdx)
+                                val dRadius = (if (isActiveKf) 5.0f else 3.8f) * density
+                                paths.keyframeDiamondPath.reset()
+                                paths.keyframeDiamondPath.moveTo(kfX, markerY - dRadius)
+                                paths.keyframeDiamondPath.lineTo(kfX + dRadius, markerY)
+                                paths.keyframeDiamondPath.lineTo(kfX, markerY + dRadius)
+                                paths.keyframeDiamondPath.lineTo(kfX - dRadius, markerY)
+                                paths.keyframeDiamondPath.close()
+
+                                drawPath(
+                                    path = paths.keyframeDiamondPath,
+                                    color = if (isActiveKf) TimelineCanvasPalette.keyframeActiveFillColor else TimelineCanvasPalette.keyframeInactiveFillColor
+                                )
+                                drawPath(
+                                    path = paths.keyframeDiamondPath,
+                                    color = if (isActiveKf) TimelineCanvasPalette.keyframeActiveStrokeColor else TimelineCanvasPalette.keyframeInactiveStrokeColor,
+                                    style = if (isActiveKf) style.keyframeGlowStroke else style.keyframeDiamondStroke
+                                )
+                            }
+                        }
+                    }
+
+                    // Zero-allocation Main-Clip Volume Keyframe Diamond Markers
+                    val mainVolKfs = if (selClipId != null) {
+                        com.flowcut.app.engine.RenderStateStore.clipVolumeKeyframes[selClipId]
+                    } else null
+                    if (mainVolKfs != null && mainVolKfs.isNotEmpty()) {
+                        val localMs = usToMs((tUs - selClipStartUs).coerceAtLeast(0L))
+                        val activeVolKfIdx = com.flowcut.app.engine.AudioVolumeKeyframeMath.findKeyframeIndexNear(
+                            mainVolKfs,
+                            localMs
+                        )
+                        val volMarkerY = if (mainKfs != null && mainKfs.isNotEmpty()) {
+                            mainClipBottom - (19f * density)
+                        } else {
+                            mainClipBottom - (9f * density)
+                        }
+                        for (vk in mainVolKfs.indices) {
+                            val kfTimeUs = selClipStartUs + msToUs(mainVolKfs[vk].localTimeMs)
+                            if (kfTimeUs < selClipStartUs || kfTimeUs > selClipEndUs) continue
+                            val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                            if (kfX >= -20f && kfX <= canvasW + 20f) {
+                                val isActiveVk = (vk == activeVolKfIdx)
+                                val dRadius = (if (isActiveVk) 4.8f else 3.6f) * density
+                                paths.keyframeDiamondPath.reset()
+                                paths.keyframeDiamondPath.moveTo(kfX, volMarkerY - dRadius)
+                                paths.keyframeDiamondPath.lineTo(kfX + dRadius, volMarkerY)
+                                paths.keyframeDiamondPath.lineTo(kfX, volMarkerY + dRadius)
+                                paths.keyframeDiamondPath.lineTo(kfX - dRadius, volMarkerY)
+                                paths.keyframeDiamondPath.close()
+
+                                drawPath(
+                                    path = paths.keyframeDiamondPath,
+                                    color = if (isActiveVk) TimelineCanvasPalette.volumeKeyframeActiveFillColor else TimelineCanvasPalette.volumeKeyframeFillColor
+                                )
+                                drawPath(
+                                    path = paths.keyframeDiamondPath,
+                                    color = if (isActiveVk) TimelineCanvasPalette.keyframeActiveStrokeColor else TimelineCanvasPalette.keyframeInactiveStrokeColor,
+                                    style = if (isActiveVk) style.keyframeGlowStroke else style.keyframeDiamondStroke
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4365,6 +4448,41 @@ fun TimelineCanvas(
                     visibleStrokeWidthPx = unselectedVisibleBorderWidthPx,
                     visibleStroke = unselectedVisibleBorderStroke
                 )
+
+                // Zero-allocation Audio Volume Keyframe Diamond Markers
+                val audioVolKfs = item.volumeKeyframes
+                if (audioVolKfs.isNotEmpty()) {
+                    val localMs = usToMs((tUs - itemStartUs).coerceAtLeast(0L))
+                    val activeAudioVkIdx = if (isSelectedAudio) {
+                        com.flowcut.app.engine.AudioVolumeKeyframeMath.findKeyframeIndexNear(audioVolKfs, localMs)
+                    } else -1
+                    val vkY = laneBottom - (7.5f * density)
+                    for (vk in audioVolKfs.indices) {
+                        val kfTimeUs = itemStartUs + msToUs(audioVolKfs[vk].localTimeMs)
+                        if (kfTimeUs < itemStartUs || kfTimeUs > itemEndUs) continue
+                        val kfX = zoomState.timeUsToX(kfTimeUs, offsetPx, halfWidthInt, pxPerUs)
+                        if (kfX >= -20f && kfX <= size.width + 20f) {
+                            val isActiveVk = (vk == activeAudioVkIdx)
+                            val dRadius = (if (isActiveVk) 4.6f else 3.4f) * density
+                            paths.keyframeDiamondPath.reset()
+                            paths.keyframeDiamondPath.moveTo(kfX, vkY - dRadius)
+                            paths.keyframeDiamondPath.lineTo(kfX + dRadius, vkY)
+                            paths.keyframeDiamondPath.lineTo(kfX, vkY + dRadius)
+                            paths.keyframeDiamondPath.lineTo(kfX - dRadius, vkY)
+                            paths.keyframeDiamondPath.close()
+
+                            drawPath(
+                                path = paths.keyframeDiamondPath,
+                                color = if (isActiveVk) TimelineCanvasPalette.volumeKeyframeActiveFillColor else TimelineCanvasPalette.volumeKeyframeFillColor
+                            )
+                            drawPath(
+                                path = paths.keyframeDiamondPath,
+                                color = if (isActiveVk) TimelineCanvasPalette.keyframeActiveStrokeColor else TimelineCanvasPalette.keyframeInactiveStrokeColor,
+                                style = if (isActiveVk) style.keyframeGlowStroke else style.keyframeDiamondStroke
+                            )
+                        }
+                    }
+                }
             }
 
             // PASS 2: Draw the selected audio item's border, duration badge, and trim handles LAST on top of all bars

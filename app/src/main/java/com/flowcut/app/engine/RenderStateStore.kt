@@ -1,5 +1,6 @@
 package com.flowcut.app.engine
 
+import com.flowcut.app.core.time.SpeedCurve
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -32,10 +33,15 @@ object RenderStateStore {
     val clipColorAdjusts = ConcurrentHashMap<String, ClipColorAdjust>()
     val clipBackgrounds = ConcurrentHashMap<String, ClipBackground>()
     val clipChromaKeys = ConcurrentHashMap<String, ClipChromaKey>()
+    val clipMasks = ConcurrentHashMap<String, ClipMask>()
     val clipAnimations = ConcurrentHashMap<String, ClipAnimation>()
     val liveFilterOverrides = ConcurrentHashMap<String, ClipFilterState>()
     val junctionTransitionTypes = ConcurrentHashMap<Int, Int>()
     val clipVolumes = ConcurrentHashMap<String, Float>()
+    val clipAudioDsp = ConcurrentHashMap<String, AudioDspConfig>()
+    val clipVolumeKeyframes = ConcurrentHashMap<String, List<AudioVolumeKeyframe>>()
+    val clipSpeedCurves = ConcurrentHashMap<String, SpeedCurve>()
+    val clipKeyframes = ConcurrentHashMap<String, List<OverlayKeyframe>>()
     val overlayTextures = ConcurrentHashMap<String, Int>()
 
     private val stateChangeListeners = CopyOnWriteArraySet<() -> Unit>()
@@ -193,6 +199,32 @@ object RenderStateStore {
     fun syncChromaKeys(chromaKeys: Map<String, ClipChromaKey>) {
         clipChromaKeys.clear()
         clipChromaKeys.putAll(chromaKeys)
+        notifyStateChanged()
+    }
+
+    fun getClipMask(clipId: String?): ClipMask {
+        if (clipId == null) return ClipMask.DEFAULT
+        return clipMasks[clipId] ?: ClipMask.DEFAULT
+    }
+
+    fun setClipMask(clipId: String, mask: ClipMask) {
+        val clean = mask.sanitized()
+        if (clean.isActive) {
+            clipMasks[clipId] = clean
+        } else {
+            clipMasks.remove(clipId)
+        }
+        notifyStateChanged()
+    }
+
+    fun syncMasks(masks: Map<String, ClipMask>) {
+        clipMasks.clear()
+        for ((k, v) in masks) {
+            val clean = v.sanitized()
+            if (clean.isActive) {
+                clipMasks[k] = clean
+            }
+        }
         notifyStateChanged()
     }
 
@@ -376,6 +408,92 @@ object RenderStateStore {
         notifyStateChanged()
     }
 
+    fun getClipAudioDsp(clipId: String?): AudioDspConfig {
+        if (clipId == null) return AudioDspConfig.DEFAULT
+        return clipAudioDsp[clipId] ?: AudioDspConfig.DEFAULT
+    }
+
+    fun setClipAudioDsp(clipId: String, dsp: AudioDspConfig) {
+        val clean = dsp.sanitized()
+        if (clean.isDefault) {
+            clipAudioDsp.remove(clipId)
+        } else {
+            clipAudioDsp[clipId] = clean
+        }
+        notifyStateChanged()
+    }
+
+    fun syncAudioDsp(dsps: Map<String, AudioDspConfig>) {
+        clipAudioDsp.clear()
+        for ((k, v) in dsps) {
+            val clean = v.sanitized()
+            if (!clean.isDefault) clipAudioDsp[k] = clean
+        }
+        notifyStateChanged()
+    }
+
+    fun getClipVolumeKeyframes(clipId: String?): List<AudioVolumeKeyframe> =
+        if (clipId == null) emptyList() else clipVolumeKeyframes[clipId] ?: emptyList()
+
+    fun setClipVolumeKeyframes(clipId: String, keyframes: List<AudioVolumeKeyframe>) {
+        val clean = AudioVolumeKeyframeMath.sanitizeList(keyframes)
+        if (clean.isEmpty()) {
+            clipVolumeKeyframes.remove(clipId)
+        } else {
+            clipVolumeKeyframes[clipId] = clean
+        }
+        notifyStateChanged()
+    }
+
+    fun syncVolumeKeyframes(keyframes: Map<String, List<AudioVolumeKeyframe>>) {
+        clipVolumeKeyframes.clear()
+        for ((k, v) in keyframes) {
+            val clean = AudioVolumeKeyframeMath.sanitizeList(v)
+            if (clean.isNotEmpty()) clipVolumeKeyframes[k] = clean
+        }
+        notifyStateChanged()
+    }
+
+    fun getClipSpeedCurve(clipId: String?): SpeedCurve? =
+        if (clipId == null) null else clipSpeedCurves[clipId]
+
+    fun setClipSpeedCurve(clipId: String, curve: SpeedCurve?) {
+        if (curve == null || !curve.isNonTrivial()) {
+            clipSpeedCurves.remove(clipId)
+        } else {
+            clipSpeedCurves[clipId] = curve
+        }
+        notifyStateChanged()
+    }
+
+    fun syncSpeedCurves(curves: Map<String, SpeedCurve>) {
+        clipSpeedCurves.clear()
+        for ((k, v) in curves) {
+            if (v.isNonTrivial()) clipSpeedCurves[k] = v
+        }
+        notifyStateChanged()
+    }
+
+    fun getClipKeyframes(clipId: String?): List<OverlayKeyframe> =
+        if (clipId == null) emptyList() else clipKeyframes[clipId] ?: emptyList()
+
+    fun setClipKeyframes(clipId: String, keyframes: List<OverlayKeyframe>) {
+        if (keyframes.isEmpty()) {
+            clipKeyframes.remove(clipId)
+        } else {
+            clipKeyframes[clipId] = keyframes.toList()
+        }
+        notifyStateChanged()
+    }
+
+    fun syncClipKeyframes(keyframes: Map<String, List<OverlayKeyframe>>) {
+        clipKeyframes.clear()
+        for ((k, v) in keyframes) {
+            if (v.isNotEmpty()) clipKeyframes[k] = v.toList()
+        }
+        notifyStateChanged()
+    }
+
     fun syncAudioOverlays(overlays: List<OverlayItem>) {
         activeAudioOverlays = overlays.filter {
             (it.type == LayerType.AUDIO || it.type == LayerType.VIDEO) && it.mediaPath.isNotBlank()
@@ -393,9 +511,14 @@ object RenderStateStore {
         clipColorAdjusts.remove(clipId)
         clipBackgrounds.remove(clipId)
         clipChromaKeys.remove(clipId)
+        clipMasks.remove(clipId)
         clipAnimations.remove(clipId)
         liveFilterOverrides.remove(clipId)
         clipVolumes.remove(clipId)
+        clipAudioDsp.remove(clipId)
+        clipVolumeKeyframes.remove(clipId)
+        clipSpeedCurves.remove(clipId)
+        clipKeyframes.remove(clipId)
         notifyStateChanged()
     }
 
@@ -407,6 +530,12 @@ object RenderStateStore {
         clipColorAdjusts[targetClipId] = getClipColorAdjust(sourceClipId)
         clipBackgrounds[targetClipId] = getClipBackground(sourceClipId)
         clipChromaKeys[targetClipId] = getClipChromaKey(sourceClipId)
+        val srcMask = getClipMask(sourceClipId)
+        if (srcMask.isActive) {
+            clipMasks[targetClipId] = srcMask
+        } else {
+            clipMasks.remove(targetClipId)
+        }
         val srcAnim = getClipAnimation(sourceClipId)
         if (srcAnim.isActive) {
             clipAnimations[targetClipId] = srcAnim
@@ -414,6 +543,30 @@ object RenderStateStore {
             clipAnimations.remove(targetClipId)
         }
         clipVolumes[targetClipId] = (overrideVolume ?: getClipVolume(sourceClipId)).coerceIn(0.0f, 2.0f)
+        val srcDsp = getClipAudioDsp(sourceClipId)
+        if (!srcDsp.isDefault) {
+            clipAudioDsp[targetClipId] = srcDsp
+        } else {
+            clipAudioDsp.remove(targetClipId)
+        }
+        val srcVolKfs = getClipVolumeKeyframes(sourceClipId)
+        if (srcVolKfs.isNotEmpty() && overrideVolume == null) {
+            clipVolumeKeyframes[targetClipId] = srcVolKfs.toList()
+        } else {
+            clipVolumeKeyframes.remove(targetClipId)
+        }
+        val srcCurve = getClipSpeedCurve(sourceClipId)
+        if (srcCurve != null && srcCurve.isNonTrivial()) {
+            clipSpeedCurves[targetClipId] = srcCurve
+        } else {
+            clipSpeedCurves.remove(targetClipId)
+        }
+        val srcKfs = getClipKeyframes(sourceClipId)
+        if (srcKfs.isNotEmpty()) {
+            clipKeyframes[targetClipId] = srcKfs.toList()
+        } else {
+            clipKeyframes.remove(targetClipId)
+        }
         notifyStateChanged()
     }
 
@@ -432,15 +585,25 @@ object RenderStateStore {
         aspectRatioMode: AspectRatioMode,
         firstClip: Any? = null,
         chromaKeys: Map<String, ClipChromaKey> = emptyMap(),
-        animations: Map<String, ClipAnimation> = emptyMap()
+        animations: Map<String, ClipAnimation> = emptyMap(),
+        speedCurves: Map<String, SpeedCurve> = emptyMap(),
+        keyframes: Map<String, List<OverlayKeyframe>> = emptyMap(),
+        masks: Map<String, ClipMask> = emptyMap(),
+        audioDsp: Map<String, AudioDspConfig> = emptyMap(),
+        volumeKeyframes: Map<String, List<AudioVolumeKeyframe>> = emptyMap()
     ) {
         syncTransforms(transforms)
         syncColorAdjusts(colorAdjusts)
         syncBackgrounds(backgrounds)
         syncChromaKeys(chromaKeys)
+        syncMasks(masks)
         syncAnimations(animations)
         syncJunctionTransitions(junctionTransitions)
         syncVolumes(volumes)
+        syncAudioDsp(audioDsp)
+        syncVolumeKeyframes(volumeKeyframes)
+        syncSpeedCurves(speedCurves)
+        syncClipKeyframes(keyframes)
         isMainTrackMuted = mainTrackMuted
         setLayerPlan(layerPlan)
         setAspectRatioMode(aspectRatioMode, firstClip)
@@ -451,10 +614,15 @@ object RenderStateStore {
         clipColorAdjusts.clear()
         clipBackgrounds.clear()
         clipChromaKeys.clear()
+        clipMasks.clear()
         clipAnimations.clear()
         clearLiveFilterOverride()
         junctionTransitionTypes.clear()
         clipVolumes.clear()
+        clipAudioDsp.clear()
+        clipVolumeKeyframes.clear()
+        clipSpeedCurves.clear()
+        clipKeyframes.clear()
         isMainTrackMuted = false
         activeAudioOverlays = emptyList()
         clearOverlayTextures()
