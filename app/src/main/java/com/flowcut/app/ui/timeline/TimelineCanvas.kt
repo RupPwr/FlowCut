@@ -450,6 +450,8 @@ private object TimelineCanvasPalette {
 
     val timeTextStyle = TextStyle(fontSize = 9.sp, color = Color(0xFF8E8E93))
     val clipLabelStyle = TextStyle(fontSize = 9.sp, color = Color(0x99FFFFFF))
+    val revBadgeBgColor = Color(0xD91E88E5)
+    val revBadgeTextStyle = TextStyle(fontSize = 8.sp, color = Color.White, fontWeight = FontWeight.Bold)
     val durationBadgeStyle = TextStyle(fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold)
     val rowBTextStyle = TextStyle(fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
     val coverLabelStyle = TextStyle(fontSize = 9.5.sp, color = Color(0xCCFFFFFF), fontWeight = FontWeight.Medium)
@@ -599,6 +601,8 @@ private class TimelineCanvasStyle(
     val keyframeGlowStroke = Stroke(width = 2.0f * density)
     val snapGuideStrokeWidth = 1.2f * density
     val snapGuideDash = PathEffect.dashPathEffect(floatArrayOf(4f * density, 3f * density), 0f)
+    val badgeCornerRadius3dp = CornerRadius(3f * density, 3f * density)
+    val pencilBadgeCornerRadius = CornerRadius(3.5f * density, 3.5f * density)
 }
 
 @Stable
@@ -1199,8 +1203,10 @@ fun TimelineCanvas(
                             }
                         }
 
-                        // 2. Near-viewport directional lookahead using the same source-anchored 10s grid
-                        if (clipRightX > nearLeftPx && clipLeftX < nearRightPx) {
+                        val isFastScrollNow = (mode == PlayMode.FLINGING || isFastFling)
+
+                        // 2. Near-viewport directional lookahead (skipped during rapid fling so only visible slots queue)
+                        if (!isFastScrollNow && clipRightX > nearLeftPx && clipLeftX < nearRightPx) {
                             val nearSlot0 = com.flowcut.app.ui.media.ThumbnailCapabilityPolicy.computeVisibleSlotStart(
                                 clipLeftX = clipLeftX,
                                 viewportLeftX = nearLeftPx,
@@ -1295,7 +1301,8 @@ fun TimelineCanvas(
                         visibleRequests = visReqs,
                         playheadNearRequests = nearReqs,
                         backgroundBatchRequests = bgReqs,
-                        activeClipPaths = HashSet(activeClipPaths)
+                        activeClipPaths = HashSet(activeClipPaths),
+                        isFastScrolling = (mode == PlayMode.FLINGING || isFastFling)
                     ) {
                         thumbDrawTick.longValue++
                     }
@@ -3217,7 +3224,7 @@ fun TimelineCanvas(
                                 color = rowBBadgeColor,
                                 topLeft = Offset(badgeLeft, badgeTop),
                                 size = Size(badgeW, badgeH),
-                                cornerRadius = CornerRadius(3f * density, 3f * density)
+                                cornerRadius = badgeCornerRadius3dp
                             )
                             drawTextSafe(
                                 textMeasurer = textMeasurer,
@@ -3383,7 +3390,7 @@ fun TimelineCanvas(
                 color = Color(0xCC121216),
                 topLeft = Offset(pencilBadgeLeft, pencilBadgeTop),
                 size = Size(pencilBadgeW, pencilBadgeH),
-                cornerRadius = CornerRadius(3.5f * density, 3.5f * density)
+                cornerRadius = pencilBadgeCornerRadius
             )
 
             val pIconX = pencilBadgeLeft + (pencilBadgeW - editPencilIconSize.width) / 2f
@@ -3465,7 +3472,7 @@ fun TimelineCanvas(
             val showPlaceholderHighlight = !isFastFlingNow &&
                 currentThumbTier > com.flowcut.app.ui.media.ThumbnailTier.LOW
 
-            val selectedK = (selection as? TimelineSelection.ClipSelected)?.index ?: -1
+            val selectedK = (currentSelection as? TimelineSelection.ClipSelected)?.index ?: -1
             for (k in k0..k1) {
                 val clipStartMs = snapshot.main.startMs[k]
                 val clipEndMs = snapshot.main.endMs[k]
@@ -3640,6 +3647,29 @@ fun TimelineCanvas(
                             y = mainClipTop + 4f * density,
                             style = clipLabelStyle
                         )
+                    }
+
+                    // Lightweight zero-allocation "REV" badge on reversed clips
+                    if (clipObj?.isReversed == true) {
+                        val revW = 24f * density
+                        val revH = 12.5f * density
+                        val revLeft = rightX - revW - (5f * density)
+                        val revTop = mainClipTop + (3.5f * density)
+                        if (revLeft > leftX + (4f * density) && revLeft < canvasW && (revLeft + revW) > 0f) {
+                            drawRoundRect(
+                                color = revBadgeBgColor,
+                                topLeft = Offset(revLeft, revTop),
+                                size = Size(revW, revH),
+                                cornerRadius = pipLineCornerRadius
+                            )
+                            drawTextSafe(
+                                textMeasurer = textMeasurer,
+                                text = "REV",
+                                x = revLeft + (3.5f * density),
+                                y = revTop + (1f * density),
+                                style = revBadgeTextStyle
+                            )
+                        }
                     }
 
                     // Audio Waveform overlay on Main Clip (Batched single Path, linear time stepping, ZERO TimeMap alloc)
@@ -3852,8 +3882,8 @@ fun TimelineCanvas(
             // clip's left/right trim handles OR crowding another visible transition button.
             if (n > 1) {
                 val junctionCenterY = rowCTop + (mainTrackHeightPx / 2f)
-                val selectedJunctionIdx = (selection as? TimelineSelection.JunctionSelected)?.index
-                    ?: (selection as? TimelineSelection.TransitionClicked)?.junctionIndex ?: -1
+                val selectedJunctionIdx = (currentSelection as? TimelineSelection.JunctionSelected)?.index
+                    ?: (currentSelection as? TimelineSelection.TransitionClicked)?.junctionIndex ?: -1
                 val hasSelectedClip = selectedK in 0 until n
                 val selLeftX = if (hasSelectedClip) {
                     zoomState.timeUsToX(msToUs(snapshot.main.startMs[selectedK]), offsetPx, halfWidthInt, pxPerUs)
@@ -3885,13 +3915,19 @@ fun TimelineCanvas(
                     }
                 }
 
+                // Strict viewport virtualization: only evaluate junctions bordering visible clips [k0..k1]
+                val jStart = maxOf(0, k0 - 1)
+                val jEnd = minOf(n - 2, k1)
                 var lastVisibleJx = Float.NEGATIVE_INFINITY
-                for (j in 0 until (n - 1)) {
+                for (j in jStart..jEnd) {
                     if (hasSelectedClip && (j == selectedK - 1 || j == selectedK)) {
                         continue
                     }
                     val centerMs = (snapshot.main.startMs[j + 1] + snapshot.main.endMs[j]) / 2L
                     val jx = zoomState.timeUsToX(msToUs(centerMs), offsetPx, halfWidthInt, pxPerUs)
+                    if (jx < -50f || jx > size.width + 50f) {
+                        continue
+                    }
                     if (hasSelectedClip && TimelineHitTester.collidesWithSelectedClipHandles(
                             junctionX = jx,
                             selectedLeftX = selLeftX,
@@ -4260,7 +4296,7 @@ fun TimelineCanvas(
                         color = Color(0x99000000),
                         topLeft = Offset(badgeLeft, badgeTop),
                         size = Size(badgeW, badgeH),
-                        cornerRadius = CornerRadius(3f * density, 3f * density)
+                        cornerRadius = badgeCornerRadius3dp
                     )
                     drawTextSafe(
                         textMeasurer = textMeasurer,
@@ -4552,7 +4588,7 @@ fun TimelineCanvas(
                         color = Color(0xCC000000),
                         topLeft = Offset(badgeLeft, badgeTop),
                         size = Size(badgeW, badgeH),
-                        cornerRadius = CornerRadius(3f * density, 3f * density)
+                        cornerRadius = badgeCornerRadius3dp
                     )
                     drawTextSafe(
                         textMeasurer = textMeasurer,

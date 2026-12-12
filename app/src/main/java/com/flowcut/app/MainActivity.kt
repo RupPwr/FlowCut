@@ -7,8 +7,10 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -44,6 +46,7 @@ import com.flowcut.app.engine.nativeengine.NativeEngineConfig
 import com.flowcut.app.model.MAX_CLIPS
 import com.flowcut.app.shared.ExportState
 import com.flowcut.app.storage.GalleryMode
+import com.flowcut.app.storage.MissingMediaAssetInfo
 import com.flowcut.app.ui.EditorExitConfirmationOverlay
 import com.flowcut.app.ui.EditorExitGuardState
 import com.flowcut.app.ui.EditorScreen
@@ -55,6 +58,8 @@ import com.flowcut.app.ui.FlowCutProgressDialog
 import com.flowcut.app.ui.FlowCutTheme
 import com.flowcut.app.ui.GalleryScreen
 import com.flowcut.app.ui.HomeScreen
+import com.flowcut.app.ui.MissingMediaBanner
+import com.flowcut.app.ui.MissingMediaRelinkDialog
 import com.flowcut.app.ui.PreEditCanvasScreen
 import com.flowcut.app.ui.SettingsScreen
 
@@ -65,6 +70,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        FlowCutApplication.appContext = applicationContext
         DeviceCapabilityStore.initialize(applicationContext)
         NativeEngineConfig.initialize(applicationContext)
         SessionGuard(this).recordCrashIfAny()
@@ -107,6 +113,17 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.uiState.collectAsState()
 
                 val editorExitGuard = remember { EditorExitGuardState() }
+
+                var pendingRelinkAsset by remember { mutableStateOf<MissingMediaAssetInfo?>(null) }
+                val relinkDocumentLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { pickedUri ->
+                    val target = pendingRelinkAsset
+                    pendingRelinkAsset = null
+                    if (pickedUri != null && target != null) {
+                        viewModel.relinkMissingAsset(target.assetId, pickedUri)
+                    }
+                }
 
                 LaunchedEffect(
                     uiState.currentScreen,
@@ -323,6 +340,25 @@ class MainActivity : ComponentActivity() {
                                 onPlaybackStateChange = onPlaybackStateChangeCached,
                                 onPlayheadUpdate = onPlayheadUpdateCached
                             )
+
+                            if (uiState.missingMediaAssets.isNotEmpty() && !uiState.showMissingMediaDialog) {
+                                MissingMediaBanner(
+                                    missingCount = uiState.missingMediaAssets.size,
+                                    onRelinkClick = { viewModel.openMissingMediaDialog() },
+                                    modifier = Modifier.align(Alignment.TopCenter)
+                                )
+                            }
+
+                            if (uiState.showMissingMediaDialog && uiState.missingMediaAssets.isNotEmpty()) {
+                                MissingMediaRelinkDialog(
+                                    missingAssets = uiState.missingMediaAssets,
+                                    onRelinkAsset = { asset ->
+                                        pendingRelinkAsset = asset
+                                        relinkDocumentLauncher.launch(arrayOf(asset.pickerMimeType))
+                                    },
+                                    onDismiss = { viewModel.dismissMissingMediaDialog() }
+                                )
+                            }
 
                             EditorExitConfirmationOverlay(
                                 state = editorExitGuard,

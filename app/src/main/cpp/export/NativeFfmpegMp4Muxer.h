@@ -51,10 +51,14 @@ public:
     );
 
     /**
-     * Supplies AudioSpecificConfig (`extradata`) from the FFmpeg AAC encoder before writing the
-     * MP4 header.
+     * Supplies AudioSpecificConfig (`extradata`) and AAC encoder priming delay (`initial_padding`,
+     * typically 1024 samples) from the FFmpeg AAC encoder before writing the MP4 header.
      */
-    bool setAudioCodecConfig(const uint8_t* extradata, size_t extradataSize);
+    bool setAudioCodecConfig(
+        const uint8_t* extradata,
+        size_t extradataSize,
+        int32_t initialPaddingSamples = 0
+    );
 
     /**
      * Writes an encoded H.264/HEVC video packet (Annex-B or AVCC/HVCC) with microsecond PTS.
@@ -153,11 +157,12 @@ private:
     std::vector<std::vector<uint8_t>> collectedPps_;
     std::vector<uint8_t> videoExtradata_;
     std::vector<uint8_t> audioExtradata_;
+    int32_t audioInitialPadding_ = 0;
     std::vector<uint8_t> mp4NalScratch_;
 
     std::vector<BufferedPacket> pendingPackets_;
-    int64_t lastVideoPtsTicks_ = -1;
-    int64_t lastAudioPtsTicks_ = -1;
+    int64_t lastVideoPtsTicks_ = AV_NOPTS_VALUE;
+    int64_t lastAudioPtsTicks_ = AV_NOPTS_VALUE;
     int64_t videoPacketCount_ = 0;
     int64_t audioPacketCount_ = 0;
     int64_t videoMuxUs_ = 0;

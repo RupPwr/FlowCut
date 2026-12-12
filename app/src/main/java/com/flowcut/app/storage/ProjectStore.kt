@@ -65,6 +65,9 @@ fun decodeFullDraft(text: String): FullProjectDraft {
         FullProjectDraft(project = legacyProject)
     }
 
+    if (draft.schemaVersion > CURRENT_DRAFT_SCHEMA_VERSION) {
+        throw NewerProjectException(draft.schemaVersion)
+    }
     if (draft.project.schemaVersion > CURRENT_PROJECT_SCHEMA) {
         throw NewerProjectException(draft.project.schemaVersion)
     }
@@ -269,16 +272,19 @@ data class OverlayItemDraft(
     val mosaicIntensity: Float = 0.5f,
     val mosaicFeather: Float = 0.05f,
     val audioDsp: AudioDspDraft = AudioDspDraft(),
-    val volumeKeyframes: List<AudioVolumeKeyframeDraft> = emptyList()
+    val volumeKeyframes: List<AudioVolumeKeyframeDraft> = emptyList(),
+    val assetId: String? = null
 )
 
 @Serializable
 data class FullProjectDraft(
+    val schemaVersion: Int = CURRENT_DRAFT_SCHEMA_VERSION,
     val version: Int = 2,
     val draftId: String = "",
     val title: String = "",
     val updatedAtMs: Long = 0L,
     val project: Project = Project(),
+    val assets: List<MediaAssetDraft> = emptyList(),
     val aspectRatioModeName: String = "RATIO_9_16",
     val isMainTrackMuted: Boolean = false,
     val coverTimeUs: Long = 0L,
@@ -314,7 +320,9 @@ data class ProjectDraftSummary(
     val totalDurationMs: Long,
     val aspectRatioLabel: String,
     val coverPath: String? = null,
-    val coverTimeUs: Long = 0L
+    val coverTimeUs: Long = 0L,
+    val schemaVersion: Int = CURRENT_DRAFT_SCHEMA_VERSION,
+    val hasMissingMedia: Boolean = false
 )
 
 @Serializable
@@ -332,13 +340,16 @@ object DraftLibraryUtils {
         draft: FullProjectDraft,
         id: String,
         fallbackTitle: String,
-        nowMs: Long
+        nowMs: Long,
+        overrideCoverPath: String? = null,
+        hasMissingMedia: Boolean = false
     ): ProjectDraftSummary {
         val resolvedTitle = draft.title.trim().ifEmpty { fallbackTitle }
         val aspectLabel = AspectRatioMode.entries
             .firstOrNull { it.name == draft.aspectRatioModeName }
             ?.label ?: "9:16"
-        val coverPath = draft.customCoverPath?.takeIf { it.isNotBlank() }
+        val coverPath = overrideCoverPath?.takeIf { it.isNotBlank() }
+            ?: draft.customCoverPath?.takeIf { it.isNotBlank() }
             ?: draft.project.clips.firstOrNull()?.path
         val totalDurationMs = draft.project.clips.sumOf { it.durationMs.coerceAtLeast(0L) }
         val updatedAt = if (draft.updatedAtMs > 0L) draft.updatedAtMs else nowMs
@@ -350,7 +361,9 @@ object DraftLibraryUtils {
             totalDurationMs = totalDurationMs,
             aspectRatioLabel = aspectLabel,
             coverPath = coverPath,
-            coverTimeUs = draft.coverTimeUs
+            coverTimeUs = draft.coverTimeUs,
+            schemaVersion = draft.schemaVersion,
+            hasMissingMedia = hasMissingMedia
         )
     }
 
@@ -392,11 +405,16 @@ object DraftLibraryUtils {
         for (draft in drafts) {
             for (clip in draft.project.clips) {
                 if (clip.path.isNotBlank()) paths.add(clip.path)
+                clip.originalUri?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
+                clip.reversedUri?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
             }
             draft.customCoverPath?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
             for (item in draft.layerItems) {
                 if (item.mediaPath.isNotBlank()) paths.add(item.mediaPath)
                 if (item.customFontPath.isNotBlank()) paths.add(item.customFontPath)
+            }
+            for (asset in draft.assets) {
+                if (asset.uri.isNotBlank()) paths.add(asset.uri)
             }
         }
         return paths
@@ -789,187 +807,741 @@ fun OverlayItem.toDraft(): OverlayItemDraft = OverlayItemDraft(
     volumeKeyframes = AudioVolumeKeyframeMath.sanitizeList(volumeKeyframes).map { it.toDraft() }
 )
 
-class ProjectStore(private val context: Context) {
-    private val ioMutex = Mutex()
-
-    private val projectFile: File
-        get() = File(context.filesDir, "project.json")
+/**
+ * Pure-filesystem + [DraftIndexStore] engine backing [ProjectStore].
+ *
+ * Implements FlowCut Draft System v2:
+ * - Fast SQLite summary index ([DraftIndexDatabase]) for instant "My Drafts" loading without
+ *   parsing every `project.json` file on disk, plus automatic self-healing rebuild if the DB is
+ *   missing or corrupted.
+ * - Isolated per-project folders (`filesDir/drafts/{projectId}/`) containing:
+ *   - `project.json` (atomic temp + flush + fsync + rename)
+ *   - `project.json.bak` (mirror backup for crash/corruption recovery)
+ *   - `cover.jpg` (lightweight pre-rendered cover thumbnail)
+ *   - `cache/` (`reversed_clips/`, `thumbnails/`, `waveforms/`)
+ * - Normalized `schemaVersion = 2` [MediaAssetDraft] pool deduplicating shared source URIs.
+ * - 100% lossless auto-migration from legacy `schemaVersion = 1` flat drafts (`drafts/{id}.json`,
+ *   `drafts/index.json`, and root `project.json`).
+ *
+ * Kept Android-free via injected callbacks so every lifecycle path can be exhaustively tested
+ * on the JVM.
+ */
+internal class ProjectStoreEngine(
+    private val filesDir: File,
+    private val cacheDir: File,
+    private val indexStore: DraftIndexStore,
+    private val isMediaAvailable: (String) -> Boolean = { true },
+    private val coverGenerator: (FullProjectDraft, File) -> Boolean = { _, _ -> false },
+    private val displayNameResolver: (String) -> String = { ZeroCopyImportPolicy.inferDisplayName(it) },
+    private val fileSizeResolver: (String) -> Long = { defaultFileSize(it) },
+    private val logger: (String, Throwable?) -> Unit = { _, _ -> }
+) {
+    private val legacyRootProjectFile: File
+        get() = File(filesDir, "project.json")
 
     private val draftsDir: File
-        get() = File(context.filesDir, "drafts").apply { if (!exists()) mkdirs() }
+        get() = DraftDirectoryLayout.draftsRoot(filesDir).apply { if (!exists()) mkdirs() }
 
-    private val indexFile: File
-        get() = File(draftsDir, "index.json")
+    private val legacyIndexFile: File
+        get() = File(draftsDir, DraftDirectoryLayout.LEGACY_INDEX_FILE_NAME)
 
     private val clipsDir: File
-        get() = File(context.filesDir, "clips").apply { if (!exists()) mkdirs() }
+        get() = File(filesDir, "clips").apply { if (!exists()) mkdirs() }
 
     private val mediaDir: File
-        get() = File(context.filesDir, "media").apply { if (!exists()) mkdirs() }
+        get() = File(filesDir, "media").apply { if (!exists()) mkdirs() }
 
-    private fun draftFileFor(draftId: String): File {
-        val safeId = draftId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-        return File(draftsDir, "$safeId.json")
+    private val legacyReversedClipsDir: File
+        get() = File(cacheDir, "reversed_clips")
+
+    private val internalRoots: Set<String> by lazy {
+        setOf(
+            File(filesDir, "clips").absolutePath,
+            File(filesDir, "media").absolutePath,
+            DraftDirectoryLayout.draftsRoot(filesDir).absolutePath,
+            File(cacheDir, "reversed_clips").absolutePath
+        )
     }
 
-    private fun atomicWriteText(target: File, content: String) {
-        val result = writeTextSafely(target, content)
-        result.exceptionOrNull()?.let { throw it }
-    }
+    @Volatile
+    private var migrationChecked = false
 
-    private fun writeTextSafely(target: File, content: String): Result<Unit> =
-        atomicWriteTextSafely(
-            target = target,
-            content = content,
-            onFailureLog = { msg, err ->
+    fun projectDirFor(draftId: String): File =
+        DraftDirectoryLayout.projectDir(filesDir, draftId)
+
+    fun projectJsonFor(draftId: String): File =
+        DraftDirectoryLayout.projectJsonFile(filesDir, draftId)
+
+    fun projectBackupFor(draftId: String): File =
+        DraftDirectoryLayout.projectJsonBackupFile(filesDir, draftId)
+
+    fun coverFileFor(draftId: String): File =
+        DraftDirectoryLayout.coverFile(filesDir, draftId)
+
+    fun cacheDirFor(draftId: String): File =
+        DraftDirectoryLayout.cacheDir(filesDir, draftId).apply { if (!exists()) mkdirs() }
+
+    fun reversedClipsDirFor(draftId: String): File =
+        DraftDirectoryLayout.reversedClipsDir(filesDir, draftId).apply { if (!exists()) mkdirs() }
+
+    private fun readDraftFileWithBackup(draftId: String): FullProjectDraft? {
+        val primary = projectJsonFor(draftId)
+        val backup = projectBackupFor(draftId)
+        if (primary.exists() && primary.isFile) {
+            try {
+                return decodeFullDraft(primary.readText())
+            } catch (e: NewerProjectException) {
+                throw e
+            } catch (err: Exception) {
+                logger("Primary project.json corrupted for $draftId, attempting .bak recovery", err)
+            }
+        }
+        if (backup.exists() && backup.isFile) {
+            try {
+                val recovered = decodeFullDraft(backup.readText())
+                // Self-heal primary project.json from valid backup
                 try {
-                    android.util.Log.w("ProjectStore", msg, err)
+                    ProjectStore.atomicWriteTextSafely(
+                        target = primary,
+                        content = projectJson.encodeToString(recovered),
+                        onFailureLog = { msg, e -> logger(msg, e) }
+                    )
                 } catch (_: Throwable) {
-                    System.err.println("ProjectStore: $msg")
+                }
+                return recovered
+            } catch (e: NewerProjectException) {
+                throw e
+            } catch (err: Exception) {
+                logger("Backup project.json.bak also unreadable for $draftId", err)
+            }
+        }
+        return null
+    }
+
+    private fun writeDraftBlueprintAtomic(draftId: String, draft: FullProjectDraft): String {
+        val dir = projectDirFor(draftId)
+        if (!dir.exists()) dir.mkdirs()
+        val encoded = projectJson.encodeToString(draft)
+        val result = ProjectStore.atomicWriteWithBackupSafely(
+            target = projectJsonFor(draftId),
+            backup = projectBackupFor(draftId),
+            content = encoded,
+            onFailureLog = { msg, err -> logger(msg, err) }
+        )
+        result.exceptionOrNull()?.let { throw it }
+        return encoded
+    }
+
+    private fun resolveCoverPathForSummary(draftId: String, draft: FullProjectDraft): String? {
+        val localCover = coverFileFor(draftId)
+        if (localCover.exists() && localCover.length() > 0L) {
+            return localCover.absolutePath
+        }
+        return draft.customCoverPath?.takeIf { it.isNotBlank() }
+            ?: draft.project.clips.firstOrNull()?.path
+    }
+
+    private fun hasAnyV2DraftFolderOnDisk(): Boolean {
+        val root = DraftDirectoryLayout.draftsRoot(filesDir)
+        if (!root.exists() || !root.isDirectory) return false
+        return root.listFiles()?.any { child ->
+            child.isDirectory &&
+                (File(child, DraftDirectoryLayout.PROJECT_JSON_NAME).exists() ||
+                    File(child, DraftDirectoryLayout.PROJECT_JSON_BACKUP_NAME).exists())
+        } == true
+    }
+
+    private fun hasAnyLegacyFlatFiles(): Boolean {
+        val root = DraftDirectoryLayout.draftsRoot(filesDir)
+        if (root.exists() && root.isDirectory) {
+            val hasFlat = root.listFiles()?.any { f ->
+                f.isFile && f.extension.equals("json", ignoreCase = true)
+            } == true
+            if (hasFlat) return true
+        }
+        return legacyRootProjectFile.exists() && legacyRootProjectFile.isFile
+    }
+
+    private fun normalizeBlueprint(draft: FullProjectDraft): FullProjectDraft =
+        DraftAssetPoolNormalizer.normalize(
+            draft = draft,
+            internalRootPaths = internalRoots,
+            fileSizeResolver = fileSizeResolver,
+            displayNameResolver = displayNameResolver
+        )
+
+    /**
+     * Auto-migrates all legacy `schemaVersion = 1` flat drafts (`filesDir/drafts/{id}.json`,
+     * `filesDir/drafts/index.json`, and root `filesDir/project.json`) into isolated
+     * `filesDir/drafts/{projectId}/project.json` folders + SQLite summary index with zero data loss.
+     */
+    fun ensureMigratedLocked() {
+        if (migrationChecked && !hasAnyLegacyFlatFiles()) return
+
+        val root = draftsDir
+        val legacyIndex: ProjectDraftIndex? = if (legacyIndexFile.exists()) {
+            try {
+                projectJson.decodeFromString<ProjectDraftIndex>(legacyIndexFile.readText())
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+
+        val legacySummaryById = legacyIndex?.drafts?.associateBy { it.id }.orEmpty()
+        val flatFiles = root.listFiles()?.filter { f ->
+            f.isFile &&
+                f.extension.equals("json", ignoreCase = true) &&
+                !f.name.equals(DraftDirectoryLayout.LEGACY_INDEX_FILE_NAME, ignoreCase = true)
+        }.orEmpty()
+
+        var migratedAny = false
+        val now = System.currentTimeMillis()
+        var preferredActiveId = legacyIndex?.activeDraftId
+
+        // 1. Migrate legacy flat multi-draft files (`filesDir/drafts/{id}.json`)
+        for (flatFile in flatFiles) {
+            try {
+                val decoded = decodeFullDraft(flatFile.readText())
+                val rawId = decoded.draftId.ifBlank { flatFile.nameWithoutExtension }
+                val safeId = DraftDirectoryLayout.sanitizeProjectId(rawId)
+                val legacySummary = legacySummaryById[rawId] ?: legacySummaryById[safeId]
+                val resolvedTitle = decoded.title.trim()
+                    .ifEmpty { legacySummary?.title?.trim().orEmpty() }
+                    .ifEmpty { "Project 1" }
+                val resolvedUpdated = when {
+                    decoded.updatedAtMs > 0L -> decoded.updatedAtMs
+                    (legacySummary?.updatedAtMs ?: 0L) > 0L -> legacySummary!!.updatedAtMs
+                    flatFile.lastModified() > 0L -> flatFile.lastModified()
+                    else -> now
+                }
+                val upgraded = normalizeBlueprint(
+                    decoded.copy(
+                        schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
+                        draftId = safeId,
+                        title = resolvedTitle,
+                        updatedAtMs = resolvedUpdated,
+                        project = decoded.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
+                    )
+                )
+                // Only overwrite if v2 folder doesn't already have a newer blueprint
+                val targetJson = projectJsonFor(safeId)
+                if (!targetJson.exists()) {
+                    writeDraftBlueprintAtomic(safeId, upgraded)
+                    try {
+                        coverGenerator(upgraded, coverFileFor(safeId))
+                    } catch (_: Throwable) {
+                    }
+                }
+                val finalDraft = readDraftFileWithBackup(safeId) ?: upgraded
+                val health = DraftMediaHealthChecker.inspectDraft(finalDraft, isMediaAvailable)
+                val summary = DraftLibraryUtils.summarizeDraft(
+                    draft = finalDraft,
+                    id = safeId,
+                    fallbackTitle = resolvedTitle,
+                    nowMs = now,
+                    overrideCoverPath = resolveCoverPathForSummary(safeId, finalDraft),
+                    hasMissingMedia = health.hasMissingMedia
+                )
+                safeUpsertSummary(summary)
+                if (preferredActiveId == rawId) {
+                    preferredActiveId = safeId
+                }
+                // Delete legacy flat file ONLY after v2 folder and index are persisted
+                try {
+                    flatFile.delete()
+                } catch (_: Throwable) {
+                }
+                migratedAny = true
+            } catch (e: NewerProjectException) {
+                throw e
+            } catch (err: Exception) {
+                logger("Failed migrating legacy flat draft ${flatFile.name}", err)
+            }
+        }
+
+        // Remove legacy index.json once no legacy flat draft files remain
+        if (legacyIndexFile.exists()) {
+            val remainingFlat = root.listFiles()?.any { f ->
+                f.isFile &&
+                    f.extension.equals("json", ignoreCase = true) &&
+                    !f.name.equals(DraftDirectoryLayout.LEGACY_INDEX_FILE_NAME, ignoreCase = true)
+            } == true
+            if (!remainingFlat) {
+                try {
+                    legacyIndexFile.delete()
+                } catch (_: Throwable) {
                 }
             }
-        )
-
-    private fun readIndexSync(): ProjectDraftIndex {
-        if (!indexFile.exists()) return ProjectDraftIndex()
-        return try {
-            projectJson.decodeFromString<ProjectDraftIndex>(indexFile.readText())
-        } catch (_: Exception) {
-            ProjectDraftIndex()
         }
-    }
 
-    private fun writeIndexSync(index: ProjectDraftIndex) {
-        atomicWriteText(indexFile, projectJson.encodeToString(index))
-    }
-
-    private fun ensureMigratedSync(): ProjectDraftIndex {
-        val current = readIndexSync()
-        if (current.drafts.isNotEmpty() || !projectFile.exists()) {
-            return current
-        }
-        return try {
-            val legacy = decodeFullDraft(projectFile.readText())
-            if (legacy.project.clips.isEmpty()) {
-                current
-            } else {
-                val now = System.currentTimeMillis()
-                val id = legacy.draftId.ifBlank { UUID.randomUUID().toString() }
-                val stamped = legacy.copy(
-                    draftId = id,
-                    title = legacy.title.ifBlank { "Project 1" },
-                    updatedAtMs = if (legacy.updatedAtMs > 0L) legacy.updatedAtMs else now,
-                    project = legacy.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
-                )
-                atomicWriteText(draftFileFor(id), projectJson.encodeToString(stamped))
-                val summary = DraftLibraryUtils.summarizeDraft(stamped, id, "Project 1", now)
-                val migratedIndex = ProjectDraftIndex(activeDraftId = id, drafts = listOf(summary))
-                writeIndexSync(migratedIndex)
-                migratedIndex
+        // 2. Migrate legacy root `filesDir/project.json` when no v2 drafts exist yet
+        if (legacyRootProjectFile.exists() && legacyRootProjectFile.isFile) {
+            val hasV2Already = hasAnyV2DraftFolderOnDisk()
+            if (!hasV2Already) {
+                try {
+                    val legacy = decodeFullDraft(legacyRootProjectFile.readText())
+                    if (legacy.project.clips.isNotEmpty()) {
+                        val safeId = DraftDirectoryLayout.sanitizeProjectId(
+                            legacy.draftId.ifBlank { UUID.randomUUID().toString() }
+                        )
+                        val title = legacy.title.trim().ifEmpty { "Project 1" }
+                        val updatedAt = if (legacy.updatedAtMs > 0L) legacy.updatedAtMs else now
+                        val upgraded = normalizeBlueprint(
+                            legacy.copy(
+                                schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
+                                draftId = safeId,
+                                title = title,
+                                updatedAtMs = updatedAt,
+                                project = legacy.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
+                            )
+                        )
+                        writeDraftBlueprintAtomic(safeId, upgraded)
+                        try {
+                            coverGenerator(upgraded, coverFileFor(safeId))
+                        } catch (_: Throwable) {
+                        }
+                        val health = DraftMediaHealthChecker.inspectDraft(upgraded, isMediaAvailable)
+                        val summary = DraftLibraryUtils.summarizeDraft(
+                            draft = upgraded,
+                            id = safeId,
+                            fallbackTitle = title,
+                            nowMs = now,
+                            overrideCoverPath = resolveCoverPathForSummary(safeId, upgraded),
+                            hasMissingMedia = health.hasMissingMedia
+                        )
+                        safeUpsertSummary(summary)
+                        if (preferredActiveId.isNullOrBlank()) {
+                            preferredActiveId = safeId
+                        }
+                        migratedAny = true
+                    }
+                } catch (e: NewerProjectException) {
+                    throw e
+                } catch (err: Exception) {
+                    logger("Failed migrating legacy root project.json", err)
+                }
             }
-        } catch (e: NewerProjectException) {
-            throw e
-        } catch (_: Exception) {
-            current
+            // Remove legacy root mirror once safely migrated into isolated v2 folders
+            if (migratedAny || hasV2Already) {
+                try {
+                    legacyRootProjectFile.delete()
+                } catch (_: Throwable) {
+                }
+            }
         }
+
+        if (!preferredActiveId.isNullOrBlank()) {
+            try {
+                if (indexStore.getActiveDraftId().isNullOrBlank()) {
+                    indexStore.setActiveDraftId(preferredActiveId)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        migrationChecked = true
     }
 
-    private fun listDraftsLocked(): List<ProjectDraftSummary> {
-        val index = ensureMigratedSync()
-        val validDrafts = index.drafts
-            .filter { draftFileFor(it.id).exists() }
-            .sortedByDescending { it.updatedAtMs }
-        if (validDrafts.size != index.drafts.size) {
-            writeIndexSync(index.copy(drafts = validDrafts))
-        }
-        return validDrafts
-    }
-
-    private fun saveDraftLocked(draft: FullProjectDraft): ProjectDraftSummary {
-        val index = ensureMigratedSync()
+    /**
+     * Self-healing rebuild of the SQLite Draft Summary Index from isolated
+     * `filesDir/drafts/{projectId}/project.json` (falling back to `project.json.bak`).
+     */
+    fun rebuildIndexFromDiskLocked(): List<ProjectDraftSummary> {
+        val root = draftsDir
         val now = System.currentTimeMillis()
-        val id = draft.draftId.ifBlank { UUID.randomUUID().toString() }
-        val existingTitle = index.drafts.firstOrNull { it.id == id }?.title
-        val resolvedTitle = draft.title.trim()
-            .ifEmpty { existingTitle ?: DraftLibraryUtils.generateNextDefaultTitle(index.drafts.map { it.title }) }
+        val rebuilt = ArrayList<ProjectDraftSummary>()
+        val existingActiveId = try {
+            indexStore.getActiveDraftId()
+        } catch (_: Throwable) {
+            null
+        }
 
-        val stampedDraft = draft.copy(
-            draftId = id,
-            title = resolvedTitle,
-            updatedAtMs = now,
-            project = draft.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
+        root.listFiles()?.forEach { dir ->
+            if (!dir.isDirectory) return@forEach
+            val folderId = dir.name
+            val primary = File(dir, DraftDirectoryLayout.PROJECT_JSON_NAME)
+            val backup = File(dir, DraftDirectoryLayout.PROJECT_JSON_BACKUP_NAME)
+            if (!primary.exists() && !backup.exists()) return@forEach
+            try {
+                val draft = readDraftFileWithBackup(folderId) ?: return@forEach
+                val resolvedId = draft.draftId.ifBlank { folderId }
+                val health = DraftMediaHealthChecker.inspectDraft(draft, isMediaAvailable)
+                val summary = DraftLibraryUtils.summarizeDraft(
+                    draft = draft,
+                    id = resolvedId,
+                    fallbackTitle = "Project ${rebuilt.size + 1}",
+                    nowMs = if (draft.updatedAtMs > 0L) draft.updatedAtMs else primary.lastModified().takeIf { it > 0L } ?: now,
+                    overrideCoverPath = resolveCoverPathForSummary(resolvedId, draft),
+                    hasMissingMedia = health.hasMissingMedia
+                )
+                rebuilt.add(summary)
+            } catch (_: NewerProjectException) {
+                // Skip drafts created by a newer app version during index scan
+            } catch (err: Exception) {
+                logger("Skipping unreadable draft folder $folderId during index rebuild", err)
+            }
+        }
+
+        val sorted = rebuilt.sortedByDescending { it.updatedAtMs }
+        val resolvedActive = existingActiveId?.takeIf { id -> sorted.any { it.id == id } }
+            ?: sorted.firstOrNull()?.id
+        try {
+            indexStore.replaceAll(sorted, resolvedActive)
+        } catch (err: Throwable) {
+            logger("Failed persisting rebuilt draft index", err)
+        }
+        return sorted
+    }
+
+    private fun safeUpsertSummary(summary: ProjectDraftSummary) {
+        try {
+            indexStore.upsertSummary(summary)
+        } catch (err: Throwable) {
+            logger("Index upsert failed, rebuilding index from disk", err)
+            rebuildIndexFromDiskLocked()
+        }
+    }
+
+    fun listDraftsLocked(): List<ProjectDraftSummary> {
+        ensureMigratedLocked()
+        val indexed = try {
+            indexStore.listSummaries()
+        } catch (err: Throwable) {
+            logger("Draft index query failed, triggering self-healing rebuild", err)
+            return rebuildIndexFromDiskLocked()
+        }
+
+        // Self-heal if DB is empty while isolated project folders exist on disk
+        if (indexed.isEmpty() && hasAnyV2DraftFolderOnDisk()) {
+            return rebuildIndexFromDiskLocked()
+        }
+
+        // Fast stat-only validation (zero JSON parsing) to drop rows whose folder was removed externally
+        val valid = ArrayList<ProjectDraftSummary>(indexed.size)
+        val staleIds = ArrayList<String>()
+        for (summary in indexed) {
+            if (projectJsonFor(summary.id).exists() || projectBackupFor(summary.id).exists()) {
+                valid.add(summary)
+            } else {
+                staleIds.add(summary.id)
+            }
+        }
+        if (staleIds.isNotEmpty()) {
+            try {
+                indexStore.deleteSummaries(staleIds)
+            } catch (_: Throwable) {
+            }
+        }
+        return valid.sortedByDescending { it.updatedAtMs }
+    }
+
+    fun saveDraftLocked(draft: FullProjectDraft): ProjectDraftSummary {
+        ensureMigratedLocked()
+        val existingSummaries = listDraftsLocked()
+        val now = System.currentTimeMillis()
+        val id = DraftDirectoryLayout.sanitizeProjectId(
+            draft.draftId.ifBlank { UUID.randomUUID().toString() }
         )
-        val encoded = projectJson.encodeToString(stampedDraft)
-        atomicWriteText(draftFileFor(id), encoded)
-        // Mirror active draft into legacy project.json for full backward compatibility
-        atomicWriteText(projectFile, encoded)
+        val existingSummary = existingSummaries.firstOrNull { it.id == id }
+        val resolvedTitle = draft.title.trim()
+            .ifEmpty {
+                existingSummary?.title
+                    ?: DraftLibraryUtils.generateNextDefaultTitle(existingSummaries.map { it.title })
+            }
 
-        val summary = DraftLibraryUtils.summarizeDraft(stampedDraft, id, resolvedTitle, now)
-        val updatedDrafts = DraftLibraryUtils.upsertSummary(index.drafts, summary)
-        writeIndexSync(ProjectDraftIndex(activeDraftId = id, drafts = updatedDrafts))
+        val normalizedDraft = normalizeBlueprint(
+            draft.copy(
+                schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
+                draftId = id,
+                title = resolvedTitle,
+                updatedAtMs = now,
+                project = draft.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
+            )
+        )
+
+        writeDraftBlueprintAtomic(id, normalizedDraft)
+
+        // Generate/refresh lightweight isolated cover.jpg inside filesDir/drafts/{projectId}/cover.jpg
+        val coverFile = coverFileFor(id)
+        try {
+            coverGenerator(normalizedDraft, coverFile)
+        } catch (_: Throwable) {
+        }
+
+        val health = DraftMediaHealthChecker.inspectDraft(normalizedDraft, isMediaAvailable)
+        val summary = DraftLibraryUtils.summarizeDraft(
+            draft = normalizedDraft,
+            id = id,
+            fallbackTitle = resolvedTitle,
+            nowMs = now,
+            overrideCoverPath = resolveCoverPathForSummary(id, normalizedDraft),
+            hasMissingMedia = health.hasMissingMedia
+        )
+        safeUpsertSummary(summary)
+        try {
+            indexStore.setActiveDraftId(id)
+        } catch (_: Throwable) {
+        }
         return summary
     }
 
-    private fun loadDraftLocked(draftId: String): FullProjectDraft? {
-        val file = draftFileFor(draftId)
-        if (!file.exists()) return null
-        return try {
-            val draft = decodeFullDraft(file.readText())
-            val index = readIndexSync()
-            if (index.activeDraftId != draftId) {
-                writeIndexSync(index.copy(activeDraftId = draftId))
-            }
-            draft
-        } catch (e: NewerProjectException) {
-            throw e
-        } catch (_: Exception) {
-            null
+    fun loadDraftLocked(draftId: String): FullProjectDraft? {
+        ensureMigratedLocked()
+        val safeId = DraftDirectoryLayout.sanitizeProjectId(draftId)
+        val loaded = readDraftFileWithBackup(safeId) ?: return null
+        val stamped = if (loaded.draftId.isBlank()) loaded.copy(draftId = safeId) else loaded
+        try {
+            indexStore.setActiveDraftId(safeId)
+        } catch (_: Throwable) {
         }
+        return stamped
     }
 
-    private fun saveFullLocked(draft: FullProjectDraft) {
+    fun updateDraftMissingMediaLocked(draftId: String, hasMissingMedia: Boolean): List<ProjectDraftSummary> {
+        ensureMigratedLocked()
+        val safeId = DraftDirectoryLayout.sanitizeProjectId(draftId)
+        try {
+            indexStore.updateMissingMedia(safeId, hasMissingMedia)
+        } catch (_: Throwable) {
+        }
+        return listDraftsLocked()
+    }
+
+    fun saveFullLocked(draft: FullProjectDraft) {
         if (draft.project.clips.isNotEmpty() || draft.draftId.isNotBlank()) {
             saveDraftLocked(draft)
         } else {
-            val stampedDraft = draft.copy(
+            val stamped = draft.copy(
+                schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
                 project = draft.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
             )
-            atomicWriteText(projectFile, projectJson.encodeToString(stampedDraft))
+            ProjectStore.atomicWriteTextSafely(
+                target = legacyRootProjectFile,
+                content = projectJson.encodeToString(stamped),
+                onFailureLog = { msg, err -> logger(msg, err) }
+            )
         }
     }
 
-    private fun loadFullLocked(): FullProjectDraft {
-        val index = ensureMigratedSync()
-        val activeId = index.activeDraftId ?: index.drafts.firstOrNull()?.id
+    fun loadFullLocked(): FullProjectDraft {
+        ensureMigratedLocked()
+        val summaries = listDraftsLocked()
+        val activeId = try {
+            indexStore.getActiveDraftId()
+        } catch (_: Throwable) {
+            null
+        } ?: summaries.firstOrNull()?.id
+
         if (activeId != null) {
             val loaded = loadDraftLocked(activeId)
             if (loaded != null) return loaded
         }
-        if (!projectFile.exists()) {
-            return FullProjectDraft()
+        for (summary in summaries) {
+            val loaded = loadDraftLocked(summary.id)
+            if (loaded != null) return loaded
         }
-        return try {
-            val content = projectFile.readText()
-            decodeFullDraft(content)
-        } catch (e: NewerProjectException) {
-            throw e
-        } catch (_: Exception) {
-            FullProjectDraft()
+        if (legacyRootProjectFile.exists()) {
+            return try {
+                decodeFullDraft(legacyRootProjectFile.readText())
+            } catch (e: NewerProjectException) {
+                throw e
+            } catch (_: Exception) {
+                FullProjectDraft()
+            }
         }
+        return FullProjectDraft()
     }
 
-    private fun cleanupOrphanClipsLocked(
+    fun renameDraftLocked(draftId: String, newTitle: String): List<ProjectDraftSummary> {
+        ensureMigratedLocked()
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty()) return listDraftsLocked()
+        val safeId = DraftDirectoryLayout.sanitizeProjectId(draftId)
+        val existing = readDraftFileWithBackup(safeId)
+        if (existing != null) {
+            val updated = existing.copy(title = cleanTitle)
+            try {
+                writeDraftBlueprintAtomic(safeId, updated)
+            } catch (err: Throwable) {
+                logger("Failed writing renamed draft $safeId", err)
+            }
+        }
+        try {
+            indexStore.updateTitle(safeId, cleanTitle)
+        } catch (_: Throwable) {
+            return rebuildIndexFromDiskLocked()
+        }
+        return listDraftsLocked()
+    }
+
+    fun duplicateDraftLocked(draftId: String): Pair<ProjectDraftSummary, List<ProjectDraftSummary>>? {
+        ensureMigratedLocked()
+        val srcId = DraftDirectoryLayout.sanitizeProjectId(draftId)
+        val source = readDraftFileWithBackup(srcId) ?: return null
+        val existingSummaries = listDraftsLocked()
+        val now = System.currentTimeMillis()
+        val newId = DraftDirectoryLayout.sanitizeProjectId(UUID.randomUUID().toString())
+        val baseTitle = source.title.trim().ifEmpty { "Project" }
+        val newTitle = DraftLibraryUtils.generateUniqueTitle("$baseTitle Copy", existingSummaries.map { it.title })
+
+        val srcDir = projectDirFor(srcId)
+        val dstDir = projectDirFor(newId).apply { mkdirs() }
+
+        // Copy project-scoped cover.jpg & cache/ (reversed clips, etc.) and remap internal paths
+        val remappedPaths = HashMap<String, String>()
+        val srcCover = coverFileFor(srcId)
+        val dstCover = coverFileFor(newId)
+        if (srcCover.exists() && srcCover.isFile) {
+            try {
+                srcCover.copyTo(dstCover, overwrite = true)
+                remappedPaths[srcCover.absolutePath] = dstCover.absolutePath
+            } catch (_: Throwable) {
+            }
+        }
+        val srcCacheDir = DraftDirectoryLayout.cacheDir(filesDir, srcId)
+        val dstCacheDir = DraftDirectoryLayout.cacheDir(filesDir, newId)
+        if (srcCacheDir.exists() && srcCacheDir.isDirectory) {
+            srcCacheDir.walkTopDown().forEach { srcFile ->
+                if (srcFile.isFile) {
+                    val rel = srcFile.relativeTo(srcCacheDir).path
+                    val dstFile = File(dstCacheDir, rel)
+                    try {
+                        dstFile.parentFile?.mkdirs()
+                        srcFile.copyTo(dstFile, overwrite = true)
+                        remappedPaths[srcFile.absolutePath] = dstFile.absolutePath
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        fun remap(path: String?): String? {
+            if (path.isNullOrBlank()) return path
+            return remappedPaths[path] ?: if (path.startsWith(srcDir.absolutePath + File.separator)) {
+                dstDir.absolutePath + path.removePrefix(srcDir.absolutePath)
+            } else {
+                path
+            }
+        }
+
+        val remappedClips = source.project.clips.map { clip ->
+            clip.copy(
+                path = remap(clip.path) ?: clip.path,
+                originalUri = remap(clip.originalUri),
+                reversedUri = remap(clip.reversedUri)
+            )
+        }
+        val remappedLayers = source.layerItems.map { item ->
+            item.copy(mediaPath = remap(item.mediaPath) ?: item.mediaPath)
+        }
+        val remappedAssets = source.assets.map { asset ->
+            asset.copy(uri = remap(asset.uri) ?: asset.uri)
+        }
+
+        val duplicated = normalizeBlueprint(
+            source.copy(
+                schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
+                draftId = newId,
+                title = newTitle,
+                updatedAtMs = now,
+                customCoverPath = remap(source.customCoverPath),
+                project = source.project.copy(
+                    clips = remappedClips,
+                    schemaVersion = CURRENT_PROJECT_SCHEMA
+                ),
+                layerItems = remappedLayers,
+                assets = remappedAssets
+            )
+        )
+
+        writeDraftBlueprintAtomic(newId, duplicated)
+        if (!dstCover.exists()) {
+            try {
+                coverGenerator(duplicated, dstCover)
+            } catch (_: Throwable) {
+            }
+        }
+        val health = DraftMediaHealthChecker.inspectDraft(duplicated, isMediaAvailable)
+        val summary = DraftLibraryUtils.summarizeDraft(
+            draft = duplicated,
+            id = newId,
+            fallbackTitle = newTitle,
+            nowMs = now,
+            overrideCoverPath = resolveCoverPathForSummary(newId, duplicated),
+            hasMissingMedia = health.hasMissingMedia
+        )
+        safeUpsertSummary(summary)
+        return Pair(summary, listDraftsLocked())
+    }
+
+    fun deleteDraftsLocked(draftIds: Collection<String>): List<ProjectDraftSummary> {
+        ensureMigratedLocked()
+        val idsToDelete = draftIds
+            .filter { it.isNotBlank() }
+            .map { DraftDirectoryLayout.sanitizeProjectId(it) }
+            .toSet()
+        if (idsToDelete.isEmpty()) return listDraftsLocked()
+
+        val prevActive = try {
+            indexStore.getActiveDraftId()
+        } catch (_: Throwable) {
+            null
+        }
+
+        // Delete each isolated per-project directory recursively (zero orphaned cache files!)
+        for (safeId in idsToDelete) {
+            val dir = projectDirFor(safeId)
+            if (dir.exists()) {
+                try {
+                    dir.deleteRecursively()
+                } catch (err: Throwable) {
+                    logger("Failed deleting isolated draft folder $safeId", err)
+                }
+            }
+            // Also remove any lingering legacy flat file if present
+            val legacyFlat = DraftDirectoryLayout.legacyFlatDraftFile(filesDir, safeId)
+            if (legacyFlat.exists()) {
+                try {
+                    legacyFlat.delete()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        try {
+            indexStore.deleteSummaries(idsToDelete)
+        } catch (_: Throwable) {
+            rebuildIndexFromDiskLocked()
+        }
+
+        val remaining = listDraftsLocked()
+        if (prevActive in idsToDelete) {
+            try {
+                indexStore.setActiveDraftId(remaining.firstOrNull()?.id)
+            } catch (_: Throwable) {
+            }
+        }
+        if (remaining.isEmpty() && legacyRootProjectFile.exists()) {
+            try {
+                legacyRootProjectFile.delete()
+            } catch (_: Throwable) {
+            }
+        }
+        cleanupOrphanClipsLocked(extraActiveProject = null, extraActiveDraft = null)
+        return remaining
+    }
+
+    fun cleanupOrphanClipsLocked(
         extraActiveProject: Project? = null,
         extraActiveDraft: FullProjectDraft? = null
     ) {
-        val index = ensureMigratedSync()
-        val loadedDrafts = ArrayList<FullProjectDraft>(index.drafts.size + 2)
-        for (summary in index.drafts) {
-            val file = draftFileFor(summary.id)
-            if (file.exists()) {
-                try {
-                    loadedDrafts.add(decodeFullDraft(file.readText()))
-                } catch (_: Exception) {}
+        ensureMigratedLocked()
+        val summaries = listDraftsLocked()
+        val loadedDrafts = ArrayList<FullProjectDraft>(summaries.size + 2)
+        for (summary in summaries) {
+            try {
+                readDraftFileWithBackup(summary.id)?.let { loadedDrafts.add(it) }
+            } catch (_: Exception) {
             }
         }
         if (extraActiveDraft != null) {
@@ -978,11 +1550,11 @@ class ProjectStore(private val context: Context) {
             loadedDrafts.add(FullProjectDraft(project = extraActiveProject))
         }
         val activePaths = DraftLibraryUtils.collectReferencedMediaPaths(loadedDrafts)
+
+        // Clean legacy shared clipsDir / mediaDir / cacheDir/reversed_clips
         clipsDir.listFiles()?.forEach { file ->
             if (file.isFile && !activePaths.contains(file.absolutePath)) {
-                // Keep sidecar .idx files for active clips regardless of video container extension
-                val isSidecarForActive = isSidecarForActivePath(file.absolutePath, activePaths)
-                if (!isSidecarForActive) {
+                if (!ProjectStore.isSidecarForActivePath(file.absolutePath, activePaths)) {
                     file.delete()
                 }
             }
@@ -992,14 +1564,104 @@ class ProjectStore(private val context: Context) {
                 file.delete()
             }
         }
+        if (legacyReversedClipsDir.exists() && legacyReversedClipsDir.isDirectory) {
+            legacyReversedClipsDir.listFiles()?.forEach { file ->
+                if (file.isFile && !activePaths.contains(file.absolutePath)) {
+                    file.delete()
+                }
+            }
+        }
+        // Clean unreferenced reversed clips inside each active project's isolated cache/reversed_clips/
+        for (summary in summaries) {
+            val projRevDir = DraftDirectoryLayout.reversedClipsDir(filesDir, summary.id)
+            if (projRevDir.exists() && projRevDir.isDirectory) {
+                projRevDir.listFiles()?.forEach { file ->
+                    if (file.isFile && !activePaths.contains(file.absolutePath)) {
+                        file.delete()
+                    }
+                }
+            }
+        }
     }
 
+    fun clearAllLocked() {
+        if (legacyRootProjectFile.exists()) legacyRootProjectFile.delete()
+        val rootTmp = File(filesDir, "project.json.tmp")
+        if (rootTmp.exists()) rootTmp.delete()
+        draftsDir.listFiles()?.forEach { entry ->
+            try {
+                if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+            } catch (_: Throwable) {
+            }
+        }
+        clipsDir.listFiles()?.forEach { if (it.isFile) it.delete() }
+        mediaDir.listFiles()?.forEach { if (it.isFile) it.delete() }
+        if (legacyReversedClipsDir.exists() && legacyReversedClipsDir.isDirectory) {
+            legacyReversedClipsDir.listFiles()?.forEach { if (it.isFile) it.delete() }
+        }
+        try {
+            indexStore.clearAll()
+        } catch (_: Throwable) {
+        }
+        migrationChecked = true
+    }
+
+    companion object {
+        private fun defaultFileSize(uriOrPath: String): Long {
+            if (uriOrPath.isBlank() || ZeroCopyImportPolicy.isContentUri(uriOrPath)) return -1L
+            return try {
+                val resolved = if (ZeroCopyImportPolicy.isFileUri(uriOrPath)) {
+                    uriOrPath.removePrefix("file://")
+                } else {
+                    uriOrPath
+                }
+                val f = File(resolved)
+                if (f.exists() && f.isFile) f.length() else -1L
+            } catch (_: Throwable) {
+                -1L
+            }
+        }
+    }
+}
+
+class ProjectStore(private val context: Context) {
+    private val ioMutex = Mutex()
+    private val indexDb = DraftIndexDatabase(context.applicationContext)
+
+    private val engine: ProjectStoreEngine by lazy {
+        ProjectStoreEngine(
+            filesDir = context.filesDir,
+            cacheDir = context.cacheDir,
+            indexStore = indexDb,
+            isMediaAvailable = { uri -> DraftMediaHealthChecker.isMediaUriAvailable(context, uri) },
+            coverGenerator = { draft, outFile -> generateProjectCoverJpg(context, draft, outFile) },
+            displayNameResolver = { uri -> ZeroCopyImportPolicy.queryDisplayNameOrFallback(context, uri) },
+            fileSizeResolver = { uri -> resolveFileSizeBytes(context, uri) },
+            logger = { msg, err ->
+                try {
+                    if (err != null) android.util.Log.w("ProjectStore", msg, err)
+                    else android.util.Log.w("ProjectStore", msg)
+                } catch (_: Throwable) {
+                    System.err.println("ProjectStore: $msg")
+                }
+            }
+        )
+    }
+
+    fun projectDirFor(draftId: String): File = engine.projectDirFor(draftId)
+
+    fun cacheDirFor(draftId: String): File = engine.cacheDirFor(draftId)
+
+    fun reversedClipsDirFor(draftId: String): File = engine.reversedClipsDirFor(draftId)
+
+    fun coverFileFor(draftId: String): File = engine.coverFileFor(draftId)
+
     suspend fun listDrafts(): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
-        ioMutex.withLock { listDraftsLocked() }
+        ioMutex.withLock { engine.listDraftsLocked() }
     }
 
     suspend fun saveDraft(draft: FullProjectDraft): ProjectDraftSummary = withContext(Dispatchers.IO) {
-        ioMutex.withLock { saveDraftLocked(draft) }
+        ioMutex.withLock { engine.saveDraftLocked(draft) }
     }
 
     /**
@@ -1008,7 +1670,7 @@ class ProjectStore(private val context: Context) {
      */
     suspend fun saveDraftSafely(draft: FullProjectDraft): Result<ProjectDraftSummary> = withContext(Dispatchers.IO) {
         try {
-            Result.success(ioMutex.withLock { saveDraftLocked(draft) })
+            Result.success(ioMutex.withLock { engine.saveDraftLocked(draft) })
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -1022,150 +1684,122 @@ class ProjectStore(private val context: Context) {
     }
 
     suspend fun loadDraft(draftId: String): FullProjectDraft? = withContext(Dispatchers.IO) {
-        ioMutex.withLock { loadDraftLocked(draftId) }
+        ioMutex.withLock { engine.loadDraftLocked(draftId) }
+    }
+
+    suspend fun updateDraftMissingMedia(
+        draftId: String,
+        hasMissingMedia: Boolean
+    ): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
+        ioMutex.withLock { engine.updateDraftMissingMediaLocked(draftId, hasMissingMedia) }
     }
 
     suspend fun renameDraft(draftId: String, newTitle: String): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
-        ioMutex.withLock {
-            val cleanTitle = newTitle.trim()
-            if (cleanTitle.isEmpty()) return@withLock listDraftsLocked()
-            val index = ensureMigratedSync()
-            val file = draftFileFor(draftId)
-            if (file.exists()) {
-                try {
-                    val existing = decodeFullDraft(file.readText())
-                    val updated = existing.copy(title = cleanTitle)
-                    val encoded = projectJson.encodeToString(updated)
-                    atomicWriteText(file, encoded)
-                    if (index.activeDraftId == draftId) {
-                        atomicWriteText(projectFile, encoded)
-                    }
-                } catch (_: Exception) {}
-            }
-            val updatedList = index.drafts.map { s ->
-                if (s.id == draftId) s.copy(title = cleanTitle) else s
-            }.sortedByDescending { it.updatedAtMs }
-            writeIndexSync(index.copy(drafts = updatedList))
-            updatedList
-        }
+        ioMutex.withLock { engine.renameDraftLocked(draftId, newTitle) }
     }
 
     suspend fun duplicateDraft(draftId: String): Pair<ProjectDraftSummary, List<ProjectDraftSummary>>? = withContext(Dispatchers.IO) {
-        ioMutex.withLock {
-            val index = ensureMigratedSync()
-            val sourceFile = draftFileFor(draftId)
-            if (!sourceFile.exists()) return@withLock null
-            val source = try {
-                decodeFullDraft(sourceFile.readText())
-            } catch (_: Exception) {
-                return@withLock null
-            }
-            val now = System.currentTimeMillis()
-            val newId = UUID.randomUUID().toString()
-            val baseTitle = source.title.trim().ifEmpty { "Project" }
-            val newTitle = DraftLibraryUtils.generateUniqueTitle("$baseTitle Copy", index.drafts.map { it.title })
-            val duplicated = source.copy(
-                draftId = newId,
-                title = newTitle,
-                updatedAtMs = now,
-                project = source.project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
-            )
-            atomicWriteText(draftFileFor(newId), projectJson.encodeToString(duplicated))
-            val summary = DraftLibraryUtils.summarizeDraft(duplicated, newId, newTitle, now)
-            val updatedList = DraftLibraryUtils.upsertSummary(index.drafts, summary)
-            writeIndexSync(index.copy(drafts = updatedList))
-            Pair(summary, updatedList)
-        }
+        ioMutex.withLock { engine.duplicateDraftLocked(draftId) }
     }
 
     suspend fun deleteDraft(draftId: String): List<ProjectDraftSummary> =
         deleteDrafts(listOf(draftId))
 
     suspend fun deleteDrafts(draftIds: Collection<String>): List<ProjectDraftSummary> = withContext(Dispatchers.IO) {
-        val idsToDelete = draftIds.filter { it.isNotBlank() }.toSet()
-        if (idsToDelete.isEmpty()) return@withContext ioMutex.withLock { listDraftsLocked() }
-        ioMutex.withLock {
-            val index = ensureMigratedSync()
-            for (draftId in idsToDelete) {
-                val file = draftFileFor(draftId)
-                if (file.exists()) file.delete()
-            }
-            val remaining = index.drafts
-                .filterNot { it.id in idsToDelete }
-                .sortedByDescending { it.updatedAtMs }
-            val nextActive = if (index.activeDraftId in idsToDelete) {
-                remaining.firstOrNull()?.id
-            } else {
-                index.activeDraftId
-            }
-            writeIndexSync(ProjectDraftIndex(activeDraftId = nextActive, drafts = remaining))
-            if (remaining.isEmpty()) {
-                if (projectFile.exists()) {
-                    projectFile.delete()
-                }
-            } else if (index.activeDraftId in idsToDelete) {
-                val nextFile = nextActive?.let { draftFileFor(it) }
-                if (nextFile != null && nextFile.exists()) {
-                    try {
-                        atomicWriteText(projectFile, nextFile.readText())
-                    } catch (_: Exception) {
-                        if (projectFile.exists()) projectFile.delete()
-                    }
-                } else if (projectFile.exists()) {
-                    projectFile.delete()
-                }
-            }
-            cleanupOrphanClipsLocked(extraActiveProject = null)
-            remaining
-        }
+        ioMutex.withLock { engine.deleteDraftsLocked(draftIds) }
     }
 
     suspend fun saveFull(draft: FullProjectDraft): Unit = withContext(Dispatchers.IO) {
-        ioMutex.withLock { saveFullLocked(draft) }
+        ioMutex.withLock { engine.saveFullLocked(draft) }
     }
 
     suspend fun save(project: Project): Unit = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val stamped = project.copy(schemaVersion = CURRENT_PROJECT_SCHEMA)
-            val existing = loadFullLocked()
-            saveFullLocked(existing.copy(project = stamped))
+            val existing = engine.loadFullLocked()
+            engine.saveFullLocked(existing.copy(project = stamped))
         }
     }
 
     suspend fun loadFull(): FullProjectDraft = withContext(Dispatchers.IO) {
-        ioMutex.withLock { loadFullLocked() }
+        ioMutex.withLock { engine.loadFullLocked() }
     }
 
     suspend fun load(): Project = withContext(Dispatchers.IO) {
-        ioMutex.withLock { loadFullLocked().project }
+        ioMutex.withLock { engine.loadFullLocked().project }
     }
 
     suspend fun cleanupOrphanClipsAcrossAllDrafts(
         extraActiveProject: Project? = null,
         extraActiveDraft: FullProjectDraft? = null
     ): Unit = withContext(Dispatchers.IO) {
-        ioMutex.withLock { cleanupOrphanClipsLocked(extraActiveProject, extraActiveDraft) }
+        ioMutex.withLock { engine.cleanupOrphanClipsLocked(extraActiveProject, extraActiveDraft) }
     }
 
     suspend fun cleanupOrphanClips(activeProject: Project): Unit =
         cleanupOrphanClipsAcrossAllDrafts(extraActiveProject = activeProject)
 
+    suspend fun clearAll(): Unit = withContext(Dispatchers.IO) {
+        ioMutex.withLock { engine.clearAllLocked() }
+    }
+
     companion object {
+        private const val COVER_MAX_EDGE_PX = 384
+        private const val COVER_JPEG_QUALITY = 82
+
+        /**
+         * Atomically writes [content] to [target] via `.tmp` + `flush()` + `fd.sync()` + `rename`,
+         * mirroring any existing valid [target] to [backup] (`project.json.bak`) beforehand so
+         * sudden power loss or disk-full errors can always recover the last known good blueprint.
+         */
+        internal fun atomicWriteWithBackupSafely(
+            target: File,
+            backup: File,
+            content: String,
+            onFailureLog: (String, Throwable) -> Unit = { _, _ -> },
+            tempWriter: (File, ByteArray) -> Unit = defaultDurableWriter()
+        ): Result<Unit> {
+            // Mirror existing valid target into backup before replacing target
+            if (target.exists() && target.isFile && target.length() > 0L) {
+                try {
+                    val prevText = target.readText(Charsets.UTF_8)
+                    if (prevText.isNotBlank()) {
+                        atomicWriteTextSafely(
+                            target = backup,
+                            content = prevText,
+                            onFailureLog = { _, _ -> },
+                            tempWriter = tempWriter
+                        )
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort backup mirror; do not block primary write
+                }
+            }
+            return atomicWriteTextSafely(
+                target = target,
+                content = content,
+                onFailureLog = onFailureLog,
+                tempWriter = tempWriter
+            )
+        }
+
+        private fun defaultDurableWriter(): (File, ByteArray) -> Unit = { file, data ->
+            java.io.FileOutputStream(file).use { fos ->
+                fos.write(data)
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Throwable) {
+                    // Best-effort durability sync (some virtual/test FS may not support fsync)
+                }
+            }
+        }
+
         internal fun atomicWriteTextSafely(
             target: File,
             content: String,
             onFailureLog: (String, Throwable) -> Unit = { _, _ -> },
-            tempWriter: (File, ByteArray) -> Unit = { file, data ->
-                java.io.FileOutputStream(file).use { fos ->
-                    fos.write(data)
-                    fos.flush()
-                    try {
-                        fos.fd.sync()
-                    } catch (_: Throwable) {
-                        // Best-effort durability sync (some virtual/test FS may not support fsync)
-                    }
-                }
-            }
+            tempWriter: (File, ByteArray) -> Unit = defaultDurableWriter()
         ): Result<Unit> {
             val parent = target.parentFile
             if (parent != null && !parent.exists()) parent.mkdirs()
@@ -1199,25 +1833,98 @@ class ProjectStore(private val context: Context) {
             }
             return false
         }
-    }
 
-    suspend fun clearAll(): Unit = withContext(Dispatchers.IO) {
-        ioMutex.withLock {
-            if (projectFile.exists()) {
-                projectFile.delete()
+        private fun resolveFileSizeBytes(context: Context, uriOrPath: String): Long {
+            if (uriOrPath.isBlank()) return -1L
+            return try {
+                if (ZeroCopyImportPolicy.isContentUri(uriOrPath)) {
+                    context.contentResolver.openFileDescriptor(android.net.Uri.parse(uriOrPath), "r")
+                        ?.use { it.statSize } ?: -1L
+                } else {
+                    val resolved = if (ZeroCopyImportPolicy.isFileUri(uriOrPath)) {
+                        android.net.Uri.parse(uriOrPath).path ?: uriOrPath.removePrefix("file://")
+                    } else {
+                        uriOrPath
+                    }
+                    val f = File(resolved)
+                    if (f.exists() && f.isFile) f.length() else -1L
+                }
+            } catch (_: Throwable) {
+                -1L
             }
-            val tempFile = File(context.filesDir, "project.json.tmp")
-            if (tempFile.exists()) {
-                tempFile.delete()
-            }
-            draftsDir.listFiles()?.forEach { file ->
-                if (file.isFile) file.delete()
-            }
-            clipsDir.listFiles()?.forEach { file ->
-                if (file.isFile) file.delete()
-            }
-            mediaDir.listFiles()?.forEach { file ->
-                if (file.isFile) file.delete()
+        }
+
+        private fun generateProjectCoverJpg(
+            context: Context,
+            draft: FullProjectDraft,
+            coverFile: File
+        ): Boolean {
+            val sourcePath = draft.customCoverPath?.takeIf { it.isNotBlank() }
+                ?: draft.project.clips.firstOrNull()?.path?.takeIf { it.isNotBlank() }
+                ?: return false
+
+            val bmp = try {
+                when {
+                    StillClipMediaDecoder.isDirectStillClipPath(sourcePath) -> {
+                        StillClipMediaDecoder.decodePreviewBitmap(
+                            path = sourcePath,
+                            maxW = COVER_MAX_EDGE_PX,
+                            maxH = COVER_MAX_EDGE_PX,
+                            preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                        )
+                    }
+                    ZeroCopyImportPolicy.isContentUri(sourcePath) -> {
+                        val uri = android.net.Uri.parse(sourcePath)
+                        val mime = try { context.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+                        if (mime.startsWith("image/")) {
+                            StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                                context = context,
+                                uri = uri,
+                                maxW = COVER_MAX_EDGE_PX,
+                                maxH = COVER_MAX_EDGE_PX,
+                                preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                            )
+                        } else {
+                            com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                                context = context,
+                                uri = uri,
+                                timeUs = draft.coverTimeUs.coerceAtLeast(0L),
+                                maxEdgePx = COVER_MAX_EDGE_PX,
+                                fastKeyframe = true,
+                                preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                            )
+                        }
+                    }
+                    else -> {
+                        com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                            filePath = sourcePath,
+                            timeUs = draft.coverTimeUs.coerceAtLeast(0L),
+                            maxEdgePx = COVER_MAX_EDGE_PX,
+                            fastKeyframe = true,
+                            preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+
+            return try {
+                coverFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                val tmp = File(coverFile.parentFile, "${coverFile.name}.${UUID.randomUUID()}.tmp")
+                java.io.FileOutputStream(tmp).use { fos ->
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, COVER_JPEG_QUALITY, fos)
+                    fos.flush()
+                }
+                if (!tmp.renameTo(coverFile)) {
+                    tmp.copyTo(coverFile, overwrite = true)
+                    tmp.delete()
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            } finally {
+                try { bmp.recycle() } catch (_: Throwable) {}
             }
         }
     }

@@ -1139,7 +1139,11 @@ object ClipRenderMath {
             height = clip.height,
             rotation = clip.rotation,
             frameRate = clip.frameRate,
-            isStill = clip.isStill
+            renderParams = clip.renderParams,
+            isStill = clip.isStill,
+            isReversed = clip.isReversed,
+            originalUri = clip.originalUri,
+            reversedUri = clip.reversedUri
         )
     }
 }

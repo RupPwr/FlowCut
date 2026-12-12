@@ -2,6 +2,9 @@ package com.flowcut.app.audio
 
 import android.content.Context
 import android.os.Process
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
+import com.flowcut.app.engine.perf.MemoryPressureLevel
+import com.flowcut.app.engine.perf.MemoryTrimParticipant
 import com.flowcut.app.shared.BackgroundWorkGate
 import com.flowcut.app.storage.StillClipMediaDecoder
 import kotlinx.coroutines.CancellationException
@@ -47,7 +50,7 @@ class WaveformService(
     private val scope: CoroutineScope,
     val samplesPerSec: Int = DEFAULT_SAMPLES_PER_SEC,
     private val appContext: Context? = null
-) {
+) : MemoryTrimParticipant {
     constructor(
         context: Context,
         scope: CoroutineScope,
@@ -62,6 +65,10 @@ class WaveformService(
     // Copy-on-write memory cache: reads are strictly lock-free and zero-allocation (Rule R10)
     @Volatile
     private var ready: Map<String, WaveformData> = emptyMap()
+
+    // Optional project-scoped draft cache (`filesDir/drafts/{projectId}/cache/waveforms/`)
+    @Volatile
+    private var projectDiskDir: File? = activeProjectCacheDir
 
     private val inFlight = ConcurrentHashMap<String, Job>()
     // Tracks silent video clips (no audio track) so scrolling/editing doesn't re-probe MediaExtractor endlessly
@@ -83,11 +90,39 @@ class WaveformService(
     }
 
     init {
+        activeInstance = this
+        MemoryPressureCoordinator.register(this)
         try {
             if (!diskDir.exists()) {
                 diskDir.mkdirs()
             }
+            projectDiskDir?.let { dir ->
+                if (!dir.exists()) dir.mkdirs()
+            }
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * Switches the active project-scoped waveform disk cache directory so reopened drafts
+     * reuse cached `.wave` files in <1ms and deleted drafts leave zero orphaned cache files.
+     */
+    fun setProjectCacheDir(dir: File?) {
+        projectDiskDir = dir
+        if (dir != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    if (!dir.exists()) dir.mkdirs()
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    override fun onMemoryPressure(level: MemoryPressureLevel) {
+        when (level) {
+            MemoryPressureLevel.SOFT -> trimMemory(20)
+            MemoryPressureLevel.AGGRESSIVE -> trimMemory(8)
+            MemoryPressureLevel.EMERGENCY -> trimMemory(2)
+        }
     }
 
     /**
@@ -115,10 +150,13 @@ class WaveformService(
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
                     val key = computeWaveformKey(path)
-                    val diskFile = File(diskDir, "$key.wave")
+                    val fileName = "$key.wave"
+                    val projDir = projectDiskDir
+                    val projFile = projDir?.let { File(it, fileName) }
+                    val globalFile = File(diskDir, fileName)
 
-                    // 1. Try disk cache first
-                    var data = readFromDisk(diskFile)
+                    // 1. Try project-scoped draft disk cache first, then global cache fallback
+                    var data = projFile?.let { readFromDisk(it) } ?: readFromDisk(globalFile)
                     if (data == null) {
                         // 2. Yield while user is actively scrolling, flinging, or playing
                         BackgroundWorkGate.awaitIdle()
@@ -130,7 +168,8 @@ class WaveformService(
                         if (data != null) {
                             BackgroundWorkGate.awaitIdle()
                             try {
-                                writeToDisk(diskFile, data)
+                                val targetFile = projFile ?: globalFile
+                                writeToDisk(targetFile, data)
                             } catch (_: Throwable) {}
                         } else {
                             // No audio track or un-decodable audio: remember to avoid repeated extractor overhead
@@ -192,6 +231,10 @@ class WaveformService(
      * Clears all in-memory waveform data and cancels pending decode jobs.
      */
     fun clearMemory() {
+        MemoryPressureCoordinator.unregister(this)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         inFlight.values.forEach { it.cancel() }
         inFlight.clear()
         noAudioPaths.clear()
@@ -288,6 +331,17 @@ class WaveformService(
     }
 
     companion object {
+        @Volatile
+        var activeInstance: WaveformService? = null
+
+        @Volatile
+        var activeProjectCacheDir: File? = null
+
+        fun setActiveProjectCacheDir(dir: File?) {
+            activeProjectCacheDir = dir
+            activeInstance?.setProjectCacheDir(dir)
+        }
+
         private val waveformSemaphore = Semaphore(1)
         const val DEFAULT_SAMPLES_PER_SEC = 50
         private const val MAGIC = 0x46435731 // "FCW1"

@@ -110,13 +110,58 @@ private:
         float b2 = 0.0f;
         float a1 = 0.0f;
         float a2 = 0.0f;
+        float targetB0 = 1.0f;
+        float targetB1 = 0.0f;
+        float targetB2 = 0.0f;
+        float targetA1 = 0.0f;
+        float targetA2 = 0.0f;
+        float stepB0 = 0.0f;
+        float stepB1 = 0.0f;
+        float stepB2 = 0.0f;
+        float stepA1 = 0.0f;
+        float stepA2 = 0.0f;
+        int32_t slewRemaining = 0;
+        bool initialized = false;
         float z1L = 0.0f;
         float z2L = 0.0f;
         float z1R = 0.0f;
         float z2R = 0.0f;
         bool active = false;
 
+        void snapToTarget() noexcept {
+            b0 = targetB0;
+            b1 = targetB1;
+            b2 = targetB2;
+            a1 = targetA1;
+            a2 = targetA2;
+            slewRemaining = 0;
+        }
+
+        void setTargetCoefficients(
+            float nb0, float nb1, float nb2, float na1, float na2,
+            int32_t slewSamples
+        ) noexcept {
+            targetB0 = nb0;
+            targetB1 = nb1;
+            targetB2 = nb2;
+            targetA1 = na1;
+            targetA2 = na2;
+            if (!initialized || slewSamples <= 1) {
+                snapToTarget();
+                initialized = true;
+                return;
+            }
+            const float inv = 1.0f / static_cast<float>(slewSamples);
+            stepB0 = (targetB0 - b0) * inv;
+            stepB1 = (targetB1 - b1) * inv;
+            stepB2 = (targetB2 - b2) * inv;
+            stepA1 = (targetA1 - a1) * inv;
+            stepA2 = (targetA2 - a2) * inv;
+            slewRemaining = slewSamples;
+        }
+
         void reset() noexcept {
+            snapToTarget();
             z1L = 0.0f;
             z2L = 0.0f;
             z1R = 0.0f;
@@ -124,6 +169,16 @@ private:
         }
 
         inline void process(float& l, float& r) noexcept {
+            if (slewRemaining > 0) {
+                b0 += stepB0;
+                b1 += stepB1;
+                b2 += stepB2;
+                a1 += stepA1;
+                a2 += stepA2;
+                if (--slewRemaining == 0) {
+                    snapToTarget();
+                }
+            }
             const float outL = b0 * l + z1L;
             z1L = b1 * l - a1 * outL + z2L;
             z2L = b2 * l - a2 * outL;
@@ -202,13 +257,22 @@ private:
     bool buffersPrepared_ = false;
     bool eqActiveCached_ = false;
 
-    // 5-Band EQ biquads
+    // 5-Band EQ biquads (with 64-sample click-free coefficient slew)
+    static constexpr int32_t kEqSlewSamples = 64;
     std::array<StereoBiquad, NativeAudioDspConfig::kEqBandCount> eqFilters_;
     std::array<float, NativeAudioDspConfig::kEqBandCount> cachedEqDb_{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    // DSP Noise Reduction (HPF + smooth downward expander)
+    // DSP Noise Reduction (HPF + precomputed linear-domain downward expander LUT, zero log10/pow/exp per block)
+    static constexpr int32_t kDenoiseLutSize = 256;
     StereoBiquad denoiseHpf_;
     float cachedNoiseReduction_ = -1.0f;
+    float denoiseEnvAttackAlpha_ = 0.0f;
+    float denoiseEnvReleaseAlpha_ = 0.0f;
+    float denoiseGainAttackAlpha_ = 0.0f;
+    float denoiseGainReleaseAlpha_ = 0.0f;
+    float denoiseKneeTopLinear_ = 1.0f;
+    float denoiseInvKneeTopLinear_ = 1.0f;
+    std::array<float, kDenoiseLutSize + 1> denoiseGainLut_{};
     float denoiseEnv_ = 0.0f;
     float denoiseGain_ = 1.0f;
     int32_t denoiseHoldCounter_ = 0;

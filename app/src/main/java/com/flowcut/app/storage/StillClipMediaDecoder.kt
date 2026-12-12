@@ -196,6 +196,59 @@ object StillClipMediaDecoder {
         }
     }
 
+    fun decodePreviewBitmapFromUri(
+        context: android.content.Context,
+        uri: android.net.Uri,
+        maxW: Int,
+        maxH: Int,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565
+    ): Bitmap? {
+        val safeMaxW = maxW.coerceAtLeast(1)
+        val safeMaxH = maxH.coerceAtLeast(1)
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+
+            var sample = 1
+            while (srcW / (sample * 2) >= safeMaxW && srcH / (sample * 2) >= safeMaxH) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = preferredConfig
+            }
+            var working = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return null
+
+            if (working.width > safeMaxW || working.height > safeMaxH) {
+                val scale = minOf(
+                    safeMaxW.toFloat() / working.width.toFloat(),
+                    safeMaxH.toFloat() / working.height.toFloat()
+                )
+                val outW = (working.width * scale).roundToInt().coerceAtLeast(1)
+                val outH = (working.height * scale).roundToInt().coerceAtLeast(1)
+                val scaled = try {
+                    Bitmap.createScaledBitmap(working, outW, outH, true)
+                } catch (_: Throwable) {
+                    working
+                }
+                if (scaled !== working) {
+                    working.recycle()
+                    working = scaled
+                }
+            }
+            working
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun drawColorDescriptor(
         canvas: Canvas,
         width: Int,

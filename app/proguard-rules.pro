@@ -88,3 +88,5 @@
 -keep class com.flowcut.app.engine.AudioVolumeKeyframeMath { *; }
 -keep class com.flowcut.app.storage.AudioDspDraft { *; }
 -keep class com.flowcut.app.storage.AudioVolumeKeyframeDraft { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeReverseVideoResult { *; }
+-keep class com.flowcut.app.engine.nativeengine.NativeReverseProgressCallback { *; }

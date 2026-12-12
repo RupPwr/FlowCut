@@ -22,8 +22,10 @@ constexpr float kMinSpeed = audio_dsp::kMinAudioSpeed;   // 0.1x (matches ClipAu
 constexpr float kMaxSpeed = audio_dsp::kMaxAudioSpeed;   // 10.0x (matches ClipAudioContributor.kt)
 constexpr float kMaxWsolaSpeed = audio_dsp::kMaxWsolaSpeed; // 4.0x WSOLA ceiling; >4x uses anti-aliased decimation
 
-int64_t framesToUs(int64_t frames) noexcept {
-    return (frames * 1000000LL) / NativeAudioTrackDecoder::kOutputSampleRate;
+int64_t framesToUsExact(double frames) noexcept {
+    return static_cast<int64_t>(
+        std::llround((frames * 1000000.0) / static_cast<double>(NativeAudioTrackDecoder::kOutputSampleRate))
+    );
 }
 
 } // namespace
@@ -98,6 +100,79 @@ float NativeAudioTrackDecoder::computeEqualPowerCrossfadeGain(
         : static_cast<float>(std::sin(angle));
 }
 
+bool NativeAudioTrackDecoder::ensureSwrForFormat(
+    int sampleRate,
+    AVSampleFormat sampleFmt,
+    const AVChannelLayout& inLayout
+) {
+    const int safeSr = (sampleRate > 0) ? sampleRate : kOutputSampleRate;
+    const AVSampleFormat safeFmt = (sampleFmt != AV_SAMPLE_FMT_NONE) ? sampleFmt : AV_SAMPLE_FMT_FLTP;
+
+    if (swrCtx_ != nullptr &&
+        swrInLayoutValid_ &&
+        swrInSampleRate_ == safeSr &&
+        swrInSampleFmt_ == safeFmt &&
+        av_channel_layout_compare(&inLayout, &swrInLayout_) == 0) {
+        return true;
+    }
+
+    if (swrCtx_ != nullptr) {
+        __android_log_print(
+            ANDROID_LOG_INFO, kLogTag,
+            "Dynamic SwrContext re-init (HE-AAC/format change): %dHz/ch=%d/fmt=%d -> %dHz/ch=%d/fmt=%d",
+            swrInSampleRate_,
+            swrInLayoutValid_ ? swrInLayout_.nb_channels : 0,
+            static_cast<int>(swrInSampleFmt_),
+            safeSr,
+            inLayout.nb_channels,
+            static_cast<int>(safeFmt)
+        );
+        swr_free(&swrCtx_);
+        swrCtx_ = nullptr;
+    }
+    if (swrInLayoutValid_) {
+        av_channel_layout_uninit(&swrInLayout_);
+        swrInLayoutValid_ = false;
+    }
+
+    AVChannelLayout outLayout{};
+    av_channel_layout_default(&outLayout, kOutputChannels);
+
+    SwrContext* swr = nullptr;
+    const int swrRes = swr_alloc_set_opts2(
+        &swr,
+        &outLayout,
+        AV_SAMPLE_FMT_FLT,
+        kOutputSampleRate,
+        &inLayout,
+        safeFmt,
+        safeSr,
+        0,
+        nullptr
+    );
+    av_channel_layout_uninit(&outLayout);
+
+    if (swrRes >= 0 && swr != nullptr && inLayout.nb_channels > 2) {
+        av_opt_set_double(swr, "rematrix_maxval", 1.0, 0);
+        av_opt_set_double(swr, "lfe_mix_level", 0.5, 0);
+    }
+
+    if (swrRes < 0 || swr == nullptr || swr_init(swr) < 0) {
+        if (swr != nullptr) swr_free(&swr);
+        return false;
+    }
+
+    if (av_channel_layout_copy(&swrInLayout_, &inLayout) < 0) {
+        swr_free(&swr);
+        return false;
+    }
+    swrCtx_ = swr;
+    swrInSampleRate_ = safeSr;
+    swrInSampleFmt_ = safeFmt;
+    swrInLayoutValid_ = true;
+    return true;
+}
+
 bool NativeAudioTrackDecoder::open(int fd, int64_t length) {
     close();
     if (fd < 0) return false;
@@ -137,43 +212,25 @@ bool NativeAudioTrackDecoder::open(int fd, int64_t length) {
         return false;
     }
 
-    AVChannelLayout outLayout;
-    av_channel_layout_default(&outLayout, kOutputChannels);
-
-    AVChannelLayout inLayout;
+    AVChannelLayout inLayout{};
     if (codecCtx_->ch_layout.nb_channels > 0) {
         av_channel_layout_copy(&inLayout, &codecCtx_->ch_layout);
     } else {
         av_channel_layout_default(&inLayout, std::max(1, par->ch_layout.nb_channels));
     }
 
-    const int inSampleRate = (codecCtx_->sample_rate > 0) ? codecCtx_->sample_rate : 48000;
+    const int inSampleRate = (codecCtx_->sample_rate > 0) ? codecCtx_->sample_rate : kOutputSampleRate;
     const AVSampleFormat inSampleFmt = (codecCtx_->sample_fmt != AV_SAMPLE_FMT_NONE)
         ? codecCtx_->sample_fmt
         : AV_SAMPLE_FMT_FLTP;
 
-    SwrContext* swr = nullptr;
-    const int swrRes = swr_alloc_set_opts2(
-        &swr,
-        &outLayout,
-        AV_SAMPLE_FMT_FLT,
-        kOutputSampleRate,
-        &inLayout,
-        inSampleFmt,
-        inSampleRate,
-        0,
-        nullptr
-    );
-    av_channel_layout_uninit(&outLayout);
+    const bool swrOk = ensureSwrForFormat(inSampleRate, inSampleFmt, inLayout);
     av_channel_layout_uninit(&inLayout);
-
-    if (swrRes < 0 || swr == nullptr || swr_init(swr) < 0) {
-        if (swr) swr_free(&swr);
+    if (!swrOk) {
         close();
         return false;
     }
 
-    swrCtx_ = swr;
     packet_ = av_packet_alloc();
     frame_ = av_frame_alloc();
     if (!packet_ || !frame_) {
@@ -189,6 +246,8 @@ bool NativeAudioTrackDecoder::open(int fd, int64_t length) {
     resetWsolaState();
     pcmFifo_.clear();
     pcmReadFrameOffset_ = 0;
+    sourceAnchorUs_ = 0;
+    pcmTotalDroppedFrames_ = 0;
     currentSourceUs_ = 0;
     inputEos_ = false;
     eof_ = false;
@@ -200,6 +259,12 @@ void NativeAudioTrackDecoder::close() {
         swr_free(&swrCtx_);
         swrCtx_ = nullptr;
     }
+    if (swrInLayoutValid_) {
+        av_channel_layout_uninit(&swrInLayout_);
+        swrInLayoutValid_ = false;
+    }
+    swrInSampleRate_ = 0;
+    swrInSampleFmt_ = AV_SAMPLE_FMT_NONE;
     if (frame_ != nullptr) {
         av_frame_free(&frame_);
         frame_ = nullptr;
@@ -216,6 +281,8 @@ void NativeAudioTrackDecoder::close() {
     pcmFifo_.clear();
     pcmReadFrameOffset_ = 0;
     resetWsolaState();
+    sourceAnchorUs_ = 0;
+    pcmTotalDroppedFrames_ = 0;
     currentSourceUs_ = 0;
     inputEos_ = false;
     eof_ = false;
@@ -227,6 +294,7 @@ void NativeAudioTrackDecoder::resetWsolaState() {
     wsolaOutReadOffset_ = 0;
     wsolaInputPosFrames_ = 0.0;
     wsolaPrimed_ = false;
+    wsolaEofFlushed_ = false;
     highSpeedInputPosFrames_ = 0.0;
     lastSpeedMode_ = 0;
     lastOutputSampleL_ = 0.0f;
@@ -248,11 +316,15 @@ bool NativeAudioTrackDecoder::seekToSourceUs(int64_t sourceUs) {
     resetWsolaState();
     inputEos_ = false;
     eof_ = false;
+    sourceAnchorUs_ = safeTarget;
+    pcmTotalDroppedFrames_ = 0;
     currentSourceUs_ = safeTarget;
 
     // Preroll and discard decoded samples strictly before safeTarget (frame-accurate seek).
+    // Align with NativeFfmpegDemuxer: clamp negative audioStartTimeUs (MP4 edit lists / AAC priming)
+    // to 0 so negative priming offsets never shift seek/playback forward by +21..44ms.
     AVStream* stream = demuxer_.activeStream();
-    const int64_t startUs = demuxer_.streamInfo().audioStartTimeUs;
+    const int64_t startUs = std::max<int64_t>(0, demuxer_.streamInfo().audioStartTimeUs);
     int guard = 0;
     while (!eof_ && guard++ < 512) {
         int64_t pktPtsUs = 0;
@@ -314,13 +386,33 @@ bool NativeAudioTrackDecoder::seekToSourceUs(int64_t sourceUs) {
 }
 
 bool NativeAudioTrackDecoder::appendResampledFrame(const AVFrame* frame) {
-    if (swrCtx_ == nullptr || frame == nullptr || frame->nb_samples <= 0) return false;
+    if (frame == nullptr || frame->nb_samples <= 0) return false;
 
-    const int64_t delay = swr_get_delay(swrCtx_, std::max(1, codecCtx_->sample_rate));
+    const int frameSr = (frame->sample_rate > 0)
+        ? frame->sample_rate
+        : ((codecCtx_ != nullptr && codecCtx_->sample_rate > 0) ? codecCtx_->sample_rate : kOutputSampleRate);
+    const AVSampleFormat frameFmt = (frame->format != AV_SAMPLE_FMT_NONE)
+        ? static_cast<AVSampleFormat>(frame->format)
+        : swrInSampleFmt_;
+
+    AVChannelLayout frameLayout{};
+    if (frame->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&frameLayout, &frame->ch_layout);
+    } else if (codecCtx_ != nullptr && codecCtx_->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&frameLayout, &codecCtx_->ch_layout);
+    } else {
+        av_channel_layout_default(&frameLayout, kOutputChannels);
+    }
+
+    const bool swrReady = ensureSwrForFormat(frameSr, frameFmt, frameLayout);
+    av_channel_layout_uninit(&frameLayout);
+    if (!swrReady || swrCtx_ == nullptr) return false;
+
+    const int64_t delay = swr_get_delay(swrCtx_, frameSr);
     const int64_t maxOutFrames = av_rescale_rnd(
         delay + frame->nb_samples,
         kOutputSampleRate,
-        std::max(1, codecCtx_->sample_rate),
+        frameSr,
         AV_ROUND_UP
     );
     if (maxOutFrames <= 0) return false;
@@ -439,6 +531,13 @@ int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t re
                 wsolaOutFifo_.clear();
                 wsolaOutReadOffset_ = 0;
             }
+            const size_t remOutFrames = (wsolaOutFifo_.size() / kOutputChannels) - wsolaOutReadOffset_;
+            const double effectiveSrcFrames = std::max(
+                0.0,
+                static_cast<double>(pcmTotalDroppedFrames_) + wsolaInputPosFrames_ -
+                    static_cast<double>(remOutFrames) * static_cast<double>(clampedSpeed)
+            );
+            currentSourceUs_ = sourceAnchorUs_ + framesToUsExact(effectiveSrcFrames);
             continue;
         }
 
@@ -448,8 +547,57 @@ int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t re
 
         const size_t availInFrames = (pcmFifo_.size() / kOutputChannels) - pcmReadFrameOffset_;
         if (availInFrames < static_cast<size_t>(kWsolaWindowFrames)) {
-            if (eof_) break;
-            break;
+            if (!eof_ || wsolaEofFlushed_) {
+                break;
+            }
+            // Flush final < 960-sample tail cleanly at EOF using zero-padded Hann overlap-add
+            // instead of silently dropping the last ~20ms of audio.
+            wsolaEofFlushed_ = true;
+            const int32_t nominalStart = std::max<int32_t>(0, static_cast<int32_t>(std::llround(wsolaInputPosFrames_)));
+            const size_t startU = static_cast<size_t>(nominalStart);
+            const size_t availTail = (startU < availInFrames)
+                ? std::min<size_t>(static_cast<size_t>(kWsolaWindowFrames), availInFrames - startU)
+                : 0u;
+            if (!wsolaPrimed_ && availTail == 0u) {
+                break;
+            }
+
+            std::vector<float> tailWin(static_cast<size_t>(kWsolaWindowFrames) * kOutputChannels, 0.0f);
+            if (availTail > 0u) {
+                const float* tailSrc = pcmFifo_.data() + (pcmReadFrameOffset_ + startU) * kOutputChannels;
+                std::memcpy(tailWin.data(), tailSrc, availTail * kOutputChannels * sizeof(float));
+            }
+
+            const size_t emitFrames = wsolaPrimed_
+                ? std::max<size_t>(static_cast<size_t>(kWsolaHopFrames), availTail)
+                : availTail;
+            wsolaOutFifo_.resize(emitFrames * kOutputChannels, 0.0f);
+            const size_t firstHalf = std::min<size_t>(emitFrames, static_cast<size_t>(kWsolaHopFrames));
+            for (size_t i = 0; i < firstHalf; ++i) {
+                const float wIn = hannWindow_[i];
+                const size_t idx = i * kOutputChannels;
+                if (wsolaPrimed_) {
+                    wsolaOutFifo_[idx] = wsolaOverlap_[idx] + tailWin[idx] * wIn;
+                    wsolaOutFifo_[idx + 1] = wsolaOverlap_[idx + 1] + tailWin[idx + 1] * wIn;
+                } else {
+                    wsolaOutFifo_[idx] = tailWin[idx];
+                    wsolaOutFifo_[idx + 1] = tailWin[idx + 1];
+                }
+            }
+            for (size_t i = firstHalf; i < emitFrames; ++i) {
+                const float wTail = hannWindow_[i];
+                const size_t idx = i * kOutputChannels;
+                wsolaOutFifo_[idx] = tailWin[idx] * wTail;
+                wsolaOutFifo_[idx + 1] = tailWin[idx + 1] * wTail;
+            }
+            wsolaOutReadOffset_ = 0;
+            wsolaPrimed_ = false;
+            std::fill(wsolaOverlap_.begin(), wsolaOverlap_.end(), 0.0f);
+
+            pcmReadFrameOffset_ += availInFrames;
+            pcmTotalDroppedFrames_ += static_cast<int64_t>(availInFrames);
+            wsolaInputPosFrames_ = 0.0;
+            continue;
         }
 
         const float* inBase = pcmFifo_.data() + pcmReadFrameOffset_ * kOutputChannels;
@@ -462,23 +610,36 @@ int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t re
 
         int32_t bestStart = nominalStart;
         if (wsolaPrimed_) {
-            const int32_t searchLo = std::max<int32_t>(0, nominalStart - kWsolaSearchFrames);
-            const int32_t searchHi = std::min<int32_t>(maxStart, nominalStart + kWsolaSearchFrames);
-            float bestCorr = -1e30f;
-            // Coarse step by 4 frames for fast, low-CPU cross-correlation with wsolaOverlap_.
-            for (int32_t cand = searchLo; cand <= searchHi; cand += 4) {
-                float corr = 0.0f;
-                const float* candPtr = inBase + static_cast<size_t>(cand) * kOutputChannels;
-                for (int32_t i = 0; i < kWsolaHopFrames; i += 4) {
-                    const float refL = wsolaOverlap_[static_cast<size_t>(i) * 2];
-                    const float refR = wsolaOverlap_[static_cast<size_t>(i) * 2 + 1];
-                    const float curL = candPtr[static_cast<size_t>(i) * 2];
-                    const float curR = candPtr[static_cast<size_t>(i) * 2 + 1];
-                    corr += refL * curL + refR * curR;
-                }
-                if (corr > bestCorr) {
-                    bestCorr = corr;
-                    bestStart = cand;
+            // Energy-normalized cross-correlation (NCC) with silence epsilon guard so loud
+            // transients never bias search offsets and silent spans stay locked at nominalStart.
+            float refEnergy = 0.0f;
+            for (int32_t i = 0; i < kWsolaHopFrames; i += 4) {
+                const float refL = wsolaOverlap_[static_cast<size_t>(i) * 2];
+                const float refR = wsolaOverlap_[static_cast<size_t>(i) * 2 + 1];
+                refEnergy += refL * refL + refR * refR;
+            }
+            if (refEnergy > 1e-8f) {
+                const int32_t searchLo = std::max<int32_t>(0, nominalStart - kWsolaSearchFrames);
+                const int32_t searchHi = std::min<int32_t>(maxStart, nominalStart + kWsolaSearchFrames);
+                float bestNcc = -2.0f;
+                for (int32_t cand = searchLo; cand <= searchHi; cand += 4) {
+                    float dot = 0.0f;
+                    float candEnergy = 0.0f;
+                    const float* candPtr = inBase + static_cast<size_t>(cand) * kOutputChannels;
+                    for (int32_t i = 0; i < kWsolaHopFrames; i += 4) {
+                        const float refL = wsolaOverlap_[static_cast<size_t>(i) * 2];
+                        const float refR = wsolaOverlap_[static_cast<size_t>(i) * 2 + 1];
+                        const float curL = candPtr[static_cast<size_t>(i) * 2];
+                        const float curR = candPtr[static_cast<size_t>(i) * 2 + 1];
+                        dot += refL * curL + refR * curR;
+                        candEnergy += curL * curL + curR * curR;
+                    }
+                    const float denom = std::sqrt(refEnergy * candEnergy + 1e-12f);
+                    const float ncc = dot / denom;
+                    if (ncc > bestNcc) {
+                        bestNcc = ncc;
+                        bestStart = cand;
+                    }
                 }
             }
         }
@@ -504,14 +665,18 @@ int32_t NativeAudioTrackDecoder::produceWsolaFrames(float* outStereo, int32_t re
         wsolaOutReadOffset_ = 0;
         wsolaPrimed_ = true;
 
-        // Advance input position by analysisHop and drop consumed source prefix.
-        wsolaInputPosFrames_ = static_cast<double>(bestStart) + analysisHop;
-        const int32_t dropFrames = std::max<int32_t>(0, static_cast<int32_t>(std::floor(wsolaInputPosFrames_)) - kWsolaSearchFrames);
+        // Deterministic strict phase accumulator: advance nominal input position by analysisHop
+        // (NEVER bestStart + analysisHop) so search offsets can NEVER accumulate into timing drift.
+        wsolaInputPosFrames_ += analysisHop;
+        const int32_t dropFrames = std::max<int32_t>(
+            0,
+            static_cast<int32_t>(std::floor(wsolaInputPosFrames_)) - kWsolaSearchFrames
+        );
         if (dropFrames > 0) {
             const size_t actualDrop = std::min<size_t>(static_cast<size_t>(dropFrames), availInFrames);
             pcmReadFrameOffset_ += actualDrop;
             wsolaInputPosFrames_ -= static_cast<double>(actualDrop);
-            currentSourceUs_ += framesToUs(static_cast<int64_t>(actualDrop));
+            pcmTotalDroppedFrames_ += static_cast<int64_t>(actualDrop);
         }
     }
 
@@ -594,8 +759,10 @@ int32_t NativeAudioTrackDecoder::produceHighSpeedFrames(
         if (dropFrames > 0) {
             pcmReadFrameOffset_ += dropFrames;
             highSpeedInputPosFrames_ -= static_cast<double>(dropFrames);
-            currentSourceUs_ += framesToUs(static_cast<int64_t>(dropFrames));
+            pcmTotalDroppedFrames_ += static_cast<int64_t>(dropFrames);
         }
+        currentSourceUs_ = sourceAnchorUs_ +
+            framesToUsExact(static_cast<double>(pcmTotalDroppedFrames_) + highSpeedInputPosFrames_);
 
         if (producedThisBatch == 0) {
             break;
@@ -626,6 +793,7 @@ int32_t NativeAudioTrackDecoder::readStereoFrames(float* outStereo, int32_t requ
         wsolaOutReadOffset_ = 0;
         wsolaInputPosFrames_ = 0.0;
         wsolaPrimed_ = false;
+        wsolaEofFlushed_ = false;
         highSpeedInputPosFrames_ = 0.0;
         lastSpeedMode_ = targetMode;
         modeSwitchFadeRemaining_ = kModeSwitchFadeFrames;
@@ -654,7 +822,8 @@ int32_t NativeAudioTrackDecoder::readStereoFrames(float* outStereo, int32_t requ
             );
             pcmReadFrameOffset_ += static_cast<size_t>(take);
             written += take;
-            currentSourceUs_ += framesToUs(take);
+            pcmTotalDroppedFrames_ += static_cast<int64_t>(take);
+            currentSourceUs_ = sourceAnchorUs_ + framesToUsExact(static_cast<double>(pcmTotalDroppedFrames_));
         }
     }
 

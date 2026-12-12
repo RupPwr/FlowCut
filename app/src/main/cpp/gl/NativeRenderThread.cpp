@@ -4,6 +4,7 @@
 #include <android/log.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -12,7 +13,6 @@
 namespace flowcut {
 namespace {
 constexpr const char* kRenderTag = "FlowCutNativeRender";
-constexpr int kFallbackPlayingPollMs = 16;
 } // namespace
 
 NativeRenderThread::NativeRenderThread(
@@ -77,11 +77,11 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
     bool initOk = egl_.initialize();
     std::array<int32_t, kTotalSurfaceSlots> texIds{{0, 0, 0, 0, 0, 0}};
     if (initOk) {
-        // Report GPU renderer string to NativeDeviceQuirkRegistry strictly on the GL thread,
-        // then refresh the performance governor and overlay texture LRU budget.
-        const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-        if (rendererStr != nullptr && rendererStr[0] != '\0') {
-            NativeDeviceQuirkRegistry::instance().setGlRenderer(std::string(rendererStr));
+        // Report GPU renderer string once to NativeDeviceQuirkRegistry strictly on the GL thread,
+        // then refresh the performance governor, preview FPS pacing, and GPU cache limits on cold start.
+        const std::string rendererStr = egl_.queryGlRenderer();
+        if (!rendererStr.empty()) {
+            NativeDeviceQuirkRegistry::instance().setGlRenderer(rendererStr);
         }
         perfGovernor_.refreshFromDeviceQuirks();
         overlayCache_.setMaxByteBudget(perfGovernor_.overlayCacheBudgetBytes());
@@ -95,6 +95,13 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
         if (initOk) {
             surfaceSlots_.onGlContextCreated(texIds.data(), kTotalSurfaceSlots);
             glInitialized_ = true;
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                kRenderTag,
+                "GPU tier initialized: renderer='%s' %s",
+                rendererStr.empty() ? "unknown" : rendererStr.c_str(),
+                perfGovernor_.formatSummary().c_str()
+            );
         } else {
             egl_.release();
         }
@@ -135,13 +142,16 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
 
         const bool isPlaying = playing_.load(std::memory_order_acquire);
         const bool justStartedPlaying = isPlaying && !wasPlayingLoop;
+        if (justStartedPlaying || !isPlaying) {
+            lastRenderedVsyncNs_ = 0;
+        }
         wasPlayingLoop = isPlaying;
         const bool hasWindow = egl_.hasWindowSurface();
         const bool onDemand = renderRequested_.exchange(false, std::memory_order_acq_rel);
 
         // During playback with AChoreographer attached, pace buffer swaps strictly on
-        // display vsync callbacks (vsyncDue_) so FrameAvailable/SW callbacks never force
-        // extra mid-vsync SurfaceFlinger swaps or skew PerfGovernor frame timings.
+        // display vsync callbacks (vsyncDue_) gated by tier-locked FPS (30 FPS LOW / 60 FPS HIGH)
+        // so FrameAvailable/SW callbacks never force extra mid-vsync SurfaceFlinger swaps.
         const bool allowOnDemandDraw = !isPlaying || justStartedPlaying || (choreographer_ == nullptr);
         if (hasWindow && (vsyncDue_ || (onDemand && allowOnDemandDraw))) {
             const int64_t presentNs = vsyncDue_ ? lastVsyncTimeNs_ : 0;
@@ -158,7 +168,11 @@ void NativeRenderThread::threadMain(int32_t initialShortSideCapPx) {
             renderRequested_.load(std::memory_order_acquire)) {
             timeoutMs = 0;
         } else if (isPlaying && hasWindow && choreographer_ == nullptr) {
-            timeoutMs = kFallbackPlayingPollMs;
+            timeoutMs = std::clamp<int>(
+                static_cast<int>(std::lround(perfGovernor_.activePreviewFrameBudgetMs())),
+                16,
+                40
+            );
         }
 
         int outFd = -1;
@@ -223,6 +237,10 @@ void NativeRenderThread::renderOnce(int64_t presentationTimeNs) {
     if (!glInitialized_ || !egl_.hasWindowSurface()) return;
     if (!egl_.makeCurrentWindow()) return;
 
+    if (presentationTimeNs > 0) {
+        lastRenderedVsyncNs_ = presentationTimeNs;
+    }
+
     const int64_t tStartNs = NativeMasterClock::monotonicNowNs();
     surfaceSlots_.renderFrame(
         masterClock_, timelineGraph_, imageCache_, overlayCache_, perfGovernor_, decoderPool_, compositor_
@@ -232,7 +250,8 @@ void NativeRenderThread::renderOnce(int64_t presentationTimeNs) {
     if (playing_.load(std::memory_order_acquire)) {
         const int64_t elapsedNs = NativeMasterClock::monotonicNowNs() - tStartNs;
         const float elapsedMs = static_cast<float>(elapsedNs) / 1000000.0f;
-        if (perfGovernor_.recordPreviewFrameTimeMs(elapsedMs, 16.67f)) {
+        const float budgetMs = perfGovernor_.activePreviewFrameBudgetMs();
+        if (perfGovernor_.recordPreviewFrameTimeMs(elapsedMs, budgetMs)) {
             decoderPool_.setSwDecodeTier(perfGovernor_.currentTier(), perfGovernor_.activePreviewCapPx());
         }
     }
@@ -250,6 +269,12 @@ void NativeRenderThread::onChoreographerFrame(int64_t frameTimeNanos, void* data
     self->vsyncPosted_ = false;
     if (self->stopRequested_.load(std::memory_order_acquire)) return;
     if (!self->playing_.load(std::memory_order_acquire)) return;
+    const float targetFps = self->perfGovernor_.activePreviewFps();
+    if (!NativePerformanceGovernor::shouldDrawOnVsync(frameTimeNanos, self->lastRenderedVsyncNs_, targetFps)) {
+        // Tier-locked pacing (e.g., 30 FPS on LOW tier on 60/90/120 Hz display): skip intermediate vsync.
+        self->scheduleVsyncIfNeeded();
+        return;
+    }
     self->vsyncDue_ = true;
     self->lastVsyncTimeNs_ = frameTimeNanos;
 }
@@ -328,7 +353,9 @@ bool NativeRenderThread::attachWindowSync(
                 egl_.queryWindowSize(actualW, actualH);
             }
             if (actualW > 0 && actualH > 0) {
-                compositor_.onSurfaceChanged(actualW, actualH, shortSideCapPx);
+                const int32_t govCap = perfGovernor_.activePreviewCapPx();
+                const int32_t effectiveCap = (govCap > 0) ? std::min(shortSideCapPx, govCap) : shortSideCapPx;
+                compositor_.onSurfaceChanged(actualW, actualH, effectiveCap);
             }
             renderOnce(0);
             if (playing_.load(std::memory_order_acquire)) {
@@ -355,7 +382,9 @@ void NativeRenderThread::resizeWindow(int32_t width, int32_t height, int32_t sho
         } else {
             egl_.makeCurrentPbuffer();
         }
-        compositor_.onSurfaceChanged(width, height, shortSideCapPx);
+        const int32_t govCap = perfGovernor_.activePreviewCapPx();
+        const int32_t effectiveCap = (govCap > 0) ? std::min(shortSideCapPx, govCap) : shortSideCapPx;
+        compositor_.onSurfaceChanged(width, height, effectiveCap);
         renderRequested_.store(true, std::memory_order_release);
     });
 }

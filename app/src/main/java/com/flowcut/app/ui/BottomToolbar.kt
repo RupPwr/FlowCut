@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CropOriginal
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
@@ -121,7 +122,8 @@ object ToolbarOrderingSpec {
         "Opacity",
         "Copy",
         "Replace",
-        "Freeze"
+        "Freeze",
+        "Reverse"
     )
 
     val PIP_CUTOUT_OPTIONS: List<String> = listOf(
@@ -442,6 +444,8 @@ fun BottomToolbar(
     onCopyClick: () -> Unit = {},
     onReplaceClick: () -> Unit = {},
     onFreezeClick: () -> Unit = {},
+    isSelectedClipReversed: Boolean = false,
+    onReverseClick: () -> Unit = {},
     onDeleteClipClick: (() -> Unit)? = null,
     onClearSelection: () -> Unit = {},
     onLockedItemClick: () -> Unit = {},
@@ -547,6 +551,8 @@ fun BottomToolbar(
                             onCopyClick = onCopyClick,
                             onReplaceClick = onReplaceClick,
                             onFreezeClick = onFreezeClick,
+                            isReversed = isSelectedClipReversed,
+                            onReverseClick = onReverseClick,
                             onDeleteClipClick = onDeleteClipClick
                         )
                     }
@@ -719,6 +725,8 @@ private fun SelectedClipToolbar(
     onCopyClick: () -> Unit,
     onReplaceClick: () -> Unit,
     onFreezeClick: () -> Unit,
+    isReversed: Boolean = false,
+    onReverseClick: () -> Unit = {},
     onDeleteClipClick: (() -> Unit)?
 ) {
     val colors = FlowCutTheme.colors
@@ -898,6 +906,13 @@ private fun SelectedClipToolbar(
                 label = "Freeze",
                 tint = colors.textPrimary,
                 onClick = onFreezeClick
+            )
+            // 17. Reverse (non-destructive toggle; highlighted when reversed)
+            ToolbarActionButton(
+                icon = Icons.Default.FastRewind,
+                label = "Reverse",
+                tint = if (isReversed) colors.accent else colors.textPrimary,
+                onClick = onReverseClick
             )
         }
     }

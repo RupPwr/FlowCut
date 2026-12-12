@@ -316,6 +316,7 @@ void NativeExportSession::runWorker() {
     auto cleanupAll = [&](bool abortOutput) {
         audioWorkerStop.store(true, std::memory_order_release);
         audioQueueCv.notify_all();
+        pauseCv_.notify_all();
         if (audioThread.joinable()) {
             audioThread.join();
         }
@@ -370,12 +371,30 @@ void NativeExportSession::runWorker() {
             setStateFailed(11, errMsg);
             return;
         }
-        muxer.setAudioCodecConfig(audioEncoder.extradata(), audioEncoder.extradataSize());
+        muxer.setAudioCodecConfig(
+            audioEncoder.extradata(),
+            audioEncoder.extradataSize(),
+            audioEncoder.initialPaddingSamples()
+        );
 
         audioThread = std::thread([&, enrichedAudio = std::move(enrichedAudio)]() {
             offlineAudioMixer.configureTracksOffline(enrichedAudio, snap->transitions);
             constexpr int64_t kWorkerBatchUs = 200000LL;
             for (int64_t t = kWorkerBatchUs; ; t += kWorkerBatchUs) {
+                if (cancelRequested_.load(std::memory_order_acquire) ||
+                    audioWorkerStop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                // Respect export pause() cleanly on audioThread (`M-4`) so pausing halts audio
+                // decode/mix/AAC encoding too without busy-spinning or deadlocking on resume/cancel.
+                {
+                    std::unique_lock<std::mutex> pauseLk(stateMutex_);
+                    pauseCv_.wait(pauseLk, [&]() {
+                        return !paused_ ||
+                               cancelRequested_.load(std::memory_order_acquire) ||
+                               audioWorkerStop.load(std::memory_order_acquire);
+                    });
+                }
                 if (cancelRequested_.load(std::memory_order_acquire) ||
                     audioWorkerStop.load(std::memory_order_acquire)) {
                     break;
@@ -391,6 +410,19 @@ void NativeExportSession::runWorker() {
                         audioWorkerStop.load(std::memory_order_acquire)) {
                         break;
                     }
+                }
+                // Re-check pause state after waking from queue backpressure before encoding next batch.
+                {
+                    std::unique_lock<std::mutex> pauseLk(stateMutex_);
+                    pauseCv_.wait(pauseLk, [&]() {
+                        return !paused_ ||
+                               cancelRequested_.load(std::memory_order_acquire) ||
+                               audioWorkerStop.load(std::memory_order_acquire);
+                    });
+                }
+                if (cancelRequested_.load(std::memory_order_acquire) ||
+                    audioWorkerStop.load(std::memory_order_acquire)) {
+                    break;
                 }
                 const int64_t target = std::min(t, totalDurationUs);
                 std::vector<NativeEncodedAudioPacket> batch;

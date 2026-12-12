@@ -242,29 +242,38 @@ void computeBgNormMatrix(float* outMat, const NativeVideoItem& clip, float canva
     translate4x4(outMat, -0.5f, -0.5f, 0.0f);
 }
 
-// Exact 1-to-1 port of GaussianBlurMath linear-sampled 13-tap Gaussian kernel (7 fetches)
-void buildGaussian13Taps(float sigma, float* outWeights, float* outOffsets, int32_t& outTapCount) noexcept {
-    constexpr int kRadius = 6;
+// Linear-sampled separable Gaussian kernel:
+// - Full quality (export + MID/HIGH preview): radius=6 -> 13-tap kernel (up to 4 linear fetches)
+// - Reduced LOW-tier preview (`reducedTaps == true`): radius=2 -> 5-tap kernel (<= 5 taps, 2 linear fetches)
+void buildGaussianTaps(
+    float sigma,
+    bool reducedTaps,
+    float* outWeights,
+    float* outOffsets,
+    int32_t& outTapCount
+) noexcept {
+    constexpr int kMaxRadius = 6;
+    const int radius = reducedTaps ? 2 : kMaxRadius;
     const float safeSigma = std::max(0.25f, sigma);
     const float invTwoSigma2 = 1.0f / (2.0f * safeSigma * safeSigma);
 
-    float discrete[kRadius + 1];
+    float discrete[kMaxRadius + 1] = {};
     float sum = 1.0f;
     discrete[0] = 1.0f;
-    for (int i = 1; i <= kRadius; ++i) {
+    for (int i = 1; i <= radius; ++i) {
         discrete[i] = std::exp(-static_cast<float>(i * i) * invTwoSigma2);
         sum += 2.0f * discrete[i];
     }
-    for (int i = 0; i <= kRadius; ++i) {
+    for (int i = 0; i <= radius; ++i) {
         discrete[i] /= sum;
     }
 
     outWeights[0] = discrete[0];
     outOffsets[0] = 0.0f;
     int taps = 1;
-    for (int i = 1; i <= kRadius; i += 2) {
+    for (int i = 1; i <= radius; i += 2) {
         const float w0 = discrete[i];
-        const float w1 = (i + 1 <= kRadius) ? discrete[i + 1] : 0.0f;
+        const float w1 = (i + 1 <= radius) ? discrete[i + 1] : 0.0f;
         const float wCombined = w0 + w1;
         if (wCombined > 1e-5f) {
             outWeights[taps] = wCombined;
@@ -482,11 +491,11 @@ NativeFboTarget NativeGlCompositor::renderBlurPyramid(
         }
     }
 
-    // 13-tap separable Gaussian H + V at coarsest pyramid level
+    // Separable Gaussian H + V at coarsest pyramid level (<= 5 taps on LOW-tier preview, full 13-tap on MID/HIGH & export)
     float weights[7] = {};
     float offsets[7] = {};
     int32_t tapCount = 1;
-    buildGaussian13Taps(localSigma, weights, offsets, tapCount);
+    buildGaussianTaps(localSigma, reducedTaps, weights, offsets, tapCount);
 
     NativeFboTarget tempH = fboPool_.acquire(current.width, current.height);
     if (tempH.valid()) {

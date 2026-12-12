@@ -45,6 +45,17 @@ struct NativeDeviceQuirks {
     int32_t maxSafeExportHeight = 0; // 0 = uncapped
 };
 
+/**
+ * Device-tier and SoC-specific Oboe audio profile driving low-latency eligibility
+ * and dynamic burst buffer headroom across budget MediaTek/Unisoc/Exynos to flagship devices.
+ */
+struct NativeAudioQuirkProfile {
+    bool preferLowLatency = true;
+    int32_t initialBurstMultiplier = 2;
+    int32_t maxBurstMultiplier = 4;
+    bool preferOpenSles = false;
+};
+
 struct NativeQuirkTelemetrySnapshot {
     int32_t operatingRateFailures = 0;
     int32_t mainHwFailures = 0;
@@ -118,8 +129,18 @@ public:
     /** Returns current evaluated static device quirks (thread-safe). */
     NativeDeviceQuirks currentQuirks() const;
 
+    /** Returns current evaluated Oboe audio quirk profile (thread-safe). */
+    NativeAudioQuirkProfile currentAudioQuirkProfile() const;
+
     /** Pure deterministic evaluation from any [identity] (offline & unit-testable). */
     static NativeDeviceQuirks evaluateIdentity(const NativeDeviceIdentity& identity);
+
+    /** Pure deterministic Oboe audio profile evaluation from [identity], [quirks], and [safeMode]. */
+    static NativeAudioQuirkProfile evaluateAudioQuirkProfile(
+        const NativeDeviceIdentity& identity,
+        const NativeDeviceQuirks& quirks,
+        bool safeMode = false
+    ) noexcept;
 
     /**
      * Pure deterministic Video PiP HW/SW contention guard:

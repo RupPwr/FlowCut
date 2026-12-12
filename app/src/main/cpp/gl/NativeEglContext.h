@@ -5,6 +5,7 @@
 #include <android/native_window.h>
 
 #include <cstdint>
+#include <string>
 
 namespace flowcut {
 
@@ -37,6 +38,8 @@ public:
     bool makeCurrentPbuffer();
     bool swapBuffers(int64_t presentationTimeNs = 0);
     void queryWindowSize(int32_t& outWidth, int32_t& outHeight) const;
+    /** Queries `glGetString(GL_RENDERER)` once on the current EGL thread. */
+    [[nodiscard]] std::string queryGlRenderer() const;
     void release();
 
     [[nodiscard]] bool isInitialized() const noexcept {

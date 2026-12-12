@@ -66,6 +66,43 @@ data class NativeRemuxResult(
 )
 
 /**
+ * Result returned by Feature Batch 4 C++20 chunked offline reverse video engine.
+ * Constructor signature `(ZILjava/lang/String;JIIZ)V` is invoked directly from `FlowCutJniBridge.cpp`.
+ */
+data class NativeReverseVideoResult(
+    val success: Boolean = false,
+    val errorCode: Int = ERR_OK,
+    val errorMessage: String = "",
+    val durationUs: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val hasAudio: Boolean = false
+) {
+    companion object {
+        const val ERR_OK = 0
+        const val ERR_INVALID_ARGS = 1
+        const val ERR_CANCELLED = 2
+        const val ERR_OPEN_FAILED = 3
+        const val ERR_NO_VIDEO = 4
+        const val ERR_DECODE_FAILED = 5
+        const val ERR_ENCODE_FAILED = 6
+        const val ERR_MUX_FAILED = 7
+        const val ERR_NO_SPACE = 8
+    }
+
+    val isCancelled: Boolean get() = errorCode == ERR_CANCELLED
+    val isNoSpace: Boolean get() = errorCode == ERR_NO_SPACE
+}
+
+/**
+ * Progress callback invoked synchronously from C++ `NativeVideoReverser` on the worker thread
+ * with strictly monotonic percentages in `[0..100]`. Kept via `proguard-rules.pro`.
+ */
+fun interface NativeReverseProgressCallback {
+    fun onProgress(percent: Int)
+}
+
+/**
  * Summary of an incremental snapshot commit reported back by C++ `NativeTimelineGraph`.
  */
 data class NativeSnapshotDiffSummary(
@@ -203,7 +240,8 @@ data class NativeAudioTrackSpec(
     val speed: Float = 1.0f,
     val trackKind: Int = TRACK_KIND_MAIN,
     val audioDsp: AudioDspConfig = AudioDspConfig.DEFAULT,
-    val volumeKeyframes: List<AudioVolumeKeyframe> = emptyList()
+    val volumeKeyframes: List<AudioVolumeKeyframe> = emptyList(),
+    val itemId: String = ""
 ) {
     val isValid: Boolean get() = fd >= 0 && timelineStartUs >= 0L && timelineEndUs > timelineStartUs
 
@@ -698,7 +736,7 @@ object NativeEngineBridge {
     fun configureAudioTracks(tracks: List<NativeAudioTrackSpec>): Boolean =
         configureAudioTracks(acquireSessionHandle(), tracks)
 
-    private class PackedAudioTracksJni(
+    internal class PackedAudioTracksJni(
         val fds: IntArray,
         val lengths: LongArray,
         val starts: LongArray,
@@ -718,10 +756,11 @@ object NativeEngineBridge {
         val volKfOffsets: IntArray,
         val volKfCounts: IntArray,
         val volKfTimesMs: LongArray,
-        val volKfValues: FloatArray
+        val volKfValues: FloatArray,
+        val itemIds: Array<String>
     )
 
-    private fun packAudioTracksForJni(valid: List<NativeAudioTrackSpec>): PackedAudioTracksJni {
+    internal fun packAudioTracksForJni(valid: List<NativeAudioTrackSpec>): PackedAudioTracksJni {
         val n = valid.size
         val eqBandsFlat = FloatArray(n * AudioDspConfig.BAND_COUNT)
         val voiceEffects = IntArray(n)
@@ -776,7 +815,8 @@ object NativeEngineBridge {
             volKfOffsets = volKfOffsets,
             volKfCounts = volKfCounts,
             volKfTimesMs = volKfTimesMs,
-            volKfValues = volKfValues
+            volKfValues = volKfValues,
+            itemIds = Array(n) { valid[it].itemId }
         )
     }
 
@@ -790,7 +830,31 @@ object NativeEngineBridge {
                 p.fds, p.lengths, p.starts, p.ends, p.srcIns, p.vols, p.muted,
                 p.fadeIns, p.fadeOuts, p.speeds, p.kinds,
                 p.eqBandsFlat, p.voiceEffects, p.noiseReductions, p.autoDuckFlags, p.duckAmounts,
-                p.volKfOffsets, p.volKfCounts, p.volKfTimesMs, p.volKfValues
+                p.volKfOffsets, p.volKfCounts, p.volKfTimesMs, p.volKfValues, p.itemIds
+            )
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Zero-teardown incremental audio parameter update (`H-1`): updates volume, mute, fades,
+     * DSP settings, and volume keyframes in-place WITHOUT opening PFDs, recreating FFmpeg
+     * decoders, or flushing the ring buffer. Returns `false` if full reconfigure is required.
+     */
+    fun updateAudioTrackParams(handle: Long, tracks: List<NativeAudioTrackSpec>): Boolean {
+        if (handle == 0L || !ensureLoaded()) return false
+        val normalized = tracks.asSequence()
+            .filter { it.timelineEndUs > it.timelineStartUs }
+            .map { it.normalized() }
+            .toList()
+        val p = packAudioTracksForJni(normalized)
+        return try {
+            nativeUpdateAudioTrackParams(
+                handle,
+                p.vols, p.muted, p.fadeIns, p.fadeOuts,
+                p.eqBandsFlat, p.voiceEffects, p.noiseReductions, p.autoDuckFlags, p.duckAmounts,
+                p.volKfOffsets, p.volKfCounts, p.volKfTimesMs, p.volKfValues, p.itemIds
             )
         } catch (_: Throwable) {
             false
@@ -1095,7 +1159,8 @@ object NativeEngineBridge {
                 volKfOffsets = p.volKfOffsets,
                 volKfCounts = p.volKfCounts,
                 volKfTimesMs = p.volKfTimesMs,
-                volKfValues = p.volKfValues
+                volKfValues = p.volKfValues,
+                itemIds = p.itemIds
             )
         } catch (_: Throwable) {
             false
@@ -1754,6 +1819,160 @@ object NativeEngineBridge {
     }
 
     // =========================================================================
+    // Feature Batch 4: C++20 Chunked Offline Reverse Video Clip Engine
+    // =========================================================================
+
+    fun validateReverseVideoArgs(
+        inputFd: Int,
+        outputPath: String,
+        trimInUs: Long,
+        trimOutUs: Long
+    ): NativeReverseVideoResult? {
+        if (inputFd < 0) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_INVALID_ARGS,
+                errorMessage = "Invalid input file descriptor"
+            )
+        }
+        if (outputPath.isBlank()) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_INVALID_ARGS,
+                errorMessage = "Output path cannot be blank"
+            )
+        }
+        if (trimInUs < 0L) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_INVALID_ARGS,
+                errorMessage = "trimInUs cannot be negative"
+            )
+        }
+        if (trimOutUs > 0L && trimOutUs <= trimInUs) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_INVALID_ARGS,
+                errorMessage = "trimOutUs must be greater than trimInUs"
+            )
+        }
+        return null
+    }
+
+    fun computeRequiredReverseStorageBytes(sourceFileBytes: Long): Long {
+        val safeSource = sourceFileBytes.coerceAtLeast(0L)
+        val estimated = (safeSource.toDouble() * 1.35).roundToLong() + (32L * 1024L * 1024L)
+        return maxOf(64L * 1024L * 1024L, estimated)
+    }
+
+    fun allocateReverseCancelToken(): Long {
+        if (!ensureLoaded()) return 0L
+        return try { nativeAllocateReverseCancelToken() } catch (_: Throwable) { 0L }
+    }
+
+    fun cancelReverseVideo(cancelTokenId: Long) {
+        if (cancelTokenId <= 0L || !ensureLoaded()) return
+        try { nativeCancelReverseVideo(cancelTokenId) } catch (_: Throwable) {}
+    }
+
+    fun reverseVideoClip(
+        inputFd: Int,
+        outputPath: String,
+        trimInUs: Long = 0L,
+        trimOutUs: Long = 0L,
+        cancelTokenId: Long = 0L,
+        progressCallback: NativeReverseProgressCallback? = null,
+        inputLength: Long = -1L
+    ): NativeReverseVideoResult {
+        validateReverseVideoArgs(inputFd, outputPath, trimInUs, trimOutUs)?.let { return it }
+        if (!ensureLoaded()) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_OPEN_FAILED,
+                errorMessage = "Native video engine unavailable"
+            )
+        }
+        return try {
+            nativeReverseVideoClip(
+                inputFd = inputFd,
+                inputLength = inputLength,
+                outputPath = outputPath,
+                trimInUs = trimInUs,
+                trimOutUs = trimOutUs,
+                cancelTokenId = cancelTokenId,
+                progressCallback = progressCallback
+            ) ?: NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_ENCODE_FAILED,
+                errorMessage = "Reverse video returned null result"
+            )
+        } catch (t: Throwable) {
+            NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_ENCODE_FAILED,
+                errorMessage = t.message ?: "Reverse video failed"
+            )
+        }
+    }
+
+    fun reverseVideoClipFromPathOrUri(
+        context: Context,
+        pathOrUri: String,
+        outputPath: String,
+        trimInUs: Long = 0L,
+        trimOutUs: Long = 0L,
+        cancelTokenId: Long = 0L,
+        progressCallback: NativeReverseProgressCallback? = null
+    ): NativeReverseVideoResult {
+        if (pathOrUri.isBlank() || outputPath.isBlank()) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_INVALID_ARGS,
+                errorMessage = "Source media or output path is blank"
+            )
+        }
+        if (!ensureLoaded()) {
+            return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_OPEN_FAILED,
+                errorMessage = "Native video engine unavailable"
+            )
+        }
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = when {
+                pathOrUri.startsWith("content://") -> openUriReadOnlyPfd(context, Uri.parse(pathOrUri))
+                pathOrUri.startsWith("file://") -> {
+                    val path = Uri.parse(pathOrUri).path
+                    if (path.isNullOrBlank()) null else ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                else -> ParcelFileDescriptor.open(File(pathOrUri), ParcelFileDescriptor.MODE_READ_ONLY)
+            } ?: return NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_OPEN_FAILED,
+                errorMessage = "Could not open source video"
+            )
+            reverseVideoClip(
+                inputFd = pfd.fd,
+                outputPath = outputPath,
+                trimInUs = trimInUs,
+                trimOutUs = trimOutUs,
+                cancelTokenId = cancelTokenId,
+                progressCallback = progressCallback,
+                inputLength = pfd.statSize
+            )
+        } catch (t: Throwable) {
+            NativeReverseVideoResult(
+                success = false,
+                errorCode = NativeReverseVideoResult.ERR_ENCODE_FAILED,
+                errorMessage = t.message ?: "Reverse video failed"
+            )
+        } finally {
+            try { pfd?.close() } catch (_: Throwable) {}
+        }
+    }
+
+    // =========================================================================
     // Consolidated JNI Native Method Declarations (ONLY place in Kotlin codebase)
     // =========================================================================
 
@@ -1823,7 +2042,25 @@ object NativeEngineBridge {
         volKfOffsets: IntArray,
         volKfCounts: IntArray,
         volKfTimesMs: LongArray,
-        volKfValues: FloatArray
+        volKfValues: FloatArray,
+        itemIds: Array<String>
+    ): Boolean
+    private external fun nativeUpdateAudioTrackParams(
+        handle: Long,
+        volumes: FloatArray,
+        mutedFlags: BooleanArray,
+        fadeInsUs: LongArray,
+        fadeOutsUs: LongArray,
+        eqBandsFlat: FloatArray,
+        voiceEffects: IntArray,
+        noiseReductions: FloatArray,
+        autoDuckFlags: BooleanArray,
+        duckAmounts: FloatArray,
+        volKfOffsets: IntArray,
+        volKfCounts: IntArray,
+        volKfTimesMs: LongArray,
+        volKfValues: FloatArray,
+        itemIds: Array<String>
     ): Boolean
     private external fun nativePlay(handle: Long): Boolean
     private external fun nativePause(handle: Long)
@@ -1922,7 +2159,8 @@ object NativeEngineBridge {
         volKfOffsets: IntArray,
         volKfCounts: IntArray,
         volKfTimesMs: LongArray,
-        volKfValues: FloatArray
+        volKfValues: FloatArray,
+        itemIds: Array<String>
     ): Boolean
     private external fun nativeExportUploadOverlayTexture(
         exportHandle: Long,
@@ -2026,4 +2264,16 @@ object NativeEngineBridge {
         outputPath: String,
         outMetrics: LongArray
     ): Boolean
+
+    private external fun nativeAllocateReverseCancelToken(): Long
+    private external fun nativeCancelReverseVideo(cancelTokenId: Long)
+    private external fun nativeReverseVideoClip(
+        inputFd: Int,
+        inputLength: Long,
+        outputPath: String,
+        trimInUs: Long,
+        trimOutUs: Long,
+        cancelTokenId: Long,
+        progressCallback: NativeReverseProgressCallback?
+    ): NativeReverseVideoResult?
 }

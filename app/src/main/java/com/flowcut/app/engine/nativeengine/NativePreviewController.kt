@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -84,6 +85,19 @@ class NativePreviewController(
     private val renderStateSyncPending = AtomicBoolean(false)
     private val pendingCommitForceAttachAll = AtomicBoolean(false)
     private val hasRenderStateDirty = AtomicBoolean(false)
+
+    private val scrubLock = Any()
+    private val scrubCoalescer = TwoStageScrubCoalescer(resolveScrubThrottleMs())
+    private var scrubFlushScheduled: Boolean = false
+    private val scrubFlushRunnable = Runnable {
+        val action = synchronized(scrubLock) {
+            scrubFlushScheduled = false
+            scrubCoalescer.onCoalescedTimerFired(SystemClock.uptimeMillis())
+        }
+        if (!released && sessionHandle != 0L && action is TwoStageScrubCoalescer.Action.DispatchFastKeyframeSeek) {
+            dispatchNativeSeek(action.targetMs, isFastScrubbing = true)
+        }
+    }
 
     @Volatile private var glReady: Boolean = false
     @Volatile private var playing: Boolean = false
@@ -327,7 +341,21 @@ class NativePreviewController(
             }
             playing = true
             scrubbing = false
-            NativeEngineBridge.play(sessionHandle)
+            cancelPendingScrubFlush(resetCoalescer = true)
+            var started = NativeEngineBridge.play(sessionHandle)
+            if (!started) {
+                Log.w(DIAG_TAG, "NativeEngineBridge.play() returned false; retrying once safely")
+                started = NativeEngineBridge.play(sessionHandle)
+            }
+            if (!started) {
+                Log.w(DIAG_TAG, "NativeEngineBridge.play() failed after retry; rolling back playback state cleanly")
+                playing = false
+                NativeEngineBridge.pause(sessionHandle)
+                NativeEngineBridge.requestRender(sessionHandle)
+                audioFocusCoordinator.abandonFocusOnPauseOrStop()
+                notifyExternalPlaybackPauseOnMain()
+                return
+            }
             firstFrameCheckRunnable.schedule(checks = 12)
         } else {
             playing = false
@@ -337,19 +365,44 @@ class NativePreviewController(
         }
     }
 
-    /** Enables/disables zero-black-frame scrub mode (keyframe-snap while dragging, exact frame on settle). */
+    /**
+     * Enables/disables two-stage scrubbing mode:
+     * - `isScrubbingNow == true`: fast keyframe-only snap (`AVSEEK_FLAG_BACKWARD`) with latest-wins coalescing.
+     * - `isScrubbingNow == false`: immediately cancels pending throttled scrub and performs exact frame-accurate settle seek.
+     */
     fun setScrubbing(isScrubbingNow: Boolean) {
         if (released || sessionHandle == 0L || scrubbing == isScrubbingNow) return
         scrubbing = isScrubbingNow
         if (isScrubbingNow) {
             playing = false
             audioFocusCoordinator.abandonFocusOnPauseOrStop()
+            synchronized(scrubLock) {
+                scrubCoalescer.onScrubStart()
+            }
+            NativeEngineBridge.setScrubbing(sessionHandle, true)
+            NativeEngineBridge.requestRender(sessionHandle)
+        } else {
+            val settleAction = synchronized(scrubLock) {
+                scrubFlushScheduled = false
+                mainHandler.removeCallbacks(scrubFlushRunnable)
+                scrubCoalescer.onScrubEnd()
+            }
+            NativeEngineBridge.setScrubbing(sessionHandle, false)
+            if (settleAction is TwoStageScrubCoalescer.Action.DispatchExactSettleSeek) {
+                dispatchNativeSeek(settleAction.targetMs, isFastScrubbing = false)
+            } else {
+                NativeEngineBridge.requestRender(sessionHandle)
+            }
         }
-        NativeEngineBridge.setScrubbing(sessionHandle, isScrubbingNow)
-        NativeEngineBridge.requestRender(sessionHandle)
     }
 
-    fun seekToMs(positionMs: Long) {
+    /**
+     * Seeks preview playhead to [positionMs].
+     * When [isFastScrubbing] is true, redundant mid-drag seeks are latest-wins coalesced cleanly
+     * (never queueing stale seeks) and decoded as fast nearest-keyframe snaps.
+     * When [isFastScrubbing] is false, immediately performs an exact frame-accurate decode (`SEEK_EXACT`).
+     */
+    fun seekToMs(positionMs: Long, isFastScrubbing: Boolean = scrubbing) {
         if (released || sessionHandle == 0L) return
         val clampedMs = positionMs.coerceAtLeast(0L)
         if (exportSuspendGuard.isSuspended) {
@@ -360,11 +413,85 @@ class NativePreviewController(
             backgroundLifecycleState.updatePreservedPlayheadIfSuspended(clampedMs)
             return
         }
-        val targetUs = clampedMs * 1000L
+        if (isFastScrubbing) {
+            if (!scrubbing) {
+                scrubbing = true
+                playing = false
+                audioFocusCoordinator.abandonFocusOnPauseOrStop()
+                NativeEngineBridge.setScrubbing(sessionHandle, true)
+            }
+            val nowMs = SystemClock.uptimeMillis()
+            val action = synchronized(scrubLock) {
+                val res = scrubCoalescer.onScrubMove(clampedMs, nowMs)
+                when (res) {
+                    is TwoStageScrubCoalescer.Action.DispatchFastKeyframeSeek -> {
+                        if (scrubFlushScheduled) {
+                            scrubFlushScheduled = false
+                            mainHandler.removeCallbacks(scrubFlushRunnable)
+                        }
+                    }
+                    is TwoStageScrubCoalescer.Action.DeferFastKeyframeSeek -> {
+                        if (!scrubFlushScheduled) {
+                            scrubFlushScheduled = true
+                            mainHandler.postDelayed(scrubFlushRunnable, res.delayMs)
+                        }
+                    }
+                    else -> Unit
+                }
+                res
+            }
+            if (action is TwoStageScrubCoalescer.Action.DispatchFastKeyframeSeek) {
+                dispatchNativeSeek(action.targetMs, isFastScrubbing = true)
+            }
+        } else {
+            val wasScrubbing = scrubbing
+            if (wasScrubbing) {
+                scrubbing = false
+            }
+            synchronized(scrubLock) {
+                if (scrubFlushScheduled) {
+                    scrubFlushScheduled = false
+                    mainHandler.removeCallbacks(scrubFlushRunnable)
+                }
+                scrubCoalescer.onDirectSeek(clampedMs)
+            }
+            if (wasScrubbing) {
+                NativeEngineBridge.setScrubbing(sessionHandle, false)
+            }
+            dispatchNativeSeek(clampedMs, isFastScrubbing = false)
+        }
+    }
+
+    private fun dispatchNativeSeek(positionMs: Long, isFastScrubbing: Boolean) {
+        if (released || sessionHandle == 0L) return
+        val targetUs = positionMs.coerceAtLeast(0L) * 1000L
         NativeEngineBridge.seekTo(sessionHandle, targetUs)
         NativeEngineBridge.updateVisibleWindow(sessionHandle, targetUs)
         NativeEngineBridge.requestRender(sessionHandle)
-        firstFrameCheckRunnable.schedule(checks = 8)
+        if (!isFastScrubbing) {
+            firstFrameCheckRunnable.schedule(checks = 8)
+        }
+    }
+
+    private fun cancelPendingScrubFlush(resetCoalescer: Boolean) {
+        synchronized(scrubLock) {
+            scrubFlushScheduled = false
+            mainHandler.removeCallbacks(scrubFlushRunnable)
+            if (resetCoalescer) {
+                scrubCoalescer.reset()
+            }
+        }
+    }
+
+    private fun resolveScrubThrottleMs(): Long {
+        val matrix = DeviceCapabilityStore.currentMatrix()
+        val cap = NativePreviewLayoutMath.resolvePreviewShortSideCap(matrix)
+        val tier = when {
+            NativeEngineConfig.isSafeModeActive() || cap <= 540 -> NativePerformanceGovernorPolicy.Tier.LOW
+            cap <= 720 -> NativePerformanceGovernorPolicy.Tier.MID
+            else -> NativePerformanceGovernorPolicy.Tier.HIGH
+        }
+        return PreviewSmoothnessPolicy.pacingProfileFor(tier).scrubThrottleIntervalMs
     }
 
     /** Triggers a coalesced snapshot commit (if state changed) and immediate C++ GLES re-render. */
@@ -513,6 +640,7 @@ class NativePreviewController(
 
         playing = false
         scrubbing = false
+        cancelPendingScrubFlush(resetCoalescer = true)
         firstFrameReported = false
         audioFocusCoordinator.abandonFocusOnPauseOrStop()
         mainHandler.removeCallbacks(firstFrameCheckRunnable)
@@ -522,6 +650,9 @@ class NativePreviewController(
             NativeEngineBridge.suspendForBackground(sessionHandle)
             synchronized(syncLock) {
                 overlayTextureUploader.reset()
+                // Native suspendForBackground() releases retained audio FDs; clearing lastAudioItems
+                // guarantees onHostResume() re-supplies fresh PFDs even if the Surface is preserved.
+                lastAudioItems = emptyList()
             }
             Log.d(
                 DIAG_TAG,
@@ -572,6 +703,7 @@ class NativePreviewController(
         syncQuirkTelemetryFromNative()
         playing = false
         scrubbing = false
+        cancelPendingScrubFlush(resetCoalescer = true)
         renderStateSyncPending.set(false)
         pendingCommitForceAttachAll.set(false)
         backgroundLifecycleState.reset()
@@ -907,18 +1039,22 @@ class NativePreviewController(
                 }
             }
 
-            // 2. Reconfigure unlimited FFmpeg libswresample audio tracks (Main + PiP + LayerType.AUDIO).
-            //    Deduplicate Kotlin PFDs by canonical URI so 50+ split clips from 3 files open only 3 PFDs.
+            // 2. Audio track sync:
+            //    - Fast path (`H-1`): when only volume, mute, fades, DSP, keyframes, or animations changed,
+            //      update parameters in-place with ZERO PFD opens, ZERO decoder teardown, and ZERO flush.
+            //    - Structural path: deduplicate Kotlin PFDs by canonical URI and reconfigure tracks.
             if (audioChanged) {
-                NativeUriFdDeduplicator<ParcelFileDescriptor> { uri -> openReadOnlyPfd(uri) }.use { fdPool ->
-                    val audioSpecs = ArrayList<NativeAudioTrackSpec>(nextSnapshot.audioItems.size)
+                val canIncrementalUpdate = !forceAttachAll &&
+                    canUseIncrementalAudioParamUpdate(lastAudioItems, nextSnapshot.audioItems)
+                var updatedInPlace = false
+                if (canIncrementalUpdate) {
+                    val paramSpecs = ArrayList<NativeAudioTrackSpec>(nextSnapshot.audioItems.size)
                     for (audio in nextSnapshot.audioItems) {
                         if (audio.mediaUri.isBlank() || audio.isFreeze) continue
-                        val pfd = fdPool.acquire(audio.mediaUri) ?: continue
-                        audioSpecs.add(
+                        paramSpecs.add(
                             NativeAudioTrackSpec(
-                                fd = pfd.fd,
-                                length = pfd.statSize,
+                                fd = -1,
+                                length = 0L,
                                 timelineStartUs = audio.timelineStartUs,
                                 timelineEndUs = audio.timelineEndUs,
                                 sourceInUs = audio.sourceStartUs,
@@ -929,12 +1065,42 @@ class NativePreviewController(
                                 speed = audio.speed,
                                 trackKind = audio.trackKind,
                                 audioDsp = audio.audioDsp,
-                                volumeKeyframes = audio.volumeKeyframes
+                                volumeKeyframes = audio.volumeKeyframes,
+                                itemId = audio.stableKey
                             )
                         )
                     }
-                    // C++ deduplicates and retains via NativeSharedFdPool synchronously inside configureAudioTracks().
-                    NativeEngineBridge.configureAudioTracks(sessionHandle, audioSpecs)
+                    updatedInPlace = NativeEngineBridge.updateAudioTrackParams(sessionHandle, paramSpecs)
+                }
+
+                if (!updatedInPlace) {
+                    NativeUriFdDeduplicator<ParcelFileDescriptor> { uri -> openReadOnlyPfd(uri) }.use { fdPool ->
+                        val audioSpecs = ArrayList<NativeAudioTrackSpec>(nextSnapshot.audioItems.size)
+                        for (audio in nextSnapshot.audioItems) {
+                            if (audio.mediaUri.isBlank() || audio.isFreeze) continue
+                            val pfd = fdPool.acquire(audio.mediaUri) ?: continue
+                            audioSpecs.add(
+                                NativeAudioTrackSpec(
+                                    fd = pfd.fd,
+                                    length = pfd.statSize,
+                                    timelineStartUs = audio.timelineStartUs,
+                                    timelineEndUs = audio.timelineEndUs,
+                                    sourceInUs = audio.sourceStartUs,
+                                    volume = audio.volume,
+                                    muted = audio.muted,
+                                    fadeInUs = audio.fadeInUs,
+                                    fadeOutUs = audio.fadeOutUs,
+                                    speed = audio.speed,
+                                    trackKind = audio.trackKind,
+                                    audioDsp = audio.audioDsp,
+                                    volumeKeyframes = audio.volumeKeyframes,
+                                    itemId = audio.stableKey
+                                )
+                            )
+                        }
+                        // C++ deduplicates and retains via NativeSharedFdPool synchronously inside configureAudioTracks().
+                        NativeEngineBridge.configureAudioTracks(sessionHandle, audioSpecs)
+                    }
                 }
             }
 
@@ -1015,6 +1181,44 @@ class NativePreviewController(
                     Log.w(DIAG_TAG, "suspendActiveForExport failed: ${t.message}")
                 }
             }
+        }
+
+        /**
+         * Pure classifier determining whether an audio track list change can be applied via
+         * zero-teardown `NativeEngineBridge.updateAudioTrackParams()` (`H-1`) without opening PFDs,
+         * recreating FFmpeg decoders, or flushing the Oboe ring buffer.
+         *
+         * Returns `true` ONLY when active non-freeze audio track count, item identities, media URIs,
+         * trim/timeline windows, speeds, time segments, and track kinds are identical — meaning
+         * only volume, mute, fades, DSP config, volume keyframes, or animations changed.
+         */
+        internal fun canUseIncrementalAudioParamUpdate(
+            previous: List<NativeSnapshotAudioItem>,
+            next: List<NativeSnapshotAudioItem>
+        ): Boolean {
+            val prevActive = previous.filter { it.mediaUri.isNotBlank() && !it.isFreeze }
+            val nextActive = next.filter { it.mediaUri.isNotBlank() && !it.isFreeze }
+            if (prevActive.isEmpty() || prevActive.size != nextActive.size) return false
+            for (i in prevActive.indices) {
+                val a = prevActive[i]
+                val b = nextActive[i]
+                if (a.itemId != b.itemId ||
+                    a.stableKey != b.stableKey ||
+                    a.mediaUri != b.mediaUri ||
+                    a.timelineStartUs != b.timelineStartUs ||
+                    a.timelineEndUs != b.timelineEndUs ||
+                    a.sourceStartUs != b.sourceStartUs ||
+                    a.sourceEndUs != b.sourceEndUs ||
+                    a.speedNum != b.speedNum ||
+                    a.speedDen != b.speedDen ||
+                    a.isFreeze != b.isFreeze ||
+                    a.trackKind != b.trackKind ||
+                    a.timeSegments != b.timeSegments
+                ) {
+                    return false
+                }
+            }
+            return true
         }
 
         /** Resumes all live native preview sessions after an export finishes/cancels/fails. Idempotent. */

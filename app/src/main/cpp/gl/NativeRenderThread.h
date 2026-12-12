@@ -154,6 +154,7 @@ private:
     bool vsyncPosted_ = false;
     bool vsyncDue_ = false;
     int64_t lastVsyncTimeNs_ = 0;
+    int64_t lastRenderedVsyncNs_ = 0;
 };
 
 } // namespace flowcut

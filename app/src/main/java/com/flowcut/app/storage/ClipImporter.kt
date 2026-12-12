@@ -236,6 +236,29 @@ class ClipImporter(private val context: Context) {
             return ImportValidationResult.Error("Project duration exceeds 15-minute limit")
         }
 
+        val uri = Uri.parse(candidate.uriString)
+        val clipId = UUID.randomUUID().toString()
+
+        // Zero-Copy URI Reference path (Draft System v2):
+        // MediaStore, persistable SAF, and direct file URIs are referenced in-place with 0 bytes copied.
+        val hasPersistable = ZeroCopyImportPolicy.tryTakePersistableReadPermission(context, uri)
+        val isReadableFd = isReadableSeekableUri(uri)
+        if (ZeroCopyImportPolicy.shouldUseZeroCopy(candidate.uriString, hasPersistable, isReadableFd)) {
+            onProgressFraction(1f)
+            return ImportValidationResult.Success(
+                Clip(
+                    id = clipId,
+                    path = candidate.uriString,
+                    durationMs = candidate.durationMs,
+                    width = candidate.rawWidth,
+                    height = candidate.rawHeight,
+                    rotation = candidate.rotation,
+                    frameRate = candidate.frameRate
+                )
+            )
+        }
+
+        // Ephemeral non-persistable URI fallback: copy into internal app storage
         val usableSpace = clipsDir.usableSpace
         val requiredBytes = if (candidate.fileSizeBytes > 0L) {
             (candidate.fileSizeBytes * 1.2).toLong()
@@ -246,10 +269,8 @@ class ClipImporter(private val context: Context) {
             return ImportValidationResult.Error("Not enough storage")
         }
 
-        val uri = Uri.parse(candidate.uriString)
         val tempId = UUID.randomUUID().toString()
         val tempFile = File(clipsDir, "temp_$tempId.mp4")
-        val clipId = UUID.randomUUID().toString()
         val destFile = File(clipsDir, "$clipId.mp4")
         try {
             val copyWeightEnd = 0.96f
@@ -485,6 +506,34 @@ class ClipImporter(private val context: Context) {
         val startUs = msToUs(seg.startMs.coerceIn(0L, c.durationMs))
         val endUs = msToUs(seg.endMs.coerceIn(seg.startMs + MIN_CLIP_MS, c.durationMs))
         val targetDurationUs = (endUs - startUs).coerceAtLeast(msToUs(MIN_CLIP_MS))
+
+        // Zero-Copy non-destructive trimmed reference: store original content:// URI + TimeMap(inUs..outUs)
+        // with 0 bytes copied or remuxed, preserving full millisecond trim accuracy & instant import.
+        val hasPersistable = ZeroCopyImportPolicy.tryTakePersistableReadPermission(context, uri)
+        val isReadableFd = isReadableSeekableUri(uri)
+        if (ZeroCopyImportPolicy.shouldUseZeroCopy(c.uriString, hasPersistable, isReadableFd)) {
+            onProgressFraction(1f)
+            val clipId = UUID.randomUUID().toString()
+            val clipTimeMap = TimeMap(inUs = startUs, outUs = endUs)
+            val finalDurationMs = usToMs(targetDurationUs).coerceAtLeast(MIN_CLIP_MS)
+            val clip = Clip(
+                id = clipId,
+                path = c.uriString,
+                durationMs = finalDurationMs,
+                width = c.rawWidth,
+                height = c.rawHeight,
+                rotation = c.rotation,
+                frameRate = c.frameRate
+            )
+            return SegmentImportOutcome.Success(
+                ImportedSegmentResult(
+                    clip = clip,
+                    timeMap = clipTimeMap,
+                    naturalDurationUs = msToUs(c.durationMs)
+                )
+            )
+        }
+
         val minRemuxSpaceBytes = 50L * 1024L * 1024L
         if (clipsDir.usableSpace < minRemuxSpaceBytes) {
             return SegmentImportOutcome.Error("Not enough storage")
@@ -672,11 +721,6 @@ class ClipImporter(private val context: Context) {
         val fileSize: Long
         val nativeMeta = try {
             fileSize = pfd.statSize
-            val usableSpace = clipsDir.usableSpace
-            val requiredBytes = if (fileSize > 0L) (fileSize * 1.2).toLong() else 50L * 1024L * 1024L
-            if (usableSpace < requiredBytes) {
-                return ImportValidationResult.Error("Not enough storage")
-            }
             com.flowcut.app.engine.nativeengine.NativeEngineBridge.probeMediaMetadata(pfd.fd, fileSize)
         } finally {
             try { pfd.close() } catch (_: Exception) {}
@@ -717,9 +761,33 @@ class ClipImporter(private val context: Context) {
             return ImportValidationResult.Error("Project duration exceeds 15-minute limit")
         }
 
+        val clipId = UUID.randomUUID().toString()
+        val uriString = uri.toString()
+        val hasPersistable = ZeroCopyImportPolicy.tryTakePersistableReadPermission(context, uri)
+        val isReadableFd = isReadableSeekableUri(uri)
+        if (ZeroCopyImportPolicy.shouldUseZeroCopy(uriString, hasPersistable, isReadableFd)) {
+            onProgressFraction(1f)
+            return ImportValidationResult.Success(
+                Clip(
+                    id = clipId,
+                    path = uriString,
+                    durationMs = durationMs,
+                    width = rawWidth,
+                    height = rawHeight,
+                    rotation = canonicalRotation,
+                    frameRate = frameRate
+                )
+            )
+        }
+
+        val usableSpace = clipsDir.usableSpace
+        val requiredBytes = if (fileSize > 0L) (fileSize * 1.2).toLong() else 50L * 1024L * 1024L
+        if (usableSpace < requiredBytes) {
+            return ImportValidationResult.Error("Not enough storage")
+        }
+
         val tempId = UUID.randomUUID().toString()
         val tempFile = File(clipsDir, "temp_$tempId.mp4")
-        val clipId = UUID.randomUUID().toString()
         val destFile = File(clipsDir, "$clipId.mp4")
         try {
             val copyWeightEnd = 0.96f
@@ -769,6 +837,23 @@ class ClipImporter(private val context: Context) {
             tempFile.delete()
             destFile.delete()
             return ImportValidationResult.Error(classifyImportCopyError(e))
+        }
+    }
+
+    private fun isReadableSeekableUri(uri: Uri): Boolean {
+        val raw = uri.toString()
+        return try {
+            if (ZeroCopyImportPolicy.isContentUri(raw)) {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    pfd.fd >= 0 && pfd.statSize != 0L
+                } ?: false
+            } else {
+                val path = if (ZeroCopyImportPolicy.isFileUri(raw)) uri.path ?: raw.removePrefix("file://") else raw
+                val file = File(path)
+                file.exists() && file.canRead() && file.length() > 0L
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 }

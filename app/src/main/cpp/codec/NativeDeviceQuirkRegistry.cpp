@@ -221,7 +221,7 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::evaluateIdentity(const NativeDevic
     );
     static const std::regex kKirinRx(R"(\b(kirin\s*\d{3,4}\w*|hi36\d{2}\w*|hi62\d{2}\w*)\b)");
     static const std::regex kLowGpuRx(
-        R"((mali-g52|mali-g57\s*mc1|mali-g31|mali-t8\d{2}|powervr\s*(ge|gm|rogue)|adreno.*(50[45689]|61[02])))"
+        R"((mali-g52(\s*mc1)?|mali-g57\s*mc1|mali-g31|mali-t[78]\d{2}|powervr(\s*rogue)?\s*(ge8\d{3}|gm9\d{3}|ge|gm|rogue)?|imgtec|adreno.*(50[45689]|61[02])))"
     );
     static const std::regex kLegacyAdrenoMb16Rx(R"(adreno.*(50\d|610))");
 
@@ -284,6 +284,86 @@ NativeDeviceQuirks NativeDeviceQuirkRegistry::evaluateIdentity(const NativeDevic
                                 (q.maxConcurrentHwDecoders <= 2);
 
     return q;
+}
+
+NativeAudioQuirkProfile NativeDeviceQuirkRegistry::currentAudioQuirkProfile() const {
+    const bool safe = safeMode_.load(std::memory_order_acquire);
+    const NativeDeviceIdentity id = currentIdentity();
+    const NativeDeviceQuirks q = currentQuirks();
+    return evaluateAudioQuirkProfile(id, q, safe);
+}
+
+NativeAudioQuirkProfile NativeDeviceQuirkRegistry::evaluateAudioQuirkProfile(
+    const NativeDeviceIdentity& identity,
+    const NativeDeviceQuirks& quirks,
+    bool safeMode
+) noexcept {
+    NativeAudioQuirkProfile profile;
+    if (safeMode) {
+        profile.preferLowLatency = false;
+        profile.initialBurstMultiplier = 4;
+        profile.maxBurstMultiplier = 8;
+        profile.preferOpenSles = false;
+        return profile;
+    }
+
+    if (!identity.hasAnyIdentity()) {
+        if (quirks.isSingleVpuChipset || quirks.maxConcurrentHwDecoders <= 2) {
+            profile.preferLowLatency = false;
+            profile.initialBurstMultiplier = 3;
+            profile.maxBurstMultiplier = 6;
+        }
+        return profile;
+    }
+
+    const std::string mfr = toLowerAscii(identity.manufacturer);
+    const std::string brand = toLowerAscii(identity.brand);
+    const std::string hw = toLowerAscii(identity.hardware);
+    const std::string board = toLowerAscii(identity.boardPlatform);
+    const std::string soc = toLowerAscii(identity.socModel);
+    const std::string gl = toLowerAscii(identity.glRenderer);
+    const std::string chipTokens = hw + " " + board + " " + soc;
+
+    const bool isUnisoc =
+        containsAnySubstring(chipTokens, {"unisoc", "sprd", "spreadtrum", "ums", "sc98", "sp98"});
+    const bool isBudgetMtk =
+        containsAnySubstring(chipTokens, {"mt67", "mt65", "helio", "mt6833"});
+    const bool isExynos =
+        containsAnySubstring(chipTokens, {"exynos", "s5e", "universal"});
+    const bool isExynosAndroid11Or12 = isExynos && identity.sdkInt <= 32;
+    const bool isPowerVr = (gl.find("powervr") != std::string::npos);
+    const bool isLowRam = (identity.totalRamMb > 0 && identity.totalRamMb <= 3072) || !identity.is64Bit;
+    const bool isMidRam = (identity.totalRamMb > 0 && identity.totalRamMb <= 4096);
+    const bool isTranssionBudget =
+        (containsAnySubstring(mfr, {"tecno", "infinix", "itel"}) ||
+         containsAnySubstring(brand, {"tecno", "infinix", "itel"})) &&
+        quirks.isSingleVpuChipset;
+
+    if (isUnisoc || isPowerVr || isLowRam || isExynosAndroid11Or12 ||
+        (isBudgetMtk && identity.sdkInt <= 32) || isTranssionBudget ||
+        quirks.maxConcurrentHwDecoders <= 1) {
+        // LOW tier / risky HALs (budget MediaTek, Unisoc, Android 11-12 Exynos):
+        // Avoid AAudio LowLatency fast-track underruns and start with generous 4x burst headroom.
+        profile.preferLowLatency = false;
+        profile.initialBurstMultiplier = 4;
+        profile.maxBurstMultiplier = 8;
+        profile.preferOpenSles = false;
+    } else if (quirks.isSingleVpuChipset || quirks.maxConcurrentHwDecoders <= 2 ||
+               isBudgetMtk || isMidRam) {
+        // MID tier / single-VPU SoCs: prefer stable PerformanceMode::None + 3x burst buffer.
+        profile.preferLowLatency = false;
+        profile.initialBurstMultiplier = 3;
+        profile.maxBurstMultiplier = 6;
+        profile.preferOpenSles = false;
+    } else {
+        // HIGH / flagship tier: low-latency AAudio + 2x burst buffer, adaptive expansion up to 4x.
+        profile.preferLowLatency = true;
+        profile.initialBurstMultiplier = 2;
+        profile.maxBurstMultiplier = 4;
+        profile.preferOpenSles = false;
+    }
+
+    return profile;
 }
 
 bool NativeDeviceQuirkRegistry::shouldRoutePipToSoftware(

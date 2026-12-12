@@ -2082,7 +2082,25 @@ object NativePerformanceGovernorPolicy {
         val maxOverlayBitmapDimPx: Int,
         val isSingleVpuChipset: Boolean,
         val maxConcurrentHwDecoders: Int,
-        val preferSoftwarePipDecode: Boolean
+        val preferSoftwarePipDecode: Boolean,
+        val targetPreviewFps: Float = if (tier == Tier.LOW) 30f else 60f,
+        val minAdaptivePreviewFps: Float = if (tier == Tier.HIGH) 60f else 30f,
+        val maxBlurTaps: Int = if (reducedBlurTaps || tier == Tier.LOW) 5 else 13,
+        val maxHwPipSlots: Int = when (tier) {
+            Tier.LOW -> 1
+            Tier.MID -> 2
+            Tier.HIGH -> 3
+        },
+        val fboPoolMaxEntries: Int = when (tier) {
+            Tier.LOW -> 10
+            Tier.MID -> 14
+            Tier.HIGH -> 18
+        },
+        val imageCacheMaxTextures: Int = when (tier) {
+            Tier.LOW -> 8
+            Tier.MID -> 12
+            Tier.HIGH -> 16
+        }
     )
 
     private val mtkHelioEntryRx = Regex("""\b(mt67\d{2}\w*|mt65\d{2}\w*|helio\s*[gpa]\d{2}\w*)\b""")
@@ -2092,11 +2110,17 @@ object NativePerformanceGovernorPolicy {
     private val qcom1080pCapRx = Regex("""\b(sdm4\d{2}|sm4\d{3}|msm89\d{2}|qm215|sdm632|sdm660|sdm665|sm6115|sm6125|sm6225|bengal|trinket|khaje|snapdragon\s*4\d{2}|snapdragon\s*6(1\d|2\d|32|6[025]|8[05]))\b""")
     private val exynosEntryRx = Regex("""\b(exynos\s*(850|7870|7884|7885|7904|9610|9611|1280|1330)|s5e3830|s5e8535|universal3830|universal7885|universal9611)\b""")
     private val exynos1080pCapRx = Regex("""\b(exynos\s*(850|7870|7884|7885|7904)|s5e3830|universal3830|universal7885)\b""")
-    private val lowGpuRx = Regex("""(mali-g52|mali-g57\s*mc1|mali-g31|mali-t8\d{2}|powervr\s*(ge|gm|rogue)|adreno.*(50[45689]|61[02]))""")
+    private val lowGpuRx = Regex("""(powervr(\s*rogue)?\s*(ge8\d{3}|gm9\d{3}|ge|gm|rogue)?|imgtec|mali-g31|mali-g52(\s*mc1)?|mali-g57\s*mc1|mali-t[78]\d{2}|adreno.*(50[45689]|51\d|53\d|61[02]))""")
 
-    private val lowTierSocOrGpuRx = Regex("""(unisoc|sprd|spreadtrum|ums\d{3,4}|sc98\d{2}|sp98\d{2}|tiger\s*t[67]\d{2}|mali-g31|mali-g52|mali-t8\d{2}|powervr|adreno.*(50\d|51\d|53\d|610))""")
+    private val lowTierSocRx = Regex("""(unisoc|sprd|spreadtrum|ums\d{3,4}|sc98\d{2}|sp98\d{2}|tiger\s*t[67]\d{2})""")
     private val midTierSocOrGpuRx = Regex("""(mt68\d{2}|mt67\d{2}|dimensity|helio|mali-g57|mali-g68|adreno.*(61[89]|62\d|63\d|64\d|650)|exynos\s*(850|961\d|1280|1330|1380))""")
     private val flagshipSocOrGpuRx = Regex("""(sm8\d{3}|kalama|pineapple|sun|taro|lahaina|kona|snapdragon\s*8|adreno.*(7[2345]\d|8\d{2})|immortalis|mali-g715|mali-g720|xclipse|exynos\s*(2100|2200|2400)|dimensity\s*9\d{3}|mt69\d{2})""")
+
+    /** Mirrors C++ `NativePerformanceGovernor::isLowTierGpuRenderer`. */
+    fun isLowTierGpuRenderer(glRenderer: String): Boolean {
+        if (glRenderer.isBlank()) return false
+        return lowGpuRx.containsMatchIn(glRenderer.lowercase())
+    }
 
     fun evaluate(input: DeviceProfileInput): EvaluatedDevicePolicy {
         val tokens = "${input.hardware} ${input.boardPlatform} ${input.socModel}".lowercase()
@@ -2109,8 +2133,8 @@ object NativePerformanceGovernorPolicy {
         val isQcom1080pCap = qcom1080pCapRx.containsMatchIn(tokens)
         val isExynosEntry = exynosEntryRx.containsMatchIn(tokens)
         val isExynos1080pCap = exynos1080pCapRx.containsMatchIn(tokens)
-        val isLowGpu = lowGpuRx.containsMatchIn(gl)
-        val isPowerVr = gl.contains("powervr")
+        val isLowGpu = isLowTierGpuRenderer(gl)
+        val isPowerVr = gl.contains("powervr") || gl.contains("imgtec")
 
         val isSingleVpu = isMtkHelioEntry || isMtk6833 || isUnisoc || isQcomLow || isExynosEntry || isLowGpu
         val maxHwDec = when {
@@ -2127,10 +2151,10 @@ object NativePerformanceGovernorPolicy {
             isSingleVpu ||
             (maxHwDec <= 2)
 
-        val lowRam = input.totalRamMb in 1..3328
-        val midRam = input.totalRamMb in 3329..6656
+        val lowRam = input.totalRamMb in 1..4096
+        val midRam = input.totalRamMb in 4097..6656
         val highRam = input.totalRamMb > 6656
-        val isLowSocGpu = lowTierSocOrGpuRx.containsMatchIn(tokens) || lowTierSocOrGpuRx.containsMatchIn(gl)
+        val isLowSocGpu = lowTierSocRx.containsMatchIn(tokens) || isLowGpu
         val isMidSocGpu = midTierSocOrGpuRx.containsMatchIn(tokens) || midTierSocOrGpuRx.containsMatchIn(gl)
         val isFlagshipSocGpu = flagshipSocOrGpuRx.containsMatchIn(tokens) || flagshipSocOrGpuRx.containsMatchIn(gl)
 
@@ -2150,7 +2174,13 @@ object NativePerformanceGovernorPolicy {
                 maxOverlayBitmapDimPx = 1024,
                 isSingleVpuChipset = isSingleVpu,
                 maxConcurrentHwDecoders = maxHwDec,
-                preferSoftwarePipDecode = preferSwPip
+                preferSoftwarePipDecode = preferSwPip,
+                targetPreviewFps = 30f,
+                minAdaptivePreviewFps = 30f,
+                maxBlurTaps = PreviewSmoothnessPolicy.LOW_TIER_MAX_BLUR_TAPS,
+                maxHwPipSlots = 1,
+                fboPoolMaxEntries = 10,
+                imageCacheMaxTextures = 8
             )
             Tier.MID -> EvaluatedDevicePolicy(
                 tier = Tier.MID,
@@ -2160,7 +2190,13 @@ object NativePerformanceGovernorPolicy {
                 maxOverlayBitmapDimPx = 1536,
                 isSingleVpuChipset = isSingleVpu,
                 maxConcurrentHwDecoders = maxHwDec,
-                preferSoftwarePipDecode = preferSwPip
+                preferSoftwarePipDecode = preferSwPip,
+                targetPreviewFps = 60f,
+                minAdaptivePreviewFps = 30f,
+                maxBlurTaps = PreviewSmoothnessPolicy.FULL_QUALITY_BLUR_TAPS,
+                maxHwPipSlots = 2,
+                fboPoolMaxEntries = 14,
+                imageCacheMaxTextures = 12
             )
             Tier.HIGH -> EvaluatedDevicePolicy(
                 tier = Tier.HIGH,
@@ -2170,7 +2206,13 @@ object NativePerformanceGovernorPolicy {
                 maxOverlayBitmapDimPx = 2048,
                 isSingleVpuChipset = isSingleVpu,
                 maxConcurrentHwDecoders = maxHwDec,
-                preferSoftwarePipDecode = preferSwPip
+                preferSoftwarePipDecode = preferSwPip,
+                targetPreviewFps = 60f,
+                minAdaptivePreviewFps = 60f,
+                maxBlurTaps = PreviewSmoothnessPolicy.FULL_QUALITY_BLUR_TAPS,
+                maxHwPipSlots = 3,
+                fboPoolMaxEntries = 18,
+                imageCacheMaxTextures = 16
             )
         }
     }

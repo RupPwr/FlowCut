@@ -19,6 +19,7 @@
 #include "media/NativeFfmpegRemuxer.h"
 #include "media/NativeMetadataProbe.h"
 #include "media/NativeThumbnailExtractor.h"
+#include "media/NativeVideoReverser.h"
 
 namespace {
 
@@ -28,6 +29,8 @@ constexpr const char* kMetadataClass =
     "com/flowcut/app/engine/nativeengine/NativeMediaMetadata";
 constexpr const char* kExportSurfaceClass =
     "com/flowcut/app/engine/nativeengine/NativeExportSurfaceTexture";
+constexpr const char* kReverseResultClass =
+    "com/flowcut/app/engine/nativeengine/NativeReverseVideoResult";
 
 JavaVM* gJavaVm = nullptr;
 jclass gExportSurfaceClassRef = nullptr;
@@ -666,6 +669,7 @@ bool parseAudioTrackSpecsFromJni(
     jintArray volKfCounts,
     jlongArray volKfTimesMs,
     jfloatArray volKfValues,
+    jobjectArray itemIds,
     std::vector<flowcut::NativeAudioTrackSpec>& outSpecs
 ) {
     outSpecs.clear();
@@ -713,6 +717,7 @@ bool parseAudioTrackSpecsFromJni(
         totalKfCount = env->GetArrayLength(volKfTimesMs);
         if (totalKfCount < 0 || env->GetArrayLength(volKfValues) != totalKfCount) return false;
     }
+    if (itemIds != nullptr && env->GetArrayLength(itemIds) != n) return false;
 
     if (n == 0) {
         return true;
@@ -757,6 +762,13 @@ bool parseAudioTrackSpecsFromJni(
             s.fadeOutUs = fadeOutElems ? static_cast<int64_t>(fadeOutElems[i]) : 0;
             s.speed = speedElems ? static_cast<float>(speedElems[i]) : 1.0f;
             s.trackKind = kindElems ? static_cast<int32_t>(kindElems[i]) : 0;
+            if (itemIds != nullptr) {
+                auto* jItemId = static_cast<jstring>(env->GetObjectArrayElement(itemIds, i));
+                if (jItemId != nullptr) {
+                    s.itemId = fromJString(env, jItemId);
+                    env->DeleteLocalRef(jItemId);
+                }
+            }
 
             if (eqElems) {
                 const size_t base = static_cast<size_t>(i) * flowcut::NativeAudioDspConfig::kEqBandCount;
@@ -845,7 +857,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
     jintArray volKfOffsets,
     jintArray volKfCounts,
     jlongArray volKfTimesMs,
-    jfloatArray volKfValues
+    jfloatArray volKfValues,
+    jobjectArray itemIds
 ) {
     auto engine = lookupEngine(handle);
     if (!engine) return JNI_FALSE;
@@ -854,11 +867,148 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeConfigureAudio
             env, fds, lengths, timelineStartsUs, timelineEndsUs, sourceInsUs,
             volumes, mutedFlags, fadeInsUs, fadeOutsUs, speeds, trackKinds,
             eqBandsFlat, voiceEffects, noiseReductions, autoDuckFlags, duckAmounts,
-            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, specs
+            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, itemIds, specs
         )) {
         return JNI_FALSE;
     }
     return engine->configureAudioTracks(specs) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeUpdateAudioTrackParams(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jlong handle,
+    jfloatArray volumes,
+    jbooleanArray mutedFlags,
+    jlongArray fadeInsUs,
+    jlongArray fadeOutsUs,
+    jfloatArray eqBandsFlat,
+    jintArray voiceEffects,
+    jfloatArray noiseReductions,
+    jbooleanArray autoDuckFlags,
+    jfloatArray duckAmounts,
+    jintArray volKfOffsets,
+    jintArray volKfCounts,
+    jlongArray volKfTimesMs,
+    jfloatArray volKfValues,
+    jobjectArray itemIds
+) {
+    auto engine = lookupEngine(handle);
+    if (!engine) return JNI_FALSE;
+    if (volumes == nullptr || mutedFlags == nullptr) return JNI_FALSE;
+
+    const jsize n = env->GetArrayLength(volumes);
+    if (n < 0 || env->GetArrayLength(mutedFlags) != n) return JNI_FALSE;
+    if (fadeInsUs != nullptr && env->GetArrayLength(fadeInsUs) != n) return JNI_FALSE;
+    if (fadeOutsUs != nullptr && env->GetArrayLength(fadeOutsUs) != n) return JNI_FALSE;
+
+    const int64_t expectedEqLen = static_cast<int64_t>(n) * flowcut::NativeAudioDspConfig::kEqBandCount;
+    if (eqBandsFlat != nullptr && static_cast<int64_t>(env->GetArrayLength(eqBandsFlat)) != expectedEqLen) return JNI_FALSE;
+    if (voiceEffects != nullptr && env->GetArrayLength(voiceEffects) != n) return JNI_FALSE;
+    if (noiseReductions != nullptr && env->GetArrayLength(noiseReductions) != n) return JNI_FALSE;
+    if (autoDuckFlags != nullptr && env->GetArrayLength(autoDuckFlags) != n) return JNI_FALSE;
+    if (duckAmounts != nullptr && env->GetArrayLength(duckAmounts) != n) return JNI_FALSE;
+
+    const bool hasVolKfMeta = (volKfOffsets != nullptr || volKfCounts != nullptr);
+    if (hasVolKfMeta) {
+        if (volKfOffsets == nullptr || volKfCounts == nullptr ||
+            env->GetArrayLength(volKfOffsets) != n ||
+            env->GetArrayLength(volKfCounts) != n) {
+            return JNI_FALSE;
+        }
+    }
+    jsize totalKfCount = 0;
+    if (volKfTimesMs != nullptr || volKfValues != nullptr) {
+        if (volKfTimesMs == nullptr || volKfValues == nullptr) return JNI_FALSE;
+        totalKfCount = env->GetArrayLength(volKfTimesMs);
+        if (totalKfCount < 0 || env->GetArrayLength(volKfValues) != totalKfCount) return JNI_FALSE;
+    }
+    if (itemIds != nullptr && env->GetArrayLength(itemIds) != n) return JNI_FALSE;
+
+    std::vector<flowcut::NativeAudioTrackSpec> specs;
+    if (n > 0) {
+        jfloat* volElems = env->GetFloatArrayElements(volumes, nullptr);
+        jboolean* muteElems = env->GetBooleanArrayElements(mutedFlags, nullptr);
+        jlong* fadeInElems = fadeInsUs ? env->GetLongArrayElements(fadeInsUs, nullptr) : nullptr;
+        jlong* fadeOutElems = fadeOutsUs ? env->GetLongArrayElements(fadeOutsUs, nullptr) : nullptr;
+        jfloat* eqElems = eqBandsFlat ? env->GetFloatArrayElements(eqBandsFlat, nullptr) : nullptr;
+        jint* voiceElems = voiceEffects ? env->GetIntArrayElements(voiceEffects, nullptr) : nullptr;
+        jfloat* nrElems = noiseReductions ? env->GetFloatArrayElements(noiseReductions, nullptr) : nullptr;
+        jboolean* duckFlagElems = autoDuckFlags ? env->GetBooleanArrayElements(autoDuckFlags, nullptr) : nullptr;
+        jfloat* duckAmtElems = duckAmounts ? env->GetFloatArrayElements(duckAmounts, nullptr) : nullptr;
+        jint* kfOffElems = hasVolKfMeta ? env->GetIntArrayElements(volKfOffsets, nullptr) : nullptr;
+        jint* kfCntElems = hasVolKfMeta ? env->GetIntArrayElements(volKfCounts, nullptr) : nullptr;
+        jlong* kfTimeElems = (totalKfCount > 0 && volKfTimesMs) ? env->GetLongArrayElements(volKfTimesMs, nullptr) : nullptr;
+        jfloat* kfValElems = (totalKfCount > 0 && volKfValues) ? env->GetFloatArrayElements(volKfValues, nullptr) : nullptr;
+
+        bool valid = (volElems != nullptr && muteElems != nullptr);
+        if (valid) {
+            specs.reserve(static_cast<size_t>(n));
+            for (jsize i = 0; i < n; ++i) {
+                flowcut::NativeAudioTrackSpec s;
+                s.volume = static_cast<float>(volElems[i]);
+                s.muted = (muteElems[i] == JNI_TRUE);
+                s.fadeInUs = fadeInElems ? static_cast<int64_t>(fadeInElems[i]) : 0;
+                s.fadeOutUs = fadeOutElems ? static_cast<int64_t>(fadeOutElems[i]) : 0;
+                if (itemIds != nullptr) {
+                    auto* jItemId = static_cast<jstring>(env->GetObjectArrayElement(itemIds, i));
+                    if (jItemId != nullptr) {
+                        s.itemId = fromJString(env, jItemId);
+                        env->DeleteLocalRef(jItemId);
+                    }
+                }
+                if (eqElems) {
+                    const size_t base = static_cast<size_t>(i) * flowcut::NativeAudioDspConfig::kEqBandCount;
+                    for (size_t b = 0; b < static_cast<size_t>(flowcut::NativeAudioDspConfig::kEqBandCount); ++b) {
+                        s.dsp.eqBandsDb[b] = static_cast<float>(eqElems[base + b]);
+                    }
+                }
+                if (voiceElems) s.dsp.voiceEffect = static_cast<int32_t>(voiceElems[i]);
+                if (nrElems) s.dsp.noiseReduction = static_cast<float>(nrElems[i]);
+                if (duckFlagElems) s.dsp.autoDuck = (duckFlagElems[i] == JNI_TRUE);
+                if (duckAmtElems) s.dsp.duckAmount = static_cast<float>(duckAmtElems[i]);
+                s.dsp.sanitize();
+
+                if (kfOffElems && kfCntElems) {
+                    const jint off = kfOffElems[i];
+                    const jint cnt = kfCntElems[i];
+                    if (off < 0 || cnt < 0 || off > totalKfCount || cnt > (totalKfCount - off)) {
+                        valid = false;
+                        break;
+                    }
+                    if (cnt > 0 && kfTimeElems && kfValElems) {
+                        s.volumeKeyframes.reserve(static_cast<size_t>(cnt));
+                        for (jint k = 0; k < cnt; ++k) {
+                            flowcut::NativeAudioVolumeKeyframe kf;
+                            kf.localTimeMs = static_cast<int64_t>(kfTimeElems[off + k]);
+                            kf.volume = static_cast<float>(kfValElems[off + k]);
+                            s.volumeKeyframes.push_back(kf);
+                        }
+                    }
+                }
+                specs.push_back(std::move(s));
+            }
+        }
+
+        if (volElems) env->ReleaseFloatArrayElements(volumes, volElems, JNI_ABORT);
+        if (muteElems) env->ReleaseBooleanArrayElements(mutedFlags, muteElems, JNI_ABORT);
+        if (fadeInElems) env->ReleaseLongArrayElements(fadeInsUs, fadeInElems, JNI_ABORT);
+        if (fadeOutElems) env->ReleaseLongArrayElements(fadeOutsUs, fadeOutElems, JNI_ABORT);
+        if (eqElems) env->ReleaseFloatArrayElements(eqBandsFlat, eqElems, JNI_ABORT);
+        if (voiceElems) env->ReleaseIntArrayElements(voiceEffects, voiceElems, JNI_ABORT);
+        if (nrElems) env->ReleaseFloatArrayElements(noiseReductions, nrElems, JNI_ABORT);
+        if (duckFlagElems) env->ReleaseBooleanArrayElements(autoDuckFlags, duckFlagElems, JNI_ABORT);
+        if (duckAmtElems) env->ReleaseFloatArrayElements(duckAmounts, duckAmtElems, JNI_ABORT);
+        if (kfOffElems) env->ReleaseIntArrayElements(volKfOffsets, kfOffElems, JNI_ABORT);
+        if (kfCntElems) env->ReleaseIntArrayElements(volKfCounts, kfCntElems, JNI_ABORT);
+        if (kfTimeElems) env->ReleaseLongArrayElements(volKfTimesMs, kfTimeElems, JNI_ABORT);
+        if (kfValElems) env->ReleaseFloatArrayElements(volKfValues, kfValElems, JNI_ABORT);
+
+        if (!valid) return JNI_FALSE;
+    }
+
+    return engine->updateAudioTrackParams(specs) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1428,7 +1578,8 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportConfigur
     jintArray volKfOffsets,
     jintArray volKfCounts,
     jlongArray volKfTimesMs,
-    jfloatArray volKfValues
+    jfloatArray volKfValues,
+    jobjectArray itemIds
 ) {
     auto session = lookupExportSession(exportHandle);
     if (!session) return JNI_FALSE;
@@ -1437,7 +1588,7 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeExportConfigur
             env, fds, lengths, timelineStartsUs, timelineEndsUs, sourceInsUs,
             volumes, mutedFlags, fadeInsUs, fadeOutsUs, speeds, trackKinds,
             eqBandsFlat, voiceEffects, noiseReductions, autoDuckFlags, duckAmounts,
-            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, specs
+            volKfOffsets, volKfCounts, volKfTimesMs, volKfValues, itemIds, specs
         )) {
         return JNI_FALSE;
     }
@@ -1976,6 +2127,122 @@ Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeSyncLearnedQui
             engine->refreshSafeModeProfile();
         }
     }
+}
+
+// =========================================================================
+// Feature Batch 4: C++20 Chunked Offline Reverse Video Clip Engine
+// =========================================================================
+
+JNIEXPORT jlong JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeAllocateReverseCancelToken(
+    JNIEnv* /* env */,
+    jobject /* thiz */
+) {
+    return static_cast<jlong>(flowcut::NativeVideoReverser::allocateCancelToken());
+}
+
+JNIEXPORT void JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeCancelReverseVideo(
+    JNIEnv* /* env */,
+    jobject /* thiz */,
+    jlong cancelTokenId
+) {
+    flowcut::NativeVideoReverser::requestCancel(static_cast<int64_t>(cancelTokenId));
+}
+
+JNIEXPORT jobject JNICALL
+Java_com_flowcut_app_engine_nativeengine_NativeEngineBridge_nativeReverseVideoClip(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jint inputFd,
+    jlong inputLength,
+    jstring outputPath,
+    jlong trimInUs,
+    jlong trimOutUs,
+    jlong cancelTokenId,
+    jobject progressCallback
+) {
+    auto buildResultObject = [&](const flowcut::NativeReverseResult& r) -> jobject {
+        jclass cls = env->FindClass(kReverseResultClass);
+        if (cls == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return nullptr;
+        }
+        jmethodID ctor = env->GetMethodID(cls, "<init>", "(ZILjava/lang/String;JIIZ)V");
+        if (ctor == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            return nullptr;
+        }
+        jstring jErrMsg = makeSafeJString(env, r.errorMessage);
+        jobject obj = env->NewObject(
+            cls,
+            ctor,
+            r.success ? JNI_TRUE : JNI_FALSE,
+            static_cast<jint>(r.errorCode),
+            jErrMsg,
+            static_cast<jlong>(r.durationUs),
+            static_cast<jint>(r.width),
+            static_cast<jint>(r.height),
+            r.hasAudio ? JNI_TRUE : JNI_FALSE
+        );
+        if (jErrMsg != nullptr) env->DeleteLocalRef(jErrMsg);
+        env->DeleteLocalRef(cls);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return obj;
+    };
+
+    if (inputFd < 0 || outputPath == nullptr || trimInUs < 0 || (trimOutUs > 0 && trimOutUs <= trimInUs)) {
+        flowcut::NativeReverseResult bad;
+        bad.errorCode = flowcut::NativeReverseResult::kErrInvalidArgs;
+        bad.errorMessage = "Invalid reverse arguments";
+        return buildResultObject(bad);
+    }
+
+    const std::string outPathStr = fromJString(env, outputPath);
+    if (outPathStr.empty()) {
+        flowcut::NativeReverseResult bad;
+        bad.errorCode = flowcut::NativeReverseResult::kErrInvalidArgs;
+        bad.errorMessage = "Output path cannot be empty";
+        return buildResultObject(bad);
+    }
+
+    jmethodID onProgressMid = nullptr;
+    if (progressCallback != nullptr) {
+        jclass cbClass = env->GetObjectClass(progressCallback);
+        if (cbClass != nullptr) {
+            onProgressMid = env->GetMethodID(cbClass, "onProgress", "(I)V");
+            env->DeleteLocalRef(cbClass);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            onProgressMid = nullptr;
+        }
+    }
+
+    flowcut::NativeVideoReverser::ProgressCallback cb;
+    if (progressCallback != nullptr && onProgressMid != nullptr) {
+        cb = [env, progressCallback, onProgressMid](int32_t pct) {
+            env->CallVoidMethod(progressCallback, onProgressMid, static_cast<jint>(pct));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        };
+    }
+
+    const flowcut::NativeReverseResult result = flowcut::NativeVideoReverser::reverseVideoClip(
+        static_cast<int>(inputFd),
+        static_cast<int64_t>(inputLength),
+        outPathStr,
+        static_cast<int64_t>(trimInUs),
+        static_cast<int64_t>(trimOutUs),
+        static_cast<int64_t>(cancelTokenId),
+        cb
+    );
+    return buildResultObject(result);
 }
 
 } // extern "C"

@@ -268,6 +268,29 @@ private object ClipReorderThumbnailCache {
 
     private fun decodeThumbnailBitmap(path: String, sourceInUs: Long): Bitmap? {
         if (path.isBlank()) return null
+        if (path.startsWith("content://", ignoreCase = true)) {
+            val ctx = com.flowcut.app.FlowCutApplication.appContext ?: return null
+            val uri = android.net.Uri.parse(path)
+            val mime = try { ctx.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+            return if (mime.startsWith("image/")) {
+                StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                    context = ctx,
+                    uri = uri,
+                    maxW = TARGET_SIZE_PX,
+                    maxH = TARGET_SIZE_PX,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            } else {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                    context = ctx,
+                    uri = uri,
+                    timeUs = sourceInUs.coerceAtLeast(0L),
+                    maxEdgePx = TARGET_SIZE_PX * 2,
+                    fastKeyframe = true,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            }
+        }
         val file = File(path)
         if (!file.exists()) return null
 

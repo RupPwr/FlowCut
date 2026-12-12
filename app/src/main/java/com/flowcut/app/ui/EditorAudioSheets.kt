@@ -93,9 +93,14 @@ import com.flowcut.app.engine.AudioVolumeKeyframe
 import com.flowcut.app.engine.AudioVolumeKeyframeMath
 import com.flowcut.app.engine.OverlayItem
 import com.flowcut.app.engine.VoiceEffect
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -104,6 +109,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.Random
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 @Composable
@@ -248,7 +254,8 @@ private data class SoundFx(val id: String, val title: String, val durationSec: F
 internal fun AudioSoundsSheet(
     context: Context,
     onAddSound: (path: String, title: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onPauseTimelinePlayback: () -> Unit = {}
 ) {
     val colors = FlowCutTheme.colors
     val beats = remember {
@@ -266,6 +273,9 @@ internal fun AudioSoundsSheet(
     var previewRequestSeq by remember { mutableIntStateOf(0) }
     var isDisposed by remember { mutableStateOf(false) }
     val sheetScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    lateinit var focusController: SecondaryAudioFocusController
 
     fun stopPreview() {
         previewRequestSeq++
@@ -273,13 +283,32 @@ internal fun AudioSoundsSheet(
         previewPlayer = null
         previewingId = null
         if (mp != null) {
+            try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
+            try { mp.setOnCompletionListener(null) } catch (_: Throwable) {}
+            try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
             try { mp.stop() } catch (_: Throwable) {}
             try { mp.release() } catch (_: Throwable) {}
         }
+        focusController.abandonFocus()
     }
 
-    DisposableEffect(Unit) {
+    focusController = remember(context) {
+        SecondaryAudioFocusController.createForTransientPlayback(
+            context = context,
+            onPauseTimelinePlayback = onPauseTimelinePlayback,
+            onFocusLost = { stopPreview() }
+        )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                stopPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             isDisposed = true
             stopPreview()
         }
@@ -347,6 +376,9 @@ internal fun AudioSoundsSheet(
                                         stopPreview()
                                     } else {
                                         stopPreview()
+                                        if (!focusController.requestFocusForStart()) {
+                                            return@IconButton
+                                        }
                                         val token = ++previewRequestSeq
                                         previewingId = beat.id
                                         sheetScope.launch {
@@ -358,17 +390,32 @@ internal fun AudioSoundsSheet(
                                                 null
                                             }
                                             if (isDisposed || token != previewRequestSeq || path == null) {
-                                                if (token == previewRequestSeq) previewingId = null
+                                                if (token == previewRequestSeq) {
+                                                    previewingId = null
+                                                    focusController.abandonFocus()
+                                                }
                                                 return@launch
                                             }
                                             val mp = MediaPlayer()
+                                            previewPlayer = mp
                                             try {
                                                 mp.setDataSource(path)
-                                                mp.prepare()
+                                                mp.setOnPreparedListener { player ->
+                                                    if (isDisposed || token != previewRequestSeq || previewPlayer !== player) {
+                                                        try { player.release() } catch (_: Throwable) {}
+                                                        return@setOnPreparedListener
+                                                    }
+                                                    try {
+                                                        player.start()
+                                                    } catch (_: Throwable) {
+                                                        stopPreview()
+                                                    }
+                                                }
                                                 mp.setOnCompletionListener { player ->
                                                     if (previewPlayer === player) {
                                                         previewPlayer = null
                                                         previewingId = null
+                                                        focusController.abandonFocus()
                                                     }
                                                     try { player.release() } catch (_: Throwable) {}
                                                 }
@@ -376,15 +423,19 @@ internal fun AudioSoundsSheet(
                                                     if (previewPlayer === player) {
                                                         previewPlayer = null
                                                         previewingId = null
+                                                        focusController.abandonFocus()
                                                     }
                                                     try { player.release() } catch (_: Throwable) {}
                                                     true
                                                 }
-                                                mp.start()
-                                                previewPlayer = mp
+                                                mp.prepareAsync()
                                             } catch (_: Throwable) {
+                                                if (previewPlayer === mp) previewPlayer = null
                                                 try { mp.release() } catch (_: Throwable) {}
-                                                if (token == previewRequestSeq) previewingId = null
+                                                if (token == previewRequestSeq) {
+                                                    previewingId = null
+                                                    focusController.abandonFocus()
+                                                }
                                             }
                                         }
                                     }
@@ -471,7 +522,8 @@ private fun saveAudioFxIdList(context: Context, key: String, ids: List<String>) 
 internal fun AudioEffectsSheet(
     context: Context,
     onAddEffect: (path: String, title: String, durSec: Float) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onPauseTimelinePlayback: () -> Unit = {}
 ) {
     val colors = FlowCutTheme.colors
     val effects = remember {
@@ -515,6 +567,9 @@ internal fun AudioEffectsSheet(
     var previewRequestSeq by remember { mutableIntStateOf(0) }
     var isDisposed by remember { mutableStateOf(false) }
     val sheetScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    lateinit var focusController: SecondaryAudioFocusController
 
     fun stopPreview() {
         previewRequestSeq++
@@ -522,13 +577,32 @@ internal fun AudioEffectsSheet(
         previewPlayer = null
         previewingId = null
         if (mp != null) {
+            try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
+            try { mp.setOnCompletionListener(null) } catch (_: Throwable) {}
+            try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
             try { mp.stop() } catch (_: Throwable) {}
             try { mp.release() } catch (_: Throwable) {}
         }
+        focusController.abandonFocus()
     }
 
-    DisposableEffect(Unit) {
+    focusController = remember(context) {
+        SecondaryAudioFocusController.createForTransientPlayback(
+            context = context,
+            onPauseTimelinePlayback = onPauseTimelinePlayback,
+            onFocusLost = { stopPreview() }
+        )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                stopPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             isDisposed = true
             stopPreview()
         }
@@ -767,6 +841,9 @@ internal fun AudioEffectsSheet(
                                                 stopPreview()
                                             } else {
                                                 stopPreview()
+                                                if (!focusController.requestFocusForStart()) {
+                                                    return@clickable
+                                                }
                                                 markRecent(fx.id)
                                                 val token = ++previewRequestSeq
                                                 previewingId = fx.id
@@ -779,17 +856,32 @@ internal fun AudioEffectsSheet(
                                                         null
                                                     }
                                                     if (isDisposed || token != previewRequestSeq || path == null) {
-                                                        if (token == previewRequestSeq) previewingId = null
+                                                        if (token == previewRequestSeq) {
+                                                            previewingId = null
+                                                            focusController.abandonFocus()
+                                                        }
                                                         return@launch
                                                     }
                                                     val mp = MediaPlayer()
+                                                    previewPlayer = mp
                                                     try {
                                                         mp.setDataSource(path)
-                                                        mp.prepare()
+                                                        mp.setOnPreparedListener { player ->
+                                                            if (isDisposed || token != previewRequestSeq || previewPlayer !== player) {
+                                                                try { player.release() } catch (_: Throwable) {}
+                                                                return@setOnPreparedListener
+                                                            }
+                                                            try {
+                                                                player.start()
+                                                            } catch (_: Throwable) {
+                                                                stopPreview()
+                                                            }
+                                                        }
                                                         mp.setOnCompletionListener { player ->
                                                             if (previewPlayer === player) {
                                                                 previewPlayer = null
                                                                 previewingId = null
+                                                                focusController.abandonFocus()
                                                             }
                                                             try { player.release() } catch (_: Throwable) {}
                                                         }
@@ -797,15 +889,19 @@ internal fun AudioEffectsSheet(
                                                             if (previewPlayer === player) {
                                                                 previewPlayer = null
                                                                 previewingId = null
+                                                                focusController.abandonFocus()
                                                             }
                                                             try { player.release() } catch (_: Throwable) {}
                                                             true
                                                         }
-                                                        mp.start()
-                                                        previewPlayer = mp
+                                                        mp.prepareAsync()
                                                     } catch (_: Throwable) {
+                                                        if (previewPlayer === mp) previewPlayer = null
                                                         try { mp.release() } catch (_: Throwable) {}
-                                                        if (token == previewRequestSeq) previewingId = null
+                                                        if (token == previewRequestSeq) {
+                                                            previewingId = null
+                                                            focusController.abandonFocus()
+                                                        }
                                                     }
                                                 }
                                             }
@@ -875,14 +971,29 @@ internal fun AudioEffectsSheet(
 internal fun AudioVoiceRecordSheet(
     context: Context,
     onAddRecording: (path: String, durationUs: Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onPauseTimelinePlayback: () -> Unit = {}
 ) {
     val colors = FlowCutTheme.colors
     var isRecording by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
     var elapsedMs by remember { mutableLongStateOf(0L) }
-    var activeRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
-    var recordFile by remember { mutableStateOf<File?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val sheetScope = rememberCoroutineScope()
+    // Non-cancellable IO scope dedicated to MediaRecorder lifecycle serialization so prepare(),
+    // start(), stop(), and release() NEVER block the Main Thread or race on rapid taps/dismissal.
+    val recorderIoScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    val recorderMutex = remember { Mutex() }
+    val disposedFlag = remember { AtomicBoolean(false) }
+    val recorderState = remember {
+        object {
+            var recorder: MediaRecorder? = null
+            var file: File? = null
+        }
+    }
+
+    lateinit var focusController: SecondaryAudioFocusController
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -907,37 +1018,70 @@ internal fun AudioVoiceRecordSheet(
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    fun abortActiveRecording(deleteFile: Boolean = true) {
-        val recorder = activeRecorder
-        activeRecorder = null
-        val wasRecording = isRecording
+    fun abortActiveRecordingAsync(deleteFile: Boolean = true, reasonMessage: String? = null) {
         isRecording = false
-        if (recorder != null) {
-            try { recorder.stop() } catch (_: Throwable) {}
-            try { recorder.release() } catch (_: Throwable) {}
+        isBusy = false
+        if (reasonMessage != null) {
+            errorMessage = reasonMessage
         }
-        if (deleteFile && wasRecording) {
-            try { recordFile?.delete() } catch (_: Throwable) {}
-            recordFile = null
-            elapsedMs = 0L
+        focusController.abandonFocus()
+        recorderIoScope.launch {
+            recorderMutex.withLock {
+                val mr = recorderState.recorder
+                val f = recorderState.file
+                recorderState.recorder = null
+                recorderState.file = null
+                if (mr != null) {
+                    try { mr.stop() } catch (_: Throwable) {}
+                    try { mr.release() } catch (_: Throwable) {}
+                }
+                if (deleteFile && f != null) {
+                    try { f.delete() } catch (_: Throwable) {}
+                }
+            }
+            if (deleteFile && !disposedFlag.get()) {
+                withContext(Dispatchers.Main) {
+                    elapsedMs = 0L
+                }
+            }
         }
+    }
+
+    focusController = remember(context) {
+        SecondaryAudioFocusController.createForVoiceRecording(
+            context = context,
+            onPauseTimelinePlayback = onPauseTimelinePlayback,
+            onFocusLost = {
+                if (isRecording || isBusy) {
+                    abortActiveRecordingAsync(
+                        deleteFile = true,
+                        reasonMessage = "Recording stopped because another app requested audio focus."
+                    )
+                }
+            }
+        )
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) && isRecording) {
-                abortActiveRecording(deleteFile = true)
-                errorMessage = "Recording stopped because app moved to background."
+            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) &&
+                (isRecording || isBusy)
+            ) {
+                abortActiveRecordingAsync(
+                    deleteFile = true,
+                    reasonMessage = "Recording stopped because app moved to background."
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            disposedFlag.set(true)
             lifecycleOwner.lifecycle.removeObserver(observer)
-            abortActiveRecording(deleteFile = true)
+            abortActiveRecordingAsync(deleteFile = true)
         }
     }
 
-    fun createAndStartRecorder(outFile: File, sampleRate: Int): MediaRecorder {
+    fun createAndStartRecorderOnIo(outFile: File, sampleRate: Int): MediaRecorder {
         val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
@@ -948,6 +1092,7 @@ internal fun AudioVoiceRecordSheet(
             mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            mr.setAudioChannels(1)
             mr.setAudioEncodingBitRate(128_000)
             mr.setAudioSamplingRate(sampleRate)
             mr.setOutputFile(outFile.absolutePath)
@@ -963,7 +1108,7 @@ internal fun AudioVoiceRecordSheet(
     EditorBottomSheet(
         size = EditorSheetSize.COMPACT,
         onDismiss = {
-            abortActiveRecording(deleteFile = true)
+            abortActiveRecordingAsync(deleteFile = true)
             onDismiss()
         },
         wrapContentHeight = true,
@@ -1009,6 +1154,8 @@ internal fun AudioVoiceRecordSheet(
                     Text(
                         text = errorMessage ?: if (isRecording) {
                             "Recording... Tap to stop & add"
+                        } else if (isBusy) {
+                            "Preparing microphone..."
                         } else {
                             "Tap button to record"
                         },
@@ -1027,6 +1174,7 @@ internal fun AudioVoiceRecordSheet(
                         .clip(CircleShape)
                         .background(colors.danger)
                         .clickable {
+                            if (isBusy) return@clickable
                             if (!isRecording) {
                                 val hasPerm = ContextCompat.checkSelfPermission(
                                     context,
@@ -1038,54 +1186,127 @@ internal fun AudioVoiceRecordSheet(
                                     return@clickable
                                 }
 
-                                errorMessage = null
-                                elapsedMs = 0L
-                                val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
-                                recordFile = outFile
-                                val startedRecorder = try {
-                                    try {
-                                        createAndStartRecorder(outFile, 48_000)
-                                    } catch (_: Exception) {
-                                        if (outFile.exists()) outFile.delete()
-                                        createAndStartRecorder(outFile, 44_100)
-                                    }
-                                } catch (_: Exception) {
-                                    if (outFile.exists()) outFile.delete()
-                                    recordFile = null
-                                    null
+                                if (!focusController.requestFocusForStart()) {
+                                    errorMessage = "Audio focus unavailable. Pause other audio apps and try again."
+                                    return@clickable
                                 }
 
-                                if (startedRecorder != null) {
-                                    activeRecorder = startedRecorder
-                                    isRecording = true
-                                } else {
-                                    errorMessage = "Microphone unavailable. Close other recording apps and try again."
-                                    Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
+                                errorMessage = null
+                                elapsedMs = 0L
+                                isBusy = true
+
+                                sheetScope.launch {
+                                    val outFile = File(persistentMediaDir(context), "voice_${System.currentTimeMillis()}.m4a")
+                                    val started = withContext(Dispatchers.IO) {
+                                        recorderMutex.withLock {
+                                            if (disposedFlag.get()) return@withLock false
+                                            // Ensure any lingering recorder is cleaned before starting
+                                            recorderState.recorder?.let { prev ->
+                                                try { prev.stop() } catch (_: Throwable) {}
+                                                try { prev.release() } catch (_: Throwable) {}
+                                                recorderState.recorder = null
+                                            }
+                                            val mr = try {
+                                                try {
+                                                    createAndStartRecorderOnIo(outFile, 48_000)
+                                                } catch (_: Exception) {
+                                                    if (outFile.exists()) outFile.delete()
+                                                    createAndStartRecorderOnIo(outFile, 44_100)
+                                                }
+                                            } catch (_: Exception) {
+                                                if (outFile.exists()) outFile.delete()
+                                                null
+                                            }
+                                            if (mr == null) {
+                                                recorderState.file = null
+                                                return@withLock false
+                                            }
+                                            if (disposedFlag.get()) {
+                                                try { mr.stop() } catch (_: Throwable) {}
+                                                try { mr.release() } catch (_: Throwable) {}
+                                                try { outFile.delete() } catch (_: Throwable) {}
+                                                return@withLock false
+                                            }
+                                            recorderState.recorder = mr
+                                            recorderState.file = outFile
+                                            true
+                                        }
+                                    }
+
+                                    if (disposedFlag.get()) return@launch
+                                    isBusy = false
+                                    if (started) {
+                                        isRecording = true
+                                    } else {
+                                        focusController.abandonFocus()
+                                        errorMessage = "Microphone unavailable. Close other recording apps and try again."
+                                        Toast.makeText(context, "Could not start microphone recording", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             } else {
                                 isRecording = false
-                                var stopSucceeded = true
-                                try {
-                                    activeRecorder?.stop()
-                                } catch (_: Exception) {
-                                    stopSucceeded = false
-                                }
-                                try {
-                                    activeRecorder?.release()
-                                } catch (_: Exception) {}
-                                activeRecorder = null
-
-                                val finalFile = recordFile
+                                isBusy = true
                                 val recordedMs = elapsedMs
-                                val durUs = (recordedMs * 1000L).coerceAtLeast(OverlayItem.MIN_DURATION_US)
-                                if (stopSucceeded && recordedMs >= 200L && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
-                                    onAddRecording(finalFile.absolutePath, durUs)
-                                } else {
-                                    try { finalFile?.delete() } catch (_: Exception) {}
-                                    recordFile = null
-                                    elapsedMs = 0L
-                                    errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
-                                    Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
+
+                                sheetScope.launch {
+                                    data class StopResult(
+                                        val stopSucceeded: Boolean,
+                                        val file: File?,
+                                        val probedDurationUs: Long?
+                                    )
+                                    val result = withContext(Dispatchers.IO) {
+                                        recorderMutex.withLock {
+                                            val mr = recorderState.recorder
+                                            val f = recorderState.file
+                                            recorderState.recorder = null
+                                            recorderState.file = null
+                                            var ok = true
+                                            if (mr != null) {
+                                                try {
+                                                    mr.stop()
+                                                } catch (_: Throwable) {
+                                                    ok = false
+                                                }
+                                                try {
+                                                    mr.release()
+                                                } catch (_: Throwable) {}
+                                            } else {
+                                                ok = false
+                                            }
+                                            val probedUs = if (ok && f != null && f.exists() && f.length() > 512L) {
+                                                try {
+                                                    NativeEngineBridge.probeMediaMetadataFromPath(f.absolutePath)?.durationUs
+                                                } catch (_: Throwable) {
+                                                    null
+                                                }
+                                            } else {
+                                                null
+                                            }
+                                            StopResult(ok, f, probedUs)
+                                        }
+                                    }
+
+                                    focusController.abandonFocus()
+                                    if (disposedFlag.get()) return@launch
+                                    isBusy = false
+
+                                    val finalFile = result.file
+                                    val validLength = (result.probedDurationUs != null && result.probedDurationUs >= 200_000L) ||
+                                        recordedMs >= 200L
+                                    if (result.stopSucceeded && validLength && finalFile != null && finalFile.exists() && finalFile.length() > 512L) {
+                                        val durUs = resolveRecordedAudioDurationUs(
+                                            probedDurationUs = result.probedDurationUs,
+                                            fallbackElapsedMs = recordedMs
+                                        )
+                                        onAddRecording(finalFile.absolutePath, durUs)
+                                    } else {
+                                        withContext(Dispatchers.IO) {
+                                            try { finalFile?.delete() } catch (_: Throwable) {}
+                                        }
+                                        elapsedMs = 0L
+                                        errorMessage = "Recording was too short or failed. Please record for at least 0.5s."
+                                        Toast.makeText(context, "Recording failed or too short — please try again", Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             }
                         },
@@ -1107,11 +1328,11 @@ internal fun AudioVoiceRecordSheet(
             EditorSheetBottomBar(
                 title = "Voiceover",
                 onLeadingClick = {
-                    abortActiveRecording(deleteFile = true)
+                    abortActiveRecordingAsync(deleteFile = true)
                     onDismiss()
                 },
                 onConfirm = {
-                    abortActiveRecording(deleteFile = true)
+                    abortActiveRecordingAsync(deleteFile = true)
                     onDismiss()
                 }
             )
@@ -1846,15 +2067,15 @@ internal fun generateSynthesizedAudioFile(
     durationSec: Float
 ): String {
     val dir = File(persistentMediaDir(context), "synth_audio").apply { mkdirs() }
-    val file = File(dir, "${id}.wav")
+    val file = File(dir, "${id}_48k_stereo.wav")
     if (file.exists() && file.length() > 1000L) {
         return file.absolutePath
     }
 
-    val sampleRate = 44100
+    val sampleRate = 48000
     val numSamples = (sampleRate * durationSec).toInt()
     val bytesPerSample = 2 // 16-bit
-    val numChannels = 1
+    val numChannels = 2 // Native 48 kHz stereo matching FlowCut mixer bus
     val dataSize = numSamples * numChannels * bytesPerSample
 
     val output = ByteArrayOutputStream(44 + dataSize)
@@ -1958,6 +2179,7 @@ internal fun generateSynthesizedAudioFile(
         }
 
         val clamped = (sampleVal * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+        pcm.putShort(clamped)
         pcm.putShort(clamped)
     }
 

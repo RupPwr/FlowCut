@@ -57,7 +57,10 @@ object NativePreviewLayoutMath {
     /** Resolves safe concurrent hardware video decoder budget from [DeviceCapabilityMatrix]. */
     fun resolveMaxHardwareDecoders(matrix: DeviceCapabilityMatrix): Int {
         val reported = matrix.profile.hwAvcDecInstances.coerceAtLeast(1)
-        val base = if (matrix.isSingleVpu) minOf(reported, 2) else minOf(reported, MAX_SLOTS)
+        val isConstrainedTier = matrix.isSingleVpu ||
+            matrix.deviceTier == DeviceTier.ULTRA_LOW ||
+            matrix.deviceTier == DeviceTier.LOW
+        val base = if (isConstrainedTier) minOf(reported, 2) else minOf(reported, MAX_SLOTS)
         val pipQuirkCap = matrix.quirks.maxSafeConcurrentPipCap
         return if (pipQuirkCap != null) minOf(base, (pipQuirkCap + 1).coerceAtLeast(1)) else base
     }

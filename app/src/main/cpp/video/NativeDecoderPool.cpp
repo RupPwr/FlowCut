@@ -632,7 +632,11 @@ void NativeDecoderPool::reconcileWindowLocked(int64_t currentTimelineUs) {
     // 5) Compute effective concurrent HW decoder budget and device quirks from NativeDeviceQuirkRegistry.
     const auto& quirksReg = NativeDeviceQuirkRegistry::instance();
     const NativeDeviceQuirks deviceQuirks = quirksReg.currentQuirks();
-    const int32_t effectiveHwCap = quirksReg.resolveEffectiveHwDecoderCap(maxHardwareDecoders_);
+    const auto perfTier = static_cast<NativePerformanceTier>(swTier_.load(std::memory_order_acquire));
+    int32_t effectiveHwCap = quirksReg.resolveEffectiveHwDecoderCap(maxHardwareDecoders_);
+    if (perfTier == NativePerformanceTier::LOW) {
+        effectiveHwCap = std::min<int32_t>(effectiveHwCap, 2);
+    }
 
     int32_t hwSlotsUsed = 0;
     for (const auto& kv : activeDecoders_) {

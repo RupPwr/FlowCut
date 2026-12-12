@@ -1,13 +1,19 @@
 package com.flowcut.app.ui
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
 import android.view.TextureView
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -169,17 +175,59 @@ fun PreEditCanvasScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+    val audioFocusController = remember(context) {
+        SecondaryAudioFocusController.createForTransientPlayback(
+            context = context,
+            onFocusLost = {
                 isPlaying = false
                 try {
                     if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
                 } catch (_: Throwable) {}
             }
+        )
+    }
+
+    fun pausePreviewAndAbandonFocus() {
+        isPlaying = false
+        try {
+            if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
+        } catch (_: Throwable) {}
+        audioFocusController.abandonFocus()
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                pausePreviewAndAbandonFocus()
+            }
+        }
+        val noisyReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                    pausePreviewAndAbandonFocus()
+                }
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        var noisyRegistered = false
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            noisyRegistered = true
+        } catch (_: Throwable) {
+            noisyRegistered = false
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (noisyRegistered) {
+                try { context.unregisterReceiver(noisyReceiver) } catch (_: Throwable) {}
+            }
+            audioFocusController.abandonFocus()
+        }
     }
 
     DisposableEffect(Unit) {
@@ -187,6 +235,7 @@ fun PreEditCanvasScreen(
             try { mediaPlayerRef?.setSurface(null) } catch (_: Throwable) {}
             try { activeSurfaceRef?.release() } catch (_: Throwable) {}
             activeSurfaceRef = null
+            audioFocusController.abandonFocus()
         }
     }
 
@@ -195,6 +244,7 @@ fun PreEditCanvasScreen(
     DisposableEffect(activeCandidate?.uriString, isImporting) {
         isPlaying = false
         playerPrepared = false
+        audioFocusController.abandonFocus()
         val uriStr = if (isImporting) null else activeCandidate?.uriString
         var mp: MediaPlayer? = null
         if (uriStr != null) {
@@ -219,11 +269,13 @@ fun PreEditCanvasScreen(
                     }
                     setOnCompletionListener {
                         isPlaying = false
+                        audioFocusController.abandonFocus()
                         playheadMs = currentActiveRange.startMs
                         seekPlayer(currentActiveRange.startMs, exact = true)
                     }
                     setOnErrorListener { _, _, _ ->
                         isPlaying = false
+                        audioFocusController.abandonFocus()
                         true
                     }
                     prepareAsync()
@@ -238,6 +290,7 @@ fun PreEditCanvasScreen(
             isPlaying = false
             playerPrepared = false
             mediaPlayerRef = null
+            audioFocusController.abandonFocus()
             try { mp?.setSurface(null) } catch (_: Throwable) {}
             try { mp?.stop() } catch (_: Throwable) {}
             try { mp?.release() } catch (_: Throwable) {}
@@ -245,10 +298,7 @@ fun PreEditCanvasScreen(
     }
 
     LaunchedEffect(session.activeVideoIndex) {
-        isPlaying = false
-        try {
-            if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
-        } catch (_: Throwable) {}
+        pausePreviewAndAbandonFocus()
         playheadMs = activeRange.startMs
         if (playerPrepared) {
             seekPlayer(activeRange.startMs, exact = true)
@@ -261,6 +311,14 @@ fun PreEditCanvasScreen(
             try {
                 if (mp?.isPlaying == true) mp.pause()
             } catch (_: Throwable) {}
+            if (!isPlaying) {
+                audioFocusController.abandonFocus()
+            }
+            return@LaunchedEffect
+        }
+
+        if (!audioFocusController.requestFocusForStart()) {
+            isPlaying = false
             return@LaunchedEffect
         }
 
@@ -273,14 +331,14 @@ fun PreEditCanvasScreen(
             mp.start()
         } catch (_: Throwable) {
             isPlaying = false
+            audioFocusController.abandonFocus()
             return@LaunchedEffect
         }
 
         var lastLoopSeekUptimeMs = 0L
         while (isActive && currentIsPlaying) {
             if (currentIsScrubbing) {
-                try { if (mp.isPlaying) mp.pause() } catch (_: Throwable) {}
-                isPlaying = false
+                pausePreviewAndAbandonFocus()
                 break
             }
             val r = currentActiveRange
@@ -300,10 +358,7 @@ fun PreEditCanvasScreen(
     // Pause playback immediately once import begins so hardware decoders & file I/O are 100% free
     LaunchedEffect(isImporting) {
         if (isImporting) {
-            isPlaying = false
-            try {
-                if (mediaPlayerRef?.isPlaying == true) mediaPlayerRef?.pause()
-            } catch (_: Throwable) {}
+            pausePreviewAndAbandonFocus()
         }
     }
 

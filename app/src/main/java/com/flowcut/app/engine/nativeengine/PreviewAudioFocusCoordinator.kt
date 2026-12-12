@@ -137,19 +137,19 @@ class PreviewAudioFocusCoordinator(
                     hasAudioFocus = false
                     isDucked = false
                 }
+                onPauseRequested()
                 onDuckGainChanged(FULL_GAIN)
                 try {
                     gateway.abandonFocus()
                 } catch (_: Throwable) {
                 }
-                onPauseRequested()
             }
             FOCUS_LOSS_TRANSIENT -> {
                 synchronized(lock) {
                     isDucked = false
                 }
-                onDuckGainChanged(FULL_GAIN)
                 onPauseRequested()
+                onDuckGainChanged(FULL_GAIN)
             }
             FOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 synchronized(lock) {

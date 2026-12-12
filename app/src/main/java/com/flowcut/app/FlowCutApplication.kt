@@ -12,7 +12,14 @@ import com.flowcut.app.engine.perf.DeviceCapabilityStore
 class FlowCutApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        appContext = applicationContext
         DeviceCapabilityStore.initialize(applicationContext)
         NativeEngineConfig.initialize(applicationContext)
+    }
+
+    companion object {
+        @Volatile
+        var appContext: android.content.Context? = null
+            internal set
     }
 }

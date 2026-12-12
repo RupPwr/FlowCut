@@ -76,6 +76,7 @@ add_library(flowcut_native SHARED
     media/NativeMetadataProbe.cpp
     media/NativeThumbnailExtractor.cpp
     media/NativeFfmpegRemuxer.cpp
+    media/NativeVideoReverser.cpp
     export/NativeFfmpegMp4Muxer.cpp
     export/NativeOfflineAudioEncoder.cpp
     export/NativeHardwareVideoEncoder.cpp

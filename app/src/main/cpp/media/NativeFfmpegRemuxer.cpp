@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <vector>
 
 #include "media/NativeFfmpegDemuxer.h"
@@ -20,6 +21,7 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
 
@@ -235,8 +237,82 @@ NativeRemuxOutcome remuxTrimmedInternal(
 
     int64_t lastVideoOutDts = AV_NOPTS_VALUE;
     int64_t lastAudioOutDts = AV_NOPTS_VALUE;
+    int64_t lastAudioOutDur = 0;
     int64_t maxOutVideoPtsUs = 0;
     int64_t maxOutAudioPtsUs = 0;
+
+    // Allow 1 boundary-spanning audio frame (~21-23 ms) prior to baseVideoPtsUs so AAC MDCT
+    // priming stays intact and MP4 `elst` locks boundary A/V sync within <5 ms (`M-6`).
+    int64_t audioFrameDurUs = 23220LL;
+    if (inAudio != nullptr && inAudio->codecpar != nullptr && inAudio->codecpar->sample_rate > 0) {
+        const int frameSamples = (inAudio->codecpar->frame_size > 0) ? inAudio->codecpar->frame_size : 1024;
+        audioFrameDurUs = std::clamp<int64_t>(
+            (static_cast<int64_t>(frameSamples) * 1000000LL) / static_cast<int64_t>(inAudio->codecpar->sample_rate),
+            10000LL,
+            30000LL
+        );
+    }
+    const int64_t audioPrerollUs = std::min<int64_t>(audioFrameDurUs + 2000LL, 25000LL);
+
+    // Hold up to 4 pre-keyframe audio packets in case container interleaving places the
+    // boundary-spanning audio frame immediately before the first video keyframe.
+    std::deque<AVPacket*> preKeyAudioQueue;
+    auto clearPreKeyAudioQueue = [&]() {
+        while (!preKeyAudioQueue.empty()) {
+            AVPacket* p = preKeyAudioQueue.front();
+            preKeyAudioQueue.pop_front();
+            if (p != nullptr) av_packet_free(&p);
+        }
+    };
+
+    auto emitTrimmedAudioPacket = [&](AVPacket* aPkt) {
+        if (aPkt == nullptr || outAudio == nullptr || audioDone) return;
+        const int64_t ptsUs = packetTimestampUs(aPkt, inAudio->time_base, info.audioStartTimeUs);
+        if (ptsUs < baseAudioPtsUs - audioPrerollUs) {
+            return;
+        }
+        if (ptsUs > stopUs) {
+            audioDone = true;
+            return;
+        }
+
+        // Keep signed preroll offset in [-audioPrerollUs, ...) instead of clamping negative
+        // priming timestamps to 0 (which previously caused distinct packets to collide onto
+        // `lastAudioOutDts + 1` jitter spikes).
+        const int64_t signedShiftedPtsUs = ptsUs - baseAudioPtsUs;
+        const int64_t outDur = (aPkt->duration > 0)
+            ? av_rescale_q(aPkt->duration, inAudio->time_base, outAudio->time_base)
+            : 0;
+        int64_t outPts = av_rescale_q(signedShiftedPtsUs, AVRational{1, 1000000}, outAudio->time_base);
+        int64_t outDts = outPts;
+        if (lastAudioOutDts != AV_NOPTS_VALUE && outDts <= lastAudioOutDts) {
+            // Only advance genuinely duplicate/non-monotonic packets; preserve nominal frame step
+            // instead of collapsing onto a +1 tick spike whenever duration is known.
+            const int64_t step = (lastAudioOutDur > 0)
+                ? lastAudioOutDur
+                : ((outDur > 0) ? outDur : 1LL);
+            outDts = lastAudioOutDts + step;
+            outPts = outDts;
+        }
+        lastAudioOutDts = outDts;
+        if (outDur > 0) {
+            lastAudioOutDur = outDur;
+        }
+
+        aPkt->stream_index = outAudio->index;
+        aPkt->pts = outPts;
+        aPkt->dts = outDts;
+        if (outDur > 0) {
+            aPkt->duration = outDur;
+        }
+        aPkt->pos = -1;
+
+        if (av_interleaved_write_frame(outCtx, aPkt) >= 0) {
+            ++outcome.audioPacketsWritten;
+            const int64_t nonNegEndUs = std::max<int64_t>(0, signedShiftedPtsUs);
+            if (nonNegEndUs > maxOutAudioPtsUs) maxOutAudioPtsUs = nonNegEndUs;
+        }
+    };
 
     while (!videoDone || !audioDone) {
         const int readRes = av_read_frame(inCtx, pkt);
@@ -257,6 +333,16 @@ NativeRemuxOutcome remuxTrimmedInternal(
                 baseVideoPtsUs = ptsUs;
                 baseAudioPtsUs = ptsUs;
                 outcome.syncOffsetUs = baseVideoPtsUs;
+
+                // Flush any boundary-spanning audio priming packet buffered before this keyframe.
+                while (!preKeyAudioQueue.empty()) {
+                    AVPacket* prePkt = preKeyAudioQueue.front();
+                    preKeyAudioQueue.pop_front();
+                    if (prePkt != nullptr) {
+                        emitTrimmedAudioPacket(prePkt);
+                        av_packet_free(&prePkt);
+                    }
+                }
             }
 
             if (ptsUs > stopUs && outcome.videoPacketsWritten > 0) {
@@ -298,41 +384,19 @@ NativeRemuxOutcome remuxTrimmedInternal(
             av_packet_unref(pkt);
         } else if (outAudio != nullptr && pkt->stream_index == inAudioIdx && !audioDone) {
             if (!foundFirstVideoKey) {
+                AVPacket* cloned = av_packet_clone(pkt);
+                if (cloned != nullptr) {
+                    if (preKeyAudioQueue.size() >= 4u) {
+                        AVPacket* oldest = preKeyAudioQueue.front();
+                        preKeyAudioQueue.pop_front();
+                        if (oldest != nullptr) av_packet_free(&oldest);
+                    }
+                    preKeyAudioQueue.push_back(cloned);
+                }
                 av_packet_unref(pkt);
                 continue;
             }
-            const int64_t ptsUs = packetTimestampUs(pkt, inAudio->time_base, info.audioStartTimeUs);
-            if (ptsUs < baseAudioPtsUs) {
-                av_packet_unref(pkt);
-                continue;
-            }
-            if (ptsUs > stopUs) {
-                audioDone = true;
-                av_packet_unref(pkt);
-                continue;
-            }
-
-            const int64_t shiftedPtsUs = std::max<int64_t>(0, ptsUs - baseAudioPtsUs);
-            int64_t outPts = av_rescale_q(shiftedPtsUs, AVRational{1, 1000000}, outAudio->time_base);
-            int64_t outDts = outPts;
-            if (lastAudioOutDts != AV_NOPTS_VALUE && outDts <= lastAudioOutDts) {
-                outDts = lastAudioOutDts + 1;
-                outPts = outDts;
-            }
-            lastAudioOutDts = outDts;
-
-            pkt->stream_index = outAudio->index;
-            pkt->pts = outPts;
-            pkt->dts = outDts;
-            if (pkt->duration > 0) {
-                pkt->duration = av_rescale_q(pkt->duration, inAudio->time_base, outAudio->time_base);
-            }
-            pkt->pos = -1;
-
-            if (av_interleaved_write_frame(outCtx, pkt) >= 0) {
-                ++outcome.audioPacketsWritten;
-                if (shiftedPtsUs > maxOutAudioPtsUs) maxOutAudioPtsUs = shiftedPtsUs;
-            }
+            emitTrimmedAudioPacket(pkt);
             av_packet_unref(pkt);
         } else {
             if (videoDone && !audioDone && pkt->stream_index == inVideoIdx) {
@@ -345,6 +409,7 @@ NativeRemuxOutcome remuxTrimmedInternal(
         }
     }
 
+    clearPreKeyAudioQueue();
     av_packet_free(&pkt);
 
     if (outcome.videoPacketsWritten <= 0) {
@@ -586,7 +651,6 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
     encCtx->bit_rate = 160000;
     encCtx->time_base = AVRational{1, outSampleRate};
     encCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    encCtx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
 
     if (avcodec_open2(encCtx, encoder, nullptr) < 0) {
         releaseAll(true);
@@ -618,20 +682,69 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
     }
     headerWritten = true;
 
-    AVChannelLayout inLayout{};
+    int swrInSr = 0;
+    AVSampleFormat swrInFmt = AV_SAMPLE_FMT_NONE;
+    AVChannelLayout swrInLayout{};
+    bool swrInLayoutValid = false;
+
+    auto releaseSwrLayout = [&]() {
+        if (swrInLayoutValid) {
+            av_channel_layout_uninit(&swrInLayout);
+            swrInLayoutValid = false;
+        }
+    };
+
+    auto ensureSwrForFormat = [&](int sr, AVSampleFormat fmt, const AVChannelLayout& layout) -> bool {
+        const int safeSr = (sr > 0) ? sr : outSampleRate;
+        const AVSampleFormat safeFmt = (fmt != AV_SAMPLE_FMT_NONE) ? fmt : AV_SAMPLE_FMT_FLTP;
+        if (swrCtx != nullptr &&
+            swrInLayoutValid &&
+            swrInSr == safeSr &&
+            swrInFmt == safeFmt &&
+            av_channel_layout_compare(&layout, &swrInLayout) == 0) {
+            return true;
+        }
+        if (swrCtx != nullptr) {
+            swr_free(&swrCtx);
+            swrCtx = nullptr;
+        }
+        releaseSwrLayout();
+        SwrContext* nextSwr = nullptr;
+        const int swrErr = swr_alloc_set_opts2(
+            &nextSwr,
+            &encCtx->ch_layout, encCtx->sample_fmt, outSampleRate,
+            &layout, safeFmt, safeSr,
+            0, nullptr
+        );
+        if (swrErr >= 0 && nextSwr != nullptr && layout.nb_channels > 2) {
+            av_opt_set_double(nextSwr, "rematrix_maxval", 1.0, 0);
+            av_opt_set_double(nextSwr, "lfe_mix_level", 0.5, 0);
+        }
+        if (swrErr < 0 || nextSwr == nullptr || swr_init(nextSwr) < 0) {
+            if (nextSwr != nullptr) swr_free(&nextSwr);
+            return false;
+        }
+        if (av_channel_layout_copy(&swrInLayout, &layout) < 0) {
+            swr_free(&nextSwr);
+            return false;
+        }
+        swrCtx = nextSwr;
+        swrInSr = safeSr;
+        swrInFmt = safeFmt;
+        swrInLayoutValid = true;
+        return true;
+    };
+
+    AVChannelLayout initLayout{};
     if (decCtx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&inLayout, &decCtx->ch_layout);
+        av_channel_layout_copy(&initLayout, &decCtx->ch_layout);
     } else {
-        av_channel_layout_default(&inLayout, outChannels);
+        av_channel_layout_default(&initLayout, outChannels);
     }
-    const int swrErr = swr_alloc_set_opts2(
-        &swrCtx,
-        &encCtx->ch_layout, encCtx->sample_fmt, outSampleRate,
-        &inLayout, decCtx->sample_fmt, decCtx->sample_rate,
-        0, nullptr
-    );
-    av_channel_layout_uninit(&inLayout);
-    if (swrErr < 0 || swrCtx == nullptr || swr_init(swrCtx) < 0) {
+    const bool initSwrOk = ensureSwrForFormat(decCtx->sample_rate, decCtx->sample_fmt, initLayout);
+    av_channel_layout_uninit(&initLayout);
+    if (!initSwrOk) {
+        releaseSwrLayout();
         releaseAll(true);
         return outcome;
     }
@@ -642,6 +755,7 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
     inPkt = av_packet_alloc();
     outPkt = av_packet_alloc();
     if (decFrame == nullptr || encFrame == nullptr || inPkt == nullptr || outPkt == nullptr) {
+        releaseSwrLayout();
         releaseAll(true);
         return outcome;
     }
@@ -651,6 +765,7 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
     encFrame->sample_rate = outSampleRate;
     encFrame->nb_samples = frameSize;
     if (av_frame_get_buffer(encFrame, 0) < 0) {
+        releaseSwrLayout();
         releaseAll(true);
         return outcome;
     }
@@ -699,6 +814,24 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
     };
 
     auto resampleAndQueue = [&](const AVFrame* f) {
+        if (f != nullptr) {
+            const int frameSr = (f->sample_rate > 0) ? f->sample_rate : swrInSr;
+            const AVSampleFormat frameFmt = (f->format != AV_SAMPLE_FMT_NONE)
+                ? static_cast<AVSampleFormat>(f->format)
+                : swrInFmt;
+            AVChannelLayout frameLayout{};
+            if (f->ch_layout.nb_channels > 0) {
+                av_channel_layout_copy(&frameLayout, &f->ch_layout);
+            } else if (swrInLayoutValid) {
+                av_channel_layout_copy(&frameLayout, &swrInLayout);
+            } else {
+                av_channel_layout_default(&frameLayout, outChannels);
+            }
+            const bool swrReady = ensureSwrForFormat(frameSr, frameFmt, frameLayout);
+            av_channel_layout_uninit(&frameLayout);
+            if (!swrReady || swrCtx == nullptr) return;
+        }
+        if (swrCtx == nullptr) return;
         const int maxOut = swr_get_out_samples(swrCtx, (f != nullptr) ? f->nb_samples : 0);
         if (maxOut <= 0) return;
         std::vector<std::vector<float>> tmp(static_cast<size_t>(outChannels), std::vector<float>(static_cast<size_t>(maxOut)));
@@ -724,6 +857,17 @@ NativeRemuxOutcome extractAudioTranscodeToAac(
             encodeQueuedFrames(/* padFinalPartial= */ false);
         }
     };
+
+    struct SwrLayoutGuard {
+        AVChannelLayout& layout;
+        bool& valid;
+        ~SwrLayoutGuard() {
+            if (valid) {
+                av_channel_layout_uninit(&layout);
+                valid = false;
+            }
+        }
+    } swrLayoutGuard{swrInLayout, swrInLayoutValid};
 
     const int inAudioIdx = info.audioStreamIndex;
     while (av_read_frame(inCtx, inPkt) >= 0) {

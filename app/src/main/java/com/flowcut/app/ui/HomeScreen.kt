@@ -2,6 +2,7 @@ package com.flowcut.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -766,6 +768,26 @@ private fun DraftGridTile(
             )
         }
 
+        if (draft.hasMissingMedia) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xD92B2112))
+                    .border(1.dp, Color(0xFFF59E0B), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Missing media",
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+
         // Bottom readability scrim
         Box(
             modifier = Modifier
@@ -940,12 +962,31 @@ private fun DraftListRow(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = timeAgo,
-                fontSize = 11.sp,
-                color = colors.textMuted,
-                maxLines = 1
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = timeAgo,
+                    fontSize = 11.sp,
+                    color = colors.textMuted,
+                    maxLines = 1
+                )
+                if (draft.hasMissingMedia) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Missing media",
+                        tint = Color(0xFFF59E0B),
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = "Missing media",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFF59E0B),
+                        maxLines = 1
+                    )
+                }
+            }
         }
 
         if (isSelectionMode) {
@@ -1109,8 +1150,12 @@ internal object DraftThumbnailCache {
     }
 
     fun keyFor(path: String, coverTimeUs: Long): String {
-        val file = File(path)
-        val mtime = if (file.exists()) file.lastModified() else 0L
+        val mtime = if (path.startsWith("content://", ignoreCase = true)) {
+            0L
+        } else {
+            val file = File(path)
+            if (file.exists()) file.lastModified() else 0L
+        }
         return "$path|$coverTimeUs|$mtime"
     }
 
@@ -1132,8 +1177,11 @@ internal object DraftThumbnailCache {
 
 private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     DraftThumbnailCache.get(path, coverTimeUs)?.let { return it }
-    val file = File(path)
-    if (!file.exists() || !file.canRead()) return null
+    val isContentUri = path.startsWith("content://", ignoreCase = true)
+    if (!isContentUri) {
+        val file = File(path)
+        if (!file.exists() || !file.canRead()) return null
+    }
     try {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
     } catch (_: Throwable) {}
@@ -1141,6 +1189,32 @@ private fun decodeDraftThumbnail(path: String, coverTimeUs: Long): Bitmap? {
     val thumbProfile = com.flowcut.app.ui.media.ThumbnailService.activeProfile
     val targetW = (thumbProfile.galleryThumbSizePx * 4 / 3).coerceIn(220, 380)
     val targetH = (targetW * 4 / 3).coerceIn(280, 480)
+
+    if (isContentUri) {
+        val ctx = com.flowcut.app.FlowCutApplication.appContext ?: return null
+        val uri = Uri.parse(path)
+        val mime = try { ctx.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+        val decoded = if (mime.startsWith("image/")) {
+            com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                context = ctx,
+                uri = uri,
+                maxW = targetW,
+                maxH = targetH,
+                preferredConfig = Bitmap.Config.RGB_565
+            )
+        } else {
+            com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                context = ctx,
+                uri = uri,
+                timeUs = coverTimeUs.coerceAtLeast(0L),
+                maxEdgePx = targetH,
+                fastKeyframe = true,
+                preferredConfig = Bitmap.Config.RGB_565
+            )
+        }
+        if (decoded != null) DraftThumbnailCache.put(path, coverTimeUs, decoded)
+        return decoded
+    }
 
     // Handle custom image cover files and .fcolor stills directly without invoking FFmpeg video probing
     if (com.flowcut.app.storage.StillClipMediaDecoder.isDirectStillClipPath(path)) {

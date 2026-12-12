@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <vector>
 
 #include "audio/NativeAudioDsp.h"
@@ -11,6 +12,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
 #include <libswresample/swresample.h>
 }
 
@@ -34,6 +36,7 @@ struct NativeAudioTrackSpec {
     int64_t fadeOutUs = 0;
     float speed = 1.0f;
     int32_t trackKind = static_cast<int32_t>(NativeAudioTrackKind::MainClip);
+    std::string itemId;
     NativeTimeMap timeMap;
     NativeAnimationSpec animation;
     NativeAudioDspConfig dsp;
@@ -45,8 +48,10 @@ struct NativeAudioTrackSpec {
  * producing 48,000 Hz stereo interleaved float32 PCM (pure FFmpeg, zero linear resampler at 1x).
  *
  * Includes:
- *  - High-precision `SwrContext` conversion from any sample format/channel layout/sample rate.
+ *  - High-precision `SwrContext` conversion from any sample format/channel layout/sample rate,
+ *    with dynamic mid-stream re-initialization for HE-AAC v1/v2 SBR/PS format shifts.
  *  - Zero-latency pass-through at 1.0x speed, pitch-preserving Hann WSOLA time-scale modification
+ *    with deterministic phase accumulation + normalized cross-correlation (NCC) + EOF tail flush
  *    for moderate non-1.0x speeds (0.1x..4.0x), and anti-aliased box-decimation resampling for
  *    high-speed playback (>4.0x..10.0x).
  *  - Quadratic perceptual volume (`ClipAudioContributor` parity), microsecond-accurate fade-in /
@@ -106,6 +111,7 @@ public:
     ) noexcept;
 
 private:
+    bool ensureSwrForFormat(int sampleRate, AVSampleFormat sampleFmt, const AVChannelLayout& inLayout);
     bool decodeMoreSourceFrames(int32_t minFramesNeeded);
     bool appendResampledFrame(const AVFrame* frame);
     int32_t produceWsolaFrames(float* outStereo, int32_t requestedFrames, float speed);
@@ -115,6 +121,10 @@ private:
     NativeFfmpegDemuxer demuxer_;
     AVCodecContext* codecCtx_ = nullptr;
     SwrContext* swrCtx_ = nullptr;
+    int swrInSampleRate_ = 0;
+    AVSampleFormat swrInSampleFmt_ = AV_SAMPLE_FMT_NONE;
+    AVChannelLayout swrInLayout_{};
+    bool swrInLayoutValid_ = false;
     AVPacket* packet_ = nullptr;
     AVFrame* frame_ = nullptr;
 
@@ -132,6 +142,7 @@ private:
     size_t wsolaOutReadOffset_ = 0;
     double wsolaInputPosFrames_ = 0.0;
     bool wsolaPrimed_ = false;
+    bool wsolaEofFlushed_ = false;
 
     // Anti-aliased high-speed (>4.0x..10.0x) fractional frame cursor & active speed mode
     double highSpeedInputPosFrames_ = 0.0;
@@ -143,6 +154,8 @@ private:
     float lastOutputSampleR_ = 0.0f;
     int32_t modeSwitchFadeRemaining_ = 0;
 
+    int64_t sourceAnchorUs_ = 0;
+    int64_t pcmTotalDroppedFrames_ = 0;
     int64_t currentSourceUs_ = 0;
     bool inputEos_ = false;
     bool eof_ = false;

@@ -168,8 +168,9 @@ bool NativeFfmpegMp4Muxer::open(const NativeExportConfig& config, std::string& o
     videoMuxUs_ = 0;
     audioMuxUs_ = 0;
     finalizeMuxUs_ = 0;
-    lastVideoPtsTicks_ = -1;
-    lastAudioPtsTicks_ = -1;
+    audioInitialPadding_ = 0;
+    lastVideoPtsTicks_ = AV_NOPTS_VALUE;
+    lastAudioPtsTicks_ = AV_NOPTS_VALUE;
     return true;
 }
 
@@ -380,7 +381,11 @@ bool NativeFfmpegMp4Muxer::setVideoCodecConfig(
     return videoConfigReady_;
 }
 
-bool NativeFfmpegMp4Muxer::setAudioCodecConfig(const uint8_t* extradata, size_t extradataSize) {
+bool NativeFfmpegMp4Muxer::setAudioCodecConfig(
+    const uint8_t* extradata,
+    size_t extradataSize,
+    int32_t initialPaddingSamples
+) {
     if (!config_.enableAudio || audioStream_ == nullptr) {
         audioConfigReady_ = true;
         return true;
@@ -388,6 +393,7 @@ bool NativeFfmpegMp4Muxer::setAudioCodecConfig(const uint8_t* extradata, size_t 
     if (headerWritten_) {
         return audioConfigReady_;
     }
+    audioInitialPadding_ = std::max<int32_t>(0, initialPaddingSamples);
     if (extradata != nullptr && extradataSize > 0) {
         audioExtradata_.assign(extradata, extradata + extradataSize);
         audioConfigReady_ = true;
@@ -511,10 +517,13 @@ bool NativeFfmpegMp4Muxer::tryWriteHeader(std::string& outError) {
         outError = "Failed to allocate MP4 video extradata";
         return false;
     }
-    if (audioStream_ != nullptr && !audioExtradata_.empty()) {
-        if (!assignExtradata(audioStream_->codecpar, audioExtradata_)) {
-            outError = "Failed to allocate MP4 audio extradata";
-            return false;
+    if (audioStream_ != nullptr) {
+        audioStream_->codecpar->initial_padding = audioInitialPadding_;
+        if (!audioExtradata_.empty()) {
+            if (!assignExtradata(audioStream_->codecpar, audioExtradata_)) {
+                outError = "Failed to allocate MP4 audio extradata";
+                return false;
+            }
         }
     }
 
@@ -592,14 +601,13 @@ bool NativeFfmpegMp4Muxer::writePacketImmediate(
     std::memcpy(reusablePacket_->data, data, size);
     reusablePacket_->stream_index = st->index;
 
-    int64_t ptsTicks = av_rescale_q(
-        std::max<int64_t>(0, ptsUs),
-        AVRational{1, 1000000},
-        st->time_base
-    );
-
     if (isVideo) {
-        if (lastVideoPtsTicks_ >= 0 && ptsTicks <= lastVideoPtsTicks_) {
+        int64_t ptsTicks = av_rescale_q(
+            std::max<int64_t>(0, ptsUs),
+            AVRational{1, 1000000},
+            st->time_base
+        );
+        if (lastVideoPtsTicks_ != AV_NOPTS_VALUE && ptsTicks <= lastVideoPtsTicks_) {
             ptsTicks = lastVideoPtsTicks_ + 1;
         }
         lastVideoPtsTicks_ = ptsTicks;
@@ -614,15 +622,24 @@ bool NativeFfmpegMp4Muxer::writePacketImmediate(
             reusablePacket_->flags |= AV_PKT_FLAG_KEY;
         }
     } else {
-        if (lastAudioPtsTicks_ >= 0 && ptsTicks <= lastAudioPtsTicks_) {
-            ptsTicks = lastAudioPtsTicks_ + 1;
+        // Preserve signed AAC priming PTS (e.g. -1024 samples matching initial_padding) so FFmpeg's
+        // MP4 muxer emits a standards-compliant elst edit list for 0ms A/V alignment without PTS collisions.
+        const int64_t durTicks = (durationUs > 0)
+            ? std::max<int64_t>(1, av_rescale_q_rnd(durationUs, AVRational{1, 1000000}, st->time_base, AV_ROUND_NEAR_INF))
+            : 1024;
+        int64_t ptsTicks = av_rescale_q_rnd(
+            ptsUs,
+            AVRational{1, 1000000},
+            st->time_base,
+            AV_ROUND_NEAR_INF
+        );
+        if (lastAudioPtsTicks_ != AV_NOPTS_VALUE && ptsTicks <= lastAudioPtsTicks_) {
+            ptsTicks = lastAudioPtsTicks_ + durTicks;
         }
         lastAudioPtsTicks_ = ptsTicks;
         reusablePacket_->pts = ptsTicks;
         reusablePacket_->dts = ptsTicks;
-        reusablePacket_->duration = (durationUs > 0)
-            ? std::max<int64_t>(1, av_rescale_q(durationUs, AVRational{1, 1000000}, st->time_base))
-            : 1024;
+        reusablePacket_->duration = durTicks;
         reusablePacket_->flags |= AV_PKT_FLAG_KEY;
     }
 
@@ -817,6 +834,9 @@ void NativeFfmpegMp4Muxer::closeHandlesOnly() {
     videoExtradata_.clear();
     audioExtradata_.clear();
     mp4NalScratch_.clear();
+    lastVideoPtsTicks_ = AV_NOPTS_VALUE;
+    lastAudioPtsTicks_ = AV_NOPTS_VALUE;
+    audioInitialPadding_ = 0;
 }
 
 void NativeFfmpegMp4Muxer::abortAndCleanup() {

@@ -115,9 +115,9 @@ object DeviceQuirkRegistry {
 
     // Low-end GPU renderers (fallback when SoC/board strings are generic)
     private val LOW_GPU_RENDERER_RX = Regex(
-        """(mali-g52|mali-g57\s*mc1|mali-g31|mali-t8\d{2}|powervr\s*(ge|gm|rogue)|adreno.*(50[45689]|61[02]))"""
+        """(mali-g52(\s*mc1)?|mali-g57\s*mc1|mali-g31|mali-t[78]\d{2}|powervr(\s*rogue)?\s*(ge8\d{3}|gm9\d{3}|ge|gm|rogue)?|imgtec|adreno.*(50[45689]|61[02]))"""
     )
-    private val POWERVR_RX = Regex("""powervr""")
+    private val POWERVR_RX = Regex("""powervr|imgtec""")
     private val LEGACY_ADRENO_MB16_RX = Regex("""adreno.*(50\d|610)""")
 
     private val TRANSSION_OEMS = setOf("tecno", "infinix", "itel")

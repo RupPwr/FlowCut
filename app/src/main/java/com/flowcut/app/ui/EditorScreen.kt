@@ -70,6 +70,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -333,7 +334,9 @@ fun EditorScreen(
     val zoomState = remember { TimelineZoomState() }
     val frameTick = remember { mutableLongStateOf(0L) }
     val displayedMs = remember { mutableLongStateOf(currentMs) }
-    val nativeScrubTickerPulse = remember { mutableLongStateOf(0L) }
+    val nativeScrubWakeChannel = remember {
+        kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    }
 
     val isTimelineScrollingState = remember { mutableStateOf(false) }
     var isTimelineScrolling by isTimelineScrollingState
@@ -346,49 +349,63 @@ fun EditorScreen(
         resolvedViewModel?.loadingManager ?: LoadingStateManager(coroutineScope)
     }
 
-    // Lightweight Compose scrub/fling ticker driving NativePreviewController during timeline scrub/fling
-    val wakeNativeScrubTicker: () -> Unit = remember {
-        { nativeScrubTickerPulse.longValue = nativeScrubTickerPulse.longValue + 1L }
+    // Lightweight Compose scrub/fling ticker driving NativePreviewController during timeline scrub/fling.
+    // Uses a conflated Channel instead of MutableLongState in LaunchedEffect keys so waking preview/scrub
+    // NEVER triggers root EditorScreen recomposition.
+    val wakeNativeScrubTicker: () -> Unit = remember(nativeScrubWakeChannel) {
+        { nativeScrubWakeChannel.trySend(Unit) }
     }
-    val wakePreview: () -> Unit = remember {
+    val wakePreview: () -> Unit = remember(nativeScrubWakeChannel) {
         {
             nativePreviewControllerState.value.requestRender()
-            nativeScrubTickerPulse.longValue = nativeScrubTickerPulse.longValue + 1L
+            nativeScrubWakeChannel.trySend(Unit)
         }
     }
-    LaunchedEffect(nativePreviewController, playbackController, nativeScrubTickerPulse.longValue) {
+    LaunchedEffect(nativePreviewController, playbackController, nativeScrubWakeChannel) {
         val controller = nativePreviewController
         var wasScrubbing = false
-        while (kotlinx.coroutines.currentCoroutineContext().isActive && playbackController.needsFrames()) {
-            androidx.compose.runtime.withFrameNanos { nowNs ->
-                playbackController.tick(nowNs)
-                frameTick.longValue = frameTick.longValue + 1L
-            }
-            val mode = playbackController.playhead.mode
-            val tMs = usToMs(playbackController.playhead.timeUs)
-            if (mode != PlayMode.FLINGING && mode != PlayMode.SCRUBBING && isTimelineScrollingState.value) {
-                isTimelineScrollingState.value = false
-            }
-            if (!isPlayingState.value) {
-                displayedMs.longValue = tMs
-                val isScrubNow = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING)
-                if (isScrubNow && !wasScrubbing) {
-                    controller.setScrubbing(true)
-                    wasScrubbing = true
-                } else if (!isScrubNow && wasScrubbing) {
-                    controller.setScrubbing(false)
-                    wasScrubbing = false
-                    onPlayheadUpdateState.value.invoke(tMs)
+        var lastRequestedMs = Long.MIN_VALUE
+        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+            while (kotlinx.coroutines.currentCoroutineContext().isActive && playbackController.needsFrames()) {
+                androidx.compose.runtime.withFrameNanos { nowNs ->
+                    playbackController.tick(nowNs)
+                    frameTick.longValue = frameTick.longValue + 1L
                 }
-                controller.seekToMs(tMs)
+                val mode = playbackController.playhead.mode
+                val tMs = usToMs(playbackController.playhead.timeUs)
+                if (mode != PlayMode.FLINGING && mode != PlayMode.SCRUBBING && isTimelineScrollingState.value) {
+                    isTimelineScrollingState.value = false
+                }
+                if (!isPlayingState.value) {
+                    displayedMs.longValue = tMs
+                    val isScrubNow = (mode == PlayMode.SCRUBBING || mode == PlayMode.FLINGING)
+                    if (isScrubNow && !wasScrubbing) {
+                        controller.setScrubbing(true)
+                        wasScrubbing = true
+                        controller.seekToMs(tMs, isFastScrubbing = true)
+                        lastRequestedMs = tMs
+                    } else if (!isScrubNow && wasScrubbing) {
+                        wasScrubbing = false
+                        controller.setScrubbing(false)
+                        controller.seekToMs(tMs, isFastScrubbing = false)
+                        lastRequestedMs = tMs
+                        onPlayheadUpdateState.value.invoke(tMs)
+                    } else if (tMs != lastRequestedMs) {
+                        controller.seekToMs(tMs, isFastScrubbing = isScrubNow)
+                        lastRequestedMs = tMs
+                    }
+                }
             }
-        }
-        if (wasScrubbing) {
-            controller.setScrubbing(false)
-            val settledMs = usToMs(playbackController.playhead.timeUs)
-            displayedMs.longValue = settledMs
-            controller.seekToMs(settledMs)
-            onPlayheadUpdateState.value.invoke(settledMs)
+            if (wasScrubbing) {
+                wasScrubbing = false
+                val settledMs = usToMs(playbackController.playhead.timeUs)
+                displayedMs.longValue = settledMs
+                controller.setScrubbing(false)
+                controller.seekToMs(settledMs, isFastScrubbing = false)
+                lastRequestedMs = settledMs
+                onPlayheadUpdateState.value.invoke(settledMs)
+            }
+            nativeScrubWakeChannel.receive()
         }
     }
 
@@ -1284,11 +1301,15 @@ fun EditorScreen(
                     onWakePreview = wakePreview,
                     onWakeNativeTicker = wakeNativeScrubTicker,
                     onTrimPreviewSeek = { timeUs, mode ->
-                        nativePreviewControllerState.value.setScrubbing(mode == PlayMode.SCRUBBING)
+                        val isFast = (mode == PlayMode.SCRUBBING)
+                        nativePreviewControllerState.value.setScrubbing(isFast)
                         if (timeUs >= 0L) {
-                            nativePreviewControllerState.value.seekToMs(usToMs(timeUs))
+                            nativePreviewControllerState.value.seekToMs(usToMs(timeUs), isFastScrubbing = isFast)
                         } else {
-                            nativePreviewControllerState.value.seekToMs(usToMs(playbackController.playhead.timeUs))
+                            nativePreviewControllerState.value.seekToMs(
+                                usToMs(playbackController.playhead.timeUs),
+                                isFastScrubbing = false
+                            )
                         }
                         wakeNativeScrubTicker()
                     },
@@ -2235,6 +2256,9 @@ private fun EditorBottomToolbarHost(
                     onOpenToolSheet(EditorToolSheet.OVERLAY_AUDIO_FX, targetId)
                 }
             },
+            isSelectedClipReversed = selectedClipIndex?.let { idx ->
+                timeline.project.clips.getOrNull(idx)?.isReversed
+            } == true,
             onCopyClick = {
                 if (isTextToolbarMode) {
                     val textItem = resolveTextOverlayOrToast()
@@ -2270,6 +2294,17 @@ private fun EditorBottomToolbarHost(
                             snapshotHolder.current = result.newSnapshot
                         }
                         playbackController.seekTo(msToUs(result.freezeStartMs))
+                        onWakePreview()
+                    }
+                }
+            },
+            onReverseClick = {
+                if (selectedClipIndex != null) {
+                    pauseIfPlaying()
+                    resolvedViewModel?.toggleReverseSelectedClip { newSnap ->
+                        if (USE_NEW_CORE) {
+                            snapshotHolder.current = newSnap
+                        }
                         onWakePreview()
                     }
                 }
@@ -2389,7 +2424,43 @@ private fun EditorBottomToolbarHost(
                 )
             }
         )
-        TouchBlocker(blocked = isLoaderVisible, modifier = Modifier.matchParentSize())
+        TouchBlocker(blocked = isLoaderVisible || vmUiState?.isReversingClip == true, modifier = Modifier.matchParentSize())
+
+        if (vmUiState?.isReversingClip == true) {
+            val revPct = vmUiState.reverseProgressPercent.coerceIn(0, 100)
+            AlertDialog(
+                onDismissRequest = { /* Keep modal active until completed or explicitly cancelled */ },
+                title = {
+                    Text(
+                        text = "Reversing clip… $revPct%",
+                        color = FlowCutTheme.colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { revPct / 100f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Processing video & audio in low-memory chunks…",
+                            color = FlowCutTheme.colors.textSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { resolvedViewModel?.cancelReverseClip() }) {
+                        Text(text = "Cancel", color = FlowCutTheme.colors.accent)
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -3321,6 +3392,7 @@ private fun AudioCreationSheetsHost(
     if (isSoundsVisible) {
         AudioSoundsSheet(
             context = context,
+            onPauseTimelinePlayback = { playbackController.pause() },
             onAddSound = { path, title ->
                 val vm = resolvedViewModel ?: return@AudioSoundsSheet
                 val playheadUs = playbackController.playhead.timeUs
@@ -3349,6 +3421,7 @@ private fun AudioCreationSheetsHost(
     if (isEffectsVisible) {
         AudioEffectsSheet(
             context = context,
+            onPauseTimelinePlayback = { playbackController.pause() },
             onAddEffect = { path, title, durSec ->
                 val vm = resolvedViewModel ?: return@AudioEffectsSheet
                 val playheadUs = playbackController.playhead.timeUs
@@ -3375,6 +3448,7 @@ private fun AudioCreationSheetsHost(
     if (isRecordVisible) {
         AudioVoiceRecordSheet(
             context = context,
+            onPauseTimelinePlayback = { playbackController.pause() },
             onAddRecording = { path, durUs ->
                 val vm = resolvedViewModel ?: return@AudioVoiceRecordSheet
                 val playheadUs = playbackController.playhead.timeUs
@@ -4181,7 +4255,11 @@ private fun KeyframeDiamondButton(
 ) {
     val context = LocalContext.current
     val diamondPath = remember { Path() }
+    val diamondOutlineStroke = remember(density) { Stroke(width = 1.6f * density) }
     val vmUiState = resolvedViewModel?.uiState?.collectAsState()?.value
+    val cachedProgramTimeline = remember(vmUiState?.project) {
+        vmUiState?.project?.let { com.flowcut.app.model.ProgramTimeline(it) }
+    }
 
     fun resolveExplicitOverlayId(): String? =
         selectedOverlayId
@@ -4334,12 +4412,11 @@ private fun KeyframeDiamondButton(
                 val canKeyframe: Boolean
                 val hasKeyframeAtPlayhead: Boolean
 
-                if (mainClipIdx != null && vmUiState != null && mainClipIdx in vmUiState.project.clips.indices) {
+                if (mainClipIdx != null && vmUiState != null && cachedProgramTimeline != null && mainClipIdx in vmUiState.project.clips.indices) {
                     val clip = vmUiState.project.clips[mainClipIdx]
-                    val tl = com.flowcut.app.model.ProgramTimeline(vmUiState.project)
-                    val clipStartUs = msToUs(tl.startMs[mainClipIdx])
-                    val clipEndUs = msToUs(tl.endMs[mainClipIdx])
-                    val clipDurUs = msToUs(tl.durMs[mainClipIdx]).coerceAtLeast(1L)
+                    val clipStartUs = msToUs(cachedProgramTimeline.startMs[mainClipIdx])
+                    val clipEndUs = msToUs(cachedProgramTimeline.endMs[mainClipIdx])
+                    val clipDurUs = msToUs(cachedProgramTimeline.durMs[mainClipIdx]).coerceAtLeast(1L)
                     val kfs = resolvedViewModel?.getClipKeyframes(clip.id) ?: emptyList()
                     canKeyframe = true
                     hasKeyframeAtPlayhead = currentPlayheadUs in clipStartUs..clipEndUs &&
@@ -4376,7 +4453,7 @@ private fun KeyframeDiamondButton(
                 if (hasKeyframeAtPlayhead) {
                     drawPath(path = diamondPath, color = diamondColor)
                 } else {
-                    drawPath(path = diamondPath, color = diamondColor, style = Stroke(width = 1.6f * density))
+                    drawPath(path = diamondPath, color = diamondColor, style = diamondOutlineStroke)
                 }
 
                 // Badge + or - at upper right
@@ -5543,23 +5620,47 @@ private object FirstClipThumbnailCache {
         peek(path)?.let { return it }
         if (path.isEmpty()) return null
         return try {
-            val file = java.io.File(path)
-            if (!file.exists()) return null
-            val bmp = if (com.flowcut.app.storage.StillClipMediaDecoder.isDirectStillClipPath(path)) {
-                com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmap(
-                    path = path,
-                    maxW = 540,
-                    maxH = 960,
-                    preferredConfig = android.graphics.Bitmap.Config.RGB_565
-                )
+            val bmp = if (path.startsWith("content://", ignoreCase = true)) {
+                val ctx = com.flowcut.app.FlowCutApplication.appContext ?: return null
+                val uri = android.net.Uri.parse(path)
+                val mime = try { ctx.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+                if (mime.startsWith("image/")) {
+                    com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                        context = ctx,
+                        uri = uri,
+                        maxW = 540,
+                        maxH = 960,
+                        preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    )
+                } else {
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                        context = ctx,
+                        uri = uri,
+                        timeUs = 0L,
+                        maxEdgePx = 960,
+                        fastKeyframe = true,
+                        preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    )
+                }
             } else {
-                com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
-                    filePath = path,
-                    timeUs = 0L,
-                    maxEdgePx = 960,
-                    fastKeyframe = true,
-                    preferredConfig = android.graphics.Bitmap.Config.RGB_565
-                )
+                val file = java.io.File(path)
+                if (!file.exists()) return null
+                if (com.flowcut.app.storage.StillClipMediaDecoder.isDirectStillClipPath(path)) {
+                    com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmap(
+                        path = path,
+                        maxW = 540,
+                        maxH = 960,
+                        preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    )
+                } else {
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                        filePath = path,
+                        timeUs = 0L,
+                        maxEdgePx = 960,
+                        fastKeyframe = true,
+                        preferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    )
+                }
             }
             if (bmp != null) {
                 cache.put(path, bmp)
@@ -6894,6 +6995,9 @@ private fun PreviewOverlayTransformBox(
                 targetAspect = targetCanvasAspect
             )
             val selFrameMod = Modifier.size(selBox.width.dp, selBox.height.dp)
+            val selFrameBorderStroke = remember(density) { Stroke(width = 1f * density) }
+            val selBadgeOutlineStroke = remember(density) { Stroke(width = 1.5f * density) }
+            val selCopyOutlineStroke = remember(density) { Stroke(width = 1.2f * density) }
             Box(
                 modifier = selFrameMod
             ) {
@@ -6949,7 +7053,6 @@ private fun PreviewOverlayTransformBox(
                         val top = cy - boxH / 2f
                         val hLeft = cx - handleBoxW / 2f
                         val hTop = cy - handleBoxH / 2f
-                        val strokeWidth = 1.dp.toPx()
                         val cornerBadgeRadius = 12.dp.toPx()
 
                         // 1.dp White stroke bounding frame - hugs borders 100% flush
@@ -6957,7 +7060,7 @@ private fun PreviewOverlayTransformBox(
                             color = Color.White,
                             topLeft = Offset(left, top),
                             size = Size(boxW, boxH),
-                            style = Stroke(width = strokeWidth)
+                            style = selFrameBorderStroke
                         )
 
                         // 1. Top-Left: Delete Button (✕) - Dark circle + white outline + white ✕
@@ -6971,7 +7074,7 @@ private fun PreviewOverlayTransformBox(
                             color = Color.White,
                             radius = cornerBadgeRadius,
                             center = topLeftCenter,
-                            style = Stroke(width = 1.5.dp.toPx())
+                            style = selBadgeOutlineStroke
                         )
                         val crossSpan = 4.dp.toPx()
                         drawLine(
@@ -7026,7 +7129,7 @@ private fun PreviewOverlayTransformBox(
                             color = Color.White,
                             topLeft = bottomLeftCenter + Offset(-2.dp.toPx(), -5.dp.toPx()),
                             size = Size(sqSize, sqSize),
-                            style = Stroke(width = 1.2.dp.toPx())
+                            style = selCopyOutlineStroke
                         )
                         drawRect(
                             color = FlowCutAccentEnd,
@@ -7037,7 +7140,7 @@ private fun PreviewOverlayTransformBox(
                             color = Color.White,
                             topLeft = bottomLeftCenter + Offset(-5.dp.toPx(), -2.dp.toPx()),
                             size = Size(sqSize, sqSize),
-                            style = Stroke(width = 1.2.dp.toPx())
+                            style = selCopyOutlineStroke
                         )
 
                         // 4. Bottom-Right: 1-Finger Scale & Rotate Handle (⤡)
@@ -7381,8 +7484,9 @@ private fun ClipActionSheetsHost(
             snapshotHolder = snapshotHolder,
             onPreviewTrimSeek = { timeUs, mode, _ ->
                 if (timeUs >= 0L) {
-                    nativePreviewController.setScrubbing(mode == PlayMode.SCRUBBING)
-                    nativePreviewController.seekToMs(usToMs(timeUs))
+                    val isFast = (mode == PlayMode.SCRUBBING)
+                    nativePreviewController.setScrubbing(isFast)
+                    nativePreviewController.seekToMs(usToMs(timeUs), isFastScrubbing = isFast)
                 } else {
                     nativePreviewController.setScrubbing(false)
                 }

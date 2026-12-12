@@ -1,5 +1,6 @@
 #include "gl/NativeEglContext.h"
 
+#include <GLES3/gl3.h>
 #include <android/log.h>
 
 #include <cstdio>
@@ -264,6 +265,13 @@ void NativeEglContext::queryWindowSize(int32_t& outWidth, int32_t& outHeight) co
         outWidth = static_cast<int32_t>(w);
         outHeight = static_cast<int32_t>(h);
     }
+}
+
+std::string NativeEglContext::queryGlRenderer() const {
+    if (!isInitialized()) return {};
+    const auto* raw = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    if (raw == nullptr || raw[0] == '\0') return {};
+    return std::string(raw);
 }
 
 void NativeEglContext::release() {

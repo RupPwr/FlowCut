@@ -136,6 +136,7 @@ public:
 
     // Audio & Master Clock controls (unlimited FFmpeg libswresample tracks)
     bool configureAudioTracks(const std::vector<NativeAudioTrackSpec>& specs);
+    bool updateAudioTrackParams(const std::vector<NativeAudioTrackSpec>& specs);
     bool play();
     void pause();
     void seekTo(int64_t timelineUs);
@@ -202,6 +203,7 @@ private:
     std::atomic<bool> shutdownDone_{false};
     std::atomic<bool> suspendedForExport_{false};
     std::atomic<bool> suspendedForBackground_{false};
+    std::atomic<bool> scrubbing_{false};
     std::atomic<int64_t> preservedPlayheadUs_{0};
 
     mutable std::mutex perfSampleMutex_;

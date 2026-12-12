@@ -75,11 +75,13 @@ constexpr int32_t kMainSlotB = 5;
 constexpr int64_t kWindowBehindUs = 200000;        // 200 ms behind playhead
 constexpr int64_t kWindowAheadUs = 500000;         // 500 ms ahead of playhead
 constexpr int64_t kMainPrewarmAheadUs = 1500000;   // 1.5 s lookahead for gapless Main pre-warm
-constexpr int64_t kLateDropThresholdUs = 66000;    // 66 ms (~2 frames) late -> drop output buffer
-constexpr int64_t kHardSeekThresholdUs = 500000;   // 500 ms off-target -> sync seek + flush
-constexpr int64_t kEarlyPresentMarginUs = 8000;    // 8 ms presentation window
-constexpr int64_t kWatchdogStallTimeoutMs = 2500;  // 2.5 s watchdog before silent SW fallback
-constexpr float kDefaultSwPipMaxFps = 15.0f;       // CPU protection for SW PiP fallback
+constexpr int64_t kLateDropThresholdUs = 40000;          // 40 ms (~1-2 frames) late -> drop stale output frame
+constexpr int64_t kSwKeyframeCatchupThresholdUs = 350000; // 350 ms SW lag -> keyframe catch-up jump to audio time
+constexpr int64_t kHardSeekThresholdUs = 500000;          // 500 ms HW lag -> sync seek + flush
+constexpr int64_t kCatchupSeekCooldownMs = 300;           // Cooldown between catch-up jumps to prevent thrash
+constexpr int64_t kEarlyPresentMarginUs = 8000;           // 8 ms presentation window
+constexpr int64_t kWatchdogStallTimeoutMs = 2500;         // 2.5 s watchdog before silent SW fallback
+constexpr float kDefaultSwPipMaxFps = 15.0f;              // CPU protection for SW PiP fallback
 } // namespace video_policy
 
 } // namespace flowcut

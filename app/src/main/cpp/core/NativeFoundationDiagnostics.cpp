@@ -3,7 +3,9 @@
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <android/log.h>
+#include <fcntl.h>
 #include <media/NdkMediaCodec.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@ extern "C" {
 
 #include "audio/NativeAudioDsp.h"
 #include "audio/NativeAudioMixerPipeline.h"
+#include "audio/NativeAudioRingBuffer.h"
 #include "audio/NativeMasterClock.h"
 #include "audio/NativeOboeMixer.h"
 #include "codec/NativeDeviceQuirkRegistry.h"
@@ -40,8 +43,11 @@ extern "C" {
 #include "core/NativeTimeMap.h"
 #include "core/NativeTimelineSnapshot.h"
 #include "export/NativeExportSession.h"
+#include "export/NativeOfflineAudioEncoder.h"
 #include "gl/NativeEglContext.h"
 #include "gl/NativeGlCompositor.h"
+#include "media/NativeVideoReverser.h"
+#include "video/NativeVideoTypes.h"
 
 #ifndef FLOWCUT_ABI_NAME
 #define FLOWCUT_ABI_NAME "unknown"
@@ -885,7 +891,41 @@ LayerCheckResult checkLayer3AFfmpeg() {
         }
     }
 
-    res.passed = allBsfsOk && mp4MuxerOk && aacEncOk && swrOk;
+    // Batch 1 (C-6): Verify offline AAC encoder priming PTS monotonicity & 44.1kHz mono resampler safety
+    bool offlineAacOk = true;
+    {
+        auto testProfile = [](int32_t sr, int32_t ch) -> bool {
+            NativeMasterClock dummyClock;
+            NativeAudioMixerPipeline dummyMixer(dummyClock);
+            NativeOfflineAudioEncoder enc;
+            NativeExportConfig cfg;
+            cfg.audioSampleRate = sr;
+            cfg.audioChannels = ch;
+            cfg.audioBitrateBps = (ch == 1) ? 96000 : 128000;
+            cfg.enableAudio = true;
+            cfg.syntheticTestTone = true;
+            std::string err;
+            if (!enc.open(cfg, err)) return false;
+            if (enc.initialPaddingSamples() < 0) return false;
+            std::vector<NativeEncodedAudioPacket> pkts;
+            if (!enc.encodeBatchBuffered(100000LL, 100000LL, dummyMixer, pkts, err)) return false;
+            if (!enc.flushBuffered(pkts, err)) return false;
+            enc.close();
+            if (pkts.size() < 2u) return false;
+            for (size_t i = 1; i < pkts.size(); ++i) {
+                if (pkts[i].ptsUs <= pkts[i - 1].ptsUs) {
+                    return false; // Duplicate or non-monotonic priming PTS detected!
+                }
+            }
+            return true;
+        };
+        offlineAacOk = testProfile(48000, 2) && testProfile(44100, 1);
+    }
+
+    std::string revDiagDetail;
+    const bool reverserOk = NativeVideoReverser::runDiagnosticsCheck(revDiagDetail);
+
+    res.passed = allBsfsOk && mp4MuxerOk && aacEncOk && swrOk && offlineAacOk && reverserOk;
     oss << "avf=" << avfVer
         << " avc=" << avcVer
         << " swr=" << swrVer
@@ -894,7 +934,9 @@ LayerCheckResult checkLayer3AFfmpeg() {
         << " | bsf(h264/hevc/aac)=" << (allBsfsOk ? "OK" : "FAIL")
         << " mp4Mux=" << (mp4MuxerOk ? "OK" : "FAIL")
         << " aacEnc=" << (aacEncOk ? "OK" : "FAIL")
-        << " swr44.1->48k=" << (swrOk ? "OK" : "FAIL") << "(" << convertedFrames << "f)";
+        << " swr44.1->48k=" << (swrOk ? "OK" : "FAIL") << "(" << convertedFrames << "f)"
+        << " offlineAacPriming=" << (offlineAacOk ? "OK" : "FAIL")
+        << " " << revDiagDetail;
     res.summary = oss.str();
     return res;
 }
@@ -995,13 +1037,246 @@ LayerCheckResult checkLayer3BOboe() {
         if (std::fabs(midVol - 1.0f) > 0.001f) dspOk = false;
     }
 
-    res.passed = started && callbacks > 0 && advancedUs > 0 && dspOk;
+    // Batch 1 (C-1, C-3, M-2): RingBuffer epoch-barrier flush & paused pre-roll, MasterClock zero-warmupUs
+    // & concurrent writer/reader monotonicity, and 5ms offline sub-block parity.
+    bool batch1AudioOk = true;
+    {
+        // (a) RingBuffer: paused seek resets availableRead to 0 and preserves post-seek pre-roll
+        NativeAudioRingBuffer rb;
+        std::vector<float> preSeek(240u * 2u, 0.25f);
+        std::vector<float> postSeek(240u * 2u, 0.75f);
+        std::vector<float> outMix(240u * 2u, 0.0f);
+        rb.writeFrames(preSeek.data(), 240u);
+        rb.requestFlush();
+        if (rb.availableRead() != 0u) batch1AudioOk = false;
+        rb.commitFlushAtWritePos(/*consumerPlaying=*/false);
+        if (rb.availableRead() != 0u) batch1AudioOk = false;
+        rb.writeFrames(postSeek.data(), 240u);
+        if (rb.availableRead() != 240u) batch1AudioOk = false;
+        const uint32_t readPaused = rb.readAndMixAdd(outMix.data(), 240u, 1.0f);
+        if (readPaused != 240u || std::fabs(outMix[0] - 0.75f) > 1e-4f) batch1AudioOk = false;
+
+        // (b) RingBuffer: playing seek skips pre-seek without wiping post-seek samples
+        rb.writeFrames(preSeek.data(), 240u);
+        rb.requestFlush();
+        rb.commitFlushAtWritePos(/*consumerPlaying=*/true);
+        rb.writeFrames(postSeek.data(), 240u);
+        std::fill(outMix.begin(), outMix.end(), 0.0f);
+        const uint32_t readPlaying = rb.readAndMixAdd(outMix.data(), 240u, 1.0f);
+        if (readPlaying != 240u || std::fabs(outMix[0] - 0.75f) > 1e-4f) batch1AudioOk = false;
+
+        // (c) MasterClock: zero warmupUs startup jump + concurrent monotonic progression
+        NativeMasterClock testClock;
+        testClock.seekTo(1000000LL);
+        testClock.setAudioStreamHealthy(true);
+        testClock.play();
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        testClock.onAudioCallbackRendered(192, 48000, 0); // 4000 us
+        const int64_t afterFirstCb = testClock.getCurrentTimelineUs();
+        if (afterFirstCb < 1000000LL || afterFirstCb > 1020000LL) {
+            batch1AudioOk = false; // Erroneous +warmupUs jump regressed!
+        }
+
+        std::atomic<bool> monoOk{true};
+        std::atomic<bool> stopWriters{false};
+        std::thread writerThread([&]() {
+            for (int i = 0; i < 40 && !stopWriters.load(std::memory_order_relaxed); ++i) {
+                testClock.setAudioStreamHealthy((i % 2) == 0);
+                std::this_thread::yield();
+            }
+        });
+        int64_t prevUs = testClock.getCurrentTimelineUs();
+        for (int i = 0; i < 200; ++i) {
+            testClock.onAudioCallbackRendered(192, 48000, 0);
+            const int64_t curUs = testClock.getCurrentTimelineUs();
+            if (curUs < prevUs) {
+                monoOk.store(false, std::memory_order_relaxed);
+            }
+            prevUs = curUs;
+        }
+        stopWriters.store(true, std::memory_order_relaxed);
+        writerThread.join();
+        if (!monoOk.load(std::memory_order_relaxed)) batch1AudioOk = false;
+
+        // (d) Offline 5ms (240-frame) sub-block rendering handles arbitrary block sizes cleanly
+        NativeAudioMixerPipeline offlinePipeline(testClock);
+        std::vector<float> offlineBuf(1024u * 2u, 1.0f);
+        offlinePipeline.renderOfflineFrames(0LL, offlineBuf.data(), 1024);
+        for (float v : offlineBuf) {
+            if (!std::isfinite(v) || std::fabs(v) > 1e-5f) {
+                batch1AudioOk = false;
+                break;
+            }
+        }
+    }
+
+    // Batch 2 (C-2, C-3, H-3, H-7): Transparent NativeBrickwallLimiter, NativeLatencySmoother spike
+    // rejection & monotonic BT latency compensation, and NativeAudioQuirkProfile tiering.
+    bool batch2AudioOk = true;
+    {
+        // (a) NativeBrickwallLimiter: unity below -1.0 dBFS & true ceiling <= -0.3 dBFS on 6x hot sum
+        audio_dsp::NativeBrickwallLimiter limiter;
+        constexpr int32_t kLimFrames = 480;
+        std::vector<float> quietSig(static_cast<size_t>(kLimFrames) * 2u, 0.0f);
+        std::vector<float> quietOrig(static_cast<size_t>(kLimFrames) * 2u, 0.0f);
+        for (int32_t f = 0; f < kLimFrames; ++f) {
+            const float v = 0.85f * std::sin(6.2831853f * 440.0f * static_cast<float>(f) / 48000.0f);
+            quietSig[static_cast<size_t>(f) * 2u] = v;
+            quietSig[static_cast<size_t>(f) * 2u + 1u] = v;
+            quietOrig[static_cast<size_t>(f) * 2u] = v;
+            quietOrig[static_cast<size_t>(f) * 2u + 1u] = v;
+        }
+        limiter.processBlock(quietSig.data(), kLimFrames);
+        if (std::fabs(limiter.currentGain() - 1.0f) > 1e-5f) batch2AudioOk = false;
+        for (int32_t f = audio_dsp::NativeBrickwallLimiter::kLookaheadFrames; f < kLimFrames; ++f) {
+            const int32_t srcF = f - audio_dsp::NativeBrickwallLimiter::kLookaheadFrames;
+            if (std::fabs(quietSig[static_cast<size_t>(f) * 2u] - quietOrig[static_cast<size_t>(srcF) * 2u]) > 1e-5f) {
+                batch2AudioOk = false;
+                break;
+            }
+        }
+
+        // 6 overlapping hot tracks peaking at 4.8f must never exceed -0.3 dBFS ceiling
+        std::vector<float> hotSig(static_cast<size_t>(kLimFrames) * 2u, 0.0f);
+        for (int32_t f = 0; f < kLimFrames; ++f) {
+            const float v = 4.8f * std::sin(6.2831853f * 1000.0f * static_cast<float>(f) / 48000.0f);
+            hotSig[static_cast<size_t>(f) * 2u] = v;
+            hotSig[static_cast<size_t>(f) * 2u + 1u] = v;
+        }
+        limiter.processBlock(hotSig.data(), kLimFrames);
+        for (float v : hotSig) {
+            if (!std::isfinite(v) || std::fabs(v) > audio_dsp::NativeBrickwallLimiter::kCeilingLinear + 1e-5f) {
+                batch2AudioOk = false;
+                break;
+            }
+        }
+        limiter.reset();
+        if (std::fabs(limiter.currentGain() - 1.0f) > 1e-5f) batch2AudioOk = false;
+
+        // (b) NativeLatencySmoother: 5-sample median + slow EMA rejects MediaTek spikes & converges on BT
+        NativeLatencySmoother smoother;
+        for (int i = 0; i < 5; ++i) smoother.pushSampleMs(25.0);
+        const int64_t beforeSpike = smoother.currentUs();
+        const int64_t afterSpike = smoother.pushSampleMs(185.0); // single-sample MediaTek staircase jump
+        const int64_t afterInvalid = smoother.pushSampleMs(900.0); // out-of-range > 500ms rejected
+        if (std::abs(afterSpike - beforeSpike) > 1000LL || afterInvalid != afterSpike) {
+            batch2AudioOk = false;
+        }
+        for (int i = 0; i < 40; ++i) smoother.pushSampleMs(220.0); // sustained BT A2DP latency
+        if (smoother.currentUs() < 180000LL || smoother.currentUs() > 225000LL) {
+            batch2AudioOk = false;
+        }
+
+        // (c) NativeMasterClock remains strictly monotonic when BT output latency ramps upward
+        NativeMasterClock btClock;
+        btClock.seekTo(2000000LL);
+        btClock.setAudioStreamHealthy(true);
+        btClock.play();
+        btClock.onAudioCallbackRendered(240, 48000, 0);
+        int64_t prevBtUs = btClock.getCurrentTimelineUs();
+        for (int i = 0; i < 20; ++i) {
+            btClock.setOutputLatencyUs(static_cast<int64_t>(i) * 12000LL); // 0 -> 228 ms ramp
+            btClock.onAudioCallbackRendered(240, 48000, 0);
+            const int64_t curBtUs = btClock.getCurrentTimelineUs();
+            if (curBtUs < prevBtUs) {
+                batch2AudioOk = false;
+                break;
+            }
+            prevBtUs = curBtUs;
+        }
+
+        // (d) NativeAudioQuirkProfile differentiates budget MediaTek/Unisoc vs flagship HIGH tier
+        NativeDeviceIdentity budgetId;
+        budgetId.hardware = "mt6765";
+        budgetId.boardPlatform = "mt6765";
+        budgetId.manufacturer = "Xiaomi";
+        budgetId.sdkInt = 31;
+        budgetId.totalRamMb = 3072;
+        const auto budgetQuirks = NativeDeviceQuirkRegistry::evaluateIdentity(budgetId);
+        const auto budgetAudio = NativeDeviceQuirkRegistry::evaluateAudioQuirkProfile(budgetId, budgetQuirks, false);
+
+        NativeDeviceIdentity flagshipId;
+        flagshipId.hardware = "qcom";
+        flagshipId.boardPlatform = "pineapple";
+        flagshipId.socModel = "SM8650";
+        flagshipId.manufacturer = "Samsung";
+        flagshipId.sdkInt = 35;
+        flagshipId.totalRamMb = 12288;
+        const auto flagshipQuirks = NativeDeviceQuirkRegistry::evaluateIdentity(flagshipId);
+        const auto flagshipAudio = NativeDeviceQuirkRegistry::evaluateAudioQuirkProfile(flagshipId, flagshipQuirks, false);
+
+        if (budgetAudio.preferLowLatency || budgetAudio.initialBurstMultiplier < 3 ||
+            !flagshipAudio.preferLowLatency || flagshipAudio.initialBurstMultiplier != 2) {
+            batch2AudioOk = false;
+        }
+    }
+
+    // Batch 3 (H-8, M-4): Background suspend releases all audio decoders & retained FDs while
+    // preserving track metadata, and export session pause/resume/cancel lifecycle stays deadlock-free.
+    bool batch3AudioOk = true;
+    {
+        // (a) H-8: NativeAudioMixerPipeline suspendForBackground releases FDs & decoders cleanly
+        NativeMasterClock bgClock;
+        NativeAudioMixerPipeline bgPipeline(bgClock);
+        const int nullFd = ::open("/dev/null", O_RDONLY);
+        if (nullFd >= 0) {
+            NativeAudioTrackSpec spec;
+            spec.fd = nullFd;
+            spec.length = 1024;
+            spec.timelineStartUs = 0;
+            spec.timelineEndUs = 2000000LL;
+            spec.sourceInUs = 0;
+            spec.volume = 1.0f;
+            spec.itemId = "diag-bg-track-1";
+            bgPipeline.configureTracks({spec});
+            ::close(nullFd);
+
+            // Suspend for background: must release 100% of retained FDs & open decoders while
+            // preserving configured track count metadata.
+            bgPipeline.suspendForBackground();
+            if (!bgPipeline.isSuspended() ||
+                bgPipeline.activeDecoderCount() != 0u ||
+                bgPipeline.liveSharedFdCount() != 0u ||
+                bgPipeline.trackCount() != 1u) {
+                batch3AudioOk = false;
+            }
+            bgPipeline.resumeFromBackground();
+            if (bgPipeline.isSuspended()) {
+                batch3AudioOk = false;
+            }
+            bgPipeline.trimIdleDecoders();
+            if (bgPipeline.activeDecoderCount() != 0u) {
+                batch3AudioOk = false;
+            }
+            bgPipeline.releaseAll();
+            if (bgPipeline.liveSharedFdCount() != 0u || bgPipeline.trackCount() != 0u) {
+                batch3AudioOk = false;
+            }
+        } else {
+            batch3AudioOk = false;
+        }
+
+        // (b) M-4: NativeExportSession pause/resume/cancel lifecycle never deadlocks
+        {
+            NativeExportSession pauseTestSession;
+            pauseTestSession.pause();
+            pauseTestSession.resume();
+            pauseTestSession.cancel();
+            pauseTestSession.stopAndJoin();
+        }
+    }
+
+    res.passed = started && callbacks > 0 && advancedUs > 0 && dspOk &&
+                 batch1AudioOk && batch2AudioOk && batch3AudioOk;
     oss << "api=" << apiName
         << " sr=" << sr << "Hz"
         << " burst=" << burst
         << " callbacks=" << callbacks
         << " clockAdvUs=" << advancedUs
-        << " proDsp=" << (dspOk ? "OK" : "FAIL");
+        << " proDsp=" << (dspOk ? "OK" : "FAIL")
+        << " batch1Audio=" << (batch1AudioOk ? "OK" : "FAIL")
+        << " batch2Audio=" << (batch2AudioOk ? "OK" : "FAIL")
+        << " batch3Audio=" << (batch3AudioOk ? "OK" : "FAIL");
     res.summary = oss.str();
     return res;
 }
@@ -1088,7 +1363,103 @@ LayerCheckResult checkLayer4CodecsAndQuirks() {
     NativePerformanceGovernor perfGovernor;
     perfGovernor.refreshFromDeviceQuirks();
 
-    // 5. Phase 4 Export NDK non-secure encoder & handle registry check
+    // 5. Preview Smoothness Upgrade verification:
+    //    - Late-frame drop threshold (40 ms) & SW keyframe catch-up (350 ms)
+    //    - GL_RENDERER classification (PowerVR Rogue GE8320/GE8300, Mali-G52 MC1, Mali-T830/T720, Adreno 505/506/610)
+    //    - Startup tier-locked preview pacing (LOW 540p/30fps/<=5 blur taps vs MID 720p vs HIGH 1080p/60fps)
+    //    - Vsync cadence gate (30 fps skips alternate 60 Hz ticks) + Export unscaled full-res parity
+    bool smoothnessPolicyOk = true;
+    {
+        if (video_policy::kLateDropThresholdUs != 40000 ||
+            video_policy::kSwKeyframeCatchupThresholdUs != 350000) {
+            smoothnessPolicyOk = false;
+        }
+        const char* kLowGpus[] = {
+            "PowerVR Rogue GE8320",
+            "PowerVR Rogue GE8300",
+            "Mali-G52 MC1",
+            "Mali-T830",
+            "Mali-T720",
+            "Adreno (TM) 505",
+            "Adreno (TM) 506",
+            "Adreno (TM) 610"
+        };
+        for (const char* gpu : kLowGpus) {
+            NativeDeviceIdentity lowId;
+            lowId.glRenderer = gpu;
+            lowId.totalRamMb = 8192;
+            lowId.is64Bit = true;
+            lowId.sdkInt = 33;
+            const auto lowQuirks = NativeDeviceQuirkRegistry::evaluateIdentity(lowId);
+            const auto lowProf = NativePerformanceGovernor::evaluateProfile(lowId, lowQuirks);
+            if (!NativePerformanceGovernor::isLowTierGpuRenderer(gpu) ||
+                lowProf.tier != NativePerformanceTier::LOW ||
+                lowProf.initialPreviewShortSideCapPx != 540 ||
+                std::fabs(lowProf.targetPreviewFps - 30.0f) > 0.1f ||
+                !lowProf.reducedBlurTaps ||
+                lowProf.maxBlurTaps > 5 ||
+                lowProf.maxHwPipSlots != 1) {
+                smoothnessPolicyOk = false;
+            }
+        }
+        // MID tier (6 GB, Adreno 618) vs HIGH tier (12 GB, Adreno 750)
+        NativeDeviceIdentity midId;
+        midId.socModel = "Snapdragon 732G";
+        midId.glRenderer = "Adreno (TM) 618";
+        midId.totalRamMb = 6144;
+        midId.is64Bit = true;
+        midId.sdkInt = 33;
+        const auto midProf = NativePerformanceGovernor::evaluateProfile(
+            midId, NativeDeviceQuirkRegistry::evaluateIdentity(midId)
+        );
+        if (midProf.tier != NativePerformanceTier::MID ||
+            midProf.initialPreviewShortSideCapPx != 720 ||
+            std::fabs(midProf.minAdaptivePreviewFps - 30.0f) > 0.1f ||
+            std::fabs(midProf.targetPreviewFps - 60.0f) > 0.1f) {
+            smoothnessPolicyOk = false;
+        }
+
+        NativeDeviceIdentity highId;
+        highId.socModel = "SM8650";
+        highId.glRenderer = "Adreno (TM) 750";
+        highId.totalRamMb = 12288;
+        highId.is64Bit = true;
+        highId.sdkInt = 35;
+        const auto highProf = NativePerformanceGovernor::evaluateProfile(
+            highId, NativeDeviceQuirkRegistry::evaluateIdentity(highId)
+        );
+        if (highProf.tier != NativePerformanceTier::HIGH ||
+            highProf.initialPreviewShortSideCapPx != 1080 ||
+            std::fabs(highProf.targetPreviewFps - 60.0f) > 0.1f ||
+            highProf.reducedBlurTaps ||
+            highProf.maxHwPipSlots < 3) {
+            smoothnessPolicyOk = false;
+        }
+
+        // Verify 30 FPS vsync cadence gate on 60 Hz display renders exactly 30/60 ticks
+        int32_t lowDrawn = 0;
+        int64_t lastDrawnNs = 0;
+        for (int32_t tick = 1; tick <= 60; ++tick) {
+            const int64_t vsyncNs = static_cast<int64_t>(tick) * 16666667LL;
+            if (NativePerformanceGovernor::shouldDrawOnVsync(vsyncNs, lastDrawnNs, 30.0f)) {
+                ++lowDrawn;
+                lastDrawnNs = vsyncNs;
+            }
+        }
+        if (lowDrawn != 30) {
+            smoothnessPolicyOk = false;
+        }
+
+        // Offline export ALWAYS remains full unscaled resolution regardless of preview governor cap
+        int32_t expW = 0;
+        int32_t expH = 0;
+        perfGovernor.resolveRenderDimensions(1080, 1920, /*isExport=*/true, expW, expH);
+        if (expW != 1080 || expH != 1920) {
+            smoothnessPolicyOk = false;
+        }
+    }
+
+    // 6. Phase 4 Export NDK non-secure encoder & handle registry check
     std::string avcEncName;
     bool avcEncOk = false;
     {
@@ -1112,11 +1483,12 @@ LayerCheckResult checkLayer4CodecsAndQuirks() {
                              expReg.destroySession(expH) && (expReg.activeCount() == expBefore);
 
     res.passed = secureFilterOk && avcOk && hevcOk && swH264Ok && swHevcOk &&
-                 runtimeDowngradeOk && avcEncOk && expHandleOk;
+                 runtimeDowngradeOk && smoothnessPolicyOk && avcEncOk && expHandleOk;
     oss << "maxHwDec=" << q.maxConcurrentHwDecoders
         << " singleVpu=" << (q.isSingleVpuChipset ? 1 : 0)
         << " swPip=" << (q.preferSoftwarePipDecode ? 1 : 0)
         << " | gov=[" << perfGovernor.formatSummary() << "]"
+        << " | smoothness=" << (smoothnessPolicyOk ? "OK" : "FAIL")
         << " | avc=" << (avcOk ? avcName : "FAIL")
         << " hevc=" << (hevcOk ? hevcName : "FAIL")
         << " avcEnc=" << (avcEncOk ? avcEncName : "FAIL")

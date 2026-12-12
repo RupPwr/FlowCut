@@ -574,7 +574,8 @@ class NativeExportEngine(private val context: Context) {
                                 speed = item.speed,
                                 trackKind = item.trackKind,
                                 audioDsp = item.audioDsp,
-                                volumeKeyframes = item.volumeKeyframes
+                                volumeKeyframes = item.volumeKeyframes,
+                                itemId = item.stableKey
                             )
                         )
                     }

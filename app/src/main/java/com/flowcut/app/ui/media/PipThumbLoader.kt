@@ -9,6 +9,9 @@ import android.os.Process
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.flowcut.app.engine.nativeengine.NativeEngineBridge
+import com.flowcut.app.engine.perf.MemoryPressureCoordinator
+import com.flowcut.app.engine.perf.MemoryPressureLevel
+import com.flowcut.app.engine.perf.MemoryTrimParticipant
 import com.flowcut.app.shared.BackgroundWorkGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +39,7 @@ import kotlin.math.roundToInt
 class PipThumbLoader(
     private val scope: CoroutineScope,
     @Volatile private var maxEntries: Int = ThumbnailService.activeProfile.pipThumbMaxEntries
-) {
+) : MemoryTrimParticipant {
     data class PipThumbSpec(
         val path: String,
         val sourceTimeUs: Long = 0L
@@ -109,19 +112,28 @@ class PipThumbLoader(
     private class CachedPipEntry(
         val path: String,
         val timeUs: Long,
-        val bitmap: ImageBitmap
+        val bitmap: ImageBitmap,
+        val byteSize: Long
     )
 
     private val cacheLock = Any()
     private val lru = LinkedHashMap<String, CachedPipEntry>(64, 0.75f, true)
+    private var totalMemBytes: Long = 0L
+    @Volatile
+    private var maxMemBytes: Long = resolveTierMaxMemBytes(ThumbnailService.activeProfile)
     private val readyKeys = ConcurrentHashMap.newKeySet<String>()
 
     // Copy-on-write per-path table: draw-phase reads are lock-free & zero-allocation (Rule R10).
     @Volatile
     private var readyByPath: Map<String, PipTimeTable> = emptyMap()
 
+    // Keys currently visible on-screen; protected from LRU eviction and MemoryPressure trim.
+    @Volatile
+    private var activeVisibleKeys: Set<String> = emptySet()
+
     private val failed = ConcurrentHashMap.newKeySet<String>()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightJobs = ConcurrentHashMap<String, Job>()
 
     private val notifyLock = Any()
     private var lastNotifyMs = 0L
@@ -129,6 +141,7 @@ class PipThumbLoader(
 
     init {
         activeInstance = this
+        MemoryPressureCoordinator.register(this)
     }
 
     /** Hot-path safe read (Rule R10): strictly lock-free, zero allocation, zero I/O. */
@@ -154,9 +167,39 @@ class PipThumbLoader(
         ensureSpecs(specs, onChanged)
     }
 
+    /**
+     * Viewport-prioritized PIP thumbnail scheduler: updates visible keys, cancels any in-flight
+     * off-screen decode jobs immediately during fast scroll/fling, and enqueues visible misses.
+     */
+    fun updateVisibleSpecs(
+        visibleSpecs: Collection<PipThumbSpec>,
+        cancelOffScreen: Boolean = true,
+        onChanged: () -> Unit
+    ) {
+        val visibleKeySet = HashSet<String>(visibleSpecs.size * 2 + 4)
+        for (spec in visibleSpecs) {
+            if (spec.path.isNotEmpty()) {
+                visibleKeySet.add(makeCacheKey(spec.path, spec.canonicalTimeUs))
+            }
+        }
+        activeVisibleKeys = visibleKeySet
+        if (cancelOffScreen && inFlightJobs.isNotEmpty()) {
+            for ((key, job) in inFlightJobs) {
+                if (!visibleKeySet.contains(key)) {
+                    job.cancel()
+                    inFlightJobs.remove(key, job)
+                }
+            }
+        }
+        if (visibleSpecs.isNotEmpty()) {
+            ensureSpecs(visibleSpecs, onChanged)
+        }
+    }
+
     fun ensureSpecs(specs: Collection<PipThumbSpec>, onChanged: () -> Unit) {
         val currentProfile = ThumbnailService.activeProfile
         maxEntries = currentProfile.pipThumbMaxEntries
+        maxMemBytes = resolveTierMaxMemBytes(currentProfile)
 
         for (spec in specs) {
             val p = spec.path
@@ -166,7 +209,8 @@ class PipThumbLoader(
             if (readyKeys.contains(cacheKey) || failed.contains(cacheKey) || !inFlight.add(cacheKey)) {
                 continue
             }
-            scope.launch(Dispatchers.IO) {
+            lateinit var launchedJob: Job
+            launchedJob = scope.launch(Dispatchers.IO) {
                 try {
                     // Never compete with active timeline scrubbing, flinging, or playback
                     BackgroundWorkGate.awaitIdle(pollMs = 40L)
@@ -207,11 +251,13 @@ class PipThumbLoader(
                             try { decode(p, tUs, targetPx) } catch (_: Throwable) { null }
                         }
                         if (retryBmp != null) {
-                            publish(cacheKey, p, tUs, retryBmp.asImageBitmap())
+                            val bytes = retryBmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+                            publish(cacheKey, p, tUs, retryBmp.asImageBitmap(), bytes)
                             notifyChangedThrottled(onChanged)
                         }
                     } else if (bmp != null) {
-                        publish(cacheKey, p, tUs, bmp.asImageBitmap())
+                        val bytes = bmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+                        publish(cacheKey, p, tUs, bmp.asImageBitmap(), bytes)
                         notifyChangedThrottled(onChanged)
                     } else {
                         failed.add(cacheKey)
@@ -219,9 +265,11 @@ class PipThumbLoader(
                 } catch (_: CancellationException) {
                     // Do not blacklist cancelled PIP thumbnail decode
                 } finally {
+                    inFlightJobs.remove(cacheKey, launchedJob)
                     inFlight.remove(cacheKey)
                 }
             }
+            inFlightJobs[cacheKey] = launchedJob
         }
     }
 
@@ -253,6 +301,20 @@ class PipThumbLoader(
         failed.removeIf { it.startsWith(prefix) || it == path }
     }
 
+    override fun onMemoryPressure(level: MemoryPressureLevel) {
+        val visibleKeep = if (!BackgroundWorkGate.isAppBackgrounded()) {
+            activeVisibleKeys.size.coerceAtMost(8)
+        } else {
+            0
+        }
+        val target = when (level) {
+            MemoryPressureLevel.SOFT -> maxOf((maxEntries * 0.60f).toInt().coerceAtLeast(1), visibleKeep)
+            MemoryPressureLevel.AGGRESSIVE -> maxOf((maxEntries * 0.25f).toInt().coerceAtLeast(1), visibleKeep)
+            MemoryPressureLevel.EMERGENCY -> visibleKeep
+        }
+        trimMemory(target)
+    }
+
     fun trimMemory(maxKeepEntries: Int) {
         val target = maxKeepEntries.coerceAtLeast(0)
         synchronized(cacheLock) {
@@ -261,12 +323,26 @@ class PipThumbLoader(
                 lru.clear()
                 readyKeys.clear()
                 readyByPath = emptyMap()
+                totalMemBytes = 0L
                 return
             }
+            val protectedKeys = activeVisibleKeys
             while (lru.size > target) {
-                val oldest = lru.keys.firstOrNull() ?: break
-                lru.remove(oldest)
-                readyKeys.remove(oldest)
+                var victimKey: String? = null
+                for (k in lru.keys) {
+                    if (!protectedKeys.contains(k)) {
+                        victimKey = k
+                        break
+                    }
+                }
+                if (victimKey == null) {
+                    victimKey = lru.keys.firstOrNull() ?: break
+                }
+                val removed = lru.remove(victimKey)
+                readyKeys.remove(victimKey)
+                if (removed != null) {
+                    totalMemBytes = (totalMemBytes - removed.byteSize).coerceAtLeast(0L)
+                }
             }
             readyByPath = rebuildByPathLocked()
         }
@@ -277,28 +353,53 @@ class PipThumbLoader(
             pendingNotifyJob?.cancel()
             pendingNotifyJob = null
         }
+        for (job in inFlightJobs.values) {
+            job.cancel()
+        }
+        inFlightJobs.clear()
         synchronized(cacheLock) {
             lru.clear()
             readyKeys.clear()
             readyByPath = emptyMap()
+            totalMemBytes = 0L
         }
+        activeVisibleKeys = emptySet()
         failed.clear()
         inFlight.clear()
+        MemoryPressureCoordinator.unregister(this)
         if (activeInstance === this) {
             activeInstance = null
         }
     }
 
-    private fun publish(cacheKey: String, path: String, timeUs: Long, img: ImageBitmap) {
+    private fun publish(cacheKey: String, path: String, timeUs: Long, img: ImageBitmap, byteSize: Long) {
         synchronized(cacheLock) {
             val cap = maxEntries.coerceAtLeast(16)
-            lru[cacheKey] = CachedPipEntry(path, timeUs, img)
+            val byteCap = maxMemBytes.coerceAtLeast(512L * 1024L)
+            val prev = lru.put(cacheKey, CachedPipEntry(path, timeUs, img, byteSize))
+            if (prev != null) {
+                totalMemBytes = (totalMemBytes - prev.byteSize).coerceAtLeast(0L)
+            }
+            totalMemBytes += byteSize
             readyKeys.add(cacheKey)
+            val protectedKeys = activeVisibleKeys
             var evicted = false
-            while (lru.size > cap) {
-                val oldestKey = lru.keys.firstOrNull() ?: break
-                lru.remove(oldestKey)
-                readyKeys.remove(oldestKey)
+            while (lru.size > cap || (totalMemBytes > byteCap && lru.size > 4)) {
+                var victimKey: String? = null
+                for (k in lru.keys) {
+                    if (k != cacheKey && !protectedKeys.contains(k)) {
+                        victimKey = k
+                        break
+                    }
+                }
+                if (victimKey == null) {
+                    victimKey = lru.keys.firstOrNull { it != cacheKey } ?: break
+                }
+                val removed = lru.remove(victimKey)
+                readyKeys.remove(victimKey)
+                if (removed != null) {
+                    totalMemBytes = (totalMemBytes - removed.byteSize).coerceAtLeast(0L)
+                }
                 evicted = true
             }
             if (evicted) {
@@ -333,6 +434,42 @@ class PipThumbLoader(
     }
 
     private fun decode(path: String, sourceTimeUs: Long, targetPx: Int): Bitmap? {
+        if (path.startsWith("content://", ignoreCase = true)) {
+            val ctx = com.flowcut.app.FlowCutApplication.appContext ?: return null
+            val uri = android.net.Uri.parse(path)
+            val mime = try { ctx.contentResolver.getType(uri).orEmpty() } catch (_: Throwable) { "" }
+            return if (mime.startsWith("image/")) {
+                com.flowcut.app.storage.StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                    context = ctx,
+                    uri = uri,
+                    maxW = targetPx,
+                    maxH = targetPx,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )?.let { ensureRgb565PreservingAspect(it, targetPx) }
+            } else {
+                val tUs = sourceTimeUs.coerceAtLeast(0L)
+                val wantAccurate = tUs != 0L && ThumbnailService.activeProfile.allowAccurateRefinement
+                var nativeRaw = NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                    context = ctx,
+                    uri = uri,
+                    timeUs = tUs,
+                    maxEdgePx = targetPx.coerceIn(32, 384),
+                    fastKeyframe = !wantAccurate,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+                if (nativeRaw == null && wantAccurate) {
+                    nativeRaw = NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                        context = ctx,
+                        uri = uri,
+                        timeUs = tUs,
+                        maxEdgePx = targetPx.coerceIn(32, 384),
+                        fastKeyframe = true,
+                        preferredConfig = Bitmap.Config.RGB_565
+                    )
+                }
+                nativeRaw?.let { ensureRgb565PreservingAspect(it, targetPx) }
+            }
+        }
         val file = File(path)
         if (!file.exists()) return null
         return if (isVideoMediaPath(path)) {
@@ -455,6 +592,9 @@ class PipThumbLoader(
         fun trimActiveMemory(maxKeepEntries: Int) {
             activeInstance?.trimMemory(maxKeepEntries)
         }
+
+        private fun resolveTierMaxMemBytes(profile: ThumbnailProfile): Long =
+            (profile.maxMemBytes / 2L).coerceIn(768L * 1024L, 4_096L * 1024L)
 
         internal fun quantizePipTimeUs(sourceTimeUs: Long): Long {
             val clamped = sourceTimeUs.coerceAtLeast(0L)

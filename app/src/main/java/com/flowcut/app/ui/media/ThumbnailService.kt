@@ -57,7 +57,8 @@ class ThumbnailService(
     private val scope: CoroutineScope,
     @Volatile private var maxMemEntries: Int = activeProfile.maxMemEntries,
     @Volatile private var maxDiskBytes: Long = activeProfile.maxDiskBytes,
-    @Volatile private var maxMemBytes: Long = activeProfile.maxMemBytes
+    @Volatile private var maxMemBytes: Long = activeProfile.maxMemBytes,
+    private val appContext: Context? = null
 ) : MemoryTrimParticipant {
     constructor(
         context: Context,
@@ -69,8 +70,11 @@ class ThumbnailService(
         scope,
         maxMemEntries,
         maxDiskBytes,
-        activeProfile.maxMemBytes
+        activeProfile.maxMemBytes,
+        context.applicationContext
     )
+
+    private fun resolvedContext(): Context? = appContext ?: com.flowcut.app.FlowCutApplication.appContext
 
     enum class ThrottleMode {
         /** Playhead idle/settled: adaptive workers (1..3) + batch background generation. */
@@ -270,6 +274,16 @@ class ThumbnailService(
     @Volatile
     private var diskIndexReady = false
 
+    // Optional project-scoped disk cache (`filesDir/drafts/{projectId}/cache/thumbnails/`).
+    // When set, newly encoded tiles persist inside the draft's isolated cache folder and reads
+    // check project cache first before falling back to the shared `diskDir`.
+    @Volatile
+    private var projectDiskDir: File? = activeProjectCacheDir
+
+    // Active C++ FFmpeg strip batches mapped by cancel token -> queued tile keys so fast flings
+    // can immediately abort off-screen native strip decodes.
+    private val activeStripCancelTokens = ConcurrentHashMap<Long, Set<String>>()
+
     // Keys currently visible on the timeline viewport; protected from LRU eviction
     @Volatile
     private var activeVisibleKeys: Set<String> = emptySet()
@@ -375,6 +389,69 @@ class ThumbnailService(
     }
 
     /**
+     * Switches the active project-scoped disk cache folder (`filesDir/drafts/{projectId}/cache/thumbnails/`)
+     * so reopened drafts reuse their cached thumbnails in <1ms and deleted drafts leave zero orphaned cache.
+     * Existing global cache files remain readable as a seamless fallback.
+     */
+    fun setProjectCacheDir(dir: File?) {
+        val prev = projectDiskDir
+        if (prev?.absolutePath == dir?.absolutePath) return
+        projectDiskDir = dir
+        if (dir == null) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                indexDiskCacheDirectory(dir)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun activeWriteDiskDir(): File = projectDiskDir ?: diskDir
+
+    private fun resolveExistingDiskFile(relPath: String): File? {
+        val projDir = projectDiskDir
+        if (projDir != null) {
+            val projFile = File(projDir, relPath)
+            if (projFile.exists() && projFile.length() > 0L) {
+                return projFile
+            }
+        }
+        val globalFile = File(diskDir, relPath)
+        return if (globalFile.exists() && globalFile.length() > 0L) globalFile else null
+    }
+
+    private fun indexDiskCacheDirectory(rootDir: File) {
+        val entries = rootDir.listFiles() ?: return
+        for (entry in entries) {
+            if (entry.isFile) {
+                if (entry.name.endsWith(".jpg") || entry.name.endsWith(".tmp")) {
+                    try { entry.delete() } catch (_: Throwable) {}
+                }
+            } else if (entry.isDirectory && entry.name.startsWith(CLIP_DIR_PREFIX)) {
+                val clipId = entry.name.removePrefix(CLIP_DIR_PREFIX)
+                val files = entry.listFiles() ?: continue
+                for (f in files) {
+                    if (!f.isFile) continue
+                    if (f.name.endsWith(".tmp") || !f.name.endsWith(DISK_CACHE_EXT)) {
+                        try { f.delete() } catch (_: Throwable) {}
+                        continue
+                    }
+                    val stem = f.name.removeSuffix(DISK_CACHE_EXT)
+                    val parsedTs = parseV3TimestampUs(stem)
+                    if (parsedTs != null && f.length() > 0L) {
+                        knownDiskRelPaths.add("${entry.name}/${f.name}")
+                        knownDiskTileKeys.add(clipTimestampIndexKey(clipId, parsedTs))
+                    } else {
+                        try { f.delete() } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Evicts cached memory tiles, disk files, and source fingerprint for a modified or replaced file.
      */
     fun invalidatePath(path: String) {
@@ -403,14 +480,20 @@ class ThumbnailService(
             try {
                 val keyPrefix = "$clipId:"
                 knownDiskTileKeys.removeIf { it.startsWith(keyPrefix) }
-                val clipFolder = File(diskDir, clipDirName(clipId))
-                if (clipFolder.exists() && clipFolder.isDirectory) {
-                    clipFolder.listFiles()?.forEach { f ->
-                        val rel = "${clipFolder.name}/${f.name}"
-                        knownDiskRelPaths.remove(rel)
-                        try { f.delete() } catch (_: Throwable) {}
+                val dirsToClean = buildList {
+                    add(diskDir)
+                    projectDiskDir?.let { add(it) }
+                }
+                for (baseDir in dirsToClean) {
+                    val clipFolder = File(baseDir, clipDirName(clipId))
+                    if (clipFolder.exists() && clipFolder.isDirectory) {
+                        clipFolder.listFiles()?.forEach { f ->
+                            val rel = "${clipFolder.name}/${f.name}"
+                            knownDiskRelPaths.remove(rel)
+                            try { f.delete() } catch (_: Throwable) {}
+                        }
+                        try { clipFolder.delete() } catch (_: Throwable) {}
                     }
-                    try { clipFolder.delete() } catch (_: Throwable) {}
                 }
             } catch (_: Throwable) {}
         }
@@ -570,39 +653,8 @@ class ThumbnailService(
         // Index v3 clip-organized WebP cache off the main thread & purge legacy bloated .jpg caches
         scope.launch(Dispatchers.IO) {
             try {
-                val entries = diskDir.listFiles()
-                if (entries != null) {
-                    for (entry in entries) {
-                        if (entry.isFile) {
-                            // Remove legacy v1/v2 flat JPEG or temp files to enforce 4-5 MB WebP budget
-                            if (entry.name.endsWith(".jpg") || entry.name.endsWith(".tmp")) {
-                                try { entry.delete() } catch (_: Throwable) {}
-                            }
-                        } else if (entry.isDirectory && entry.name.startsWith(CLIP_DIR_PREFIX)) {
-                            val clipId = entry.name.removePrefix(CLIP_DIR_PREFIX)
-                            val files = entry.listFiles() ?: continue
-                            for (f in files) {
-                                if (!f.isFile) continue
-                                if (f.name.endsWith(".tmp")) {
-                                    try { f.delete() } catch (_: Throwable) {}
-                                    continue
-                                }
-                                if (!f.name.endsWith(DISK_CACHE_EXT)) {
-                                    try { f.delete() } catch (_: Throwable) {}
-                                    continue
-                                }
-                                val stem = f.name.removeSuffix(DISK_CACHE_EXT)
-                                val parsedTs = parseV3TimestampUs(stem)
-                                if (parsedTs != null && f.length() > 0L) {
-                                    knownDiskRelPaths.add("${entry.name}/${f.name}")
-                                    knownDiskTileKeys.add(clipTimestampIndexKey(clipId, parsedTs))
-                                } else {
-                                    try { f.delete() } catch (_: Throwable) {}
-                                }
-                            }
-                        }
-                    }
-                }
+                indexDiskCacheDirectory(diskDir)
+                projectDiskDir?.let { indexDiskCacheDirectory(it) }
                 pruneDiskCache()
             } catch (_: Throwable) {
             } finally {
@@ -618,11 +670,18 @@ class ThumbnailService(
             return cached.value
         }
         val fp = try {
-            val f = File(path)
-            if (f.exists() && f.isFile) {
-                computeFileFingerprint(f.length(), f.lastModified())
+            if (path.startsWith("content://", ignoreCase = true)) {
+                val ctx = resolvedContext()
+                val size = ctx?.contentResolver?.openFileDescriptor(android.net.Uri.parse(path), "r")
+                    ?.use { it.statSize } ?: -1L
+                computeFileFingerprint(size.coerceAtLeast(0L), path.hashCode().toLong())
             } else {
-                ""
+                val f = File(path)
+                if (f.exists() && f.isFile) {
+                    computeFileFingerprint(f.length(), f.lastModified())
+                } else {
+                    ""
+                }
             }
         } catch (_: Throwable) {
             ""
@@ -852,6 +911,7 @@ class ThumbnailService(
         playheadNearRequests: List<TileRequest>,
         backgroundBatchRequests: List<TileRequest>,
         activeClipPaths: Set<String> = emptySet(),
+        isFastScrolling: Boolean = false,
         onChanged: () -> Unit
     ) {
         if (poolCleared) return
@@ -885,14 +945,37 @@ class ThumbnailService(
             activeProjectPaths = updatedActivePaths
         }
 
+        // Fast-fling cancellation: abort any in-flight native C++ thumbnail strip whose tiles all
+        // scrolled off-screen so background worker threads never waste CPU decoding stale frames.
+        if (isFastScrolling && activeStripCancelTokens.isNotEmpty()) {
+            for ((token, batchKeys) in activeStripCancelTokens) {
+                var anyStillVisible = false
+                for (k in batchKeys) {
+                    if (visibleKeys.contains(k)) {
+                        anyStillVisible = true
+                        break
+                    }
+                }
+                if (!anyStillVisible) {
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.cancelThumbnailStrip(token)
+                }
+            }
+        }
+
         synchronized(queueLock) {
-            // Demote off-screen uncompleted foreground tasks to background batch instead of dropping
-            // them, so every 10-second segment of active clips finishes generating/hydrating into RAM.
             val iter = pendingQueue.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
                 val task = entry.value
-                if (task.priority < PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
+                if (isFastScrolling) {
+                    // During rapid fling/scroll, immediately drop stale off-screen queued requests
+                    // so only currently visible viewport slots occupy the queue.
+                    if (!visibleKeys.contains(entry.key)) {
+                        iter.remove()
+                    }
+                } else if (task.priority < PRIORITY_BACKGROUND_BATCH && !foregroundKeys.contains(entry.key)) {
+                    // Settled / slow scroll: demote off-screen foreground tasks to background batch
+                    // so remaining 10-second segments of active clips finish hydrating cleanly.
                     task.priority = PRIORITY_BACKGROUND_BATCH
                 }
             }
@@ -1259,10 +1342,17 @@ class ThumbnailService(
      * the persisted WebP disk cache.
      */
     override fun onMemoryPressure(level: MemoryPressureLevel) {
+        val visibleKeep = if (!com.flowcut.app.shared.BackgroundWorkGate.isAppBackgrounded()) {
+            activeVisibleKeys.size.coerceAtMost(12)
+        } else {
+            0
+        }
         val targetEntries = when (level) {
-            MemoryPressureLevel.SOFT -> (maxMemEntries * 0.60f).toInt().coerceAtLeast(1)
-            MemoryPressureLevel.AGGRESSIVE -> (maxMemEntries * 0.25f).toInt().coerceAtLeast(1)
-            MemoryPressureLevel.EMERGENCY -> 0
+            MemoryPressureLevel.SOFT -> maxOf((maxMemEntries * 0.60f).toInt().coerceAtLeast(1), visibleKeep)
+            MemoryPressureLevel.AGGRESSIVE -> maxOf((maxMemEntries * 0.25f).toInt().coerceAtLeast(1), visibleKeep)
+            // Preserve currently visible foreground tiles during EMERGENCY trim to avoid blank-flashing
+            // active timeline filmstrips while reclaiming all off-screen tiles immediately.
+            MemoryPressureLevel.EMERGENCY -> visibleKeep
         }
         trimMemory(targetEntries)
     }
@@ -1495,8 +1585,8 @@ class ThumbnailService(
                 continue
             }
 
-            val diskFile = File(diskDir, relPath)
-            if (!diskFile.exists() || diskFile.length() <= 0L) {
+            val diskFile = resolveExistingDiskFile(relPath)
+            if (diskFile == null) {
                 knownDiskRelPaths.remove(relPath)
                 knownDiskTileKeys.remove(clipTimestampIndexKey(clipId, candidate.bucketUs))
                 continue
@@ -1762,8 +1852,8 @@ class ThumbnailService(
                 // hydrate straight from the compact WebP file into RAM (zero HW video decoding!) when
                 // RAM headroom is available, so the entire clip stays loaded across scroll/playhead moves.
                 if (task.priority == PRIORITY_BACKGROUND_BATCH) {
-                    val diskFile = File(diskDir, relPath)
-                    if (diskFile.exists() && diskFile.length() > 0L) {
+                    val diskFile = resolveExistingDiskFile(relPath)
+                    if (diskFile != null) {
                         knownDiskRelPaths.add(relPath)
                         knownDiskTileKeys.add(clipTimestampIndexKey(clipId, task.bucketUs))
                         if (hasRamHeadroomForBackground(task.path) || activeVisibleKeys.contains(task.key)) {
@@ -1844,6 +1934,9 @@ class ThumbnailService(
                         val fastKeyframe = !latencyTracker.shouldUseAccurateSeek(task.path, currentProfile)
                         val timestamps = LongArray(coalescedTasks.size) { coalescedTasks[it].bucketUs.coerceAtLeast(0L) }
                         val cancelToken = com.flowcut.app.engine.nativeengine.NativeEngineBridge.nextThumbnailStripCancelToken()
+                        val batchKeys = HashSet<String>(coalescedTasks.size * 2)
+                        for (ct in coalescedTasks) batchKeys.add(ct.key)
+                        activeStripCancelTokens[cancelToken] = batchKeys
                         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                             if (cause is CancellationException) {
                                 com.flowcut.app.engine.nativeengine.NativeEngineBridge.cancelThumbnailStrip(cancelToken)
@@ -1859,6 +1952,7 @@ class ThumbnailService(
                                 cancelToken = cancelToken
                             )
                         } finally {
+                            activeStripCancelTokens.remove(cancelToken)
                             cancelHandle?.dispose()
                         }
 
@@ -2147,8 +2241,8 @@ class ThumbnailService(
         coroutineContext.ensureActive()
 
         if (!diskIndexReady || knownDiskRelPaths.contains(relPath)) {
-            val diskFile = File(diskDir, relPath)
-            if (diskFile.exists() && diskFile.length() > 0L) {
+            val diskFile = resolveExistingDiskFile(relPath)
+            if (diskFile != null) {
                 val cached = decodeDiskCacheBitmap(diskFile)
                 if (cached != null) return DecodedFrame(cached, isAccurate = true)
             } else {
@@ -2156,10 +2250,13 @@ class ThumbnailService(
             }
         }
 
-        val srcFile = File(path)
-        if (!srcFile.exists() || !srcFile.isFile) {
-            failureCounts[key] = MAX_FAILURES_PER_TILE
-            return null
+        val isContentUri = path.startsWith("content://", ignoreCase = true)
+        if (!isContentUri) {
+            val srcFile = File(path)
+            if (!srcFile.exists() || !srcFile.isFile) {
+                failureCounts[key] = MAX_FAILURES_PER_TILE
+                return null
+            }
         }
 
         val maxDim = maxOf(currentProfile.tileWidthPx, currentProfile.tileHeightPx)
@@ -2178,13 +2275,25 @@ class ThumbnailService(
                 latencyTracker.shouldUseAccurateSeek(path, currentProfile)
             val t0Ns = System.nanoTime()
             var nativeAcc = useAccurate || isStartKeyframe
-            var nativeBmp = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
-                filePath = path,
-                timeUs = targetUs,
-                maxEdgePx = maxDim.coerceAtMost(384),
-                fastKeyframe = !useAccurate,
-                preferredConfig = Bitmap.Config.RGB_565
-            )
+            val ctx = resolvedContext()
+            var nativeBmp = if (isContentUri && ctx != null) {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                    context = ctx,
+                    uri = android.net.Uri.parse(path),
+                    timeUs = targetUs,
+                    maxEdgePx = maxDim.coerceAtMost(384),
+                    fastKeyframe = !useAccurate,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            } else {
+                com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                    filePath = path,
+                    timeUs = targetUs,
+                    maxEdgePx = maxDim.coerceAtMost(384),
+                    fastKeyframe = !useAccurate,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+            }
             if (useAccurate) {
                 val elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L
                 latencyTracker.recordAccurateDecode(
@@ -2196,13 +2305,24 @@ class ThumbnailService(
             }
             if (nativeBmp == null && useAccurate) {
                 nativeAcc = false
-                nativeBmp = com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
-                    filePath = path,
-                    timeUs = targetUs,
-                    maxEdgePx = maxDim.coerceAtMost(384),
-                    fastKeyframe = true,
-                    preferredConfig = Bitmap.Config.RGB_565
-                )
+                nativeBmp = if (isContentUri && ctx != null) {
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmapFromUri(
+                        context = ctx,
+                        uri = android.net.Uri.parse(path),
+                        timeUs = targetUs,
+                        maxEdgePx = maxDim.coerceAtMost(384),
+                        fastKeyframe = true,
+                        preferredConfig = Bitmap.Config.RGB_565
+                    )
+                } else {
+                    com.flowcut.app.engine.nativeengine.NativeEngineBridge.extractScaledThumbnailBitmap(
+                        filePath = path,
+                        timeUs = targetUs,
+                        maxEdgePx = maxDim.coerceAtMost(384),
+                        fastKeyframe = true,
+                        preferredConfig = Bitmap.Config.RGB_565
+                    )
+                }
             }
             if (nativeBmp != null) {
                 val normalized = normalizeVideoTileBitmap(nativeBmp, maxDim, maxDim)
@@ -2267,6 +2387,17 @@ class ThumbnailService(
                     preferredConfig = Bitmap.Config.RGB_565
                 ) ?: return null
                 return normalizeVideoTileBitmap(colorBmp, targetW, targetH)
+            }
+            if (path.startsWith("content://", ignoreCase = true)) {
+                val ctx = resolvedContext() ?: return null
+                val uriBmp = StillClipMediaDecoder.decodePreviewBitmapFromUri(
+                    context = ctx,
+                    uri = android.net.Uri.parse(path),
+                    maxW = targetW,
+                    maxH = targetH,
+                    preferredConfig = Bitmap.Config.RGB_565
+                ) ?: return null
+                return normalizeVideoTileBitmap(uriBmp, targetW, targetH)
             }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
@@ -2404,7 +2535,8 @@ class ThumbnailService(
     ) {
         try {
             if (bmp.isRecycled) return
-            val clipFolder = File(diskDir, clipDirName(clipId))
+            val writeRoot = activeWriteDiskDir()
+            val clipFolder = File(writeRoot, clipDirName(clipId))
             if (!clipFolder.exists()) clipFolder.mkdirs()
 
             val fileName = v3DiskFileName(bucketUs, fingerprint)
@@ -2636,9 +2768,10 @@ class ThumbnailService(
 
     private fun pruneDiskCache() {
         try {
+            val targetRoot = activeWriteDiskDir()
             val allFiles = ArrayList<Pair<File, String>>(128)
             var totalBytes = 0L
-            val clipDirs = diskDir.listFiles() ?: return
+            val clipDirs = targetRoot.listFiles() ?: return
             for (dir in clipDirs) {
                 if (!dir.isDirectory || !dir.name.startsWith(CLIP_DIR_PREFIX)) continue
                 val children = dir.listFiles() ?: continue
@@ -2775,6 +2908,14 @@ class ThumbnailService(
 
         @Volatile
         var activeInstance: ThumbnailService? = null
+
+        @Volatile
+        var activeProjectCacheDir: File? = null
+
+        fun setActiveProjectCacheDir(dir: File?) {
+            activeProjectCacheDir = dir
+            activeInstance?.setProjectCacheDir(dir)
+        }
 
         /**
          * Returns the shared process-wide [ThumbnailService] instance so clip-import background

@@ -215,6 +215,9 @@ void NativeEngine::suspendForBackground() {
     if (oboeMixer_) {
         oboeMixer_->closeStream();
     }
+    if (audioMixerPipeline_) {
+        audioMixerPipeline_->suspendForBackground();
+    }
     if (videoPool_) {
         videoPool_->suspendAll();
     }
@@ -245,7 +248,7 @@ void NativeEngine::resumeFromBackground() {
         videoPool_->resumeFromSuspend();
     }
     if (audioMixerPipeline_) {
-        audioMixerPipeline_->notifySeekOrWake();
+        audioMixerPipeline_->resumeFromBackground();
     }
     if (renderThread_) {
         renderThread_->requestRender();
@@ -260,8 +263,12 @@ void NativeEngine::resumeFromBackground() {
 }
 
 void NativeEngine::trimMemory(int32_t level) {
-    if (shutdownDone_.load(std::memory_order_acquire) || !renderThread_) return;
+    if (shutdownDone_.load(std::memory_order_acquire)) return;
     const int32_t clampedLevel = std::clamp<int32_t>(level, 0, 2);
+    if (clampedLevel >= 1 && !masterClock_.isPlaying() && audioMixerPipeline_) {
+        audioMixerPipeline_->trimIdleDecoders();
+    }
+    if (!renderThread_) return;
     renderThread_->postGlTask([this, clampedLevel]() {
         if (shutdownDone_.load(std::memory_order_acquire)) return;
         if (glCompositor_) {
@@ -477,6 +484,15 @@ bool NativeEngine::configureAudioTracks(const std::vector<NativeAudioTrackSpec>&
     return audioMixerPipeline_->configureTracks(enriched);
 }
 
+bool NativeEngine::updateAudioTrackParams(const std::vector<NativeAudioTrackSpec>& specs) {
+    if (shutdownDone_.load(std::memory_order_acquire) || !audioMixerPipeline_) return false;
+    std::vector<NativeAudioTrackSpec> enriched = specs;
+    if (auto snap = timelineGraph_.currentSnapshot()) {
+        NativeAudioMixerPipeline::attachSnapshotMetadata(enriched, *snap);
+    }
+    return audioMixerPipeline_->updateTrackParams(enriched);
+}
+
 bool NativeEngine::play() {
     if (shutdownDone_.load(std::memory_order_acquire) ||
         suspendedForExport_.load(std::memory_order_acquire)) {
@@ -485,9 +501,10 @@ bool NativeEngine::play() {
     if (suspendedForBackground_.exchange(false, std::memory_order_acq_rel) && videoPool_) {
         videoPool_->resumeFromSuspend();
     }
+    scrubbing_.store(false, std::memory_order_release);
     if (videoPool_) videoPool_->setScrubbing(false);
     masterClock_.play();
-    if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
+    if (audioMixerPipeline_) audioMixerPipeline_->notifyWake();
     if (videoPool_) videoPool_->notifyPlaybackStateChanged();
     if (renderThread_) renderThread_->setPlaying(true);
     if (oboeMixer_) return oboeMixer_->startPlayback();
@@ -507,14 +524,19 @@ void NativeEngine::pause() {
 void NativeEngine::seekTo(int64_t timelineUs) {
     if (shutdownDone_.load(std::memory_order_acquire)) return;
     masterClock_.seekTo(timelineUs);
-    if (oboeMixer_) oboeMixer_->onSeek();
-    if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
+    // While actively paused-scrubbing, skip flushing/waking Oboe & audio decoders on every drag tick
+    // to prevent audio ringbuffer bursts/clicks and wasted CPU decode. Audio syncs once on scrub settle.
+    if (!scrubbing_.load(std::memory_order_acquire)) {
+        if (oboeMixer_) oboeMixer_->onSeek();
+        if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
+    }
     if (videoPool_) videoPool_->notifySeek();
     if (renderThread_) renderThread_->requestRender();
 }
 
 void NativeEngine::setScrubbing(bool scrubbing) {
     if (shutdownDone_.load(std::memory_order_acquire)) return;
+    const bool wasScrubbing = scrubbing_.exchange(scrubbing, std::memory_order_acq_rel);
     if (scrubbing) {
         masterClock_.pause();
         if (oboeMixer_) oboeMixer_->pausePlayback();
@@ -523,6 +545,12 @@ void NativeEngine::setScrubbing(bool scrubbing) {
     if (videoPool_) {
         videoPool_->setScrubbing(scrubbing);
     }
+    // On scrub settle (true -> false), flush Oboe ringbuffer silently while paused so the next play()
+    // starts cleanly at the settled timestamp with zero clicks or stale audio samples.
+    if (wasScrubbing && !scrubbing) {
+        if (oboeMixer_) oboeMixer_->onSeek();
+        if (audioMixerPipeline_) audioMixerPipeline_->notifySeekOrWake();
+    }
     if (renderThread_) {
         renderThread_->requestRender();
     }
@@ -530,6 +558,7 @@ void NativeEngine::setScrubbing(bool scrubbing) {
 
 void NativeEngine::setPlaybackRate(float rate) {
     masterClock_.setPlaybackRate(rate);
+    if (audioMixerPipeline_) audioMixerPipeline_->notifyWake();
 }
 
 void NativeEngine::setAudioDuckGain(float gain) noexcept {

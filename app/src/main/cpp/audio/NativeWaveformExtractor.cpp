@@ -11,6 +11,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
 
@@ -48,38 +49,79 @@ std::vector<float> extractFromOpenedDemuxer(
         return {};
     }
 
-    AVChannelLayout outLayout;
+    AVChannelLayout outLayout{};
     av_channel_layout_default(&outLayout, 1); // Mono envelope
 
-    AVChannelLayout inLayout;
-    if (codecCtx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&inLayout, &codecCtx->ch_layout);
-    } else {
-        av_channel_layout_default(&inLayout, std::max(1, par->ch_layout.nb_channels));
-    }
+    AVChannelLayout activeInLayout{};
+    bool activeInLayoutValid = false;
+    int activeInSr = 0;
+    AVSampleFormat activeInFmt = AV_SAMPLE_FMT_NONE;
+    SwrContext* swr = nullptr;
 
-    const int inSr = (codecCtx->sample_rate > 0) ? codecCtx->sample_rate : 48000;
-    const AVSampleFormat inFmt = (codecCtx->sample_fmt != AV_SAMPLE_FMT_NONE)
+    auto ensureSwrForFormat = [&](int sr, AVSampleFormat fmt, const AVChannelLayout& layout) -> bool {
+        const int safeSr = (sr > 0) ? sr : 48000;
+        const AVSampleFormat safeFmt = (fmt != AV_SAMPLE_FMT_NONE) ? fmt : AV_SAMPLE_FMT_FLTP;
+        if (swr != nullptr &&
+            activeInLayoutValid &&
+            activeInSr == safeSr &&
+            activeInFmt == safeFmt &&
+            av_channel_layout_compare(&layout, &activeInLayout) == 0) {
+            return true;
+        }
+        if (swr != nullptr) {
+            swr_free(&swr);
+            swr = nullptr;
+        }
+        if (activeInLayoutValid) {
+            av_channel_layout_uninit(&activeInLayout);
+            activeInLayoutValid = false;
+        }
+        SwrContext* nextSwr = nullptr;
+        const int swrRes = swr_alloc_set_opts2(
+            &nextSwr,
+            &outLayout,
+            AV_SAMPLE_FMT_FLT,
+            kAnalysisSampleRate,
+            &layout,
+            safeFmt,
+            safeSr,
+            0,
+            nullptr
+        );
+        if (swrRes >= 0 && nextSwr != nullptr && layout.nb_channels > 2) {
+            av_opt_set_double(nextSwr, "rematrix_maxval", 1.0, 0);
+            av_opt_set_double(nextSwr, "lfe_mix_level", 0.5, 0);
+        }
+        if (swrRes < 0 || nextSwr == nullptr || swr_init(nextSwr) < 0) {
+            if (nextSwr != nullptr) swr_free(&nextSwr);
+            return false;
+        }
+        if (av_channel_layout_copy(&activeInLayout, &layout) < 0) {
+            swr_free(&nextSwr);
+            return false;
+        }
+        swr = nextSwr;
+        activeInSr = safeSr;
+        activeInFmt = safeFmt;
+        activeInLayoutValid = true;
+        return true;
+    };
+
+    AVChannelLayout initInLayout{};
+    if (codecCtx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&initInLayout, &codecCtx->ch_layout);
+    } else {
+        av_channel_layout_default(&initInLayout, std::max(1, par->ch_layout.nb_channels));
+    }
+    const int initInSr = (codecCtx->sample_rate > 0) ? codecCtx->sample_rate : 48000;
+    const AVSampleFormat initInFmt = (codecCtx->sample_fmt != AV_SAMPLE_FMT_NONE)
         ? codecCtx->sample_fmt
         : AV_SAMPLE_FMT_FLTP;
 
-    SwrContext* swr = nullptr;
-    const int swrRes = swr_alloc_set_opts2(
-        &swr,
-        &outLayout,
-        AV_SAMPLE_FMT_FLT,
-        kAnalysisSampleRate,
-        &inLayout,
-        inFmt,
-        inSr,
-        0,
-        nullptr
-    );
-    av_channel_layout_uninit(&outLayout);
-    av_channel_layout_uninit(&inLayout);
-
-    if (swrRes < 0 || swr == nullptr || swr_init(swr) < 0) {
-        if (swr) swr_free(&swr);
+    const bool initSwrOk = ensureSwrForFormat(initInSr, initInFmt, initInLayout);
+    av_channel_layout_uninit(&initInLayout);
+    if (!initSwrOk) {
+        av_channel_layout_uninit(&outLayout);
         avcodec_free_context(&codecCtx);
         return {};
     }
@@ -89,7 +131,9 @@ std::vector<float> extractFromOpenedDemuxer(
     if (!packet || !frame) {
         if (packet) av_packet_free(&packet);
         if (frame) av_frame_free(&frame);
-        swr_free(&swr);
+        if (swr) swr_free(&swr);
+        if (activeInLayoutValid) av_channel_layout_uninit(&activeInLayout);
+        av_channel_layout_uninit(&outLayout);
         avcodec_free_context(&codecCtx);
         return {};
     }
@@ -157,9 +201,25 @@ std::vector<float> extractFromOpenedDemuxer(
             if (recRes == AVERROR(EAGAIN) || recRes == AVERROR_EOF) break;
             if (recRes < 0) break;
 
-            const int64_t delay = swr_get_delay(swr, inSr);
+            const int frameSr = (frame->sample_rate > 0) ? frame->sample_rate : activeInSr;
+            const AVSampleFormat frameFmt = (frame->format != AV_SAMPLE_FMT_NONE)
+                ? static_cast<AVSampleFormat>(frame->format)
+                : activeInFmt;
+            AVChannelLayout frameLayout{};
+            if (frame->ch_layout.nb_channels > 0) {
+                av_channel_layout_copy(&frameLayout, &frame->ch_layout);
+            } else if (activeInLayoutValid) {
+                av_channel_layout_copy(&frameLayout, &activeInLayout);
+            } else {
+                av_channel_layout_default(&frameLayout, 2);
+            }
+            const bool swrOk = ensureSwrForFormat(frameSr, frameFmt, frameLayout);
+            av_channel_layout_uninit(&frameLayout);
+            if (!swrOk || swr == nullptr) continue;
+
+            const int64_t delay = swr_get_delay(swr, activeInSr);
             const int64_t maxOut = av_rescale_rnd(
-                delay + frame->nb_samples, kAnalysisSampleRate, inSr, AV_ROUND_UP
+                delay + frame->nb_samples, kAnalysisSampleRate, activeInSr, AV_ROUND_UP
             );
             if (maxOut <= 0) continue;
 
@@ -193,7 +253,9 @@ std::vector<float> extractFromOpenedDemuxer(
 
     av_packet_free(&packet);
     av_frame_free(&frame);
-    swr_free(&swr);
+    if (swr != nullptr) swr_free(&swr);
+    if (activeInLayoutValid) av_channel_layout_uninit(&activeInLayout);
+    av_channel_layout_uninit(&outLayout);
     avcodec_free_context(&codecCtx);
 
     if (estimatedTotalSamples <= 0 && fallbackBlockFill > 0) {

@@ -8,7 +8,6 @@
 namespace flowcut {
 namespace {
 
-constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr double kTwoPiD = 6.28318530717958647692;
 constexpr float kDenormalGuard = 1e-24f;
 
@@ -34,6 +33,48 @@ inline float dbToLinear(float db) noexcept {
 inline float linearToDb(float lin) noexcept {
     const float safe = std::max(lin, 1e-6f);
     return 20.0f * std::log10(safe);
+}
+
+// Init-once 1024-entry Hann & Sine lookup tables for zero-transcendental per-sample DSP (`H-7`).
+constexpr int32_t kTrigLutSize = 1024;
+constexpr int32_t kTrigLutMask = kTrigLutSize - 1;
+
+struct DspTrigLuts {
+    std::array<float, kTrigLutSize + 1> hann{};
+    std::array<float, kTrigLutSize + 1> sine{};
+
+    DspTrigLuts() noexcept {
+        for (int32_t i = 0; i <= kTrigLutSize; ++i) {
+            const double phase = static_cast<double>(i) / static_cast<double>(kTrigLutSize);
+            hann[static_cast<size_t>(i)] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPiD * phase)));
+            sine[static_cast<size_t>(i)] = static_cast<float>(std::sin(kTwoPiD * phase));
+        }
+    }
+};
+
+inline const DspTrigLuts& trigLuts() noexcept {
+    static const DspTrigLuts kLuts;
+    return kLuts;
+}
+
+inline float lookupHann(float phase01) noexcept {
+    const float pos = std::clamp(phase01, 0.0f, 1.0f) * static_cast<float>(kTrigLutSize);
+    const int32_t idx = static_cast<int32_t>(pos) & kTrigLutMask;
+    const float frac = pos - std::floor(pos);
+    const auto& tbl = trigLuts().hann;
+    return tbl[static_cast<size_t>(idx)] +
+           (tbl[static_cast<size_t>(idx + 1)] - tbl[static_cast<size_t>(idx)]) * frac;
+}
+
+inline float lookupSin(float phase01) noexcept {
+    float p = phase01 - std::floor(phase01);
+    if (p < 0.0f) p += 1.0f;
+    const float pos = p * static_cast<float>(kTrigLutSize);
+    const int32_t idx = static_cast<int32_t>(pos) & kTrigLutMask;
+    const float frac = pos - std::floor(pos);
+    const auto& tbl = trigLuts().sine;
+    return tbl[static_cast<size_t>(idx)] +
+           (tbl[static_cast<size_t>(idx + 1)] - tbl[static_cast<size_t>(idx)]) * frac;
 }
 
 void computeRbjPeaking(
@@ -307,6 +348,12 @@ float evaluateAudioVolumeKeyframes(
 // =========================================================================
 
 NativeTrackAudioDsp::NativeTrackAudioDsp() {
+    // Precompute constant envelope & gain smoother alphas once (zero exp() per block/sample).
+    denoiseEnvAttackAlpha_ = 1.0f - std::exp(-1.0f / (0.005f * static_cast<float>(kSampleRate)));
+    denoiseEnvReleaseAlpha_ = 1.0f - std::exp(-1.0f / (0.090f * static_cast<float>(kSampleRate)));
+    denoiseGainAttackAlpha_ = denoiseEnvAttackAlpha_;
+    denoiseGainReleaseAlpha_ = denoiseEnvReleaseAlpha_;
+    denoiseGainLut_.fill(1.0f);
     updateRadioCoefficients();
 }
 
@@ -426,31 +473,21 @@ void NativeTrackAudioDsp::updateEqCoefficients() noexcept {
             continue;
         }
         cachedEqDb_[i] = targetDb;
+        const bool wasActive = eqFilters_[i].active;
         eqFilters_[i].active = bandActive;
         if (!bandActive) {
-            eqFilters_[i].b0 = 1.0f;
-            eqFilters_[i].b1 = 0.0f;
-            eqFilters_[i].b2 = 0.0f;
-            eqFilters_[i].a1 = 0.0f;
-            eqFilters_[i].a2 = 0.0f;
+            eqFilters_[i].setTargetCoefficients(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, wasActive ? kEqSlewSamples : 0);
             continue;
         }
+        float nb0 = 1.0f, nb1 = 0.0f, nb2 = 0.0f, na1 = 0.0f, na2 = 0.0f;
         if (i == 0) {
-            computeRbjLowShelf(
-                kEqFreqHz[i], targetDb, kSampleRate,
-                eqFilters_[i].b0, eqFilters_[i].b1, eqFilters_[i].b2, eqFilters_[i].a1, eqFilters_[i].a2
-            );
+            computeRbjLowShelf(kEqFreqHz[i], targetDb, kSampleRate, nb0, nb1, nb2, na1, na2);
         } else if (i == 4) {
-            computeRbjHighShelf(
-                kEqFreqHz[i], targetDb, kSampleRate,
-                eqFilters_[i].b0, eqFilters_[i].b1, eqFilters_[i].b2, eqFilters_[i].a1, eqFilters_[i].a2
-            );
+            computeRbjHighShelf(kEqFreqHz[i], targetDb, kSampleRate, nb0, nb1, nb2, na1, na2);
         } else {
-            computeRbjPeaking(
-                kEqFreqHz[i], 1.0, targetDb, kSampleRate,
-                eqFilters_[i].b0, eqFilters_[i].b1, eqFilters_[i].b2, eqFilters_[i].a1, eqFilters_[i].a2
-            );
+            computeRbjPeaking(kEqFreqHz[i], 1.0, targetDb, kSampleRate, nb0, nb1, nb2, na1, na2);
         }
+        eqFilters_[i].setTargetCoefficients(nb0, nb1, nb2, na1, na2, kEqSlewSamples);
     }
     eqActiveCached_ = anyActive;
 }
@@ -462,27 +499,52 @@ void NativeTrackAudioDsp::updateDenoiseCoefficients() noexcept {
     cachedNoiseReduction_ = config_.noiseReduction;
     if (config_.noiseReduction <= 0.001f) {
         denoiseHpf_.active = false;
+        denoiseGainLut_.fill(1.0f);
         return;
     }
+    const float nr = config_.noiseReduction;
     // High-pass rumble filter smoothly scaled 85 Hz .. 110 Hz
-    const double hpfHz = 85.0 + 25.0 * static_cast<double>(config_.noiseReduction);
-    computeButterworthHpf(
-        hpfHz, kSampleRate,
-        denoiseHpf_.b0, denoiseHpf_.b1, denoiseHpf_.b2, denoiseHpf_.a1, denoiseHpf_.a2
-    );
+    const double hpfHz = 85.0 + 25.0 * static_cast<double>(nr);
+    float nb0 = 1.0f, nb1 = 0.0f, nb2 = 0.0f, na1 = 0.0f, na2 = 0.0f;
+    computeButterworthHpf(hpfHz, kSampleRate, nb0, nb1, nb2, na1, na2);
+    denoiseHpf_.setTargetCoefficients(nb0, nb1, nb2, na1, na2, kEqSlewSamples);
     denoiseHpf_.active = true;
+
+    // Precompute linear-amplitude downward-expander LUT so processDenoise() has ZERO log10/pow/exp.
+    const float thresholdDb = -48.0f + 24.0f * nr;
+    const float halfKneeDb = 3.0f;
+    const float expansionSlope = 0.75f * nr;
+    const float minGainDb = -26.0f * nr;
+    denoiseKneeTopLinear_ = std::max(1e-6f, dbToLinear(thresholdDb + halfKneeDb));
+    denoiseInvKneeTopLinear_ = 1.0f / denoiseKneeTopLinear_;
+
+    for (int32_t i = 0; i <= kDenoiseLutSize; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(kDenoiseLutSize);
+        if (i == kDenoiseLutSize) {
+            denoiseGainLut_[static_cast<size_t>(i)] = 1.0f;
+            continue;
+        }
+        const float envLin = u * denoiseKneeTopLinear_;
+        const float envDb = linearToDb(envLin);
+        float gainReductionDb = 0.0f;
+        if (envDb <= thresholdDb - halfKneeDb) {
+            gainReductionDb = (envDb - thresholdDb) * expansionSlope;
+        } else if (envDb < thresholdDb + halfKneeDb) {
+            const float belowTop = (thresholdDb + halfKneeDb) - envDb;
+            gainReductionDb = -(belowTop * belowTop) * expansionSlope / (4.0f * halfKneeDb);
+        }
+        gainReductionDb = std::clamp(gainReductionDb, minGainDb, 0.0f);
+        denoiseGainLut_[static_cast<size_t>(i)] = dbToLinear(gainReductionDb);
+    }
 }
 
 void NativeTrackAudioDsp::updateRadioCoefficients() noexcept {
-    computeButterworthHpf(
-        300.0, kSampleRate,
-        radioHpf_.b0, radioHpf_.b1, radioHpf_.b2, radioHpf_.a1, radioHpf_.a2
-    );
+    float nb0 = 1.0f, nb1 = 0.0f, nb2 = 0.0f, na1 = 0.0f, na2 = 0.0f;
+    computeButterworthHpf(300.0, kSampleRate, nb0, nb1, nb2, na1, na2);
+    radioHpf_.setTargetCoefficients(nb0, nb1, nb2, na1, na2, 0);
     radioHpf_.active = true;
-    computeButterworthLpf(
-        3200.0, kSampleRate,
-        radioLpf_.b0, radioLpf_.b1, radioLpf_.b2, radioLpf_.a1, radioLpf_.a2
-    );
+    computeButterworthLpf(3200.0, kSampleRate, nb0, nb1, nb2, na1, na2);
+    radioLpf_.setTargetCoefficients(nb0, nb1, nb2, na1, na2, 0);
     radioLpf_.active = true;
 }
 
@@ -528,21 +590,15 @@ void NativeTrackAudioDsp::processBlock(float* interleavedStereo, int32_t frameCo
 }
 
 void NativeTrackAudioDsp::processDenoise(float* interleavedStereo, int32_t frameCount) noexcept {
-    const float nr = config_.noiseReduction;
-    // Threshold maps from -48 dB (gentle) to -24 dB (strong), soft 6 dB knee
-    const float thresholdDb = -48.0f + 24.0f * nr;
-    const float halfKneeDb = 3.0f;
-    // Expansion slope: 0.0 (1:1 bypass) up to 0.75 (4:1 downward expansion), max floor -26 dB * nr
-    const float expansionSlope = 0.75f * nr;
-    const float minGainDb = -26.0f * nr;
-
-    // Envelope detector & gain smoother constants @ 48 kHz
-    // Attack 5 ms, Hold 30 ms (1440 frames), Release 90 ms
-    const float envAttackAlpha = 1.0f - std::exp(-1.0f / (0.005f * static_cast<float>(kSampleRate)));
-    const float envReleaseAlpha = 1.0f - std::exp(-1.0f / (0.090f * static_cast<float>(kSampleRate)));
-    const float gainAttackAlpha = 1.0f - std::exp(-1.0f / (0.005f * static_cast<float>(kSampleRate)));
-    const float gainReleaseAlpha = 1.0f - std::exp(-1.0f / (0.090f * static_cast<float>(kSampleRate)));
+    // ZERO log10 / pow / exp per block or per sample: uses precomputed alphas + 256-entry LUT (`H-7`).
+    const float envAttackAlpha = denoiseEnvAttackAlpha_;
+    const float envReleaseAlpha = denoiseEnvReleaseAlpha_;
+    const float gainAttackAlpha = denoiseGainAttackAlpha_;
+    const float gainReleaseAlpha = denoiseGainReleaseAlpha_;
+    const float kneeTopLin = denoiseKneeTopLinear_;
+    const float invKneeTopLin = denoiseInvKneeTopLinear_;
     constexpr int32_t kHoldFrames = 1440; // 30 ms @ 48 kHz
+    constexpr float kLutScale = static_cast<float>(kDenoiseLutSize);
 
     for (int32_t f = 0; f < frameCount; ++f) {
         const size_t idx = static_cast<size_t>(f) * 2;
@@ -554,7 +610,7 @@ void NativeTrackAudioDsp::processDenoise(float* interleavedStereo, int32_t frame
             denoiseHpf_.process(l, r);
         }
 
-        // Stage B: Stereo-linked peak/RMS envelope follower with hold
+        // Stage B: Stereo-linked envelope follower with hold + O(1) LUT downward expander
         const float linkedAbs = std::max(std::fabs(l), std::fabs(r));
         if (linkedAbs > denoiseEnv_) {
             denoiseEnv_ += (linkedAbs - denoiseEnv_) * envAttackAlpha;
@@ -562,26 +618,20 @@ void NativeTrackAudioDsp::processDenoise(float* interleavedStereo, int32_t frame
             denoiseEnv_ += (linkedAbs - denoiseEnv_) * envReleaseAlpha;
         }
 
-        const float envDb = linearToDb(denoiseEnv_);
         float targetGain = 1.0f;
-        if (envDb >= thresholdDb + halfKneeDb) {
+        if (denoiseEnv_ >= kneeTopLin) {
             denoiseHoldCounter_ = kHoldFrames;
             targetGain = 1.0f;
         } else if (denoiseHoldCounter_ > 0) {
             --denoiseHoldCounter_;
             targetGain = 1.0f;
         } else {
-            // Soft downward expander below threshold
-            float gainReductionDb = 0.0f;
-            if (envDb <= thresholdDb - halfKneeDb) {
-                gainReductionDb = (envDb - thresholdDb) * expansionSlope;
-            } else {
-                // Quadratic soft-knee transition inside [thresh - 3dB, thresh + 3dB]
-                const float belowTop = (thresholdDb + halfKneeDb) - envDb;
-                gainReductionDb = -(belowTop * belowTop) * expansionSlope / (4.0f * halfKneeDb);
-            }
-            gainReductionDb = std::clamp(gainReductionDb, minGainDb, 0.0f);
-            targetGain = dbToLinear(gainReductionDb);
+            const float pos = std::clamp(denoiseEnv_ * invKneeTopLin, 0.0f, 1.0f) * kLutScale;
+            const int32_t lutIdx = std::min<int32_t>(static_cast<int32_t>(pos), kDenoiseLutSize - 1);
+            const float frac = pos - static_cast<float>(lutIdx);
+            const float g0 = denoiseGainLut_[static_cast<size_t>(lutIdx)];
+            const float g1 = denoiseGainLut_[static_cast<size_t>(lutIdx + 1)];
+            targetGain = g0 + (g1 - g0) * frac;
         }
 
         const float smoothAlpha = (targetGain > denoiseGain_) ? gainAttackAlpha : gainReleaseAlpha;
@@ -651,9 +701,9 @@ void NativeTrackAudioDsp::processPitchShift(
         const float d0 = (shiftUp ? (1.0f - p0) : p0) * windowF + 4.0f;
         const float d1 = (shiftUp ? (1.0f - p1) : p1) * windowF + 4.0f;
 
-        // Hann dual-tap crossfade (w0 + w1 == 1.0 identically)
-        const float w0 = 0.5f * (1.0f - std::cos(kTwoPi * p0));
-        const float w1 = 0.5f * (1.0f - std::cos(kTwoPi * p1));
+        // Precomputed 1024-entry Hann LUT dual-tap crossfade (w0 + w1 == 1.0 identically, zero cos())
+        const float w0 = lookupHann(p0);
+        const float w1 = 1.0f - w0;
 
         float tap0L = 0.0f, tap0R = 0.0f;
         float tap1L = 0.0f, tap1R = 0.0f;
@@ -682,7 +732,7 @@ void NativeTrackAudioDsp::processRobot(float* interleavedStereo, int32_t frameCo
         const float inL = sanitizeSample(interleavedStereo[idx]);
         const float inR = sanitizeSample(interleavedStereo[idx + 1]);
 
-        const float carrier = std::sin(kTwoPi * robotOscPhase_);
+        const float carrier = lookupSin(robotOscPhase_);
         robotOscPhase_ += kCarrierInc;
         if (robotOscPhase_ >= 1.0f) robotOscPhase_ -= 1.0f;
 

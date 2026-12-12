@@ -29,7 +29,7 @@ class ToolbarOrderingSpecTest {
         )
         assertTrue(
             ToolbarOrderingSpec.MAIN_CLIP_OPTIONS.containsAll(
-                listOf("Filter", "Effect", "Background", "Chroma Key", "Mask", "Audio FX", "Rotate", "Flip", "Opacity", "Copy", "Replace", "Freeze")
+                listOf("Filter", "Effect", "Background", "Chroma Key", "Mask", "Audio FX", "Rotate", "Flip", "Opacity", "Copy", "Replace", "Freeze", "Reverse")
             )
         )
     }

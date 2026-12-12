@@ -66,7 +66,10 @@ fun toCoreProject(
                 null
             },
             renderParams = clip.renderParams,
-            isStill = clip.isStill
+            isStill = clip.isStill,
+            isReversed = clip.isReversed,
+            originalUri = clip.originalUri,
+            reversedUri = clip.reversedUri
         )
     }
     val coreTransitions = project.transitions.mapIndexed { idx, trans ->

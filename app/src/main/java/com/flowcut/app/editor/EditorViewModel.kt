@@ -6,9 +6,11 @@ import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.SystemClock
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import com.flowcut.app.engine.nativeengine.NativeEngineBridge
 import com.flowcut.app.engine.perf.DeviceCapabilityMatrix
 import com.flowcut.app.engine.perf.DeviceCapabilityStore
 import com.flowcut.app.engine.perf.DeviceProfile
@@ -75,10 +77,15 @@ import com.flowcut.app.model.TRANSITION_DEFAULT_MS
 import com.flowcut.app.model.Transition
 import com.flowcut.app.model.TransitionType
 import com.flowcut.app.storage.ClipImporter
+import com.flowcut.app.storage.CURRENT_DRAFT_SCHEMA_VERSION
+import com.flowcut.app.storage.DraftAssetPoolNormalizer
 import com.flowcut.app.storage.DraftLibraryUtils
+import com.flowcut.app.storage.DraftMediaHealthChecker
 import com.flowcut.app.storage.FullProjectDraft
 import com.flowcut.app.storage.JunctionTransitionDraft
 import com.flowcut.app.storage.ImportProgressMath
+import com.flowcut.app.storage.MediaAssetDraft
+import com.flowcut.app.storage.MissingMediaAssetInfo
 import com.flowcut.app.storage.NewerProjectException
 import com.flowcut.app.storage.PreEditImportMode
 import com.flowcut.app.storage.PreEditSelectionLogic
@@ -96,9 +103,12 @@ import com.flowcut.app.storage.ProjectDraftSummary
 import com.flowcut.app.storage.ProjectStore
 import com.flowcut.app.storage.StillClipGenerator
 import com.flowcut.app.storage.VideoSettings
+import com.flowcut.app.storage.ZeroCopyImportPolicy
 import com.flowcut.app.storage.toDomain
 import com.flowcut.app.storage.toDraft
+import com.flowcut.app.audio.WaveformService
 import com.flowcut.app.shared.ExportState
+import com.flowcut.app.storage.DraftDirectoryLayout
 import com.flowcut.app.ui.media.PipThumbLoader
 import com.flowcut.app.ui.media.ThumbnailCapabilityPolicy
 import com.flowcut.app.ui.media.ThumbnailService
@@ -153,6 +163,8 @@ data class EditorUiState(
     val canRedo: Boolean = false,
     val isImporting: Boolean = false,
     val isProcessingEdit: Boolean = false,
+    val isReversingClip: Boolean = false,
+    val reverseProgressPercent: Int = 0,
     val importProgressText: String = "",
     val importProgressFraction: Float? = null,
     val durationSheetVisible: Boolean = false,
@@ -176,9 +188,12 @@ data class EditorUiState(
     val canvasBgMode: Int = 0,
     val canvasBlurLevel: Float = 0.5f,
     val canvasColorArgb: Int = 0xFF000000.toInt(),
-    val canvasGradientId: Int = -1
+    val canvasGradientId: Int = -1,
+    val missingMediaAssets: List<MissingMediaAssetInfo> = emptyList(),
+    val missingClipIds: Set<String> = emptySet(),
+    val showMissingMediaDialog: Boolean = false
 ) {
-    val isProcessing: Boolean get() = isProcessingEdit || isImporting
+    val isProcessing: Boolean get() = isProcessingEdit || isImporting || isReversingClip
 
     val aspectRatioFloat: Float get() = when {
         aspectRatioMode == AspectRatioMode.ORIGINAL -> {
@@ -286,6 +301,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var pendingExportLaunchJob: Job? = null
     private var autoPlayJob: Job? = null
     private var activeImportJob: Job? = null
+    private var activeReverseJob: Job? = null
+    @Volatile
+    private var activeReverseCancelToken: Long = 0L
+    private val savedPreReverseTimeMaps = mutableMapOf<String, TimeMap>()
+    private val savedReversedSourceRanges = mutableMapOf<String, Pair<Long, Long>>()
     private val hydratingDurationPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private var preDragProjectSnapshot: Project? = null
@@ -347,6 +367,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     // Per-clip Main-Clip Keyframes (local offsetUs + pan/scale/rotation/opacity)
     val clipKeyframes = mutableMapOf<String, List<OverlayKeyframe>>()
 
+    // Draft v2 normalized asset pool for active project + media health job
+    private var activeDraftAssets: List<MediaAssetDraft> = emptyList()
+    private var mediaHealthCheckJob: Job? = null
+
     // Multi-layer Overlay Items
     private var preSheetAspectRatioMode: AspectRatioMode = AspectRatioMode.RATIO_9_16
     private var isAspectRatioUserLocked: Boolean = false
@@ -373,12 +397,35 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         getCachedImageDimensions(mediaPath)?.let { return it }
         return try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(mediaPath, opts)
+            val isContent = ZeroCopyImportPolicy.isContentUri(mediaPath)
+            if (isContent) {
+                val uri = Uri.parse(mediaPath)
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } else {
+                BitmapFactory.decodeFile(mediaPath, opts)
+            }
             var w = opts.outWidth
             var h = opts.outHeight
             if (w > 0 && h > 0) {
-                val exif = ExifInterface(mediaPath)
-                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                val orientation = try {
+                    if (isContent) {
+                        getApplication<Application>().contentResolver.openInputStream(Uri.parse(mediaPath))?.use { stream ->
+                            ExifInterface(stream).getAttributeInt(
+                                ExifInterface.TAG_ORIENTATION,
+                                ExifInterface.ORIENTATION_NORMAL
+                            )
+                        } ?: ExifInterface.ORIENTATION_NORMAL
+                    } else {
+                        ExifInterface(mediaPath).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    }
+                } catch (_: Throwable) {
+                    ExifInterface.ORIENTATION_NORMAL
+                }
                 if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
                     orientation == ExifInterface.ORIENTATION_ROTATE_270
                 ) {
@@ -3189,8 +3236,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             laneIndex = if (existing.type == LayerType.FILTER || existing.type == LayerType.EFFECT) 0 else -1,
             startUs = newStartUs,
             endUs = newEndUs,
-            transform = copyTransform,
-            keyframes = copyKeyframes,
+            transform = copyTransform.copy(),
+            keyframes = copyKeyframes.map { it.copy() },
+            audioDsp = existing.audioDsp.copy(eqBandsDb = ArrayList(existing.audioDsp.eqBandsDb)),
+            volumeKeyframes = ArrayList(existing.volumeKeyframes),
             zIndex = 0
         )
         return if (addLayerItem(copy)) _layerItems.lastOrNull() else null
@@ -5028,15 +5077,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private fun getMediaFileDurationUs(clip: Clip): Long {
         pathNaturalDurationsCache[clip.path]?.let { return it }
         return try {
-            val file = java.io.File(clip.path)
-            if (file.exists() &&
-                com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
-                    nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
-                    nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
-                )
-            ) {
-                val nativeDurUs = com.flowcut.app.engine.nativeengine.NativeEngineBridge
-                    .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
+            val canProbeNative = com.flowcut.app.engine.nativeengine.NativeEngineCoexistencePolicy.shouldUseNativeFfmpegMediaTools(
+                nativeEngineActive = com.flowcut.app.engine.nativeengine.NativeEngineConfig.isNativeEngineActive(),
+                nativeLibLoaded = com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+            )
+            if (canProbeNative) {
+                val nativeDurUs = if (ZeroCopyImportPolicy.isContentUri(clip.path)) {
+                    val uri = Uri.parse(clip.path)
+                    getApplication<Application>().contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                            .probeMediaMetadata(pfd.fd, pfd.statSize)?.durationUs ?: 0L
+                    } ?: 0L
+                } else {
+                    val file = java.io.File(clip.path)
+                    if (file.exists()) {
+                        com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                            .probeMediaMetadataFromPath(file.absolutePath)?.durationUs ?: 0L
+                    } else 0L
+                }
                 if (nativeDurUs > 0L) {
                     pathNaturalDurationsCache[clip.path] = nativeDurUs
                     return nativeDurUs
@@ -5734,6 +5792,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         clipNaturalDurations[rightClipId] = naturalDur
         clipTimeMaps[oldClip.id] = leftMap
         clipTimeMaps[rightClipId] = rightMap
+        savedPreReverseTimeMaps.remove(oldClip.id)
+        savedReversedSourceRanges.remove(oldClip.id)
 
         // Inherit volume, transform, color adjust, and canvas background for both halves
         copyClipRenderAndAudioMetadata(fromClipId = oldClip.id, toClipId = rightClipId)
@@ -6147,7 +6207,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 freezeLocalCutUs = 0L
                 freezeSourceUs = oldMap.inUs
                 freezeIndex = selectedK
-                val freezeClip = oldClip.copy(id = freezeClipId, durationMs = freezeDurationMs)
+                val freezeClip = oldClip.copy(
+                    id = freezeClipId,
+                    durationMs = freezeDurationMs,
+                    isReversed = false,
+                    originalUri = null,
+                    reversedUri = null
+                )
                 newClips.add(freezeIndex, freezeClip)
 
                 newTransitions = ArrayList(currentProject.transitions.size + 1)
@@ -6164,7 +6230,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 freezeLocalCutUs = msToUs(oldClip.durationMs)
                 freezeSourceUs = (oldMap.outUs - 33_000L).coerceAtLeast(oldMap.inUs)
                 freezeIndex = selectedK + 1
-                val freezeClip = oldClip.copy(id = freezeClipId, durationMs = freezeDurationMs)
+                val freezeClip = oldClip.copy(
+                    id = freezeClipId,
+                    durationMs = freezeDurationMs,
+                    isReversed = false,
+                    originalUri = null,
+                    reversedUri = null
+                )
                 newClips.add(freezeIndex, freezeClip)
 
                 newTransitions = ArrayList(currentProject.transitions.size + 1)
@@ -6198,7 +6270,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 freezeIndex = selectedK + 1
 
                 val leftClip = oldClip.copy(durationMs = leftDurMs)
-                val freezeClip = oldClip.copy(id = freezeClipId, durationMs = freezeDurationMs)
+                val freezeClip = oldClip.copy(
+                    id = freezeClipId,
+                    durationMs = freezeDurationMs,
+                    isReversed = false,
+                    originalUri = null,
+                    reversedUri = null
+                )
                 val rClipId = java.util.UUID.randomUUID().toString()
                 rightClipId = rClipId
                 val rightClip = oldClip.copy(id = rClipId, durationMs = rightDurMs)
@@ -6546,6 +6624,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         return FullProjectDraft(
             version = 2,
+            schemaVersion = CURRENT_DRAFT_SCHEMA_VERSION,
             draftId = state.activeDraftId ?: "",
             title = state.activeProjectTitle,
             updatedAtMs = System.currentTimeMillis(),
@@ -6573,7 +6652,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             clipKeyframes = clipKeyframesDraft,
             clipFilterStates = filterStatesDraft,
             junctionTransitions = junctionsDraft,
-            layerItems = layersDraft
+            layerItems = layersDraft,
+            assets = activeDraftAssets
         )
     }
 
@@ -6731,6 +6811,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             android.util.Log.w("EditorViewModel", "Failed refreshing draft list after save: ${t.message}")
             _uiState.value.savedDrafts
         }
+        syncProjectMediaCacheDirs(savedSummary.id)
         _uiState.update {
             it.copy(
                 activeDraftId = savedSummary.id,
@@ -6738,6 +6819,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 savedDrafts = refreshedList
             )
         }
+    }
+
+    private fun syncProjectMediaCacheDirs(draftId: String?) {
+        val id = draftId?.takeIf { it.isNotBlank() }
+        if (id == null) {
+            ThumbnailService.setActiveProjectCacheDir(null)
+            WaveformService.setActiveProjectCacheDir(null)
+            return
+        }
+        val filesDir = getApplication<Application>().filesDir
+        ThumbnailService.setActiveProjectCacheDir(DraftDirectoryLayout.thumbnailsDir(filesDir, id))
+        WaveformService.setActiveProjectCacheDir(DraftDirectoryLayout.waveformsDir(filesDir, id))
     }
 
     private fun copyClipRenderAndAudioMetadata(
@@ -6862,7 +6955,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private fun applyLoadedDraft(
         draft: FullProjectDraft,
         summaries: List<ProjectDraftSummary>,
-        navigateToEditor: Boolean = false
+        navigateToEditor: Boolean = false,
+        showMissingMediaDialogIfMissing: Boolean = navigateToEditor
     ) {
         val rawLoaded = draft.project
         // Backward-compat: migrate legacy draft.clipFilterStates into clip.renderParams.filter if needed
@@ -6978,9 +7072,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         )
 
         val resolvedDraftId = draft.draftId.takeIf { it.isNotBlank() }
+        syncProjectMediaCacheDirs(resolvedDraftId)
         val resolvedTitle = draft.title.trim().ifEmpty {
             summaries.firstOrNull { it.id == resolvedDraftId }?.title ?: "Project 1"
         }
+        activeDraftAssets = draft.assets
 
         _uiState.update {
             it.copy(
@@ -6989,6 +7085,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 activeProjectTitle = resolvedTitle,
                 savedDrafts = summaries,
                 project = sanitizedLoaded,
+                projectRevision = it.projectRevision + 1L,
                 currentMs = 0L,
                 selectedClipIndex = null,
                 selectedJunctionIndex = null,
@@ -7003,7 +7100,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 canvasBgMode = draft.canvasBgMode,
                 canvasBlurLevel = draft.canvasBlurLevel,
                 canvasColorArgb = draft.canvasColorArgb,
-                canvasGradientId = draft.canvasGradientId
+                canvasGradientId = draft.canvasGradientId,
+                missingMediaAssets = emptyList(),
+                missingClipIds = emptySet(),
+                showMissingMediaDialog = false
             )
         }
         if (sanitizedLoaded.clips.isNotEmpty()) {
@@ -7015,14 +7115,183 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 priorityPlayheadUs = 0L
             )
         }
+        checkActiveDraftMediaHealthAsync(
+            draft = draft.copy(project = sanitizedLoaded),
+            showDialogIfMissing = showMissingMediaDialogIfMissing
+        )
     }
 
+    fun openMissingMediaDialog() {
+        if (_uiState.value.missingMediaAssets.isNotEmpty()) {
+            _uiState.update { it.copy(showMissingMediaDialog = true) }
+        }
+    }
+
+    fun dismissMissingMediaDialog() {
+        _uiState.update { it.copy(showMissingMediaDialog = false) }
+    }
+
+    private fun checkActiveDraftMediaHealthAsync(
+        draft: FullProjectDraft,
+        showDialogIfMissing: Boolean
+    ) {
+        mediaHealthCheckJob?.cancel()
+        val expectedDraftId = draft.draftId.takeIf { it.isNotBlank() }
+        mediaHealthCheckJob = viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val report = withContext(Dispatchers.IO) {
+                DraftMediaHealthChecker.inspectDraft(draft) { uri ->
+                    DraftMediaHealthChecker.isMediaUriAvailable(appCtx, uri)
+                }
+            }
+            val updatedSummaries = if (expectedDraftId != null) {
+                try {
+                    projectStore.updateDraftMissingMedia(expectedDraftId, report.hasMissingMedia)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else null
+
+            _uiState.update { state ->
+                if (state.activeDraftId != expectedDraftId) {
+                    if (updatedSummaries != null) state.copy(savedDrafts = updatedSummaries) else state
+                } else {
+                    state.copy(
+                        savedDrafts = updatedSummaries ?: state.savedDrafts,
+                        missingMediaAssets = report.missingAssets,
+                        missingClipIds = report.missingClipIds,
+                        showMissingMediaDialog = if (report.hasMissingMedia) {
+                            showDialogIfMissing || state.showMissingMediaDialog
+                        } else {
+                            false
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically re-links a missing [MediaAssetDraft] (`assetId`) to a user-selected [newUri]
+     * from Android's Document Picker across the normalized asset pool, all referencing timeline
+     * clips (including split segments), and all referencing overlays.
+     */
+    fun relinkMissingAsset(assetId: String, newUri: Uri) {
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val newUriStr = newUri.toString()
+
+            val probeResult = withContext(Dispatchers.IO) {
+                ZeroCopyImportPolicy.tryTakePersistableReadPermission(appCtx, newUri)
+                val readable = DraftMediaHealthChecker.isMediaUriAvailable(appCtx, newUriStr)
+                if (!readable) return@withContext null
+
+                val displayName = ZeroCopyImportPolicy.queryDisplayNameOrFallback(appCtx, newUriStr)
+                val mime = try { appCtx.contentResolver.getType(newUri).orEmpty() } catch (_: Throwable) { "" }
+                var durationUs = 0L
+                var width = 0
+                var height = 0
+                var fileSizeBytes = -1L
+
+                try {
+                    appCtx.contentResolver.openFileDescriptor(newUri, "r")?.use { pfd ->
+                        fileSizeBytes = pfd.statSize
+                        if (!mime.startsWith("image/") &&
+                            com.flowcut.app.engine.nativeengine.NativeEngineBridge.isNativeLibraryLoaded
+                        ) {
+                            val meta = com.flowcut.app.engine.nativeengine.NativeEngineBridge
+                                .probeMediaMetadata(pfd.fd, pfd.statSize)
+                            if (meta != null) {
+                                durationUs = meta.durationUs
+                                width = meta.width
+                                height = meta.height
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+
+                if (mime.startsWith("image/") || (width == 0 && height == 0 && durationUs == 0L)) {
+                    val (iw, ih) = decodeImageBoundsWithExifIo(newUriStr)
+                    if (iw > 0 && ih > 0) {
+                        width = iw
+                        height = ih
+                    }
+                }
+
+                RelinkProbeResult(
+                    uriString = newUriStr,
+                    displayName = displayName,
+                    durationUs = durationUs,
+                    width = width,
+                    height = height,
+                    fileSizeBytes = fileSizeBytes
+                )
+            }
+
+            if (probeResult == null) {
+                showToast("Selected file could not be read")
+                return@launch
+            }
+
+            val currentDraft = buildFullProjectDraft()
+            val relinkedDraft = DraftAssetPoolNormalizer.relinkAsset(
+                draft = currentDraft,
+                assetId = assetId,
+                newUri = probeResult.uriString,
+                newDisplayName = probeResult.displayName,
+                newDurationUs = probeResult.durationUs,
+                newWidth = probeResult.width,
+                newHeight = probeResult.height,
+                newFileSizeBytes = probeResult.fileSizeBytes,
+                isInternalCopy = false
+            )
+
+            val savedSummary = projectStore.saveDraftSafely(relinkedDraft).getOrNull()
+            val persistedDraft = if (savedSummary != null) {
+                projectStore.loadDraft(savedSummary.id) ?: relinkedDraft.copy(draftId = savedSummary.id)
+            } else {
+                relinkedDraft
+            }
+            val summaries = try {
+                projectStore.listDrafts()
+            } catch (_: Throwable) {
+                _uiState.value.savedDrafts
+            }
+
+            com.flowcut.app.ui.DraftThumbnailCache.clear()
+            pathNaturalDurationsCache.remove(probeResult.uriString)
+            applyLoadedDraft(
+                draft = persistedDraft,
+                summaries = summaries,
+                navigateToEditor = false,
+                showMissingMediaDialogIfMissing = true
+            )
+            showToast("Media relinked")
+        }
+    }
+
+    private data class RelinkProbeResult(
+        val uriString: String,
+        val displayName: String,
+        val durationUs: Long,
+        val width: Int,
+        val height: Int,
+        val fileSizeBytes: Long
+    )
+
     private fun clearInMemoryProjectState() {
+        mediaHealthCheckJob?.cancel()
+        mediaHealthCheckJob = null
+        activeDraftAssets = emptyList()
+        cancelReverseClip()
         clearOverlayDragAnchors()
         pendingOverlayUndoSnapshot = null
         undoHistory.clear()
         clipTimeMaps.clear()
         clipNaturalDurations.clear()
+        savedPreReverseTimeMaps.clear()
+        savedReversedSourceRanges.clear()
         clipVolumes.clear()
         clipAudioDsp.clear()
         clipVolumeKeyframes.clear()
@@ -7167,6 +7436,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val deletedId = currentProject.clips[index].id
         clipTimeMaps.remove(deletedId)
         clipNaturalDurations.remove(deletedId)
+        savedPreReverseTimeMaps.remove(deletedId)
+        savedReversedSourceRanges.remove(deletedId)
         clipVolumes.remove(deletedId)
         clipAudioDsp.remove(deletedId)
         clipVolumeKeyframes.remove(deletedId)
@@ -7319,6 +7590,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     applyLoadedDraft(draft = nextDraft, summaries = remaining, navigateToEditor = false)
                 } else {
                     clearInMemoryProjectState()
+                    syncProjectMediaCacheDirs(null)
                     _uiState.update {
                         it.copy(
                             activeDraftId = null,
@@ -7333,7 +7605,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             canUndo = false,
                             canRedo = false,
                             coverTimeUs = 0L,
-                            customCoverPath = null
+                            customCoverPath = null,
+                            missingMediaAssets = emptyList(),
+                            missingClipIds = emptySet(),
+                            showMissingMediaDialog = false
                         )
                     }
                 }
@@ -7359,11 +7634,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             aspectRatioMode = state.aspectRatioMode,
             mainTrackMuted = state.isMainTrackMuted
         )
-        _uiState.update { it.copy(currentScreen = AppScreen.EDITOR) }
+        _uiState.update {
+            it.copy(
+                currentScreen = AppScreen.EDITOR,
+                showMissingMediaDialog = it.missingMediaAssets.isNotEmpty()
+            )
+        }
     }
 
     fun resetProject(onComplete: () -> Unit = {}) {
         isNewerProjectBlocked = false
+        mediaHealthCheckJob?.cancel()
+        mediaHealthCheckJob = null
+        activeDraftAssets = emptyList()
         viewModelScope.launch {
             projectStore.clearAll()
             undoHistory.clear()
@@ -7395,6 +7678,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             RenderStateStore.resetAll()
             com.flowcut.app.ui.DraftThumbnailCache.clear()
             syncLayerPlan()
+            syncProjectMediaCacheDirs(null)
             _uiState.update {
                 it.copy(
                     project = Project(),
@@ -7415,7 +7699,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     canvasColorArgb = 0xFF000000.toInt(),
                     canvasGradientId = -1,
                     canUndo = false,
-                    canRedo = false
+                    canRedo = false,
+                    missingMediaAssets = emptyList(),
+                    missingClipIds = emptySet(),
+                    showMissingMediaDialog = false
                 )
             }
             onComplete()
@@ -7551,6 +7838,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         RenderStateStore.setAspectRatioMode(autoMode, firstClip)
         RenderStateStore.setCanvasAspectRatio(effective)
         updateProject(newProject, recordUndo = false)
+        syncProjectMediaCacheDirs(newDraftId)
         val activePaths = clampedClips.mapTo(HashSet(clampedClips.size)) { it.path }
         ThumbnailService.activeInstance?.prunePendingForPathsNotIn(activePaths)
         scheduleBackgroundThumbnailsForClips(clampedClips, timelineStartOffsetUs = 0L, priorityPlayheadUs = 0L)
@@ -9054,8 +9342,209 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun cancelReverseClip() {
+        val tok = activeReverseCancelToken
+        activeReverseCancelToken = 0L
+        if (tok > 0L) {
+            NativeEngineBridge.cancelReverseVideo(tok)
+        }
+        activeReverseJob?.cancel()
+        activeReverseJob = null
+        _uiState.update {
+            if (it.isReversingClip || it.reverseProgressPercent != 0) {
+                it.copy(isReversingClip = false, reverseProgressPercent = 0)
+            } else {
+                it
+            }
+        }
+    }
+
+    fun toggleReverseSelectedClip(
+        onTimelineUpdated: (com.flowcut.app.core.timeline.TimelineSnapshot) -> Unit = {}
+    ) {
+        if (_uiState.value.isReversingClip) return
+        val state = _uiState.value
+        val clipIndex = state.selectedClipIndex ?: return
+        val currentProject = state.project
+        val clip = currentProject.clips.getOrNull(clipIndex) ?: return
+        val currentMap = clipTimeMaps[clip.id]
+
+        if (!ClipReverseLogic.isReversibleClip(clip, currentMap)) {
+            showToast(ClipReverseLogic.NOT_A_VIDEO_MESSAGE)
+            return
+        }
+
+        // Case 1: Already reversed -> instant non-destructive toggle back to originalUri (0 re-encode)
+        if (clip.isReversed) {
+            val origUri = clip.originalUri?.takeIf { it.isNotBlank() }
+            if (origUri == null) {
+                showToast("Original video source unavailable")
+                return
+            }
+            val restoredMap = savedPreReverseTimeMaps[clip.id]
+            val origNaturalUs = pathNaturalDurationsCache[origUri] ?: msToUs(clip.durationMs)
+            val toggled = ClipReverseLogic.toggleBackToOriginal(
+                clip = clip,
+                currentTimeMap = currentMap,
+                restoredOriginalTimeMap = restoredMap,
+                originalNaturalDurationUs = origNaturalUs
+            ) ?: return
+
+            val (restoredClip, targetMap) = toggled
+            pushUndoState(projectSnapshot = currentProject)
+            clipTimeMaps[restoredClip.id] = targetMap
+            clipNaturalDurations[restoredClip.id] = origNaturalUs.coerceAtLeast(targetMap.outUs)
+            val updatedClips = currentProject.clips.toMutableList()
+            updatedClips[clipIndex] = restoredClip
+            val updatedProject = currentProject.copy(clips = updatedClips)
+            reconcileLayerItemsToProject(updatedProject)
+            updateProject(updatedProject, recordUndo = false)
+            onTimelineUpdated(getSnapshot())
+            showToast("Restored original playback")
+            return
+        }
+
+        // Case 2: Previously reversed and cached reversedUri still exists on disk with matching range
+        val naturalDurUs = clipNaturalDurations[clip.id] ?: getMediaFileDurationUs(clip)
+        val sourceRange = ClipReverseLogic.resolveReverseSourceRangeUs(clip, currentMap, naturalDurUs)
+        val cachedRange = savedReversedSourceRanges[clip.id]
+        val rangeMatches = cachedRange == null || cachedRange == sourceRange
+        if (ClipReverseLogic.canInstantReEnableReverse(clip, cachedRangeMatches = rangeMatches)) {
+            val revPath = clip.reversedUri!!
+            val revDurUs = pathNaturalDurationsCache[revPath] ?: (sourceRange.second - sourceRange.first)
+            if (currentMap != null) {
+                savedPreReverseTimeMaps[clip.id] = currentMap
+            }
+            val (revClip, revMap) = ClipReverseLogic.applyReversedState(
+                clip = clip,
+                reversedPath = revPath,
+                reversedDurationUs = revDurUs,
+                currentTimeMap = currentMap
+            )
+            pushUndoState(projectSnapshot = currentProject)
+            clipTimeMaps[revClip.id] = revMap
+            clipNaturalDurations[revClip.id] = revMap.outUs
+            val updatedClips = currentProject.clips.toMutableList()
+            updatedClips[clipIndex] = revClip
+            val updatedProject = currentProject.copy(clips = updatedClips)
+            reconcileLayerItemsToProject(updatedProject)
+            updateProject(updatedProject, recordUndo = false)
+            onTimelineUpdated(getSnapshot())
+            showToast("Clip reversed")
+            return
+        }
+
+        // Case 3: Run C++20 bounded-RAM chunked offline reversal on Dispatchers.IO
+        val appContext = getApplication<Application>()
+        val draftIdForCache = _uiState.value.activeDraftId?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString().also { newId ->
+                syncProjectMediaCacheDirs(newId)
+                _uiState.update { it.copy(activeDraftId = newId) }
+            }
+        val revCacheDir = projectStore.reversedClipsDirFor(draftIdForCache).apply {
+            if (!exists()) mkdirs()
+        }
+        val sourceSizeBytes = try {
+            val p = clip.path
+            when {
+                p.startsWith("file://") -> Uri.parse(p).path?.let { File(it).length() } ?: 0L
+                !p.startsWith("content://") -> File(p).length()
+                else -> appContext.contentResolver.openAssetFileDescriptor(Uri.parse(p), "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        if (!ClipReverseLogic.hasSufficientStorage(revCacheDir.usableSpace, sourceSizeBytes)) {
+            showToast(ClipReverseLogic.NOT_ENOUGH_STORAGE_MESSAGE)
+            return
+        }
+
+        val cancelToken = NativeEngineBridge.allocateReverseCancelToken()
+        activeReverseCancelToken = cancelToken
+        val outFile = File(revCacheDir, "rev_${clip.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_${System.currentTimeMillis()}.mp4")
+        val targetClipId = clip.id
+        val sourcePath = clip.path
+
+        _uiState.update { it.copy(isPlaying = false, isReversingClip = true, reverseProgressPercent = 0) }
+
+        activeReverseJob = viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                NativeEngineBridge.reverseVideoClipFromPathOrUri(
+                    context = appContext,
+                    pathOrUri = sourcePath,
+                    outputPath = outFile.absolutePath,
+                    trimInUs = sourceRange.first,
+                    trimOutUs = sourceRange.second,
+                    cancelTokenId = cancelToken,
+                    progressCallback = { pct ->
+                        val safePct = pct.coerceIn(0, 100)
+                        _uiState.update { st ->
+                            if (st.isReversingClip && safePct > st.reverseProgressPercent) {
+                                st.copy(reverseProgressPercent = safePct)
+                            } else {
+                                st
+                            }
+                        }
+                    }
+                )
+            }
+
+            activeReverseCancelToken = 0L
+            activeReverseJob = null
+            _uiState.update { it.copy(isReversingClip = false, reverseProgressPercent = 0) }
+
+            if (!result.success) {
+                try { if (outFile.exists()) outFile.delete() } catch (_: Throwable) {}
+                when {
+                    result.isCancelled -> showToast("Reverse cancelled")
+                    result.isNoSpace -> showToast(ClipReverseLogic.NOT_ENOUGH_STORAGE_MESSAGE)
+                    else -> showToast(result.errorMessage.ifBlank { "Could not reverse clip" })
+                }
+                return@launch
+            }
+
+            // Re-locate clip safely in case user state changed while reversing
+            val latestProject = _uiState.value.project
+            val latestIdx = latestProject.clips.indexOfFirst { it.id == targetClipId }
+            if (latestIdx < 0) {
+                try { if (outFile.exists()) outFile.delete() } catch (_: Throwable) {}
+                return@launch
+            }
+            val latestClip = latestProject.clips[latestIdx]
+            val latestMap = clipTimeMaps[targetClipId]
+            if (latestMap != null) {
+                savedPreReverseTimeMaps[targetClipId] = latestMap
+            }
+            savedReversedSourceRanges[targetClipId] = sourceRange
+
+            val reversedDurUs = result.durationUs.takeIf { it > 0L } ?: (sourceRange.second - sourceRange.first)
+            pathNaturalDurationsCache[outFile.absolutePath] = reversedDurUs
+            val (revClip, revMap) = ClipReverseLogic.applyReversedState(
+                clip = latestClip,
+                reversedPath = outFile.absolutePath,
+                reversedDurationUs = reversedDurUs,
+                currentTimeMap = latestMap
+            )
+
+            pushUndoState(projectSnapshot = latestProject)
+            clipTimeMaps[targetClipId] = revMap
+            clipNaturalDurations[targetClipId] = reversedDurUs
+            val updatedClips = latestProject.clips.toMutableList()
+            updatedClips[latestIdx] = revClip
+            val updatedProject = latestProject.copy(clips = updatedClips)
+            reconcileLayerItemsToProject(updatedProject)
+            updateProject(updatedProject, recordUndo = false)
+            try {
+                ThumbnailService.activeInstance?.invalidatePath(outFile.absolutePath)
+            } catch (_: Throwable) {}
+            onTimelineUpdated(getSnapshot())
+            showToast("Clip reversed")
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        cancelReverseClip()
         pendingExportLaunchJob?.cancel()
         pendingExportLaunchJob = null
         try {
